@@ -46,7 +46,7 @@ index 62719b746d428c20a5ef622a72742acff625bfd4..6b458a7b388e4a67e61cd899dd445e0c
  
  }
 diff --git a/src/drivers/main.cpp b/src/drivers/main.cpp
-index fe6b7f9571905d72acdc88808a983ea863461959..ddc71a61e05ef9e438827e9e79885681acc7fd6f 100644
+index fe6b7f9571905d72acdc88808a983ea863461959..0fd9596124ec31adb685d9f8fd946e2226f5fda7 100644
 --- a/src/drivers/main.cpp
 +++ b/src/drivers/main.cpp
 @@ -40,6 +40,8 @@
@@ -135,17 +135,38 @@ index fe6b7f9571905d72acdc88808a983ea863461959..ddc71a61e05ef9e438827e9e79885681
   VTReady.store(-1, std::memory_order_release);
  
   NeedExitNow = false;
-@@ -2169,6 +2183,10 @@ static bool MSW_GetArgcArgv(int *argc, char ***argv)
+@@ -2169,11 +2183,8 @@ static bool MSW_GetArgcArgv(int *argc, char ***argv)
  
  
  #ifdef WIN32
-+// MinGW-w64 10 renamed the CRT application-type symbol.
-+#if defined(__MINGW64_VERSION_MAJOR) && __MINGW64_VERSION_MAJOR >= 10
-+ #define mingw_app_type __mingw_app_type
-+#endif
- extern "C"
- {
-  void __set_app_type(int);
+-extern "C"
+-{
+- void __set_app_type(int);
+- extern int mingw_app_type;
+-}
++// MinGW uses its private app-type flag only during CRT startup.
++extern "C" void __set_app_type(int);
+ __attribute__((force_align_arg_pointer))	// Not sure what's going on to cause this to be needed.
+ #endif
+ int main(int argc, char *argv[])
+@@ -2189,16 +2200,7 @@ int main(int argc, char *argv[])
+ 
+ #ifdef WIN32
+ 	 // for assert() and abort()
+-	 if(SuppressErrorPopups)
+-	 {
+-	  __set_app_type(1);
+-	  mingw_app_type = 0;
+-	 }
+-	 else
+-	 {
+-	  __set_app_type(2);
+-	  mingw_app_type = 1;
+-	 }
++	 __set_app_type(SuppressErrorPopups ? 1 : 2);
+ #endif
+ 	}
+ 	//
 diff --git a/src/drivers/video.cpp b/src/drivers/video.cpp
 index edeff4e777feee94ff8d5e32c0b2bc400de8fcc8..d0e6057ca84bdbf9a5ccad3e6d664aaf4d3bf1de 100644
 --- a/src/drivers/video.cpp
