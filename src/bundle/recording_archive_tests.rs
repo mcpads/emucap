@@ -6,7 +6,7 @@ use super::publish::{PublishedRecording, RecordingStaging};
 use super::publish_tests::{
     complete_input, publish_initial_snapshot, publish_partial, write_exact,
 };
-use super::recording_archive::{pack, restore};
+use super::recording_archive::{pack, restore, ArchiveFile, RestoreStage};
 use super::recording_manifest::{
     ExecutionOutcome, InputMovieIdentity, Integrity, OperationOutcome,
 };
@@ -30,6 +30,30 @@ fn fixture(root: &Path) -> PublishedRecording {
     stage
         .publish(&EventContractRegistry::builtin().unwrap(), data)
         .unwrap()
+}
+
+#[test]
+fn archive_staging_is_private_and_cannot_replace_a_late_destination() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let output = root.join("existing");
+    let file = ArchiveFile::new(root).unwrap();
+    let staged = fs::read_dir(root).unwrap().next().unwrap().unwrap().path();
+    crate::private_fs::verify_private_file(&staged).unwrap();
+    fs::write(&output, b"keep").unwrap();
+    assert!(file.publish(&output).is_err());
+    assert!(!staged.exists());
+    assert_eq!(fs::read(&output).unwrap(), b"keep");
+
+    let stage = RestoreStage::new(root).unwrap();
+    let staging = stage.path().to_owned();
+    crate::private_fs::verify_private_dir(&staging).unwrap();
+    crate::private_fs::write_private_file(&staging.join("member"), b"private").unwrap();
+    let destination = root.join("capture");
+    fs::create_dir(&destination).unwrap();
+    assert!(stage.publish(&destination).is_err());
+    assert!(!staging.exists());
+    assert_eq!(fs::read_dir(destination).unwrap().count(), 0);
 }
 
 #[test]

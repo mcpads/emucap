@@ -140,22 +140,27 @@ class RecordingSink:
         return self.events
 
 
-def with_file_roots(env: dict[str, str]) -> dict[str, str]:
-    """Open MCP file exports and imports on the run directory that holds EMUCAP_EMU_HOME."""
+def with_file_roots(env: dict[str, str], run_directory: Path | None = None) -> dict[str, str]:
+    """Use the test's run directory without overriding an explicit file policy."""
     home = env.get("EMUCAP_EMU_HOME")
-    if not home:
+    if home:
+        run_directory = Path(home).parent
+    if run_directory is None:
         return env
-    run_directory = str(Path(home).resolve().parent)
+    # Preserve the spelling used for requests. Control accepts both its configured
+    # root and the root's canonical path (e.g. a temporary directory on macOS).
+    root = str(run_directory.absolute())
     return {
-        "EMUCAP_EXPORT_ROOT": run_directory,
-        "EMUCAP_MEMORY_IMPORT_ROOT": run_directory,
+        "EMUCAP_EXPORT_ROOT": root,
+        "EMUCAP_MEMORY_IMPORT_ROOT": root,
         **env,
     }
 
 
 class McpProcess:
-    def __init__(self, binary: Path, env: dict[str, str], stderr_path: Path | None = None):
-        env = with_file_roots(env)
+    def __init__(self, binary: Path, env: dict[str, str], stderr_path: Path | None = None,
+                 *, run_directory: Path | None = None):
+        env = with_file_roots(env, run_directory)
         self.stderr_log = stderr_path.open("w+", encoding="utf-8") if stderr_path else None
         try:
             self.process = subprocess.Popen(

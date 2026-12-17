@@ -71,10 +71,12 @@ PATCHSET_SHA256="$(
     ../_common/emucap_native_failure.cpp
     ../_common/emucap_native_failure.h
   )
+  # Pin the binary marker in the manifest. The default is "*" on MSYS2
+  # and a space on Unix, even when the input bytes are identical.
   if command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "${patch_inputs[@]}" | shasum -a 256
+    shasum -a 256 -b "${patch_inputs[@]}" | shasum -a 256 -b
   else
-    sha256sum "${patch_inputs[@]}" | sha256sum
+    sha256sum -b "${patch_inputs[@]}" | sha256sum -b
   fi | awk '{print $1}'
 )"
 if [ "${1:-}" = "--print-patchset" ]; then
@@ -773,6 +775,9 @@ echo "→ configure (--enable-ss --enable-psx --enable-pce --enable-pce-fast --e
 cd "$SRC"
 . "$HERE/../_common/build-env.sh"
 emucap_scrub_build_env
+# Autoconf defaults to -g -O2. Release hosts need optimization without the
+# absolute compiler working directory and object file names from debug info.
+export CFLAGS="${CFLAGS:--O2}" CXXFLAGS="${CXXFLAGS:--O2}"
 if command -v brew >/dev/null 2>&1; then
   export PKG_CONFIG_PATH="$(brew --prefix)/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
 fi

@@ -2,14 +2,15 @@
 
 Release compatibility is defined in [COMPATIBILITY.md](COMPATIBILITY.md).
 
-## 1.2.0
+## 1.2.0-rc.0
 
 - Rebuild Flycast and Mednafen to use the shared recording transport. Flycast
   can still read captures from the earlier fixed-clock build.
 - Verify the PPSSPP executable and asset tree with CMake on each host.
   Keep recording metadata with packaged Flycast, DeSmuME and MAME hosts.
-
-
+- Create private recording archives and restore directories with the current
+  user's permissions from the start, including elevated Windows sessions.
+- Use the same relative firmware names in PC-98 recording manifests on all hosts.
 - Resume an interrupted PPSSPP WebSocket transfer on the same connection.
   Keep the original request ticket, exchange deadline and polling limit.
 - Resume interrupted recording reads on the same connection. Keep the

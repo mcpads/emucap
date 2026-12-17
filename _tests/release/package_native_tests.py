@@ -191,6 +191,50 @@ class PackageBoundaries(unittest.TestCase):
             original.rename(root / 'unavailable')
             subprocess.run([str(binary)], check=True)
 
+    def test_source_omits_in_tree_build_products_and_keeps_their_inputs(self):
+        cases = {
+            'mednafen': (['src/mednafen', 'src/mednafen.emucap-build.json', 'config.log',
+                          'config.status', 'Makefile', 'src/Makefile', 'po/Makefile.in',
+                          'src/video/.dirstamp', 'include/config.h'],
+                         ['configure', 'src/Makefile.in', 'po/Makefile.in.in', 'src/emucap.cpp']),
+            'mesen2': (['UI/obj/project.assets.json', 'UI/bin/Release/Mesen', 'UI/Dependencies.zip'],
+                       ['UI/UI.csproj', 'UI/Dependencies/data.txt']),
+            'desmume-nds': (['desmume/src/frontend/posix/build-headless/cli/desmume-cli'],
+                            ['desmume/src/frontend/posix/Makefile']),
+        }
+        for adapter, (outputs, inputs) in cases.items():
+            with self.subTest(adapter=adapter), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                src = root / 'src'
+                subprocess.run(['git', 'init', '-q', str(root / 'repo')], check=True)
+                for path in inputs + outputs:
+                    (src / path).parent.mkdir(parents=True, exist_ok=True)
+                    (src / path).write_text('source' if path in inputs else str(root))
+                archive = source_archive(root / 'repo', src, adapter, root, 'example')
+                with tarfile.open(archive) as packed:
+                    self.assertEqual(
+                        {p.name for p in packed if p.isfile() and '/upstream/' in p.name},
+                        {'example-source/upstream/' + p for p in inputs},
+                    )
+
+    def test_source_omits_native_programs_regardless_of_filename(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            src = root / 'src'
+            src.mkdir()
+            subprocess.run(['git', 'init', '-q', str(root / 'repo')], check=True)
+            (src / 'tool').write_bytes(b'\x7fELF')
+            (src / 'tool.old').write_bytes(b'\xcf\xfa\xed\xfe')
+            (src / 'device.sys').write_bytes(b'MZ' + bytes(58) + b'\x40\0\0\0PE\0\0')
+            (src / 'module.DLL').write_bytes(b'library')
+            (src / 'configure').write_bytes(b'#!/bin/sh\n')
+            (src / 'configure').chmod(0o755)
+            (src / 'readme').write_bytes(b'MZ text')
+            archive = source_archive(root / 'repo', src, 'np2kai', root, 'example')
+            with tarfile.open(archive) as packed:
+                self.assertEqual({p.name for p in packed if p.isfile() and '/upstream/' in p.name},
+                                 {'example-source/upstream/configure', 'example-source/upstream/readme'})
+
     def test_external_source_reference_is_preserved_without_host_content(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)

@@ -24,7 +24,8 @@ class Witness:
         self.log_path = out / 'requests.jsonl'
         self._last_seconds = None
         name = 'emucap-mcp.exe' if os.name == 'nt' else 'emucap-mcp'
-        self.process = McpProcess(binary or ROOT / 'target/release' / name, env, out / 'mcp-stderr.log')
+        self.process = McpProcess(binary or ROOT / 'target/release' / name, env,
+                                  out / 'mcp-stderr.log', run_directory=out)
         self.revision = None
 
     def call_result(self, name, arguments=None):

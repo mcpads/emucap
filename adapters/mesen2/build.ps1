@@ -89,7 +89,7 @@ $BuildMutex = [System.Threading.Mutex]::new($false, $MutexName)
 $MutexHeld = $false
 $OwnerFile = Join-Path $Work ".build-owner.json"
 $BuildEnvironmentNames = @(
-    'CL', 'DOTNET_ROOT', 'DOTNET_ROOT_X64', 'DOTNET_HOST_PATH',
+    'CL', 'LINK', 'DOTNET_ROOT', 'DOTNET_ROOT_X64', 'DOTNET_HOST_PATH',
     'DOTNET_MSBUILD_SDK_RESOLVER_CLI_DIR', 'MSBuildSDKsPath',
     'MSBuildEnableWorkloadResolver'
 )
@@ -189,6 +189,8 @@ try {
     # executable tokens are ASCII, but /WX otherwise turns Visual C++'s
     # locale-dependent source-decoding diagnostics into build failures.
     $env:CL = (($PreviousBuildEnvironment['CL'], '/wd4819', '/wd4828' | Where-Object { $_ }) -join ' ').Trim()
+    # Record only the PDB filename in the native core's CodeView entry.
+    $env:LINK = (($PreviousBuildEnvironment['LINK'], '/PDBALTPATH:%_PDB%' | Where-Object { $_ }) -join ' ').Trim()
     $env:DOTNET_ROOT = $DotNetRoot
     $env:DOTNET_ROOT_X64 = $DotNetRoot
     $env:DOTNET_HOST_PATH = $DotNet.Source

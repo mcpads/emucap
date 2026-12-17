@@ -3,6 +3,13 @@
 # FLYCAST_SRC는 읽기 전용 입력으로만 쓰고, 실제 패치와 build/는 emucap 소유 작업 트리에서 수행한다.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
+if [ "$#" -ne 0 ]; then
+  if [ "$#" -eq 1 ] && [ "$1" = "--print-patchset" ]; then
+    exec perl "$HERE/recording-build.pl" digest
+  fi
+  echo "Usage: $0 [--print-patchset]" >&2
+  exit 2
+fi
 . "$HERE/../_common/build-lock.sh"
 LOCK_FILE="$HERE/upstream.lock"
 
@@ -148,6 +155,7 @@ patch -d "$SRC" -p1 < "$HERE/patches/0001-bound-cocoa-display-link-wait.patch"
 patch -d "$SRC" -p1 < "$HERE/patches/0002-preserve-interpreter-timing-state.patch"
 patch -d "$SRC" -p1 < "$HERE/patches/0003-renderer-observation-fence.patch"
 patch -d "$SRC" -p1 < "$HERE/patches/0004-observe-sh4-decoded-dispatch.patch"
+patch -d "$SRC" -p1 < "$HERE/patches/0013-remap-build-directory.patch"
 cp "$HERE/emucap_sdl_swap_wait.h" "$SRC/core/deps/SDL/src/video/cocoa/"
 
 # 공용 빌드 env 정규화(macOS homebrew LLVM 오염 걷어내기 — Apple clang/Cocoa 빌드가 깨지지 않도록).

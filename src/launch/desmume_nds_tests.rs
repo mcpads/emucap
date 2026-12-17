@@ -329,7 +329,7 @@ fn managed_recording_binds_the_staged_cartridge_and_rejects_a_changed_host() {
         )
     };
     let (native, bridge) = bind().unwrap();
-    let staged = dir.path().join("recording-rom/Mixed.nds");
+    let staged = dir.path().join("recording-rom").join("Mixed.nds");
     assert_eq!(native.args.last().unwrap(), staged.to_str().unwrap());
     fs::write(&cart, b"replaced source").unwrap();
     assert_eq!(fs::read(&staged).unwrap(), b"cartridge");

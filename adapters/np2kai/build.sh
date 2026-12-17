@@ -99,7 +99,7 @@ perl -pi -e 's/\r$//' \
   "$SRC/i386c/ia32/cpu.c" \
   "$SRC/i386c/ia32/exception.c" \
   "$SRC/i386c/cpumem.c" \
-  "$SRC/calendar.c" "$SRC/io/np2sysp.c" \
+  "$SRC/calendar.c" "$SRC/io/np2sysp.c" "$SRC/io/cpuio.c" \
   "$SRC/cbus/board86.c" \
   "$SRC/pccore.c" \
   "$SRC/sdl/libretro/libretro.c" \

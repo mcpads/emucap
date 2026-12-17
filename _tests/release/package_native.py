@@ -146,6 +146,13 @@ def format_of(path):
         return None
     with path.open('rb') as f:
         magic = f.read(4)
+        if magic.startswith(b'MZ'):
+            f.seek(0x3c)
+            offset = int.from_bytes(f.read(4), 'little')
+            if offset >= 64:
+                f.seek(offset)
+                if f.read(4) == b'PE\0\0':
+                    return 'pe'
     if magic == b'\x7fELF':
         return 'elf'
     if magic in (b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca'):
@@ -315,11 +322,24 @@ def source_archive(source, src, adapter, output, name):
                   'ppsspp': {'build-headless'}, 'flycast': {'build'}, 'mupen64plus': {'test'},
                   'openmsx': {'derived', 'install'}, 'mame-pc98': {'build'}, 'mame-neogeo': {'build'},
                   'pcsx2': {'build-emucap'}, 'xemu': {'build', 'dist', 'macos-libs'}}.get(adapter, set())
+    # In-tree build systems also leave absolute paths and extensionless
+    # executables outside their main output directories. Ship the inputs
+    # (configure, Makefile.in, project files and recipes) that reproduce them.
+    generated = {
+        'mesen2': {'UI/obj', 'UI/bin', 'UI/Dependencies.zip'},
+        'desmume-nds': {'desmume/src/frontend/posix/build-headless'},
+        'mednafen': {'config.log', 'config.status', 'include/config.h', 'include/stamp-h1',
+                     'po/Makefile.in', 'po/POTFILES', 'src/mednafen', 'src/mednafen.emucap-build.json'},
+    }.get(adapter, set())
     external_links = {}
     def include(info):
         public_member(info)
         rel = Path(info.name).parts[2:]
         if any(p in excluded for p in rel) or (rel and rel[0] in build_dirs):
+            return None
+        if '/'.join(rel) in generated:
+            return None
+        if adapter == 'mednafen' and rel and rel[-1] in {'Makefile', '.dirstamp'}:
             return None
         if info.issym():
             target = (src.joinpath(*rel).parent / info.linkname).resolve()
@@ -331,8 +351,13 @@ def source_archive(source, src, adapter, output, name):
             if Path(info.linkname).is_absolute():
                 info.linkname = os.path.relpath(target, src.joinpath(*rel).parent.resolve())
                 info.pax_headers.pop('linkpath', None)
-        if info.isfile() and Path(info.name).suffix in ('.o', '.obj', '.pdb', '.exe', '.dll', '.dylib', '.so', '.a'):
-            return None
+        if info.isfile():
+            if Path(info.name).suffix.lower() in ('.o', '.obj', '.pdb', '.exe', '.dll', '.dylib', '.so', '.a'):
+                return None
+            # Unix tools often have no extension and Windows drivers may have
+            # arbitrary names. Keep text build scripts even when executable.
+            if format_of(src.joinpath(*rel)):
+                return None
         return info
     path = output / (name + '-source.tar.gz')
     with tarfile.open(path, 'w:gz', compresslevel=3) as archive:

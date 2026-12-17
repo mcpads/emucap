@@ -22,6 +22,15 @@ def flycast(work):
     pins = lock("flycast")
     tool = ["perl", ADAPTERS / "flycast/recording-build.pl"]
     patchset = pins["FLYCAST_RECORDING_PATCHSET_SHA256"]
+    build = ["bash", ADAPTERS / "flycast/build.sh"]
+    home = work / "unused"
+    env = dict(os.environ, EMUCAP_FLYCAST_BUILD_HOME=str(home))
+    assert subprocess.check_output(build + ["--print-patchset"], cwd=work, env=env,
+                                   text=True).strip() == patchset
+    for args in [["--unknown"], ["--print-patchset", "extra"]]:
+        result = subprocess.run(build + args, cwd=work, env=env, capture_output=True)
+        assert result.returncode == 2 and b"Usage:" in result.stderr
+    assert not home.exists()
     for args in [["digest"], ["stage", work]]:
         assert subprocess.check_output(tool + args, cwd=work, text=True).strip() == patchset
     for name in ["emucap_recording_sink.cpp", "emucap_recording_sink.h"]:

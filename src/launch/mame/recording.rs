@@ -4,10 +4,7 @@ use crate::bundle::recording_manifest::ContentIdentity;
 use crate::content_identity::hash_regular_file;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{
-    fs, io,
-    path::{Path, PathBuf},
-};
+use std::{fs, io, path::Path};
 
 fn bad(s: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, s)
@@ -70,11 +67,12 @@ fn firmware(roots: &Path, home: &Path, board: &str) -> io::Result<(String, Value
             .into_iter()
             .filter(|s| !s.is_empty())
         {
+            // These names are also serialized into the firmware digest.
+            // Use a stable separator across hosts, including Windows.
             for file in ["zip", "7z"]
+                .into_iter()
                 .map(|e| format!("{set}.{e}"))
-                .iter()
-                .map(PathBuf::from)
-                .chain(names(set).iter().map(|name| Path::new(set).join(name)))
+                .chain(names(set).iter().map(|name| format!("{set}/{name}")))
             {
                 let src = source.join(&file);
                 if !src.is_file() {

@@ -1,4 +1,6 @@
 use super::*;
+use std::path::PathBuf;
+
 #[test]
 fn selected_machine_and_sound_board_files_keep_mame_search_order_and_private_bytes() {
     let temp = tempfile::tempdir().unwrap();

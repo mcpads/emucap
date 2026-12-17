@@ -27,6 +27,64 @@ use crate::{path_safety, private_fs};
 const WINDOW_LOG: u32 = 23;
 const TAR_BLOCK: usize = 512;
 
+// Create private objects at birth. A default Windows security descriptor can
+// select a group owner, which we must never try to take over after creation.
+pub(super) struct ArchiveFile {
+    // Close the handle before TempPath removes an unpublished file on Windows.
+    pub(super) file: File,
+    path: tempfile::TempPath,
+}
+
+impl ArchiveFile {
+    pub(super) fn new(root: &Path) -> io::Result<Self> {
+        let (file, path) = tempfile::Builder::new()
+            .make_in(root, private_fs::create_private_file)?
+            .into_parts();
+        Ok(Self { file, path })
+    }
+
+    pub(super) fn publish(self, destination: &Path) -> io::Result<()> {
+        drop(self.file);
+        self.path
+            .persist_noclobber(destination)
+            .map_err(|e| e.error)
+    }
+}
+
+pub(super) struct RestoreStage {
+    path: PathBuf,
+    published: bool,
+}
+
+impl RestoreStage {
+    pub(super) fn new(root: &Path) -> io::Result<Self> {
+        let path = root.join(format!(".restore-{}", ulid::Ulid::generate()));
+        private_fs::create_private_dir(&path)?;
+        Ok(Self {
+            path,
+            published: false,
+        })
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn publish(mut self, destination: &Path) -> io::Result<()> {
+        publish_directory(&self.path, destination)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for RestoreStage {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Receipt {
     pub path: PathBuf,
@@ -168,9 +226,8 @@ pub fn pack(bundle: &Path, pin: &str, output: &Path) -> Result<Receipt> {
     );
     let verified = verify_published_recording(bundle, &EventContractRegistry::builtin()?)?;
     ensure!(verified.manifest_sha256 == pin, "manifest digest mismatch");
-    let mut temp = tempfile::NamedTempFile::new_in(&root)?;
-    private_fs::privatize_file(temp.path())?;
-    let mut archive = writer(temp.as_file_mut())?;
+    let mut temp = ArchiveFile::new(&root)?;
+    let mut archive = writer(&mut temp.file)?;
     append_recording(
         &mut archive,
         "",
@@ -179,9 +236,9 @@ pub fn pack(bundle: &Path, pin: &str, output: &Path) -> Result<Receipt> {
         pin,
     )?;
     archive.into_inner()?.finish()?.sync_all()?;
-    temp.as_file_mut().rewind()?;
-    let receipt = decode(temp.as_file_mut(), pin, None, output.clone())?;
-    temp.persist_noclobber(&output).map_err(|e| e.error)?;
+    temp.file.rewind()?;
+    let receipt = decode(&mut temp.file, pin, None, output.clone())?;
+    temp.publish(&output)?;
     path_safety::sync_directory(&root)?;
     Ok(receipt)
 }
@@ -391,10 +448,7 @@ fn decode(
 pub fn restore(archive: &Path, pin: &str, output_root: &Path) -> Result<Receipt> {
     let mut file = path_safety::open_regular_file_no_follow(archive)?;
     let root = directory(output_root)?;
-    let staging = tempfile::Builder::new()
-        .prefix(".restore-")
-        .tempdir_in(&root)?;
-    private_fs::privatize_dir(staging.path())?;
+    let staging = RestoreStage::new(&root)?;
     let receipt = decode(&mut file, pin, Some(staging.path()), root.clone())?;
     let verified = verify_published_recording(staging.path(), &EventContractRegistry::builtin()?)?;
     ensure!(
@@ -402,13 +456,12 @@ pub fn restore(archive: &Path, pin: &str, output_root: &Path) -> Result<Receipt>
         "restored manifest mismatch"
     );
     path_safety::sync_directory(staging.path())?;
-    publish_directory(staging.path(), &receipt.path)?;
-    let _ = staging.keep();
+    staging.publish(&receipt.path)?;
     path_safety::sync_directory(&root)?;
     Ok(receipt)
 }
 
-pub(super) fn publish_directory(source: &Path, destination: &Path) -> io::Result<()> {
+fn publish_directory(source: &Path, destination: &Path) -> io::Result<()> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use rustix::fs::{renameat_with, RenameFlags, CWD};

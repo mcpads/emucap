@@ -1,13 +1,46 @@
 #!/usr/bin/env python3
 import importlib.util
 from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
 
 PATH = Path(__file__).with_name('observation_speed.py')
 SPEC = importlib.util.spec_from_file_location('observation_speed_under_test', PATH)
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
+from support import with_file_roots  # noqa: E402
+
+
+class FileRootTests(unittest.TestCase):
+    def test_home_preserves_parent_alias_and_explicit_policy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            alias = parent / "alias"
+            try:
+                alias.symlink_to(parent, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(str(exc))
+            run = alias / "run"
+            run.mkdir()
+            env = {"EMUCAP_EMU_HOME": str(run / "home"),
+                   "EMUCAP_EXPORT_ROOT": str(parent / "explicit")}
+            roots = with_file_roots(env, parent / "other")
+            self.assertEqual(roots["EMUCAP_EXPORT_ROOT"], env["EMUCAP_EXPORT_ROOT"])
+            self.assertEqual(roots["EMUCAP_MEMORY_IMPORT_ROOT"], str(run.absolute()))
+            self.assertNotIn("EMUCAP_MEMORY_IMPORT_ROOT", env)
+
+    def test_witness_without_emulator_home_uses_only_its_output_directory(self):
+        self.assertEqual(with_file_roots({}), {})
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            override = {"EMUCAP_MEMORY_IMPORT_ROOT": str(run / "inputs")}
+            with patch("subprocess.Popen", side_effect=FileNotFoundError) as spawn:
+                with self.assertRaises(FileNotFoundError):
+                    MODULE.Witness(run, override)
+            env = spawn.call_args.kwargs["env"]
+            self.assertEqual(env, {**override, "EMUCAP_EXPORT_ROOT": str(run.absolute())})
 
 
 class Witness:

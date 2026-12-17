@@ -282,10 +282,9 @@ pub fn pack_campaign(
         );
         Ok(())
     })?;
-    let mut temp = tempfile::NamedTempFile::new_in(&root)?;
-    private_fs::privatize_file(temp.path())?;
+    let mut temp = codec::ArchiveFile::new(&root)?;
     let (report, expanded_bytes) = {
-        let mut archive = codec::writer(temp.as_file_mut())?;
+        let mut archive = codec::writer(&mut temp.file)?;
         let size = index.bytes.len() as u64;
         archive.append(&codec::header(INDEX, size)?, index.bytes.as_slice())?;
         let mut packer = Packer {
@@ -319,15 +318,15 @@ pub fn pack_campaign(
         packer.archive.into_inner()?.finish()?.sync_all()?;
         (report, packer.expanded_bytes)
     };
-    temp.as_file_mut().rewind()?;
-    let stats = decode(temp.as_file_mut(), chain, None)?;
+    temp.file.rewind()?;
+    let stats = decode(&mut temp.file, chain, None)?;
     ensure!(
         stats.expanded_bytes == expanded_bytes
             && stats.index_sha256 == hex::encode(Sha256::digest(index.bytes)),
         "campaign archive differs from the verified input"
     );
     let result = receipt(stats, &report, &destination);
-    temp.persist_noclobber(&destination).map_err(|e| e.error)?;
+    temp.publish(&destination)?;
     path_safety::sync_directory(&root)?;
     Ok(result)
 }
@@ -348,10 +347,7 @@ pub fn restore_campaign(
     );
     let mut file = path_safety::open_regular_file_no_follow(archive)?;
     let (root, destination) = target(output)?;
-    let staging = tempfile::Builder::new()
-        .prefix(".restore-campaign-")
-        .tempdir_in(&root)?;
-    private_fs::privatize_dir(staging.path())?;
+    let staging = codec::RestoreStage::new(&root)?;
     let stats = decode(&mut file, chain, Some(staging.path()))?;
     ensure!(
         archive_sha256.is_none_or(|digest| digest == stats.archive_sha256),
@@ -373,8 +369,7 @@ pub fn restore_campaign(
     )?;
     let result = receipt(stats, &report, &destination);
     path_safety::sync_directory(staging.path())?;
-    codec::publish_directory(staging.path(), &destination)?;
-    let _ = staging.keep();
+    staging.publish(&destination)?;
     path_safety::sync_directory(&root)?;
     Ok(result)
 }
