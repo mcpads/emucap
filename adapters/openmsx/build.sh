@@ -330,7 +330,9 @@ elif ! patch -d "$SRC" -p1 --reverse --dry-run <"$PROGRAM_PATCH" >/dev/null 2>&1
   exit 1
 fi
 
-INSTALL_BASE="$SRC/install"
+# make runs in SRC. The prefix is also compiled into the Unix executable
+# and shipped in custom.mk, so keep it independent of the builder's checkout.
+INSTALL_BASE=install
 perl -0pi -e "s{^INSTALL_BASE\\s*[:?+]?=.*\$}{INSTALL_BASE:=$INSTALL_BASE}m" \
   "$SRC/build/custom.mk"
 grep -qF "INSTALL_BASE:=$INSTALL_BASE" "$SRC/build/custom.mk" || {
@@ -375,7 +377,13 @@ JOBS="${EMUCAP_BUILD_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
       # The published Windows payload is x86_64. On Windows ARM, upstream's
       # host probe otherwise selects an aarch64 cross compiler even when this
       # recipe is running in the MINGW64 toolchain.
+      # The static dependencies compile the source and staging prefixes into
+      # openmsx.exe. Keep their actual install destinations in the work tree.
+      export EMUCAP_OPENMSX_SOURCE
+      EMUCAP_OPENMSX_SOURCE="$(cygpath -am "$SRC")"
+      package_makefiles="-f Makefile -f \"$HERE/portable-paths.mk\""
       if ! make -j "$JOBS" staticbindist OPENMSX_TARGET_CPU=x86_64 \
+        MAKEVAR_OVERRIDE_TCL="$package_makefiles" MAKEVAR_OVERRIDE_SDL2="$package_makefiles" \
         INSTALL_SHARE_DIR=share INSTALL_DOC_DIR=doc; then
         find derived -path '*/config/probe.log' -type f -exec cat {} \;
         exit 1
@@ -389,8 +397,7 @@ JOBS="${EMUCAP_BUILD_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
   case "$(uname -s)" in
     Darwin|MINGW*|MSYS*) ;;
     *)
-    # Unix executables load machine definitions and scripts from INSTALL_BASE/share.
-    # The macOS bundle already includes these resources in its build output.
+    # The launcher resolves share/ next to the installed bin/ directory.
     make install DESTDIR= OPENMSX_INSTALL="$INSTALL_BASE" \
       INSTALL_BINARY_DIR="$INSTALL_BASE/bin" INSTALL_SHARE_DIR="$INSTALL_BASE/share" \
       INSTALL_DOC_DIR="$INSTALL_BASE/doc"
@@ -410,6 +417,10 @@ esac
 CHECK_HOME="$WORK/testconfig/home"
 CHECK_DATA="$WORK/testconfig/share"
 mkdir -p "$CHECK_HOME" "$CHECK_DATA"
+case "$(uname -s)" in
+  Darwin|MINGW*|MSYS*) ;;
+  *) export OPENMSX_SYSTEM_DATA="$SRC/$INSTALL_BASE/share" ;;
+esac
 env HOME="$CHECK_HOME" OPENMSX_HOME="$CHECK_HOME" OPENMSX_USER_DATA="$CHECK_DATA" \
   "$BINARY" -testconfig
 

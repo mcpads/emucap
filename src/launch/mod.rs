@@ -24,6 +24,8 @@ pub mod mesen;
 pub mod mupen64plus;
 pub mod np2kai;
 pub mod openmsx;
+#[cfg(unix)]
+mod packaged_libraries;
 pub mod pcsx2;
 pub mod ppsspp;
 pub mod spec;
@@ -754,6 +756,17 @@ fn stage_runtime_directory(
     preserved_dirs: &[PathBuf],
     stage_regular: fn(&Path, &Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
+    replace_runtime_directory(src, dst, preserved_dirs, |tmp| {
+        copy_dir_contents_with(src, tmp, stage_regular)
+    })
+}
+
+fn replace_runtime_directory(
+    src: &Path,
+    dst: &Path,
+    preserved_dirs: &[PathBuf],
+    populate: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let contextual = |operation: &str, path: &Path, error: std::io::Error| {
         std::io::Error::new(
             error.kind(),
@@ -783,7 +796,7 @@ fn stage_runtime_directory(
     let backup = unique_sibling_path(dst, "old");
     std::fs::create_dir(&tmp)
         .map_err(|e| contextual("create runtime staging directory", &tmp, e))?;
-    if let Err(e) = copy_dir_contents_with(src, &tmp, stage_regular) {
+    if let Err(e) = populate(&tmp) {
         // A partial recursive copy can already have created the staging temp; remove it so a failed
         // initial copy does not leak it, matching every other error path in this function.
         let _ = std::fs::remove_dir_all(&tmp);
@@ -916,18 +929,13 @@ pub(crate) fn find_on_path(exe: &str) -> Option<PathBuf> {
 }
 
 pub(crate) fn is_runnable_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path)
-            .map(|m| m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     }
     #[cfg(windows)]
     {
-        true
+        path.is_file()
     }
 }

@@ -72,7 +72,15 @@ done
 # Homebrew upgrades replace versioned Fontconfig Cellar paths. Drop only those cached discovery
 # values before configuring so an existing build tree follows the currently linked formula instead
 # of failing on a deleted older include directory.
+# Both frontends include __FILE__ in diagnostic messages.
+source_map="-ffile-prefix-map=$(cd "$SRC" && pwd -P)=ppsspp"
+link_flags="${LDFLAGS:-}"
+# The bundled FFmpeg archives carry object paths into the Mach-O debug map.
+if [ "$(uname)" = Darwin ]; then link_flags="$link_flags -Wl,-S"; fi
 cmake -S "$SRC" -B "$SRC/build-headless" -DHEADLESS=ON -DCMAKE_BUILD_TYPE=Release \
+  "-DCMAKE_C_FLAGS:STRING=${CFLAGS:-} \"$source_map\"" \
+  "-DCMAKE_CXX_FLAGS:STRING=${CXXFLAGS:-} \"$source_map\"" \
+  "-DCMAKE_EXE_LINKER_FLAGS:STRING=$link_flags" \
   -U 'Fontconfig_*' -U '*FONTCONFIG*'
 # PPSSPPHeadless is the guaranteed default target — a failure here fails the build (set -e).
 cmake --build "$SRC/build-headless" --target PPSSPPHeadless -j "${PPSSPP_JOBS:-2}"

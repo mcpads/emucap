@@ -7,6 +7,7 @@ import unittest
 
 
 RECIPE = Path(__file__).with_name('native_unix_build.sh')
+DEPENDENCIES = RECIPE.parents[2] / 'adapters/pcsx2/build-dependencies.sh'
 
 
 def write(root, name, content, executable=False):
@@ -40,9 +41,11 @@ class UnixDependencyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for name, body in [('uname', 'echo Linux'), ('sudo', 'exit 0'),
-                               ('dpkg-query', 'exit 0'), ('git', 'exit 0')]:
+                               ('dpkg-query', 'exit 0'), ('git', 'exit 0'),
+                               ('strip', 'test "$1" = --strip-unneeded && test -f "$2"')]:
                 write(root, 'bin/' + name, '#!/bin/sh\n' + body + '\n', True)
             write(root, 'adapters/pcsx2/upstream.lock', 'PCSX2_REPO=fixture\nPCSX2_COMMIT=fixture\n')
+            write(root, 'adapters/pcsx2/build-dependencies.sh', DEPENDENCIES.read_text())
             write(root, '_tests/adapters/build-lock-test.sh', 'exit 0\n')
             write(root, 'native-dependencies/pcsx2/.emucap-complete', '')
             write(root, 'native-dependencies/pcsx2/poison.cmake', 'untrusted')
@@ -52,6 +55,17 @@ class UnixDependencyTests(unittest.TestCase):
                   'test ! -e "$1/poison.cmake"\n'
                   'test ! -e poison.tar.gz\n'
                   'mkdir -p "$1/lib/pkgconfig"\n'
+                  'touch "$1/lib/libjpeg.so.62"\n'
+                  'test "$BUILD_FFMPEG" = 1\n'
+                  '[[ "$CFLAGS" == *"-ffile-prefix-map=$(pwd -P)=pcsx2-deps"* ]]\n'
+                  '[[ "$CXXFLAGS" == *"-ffile-prefix-map=$(pwd -P)=pcsx2-deps"* ]]\n'
+                  'INSTALLDIR="$1"\n'
+                  'echo "#define FFMPEG_CONFIGURATION --prefix=$1 --enable-protocol=file" > config.h\n'
+                  'echo "#define OTHER $1" >> config.h\n'
+                  'true \\\n'
+                  '    --enable-protocol=file\n'
+                  'grep -Fx "#define FFMPEG_CONFIGURATION --prefix=. --enable-protocol=file" config.h\n'
+                  'grep -Fx "#define OTHER $1" config.h\n'
                   'echo rebuilt > "$1/fresh"\n')
             write(root, 'adapters/pcsx2/build.sh',
                   'set -eu\n'
@@ -64,6 +78,16 @@ class UnixDependencyTests(unittest.TestCase):
                                     text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertEqual((root / 'recipe-result').read_text(), 'consumed-fresh\n')
+
+    def test_pcsx2_refuses_changed_ffmpeg_recipe_before_running_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            recipe = write(root, 'upstream.sh', 'touch ran\n')
+            result = subprocess.run(['bash', str(DEPENDENCIES), str(recipe), tmp],
+                                    cwd=root, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('Unexpected pinned FFmpeg recipe', result.stderr)
+            self.assertEqual(list(root.iterdir()), [recipe])
 
 
 if __name__ == '__main__': unittest.main()

@@ -449,6 +449,8 @@ fn prepare_runtime_binary_in_home(
         destination
     };
 
+    #[cfg(unix)]
+    super::packaged_libraries::stage("dolphin", source_binary, &binary, &home)?;
     Ok(PreparedRuntime {
         binary,
         home,

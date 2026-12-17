@@ -227,6 +227,8 @@ pub fn prepare_runtime_binary(
         binary
     };
 
+    #[cfg(unix)]
+    super::packaged_libraries::stage("flycast", source_binary, &binary, &portable_dir)?;
     Ok(PreparedRuntimeBinary {
         binary,
         portable_dir,

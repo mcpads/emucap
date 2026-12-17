@@ -1,8 +1,10 @@
-from pathlib import Path
+import os
+from pathlib import Path, PureWindowsPath
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from release_paths import rustflags, verify_binary
+from release_paths import native_spellings, rustflags, verify_binary, verify_native_tree
 
 
 class CorePathTests(unittest.TestCase):
@@ -23,6 +25,25 @@ class CorePathTests(unittest.TestCase):
                 self.assertNotIn(tmp, str(error.exception))
             binary.write_bytes(b"build/source/main.rs")
             self.assertEqual(verify_binary(binary, {tmp: "source"}), binary.read_bytes())
+
+
+class NativePathTests(unittest.TestCase):
+    def test_msys_and_windows_paths_are_equivalent(self):
+        paths = native_spellings(PureWindowsPath("D:/job/checkout"))
+        self.assertTrue({r"D:\job\checkout", "d:/job/checkout", "/d/job/checkout"} <= paths)
+
+    def test_checks_nested_files_across_chunks_in_both_encodings(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, GITHUB_WORKSPACE=tmp):
+            runtime = Path(tmp) / "runtime"
+            binary = runtime / "lib" / "example"
+            binary.parent.mkdir(parents=True)
+            for encoding in ("utf-8", "utf-16-le"):
+                binary.write_bytes(b"\0" * (1024 * 1024 - 5) + (tmp + "/deps/file").encode(encoding))
+                with self.assertRaisesRegex(ValueError, "native producer path") as error:
+                    verify_native_tree(runtime, Path(tmp) / "source")
+                self.assertNotIn(tmp, str(error.exception))
+            binary.write_bytes(b"@loader_path/lib/libexample")
+            verify_native_tree(runtime, Path(tmp) / "source")
 
 
 if __name__ == "__main__":

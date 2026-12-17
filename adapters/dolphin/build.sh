@@ -139,7 +139,14 @@ bash "$HERE/test-settings.sh" "$SRC"
 bash "$HERE/test-mixer.sh" "$SRC"
 bash "$HERE/test-state-failure.sh" "$SRC"
 JOBS="${EMUCAP_BUILD_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
+# Keep __FILE__ diagnostics relative to the pinned source in both frontends.
+source_map="-ffile-prefix-map=$(cd "$SRC" && pwd -P)=dolphin"
+link_flags="${LDFLAGS:-}"
+if [ "$(uname)" = Darwin ]; then link_flags="$link_flags -Wl,-S"; fi
 COMMON_ARGS=(
+  "-DCMAKE_C_FLAGS:STRING=${CFLAGS:-} \"$source_map\""
+  "-DCMAKE_CXX_FLAGS:STRING=${CXXFLAGS:-} \"$source_map\""
+  "-DCMAKE_EXE_LINKER_FLAGS:STRING=$link_flags"
   -G Ninja
   -DCMAKE_BUILD_TYPE=Release
   -DENABLE_VULKAN=OFF

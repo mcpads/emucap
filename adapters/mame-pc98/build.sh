@@ -143,7 +143,9 @@ for source_patch in "${PATCHES[@]}"; do
 done
 
 echo "-> Building MAME $VER"
-make_args=(NOWERROR=1)
+# Drop the linker's debug map and producer directories, retaining the
+# executable symbols used by the debugger.
+make_args=(NOWERROR=1 LDOPTS="${LDOPTS:+$LDOPTS }-Wl,-S")
 if [ -n "${MAME_SUBTARGET:-}" ]; then
   make_args+=(SUBTARGET="$MAME_SUBTARGET")
 fi

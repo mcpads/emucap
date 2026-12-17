@@ -119,7 +119,14 @@ try {
   # Bind upstream's CPU selection to the x64 target selected above, including bundled FFmpeg.
   # Recompute cached CPU options left by an earlier host-derived configure.
   Invoke-Checked $cmake @("-S", $src, "-B", $build, "-G", "Visual Studio 17 2022", "-A", "x64", "-DFORCED_CPU=x86_64", "-U", "X86", "-U", "X86_64", "-DHEADLESS=ON")
-  Invoke-Checked $cmake @("--build", $build, "--config", "Release", "--target", "PPSSPPHeadless", "--parallel", "$Jobs")
+  # Keep the compiler's __FILE__ strings relative to this checkout.
+  $previousCl = $env:CL
+  try {
+    $env:CL = ($previousCl + ' /FC /d1trimfile:"' + $src + '"').Trim()
+    Invoke-Checked $cmake @("--build", $build, "--config", "Release", "--target", "PPSSPPHeadless", "--parallel", "$Jobs")
+  } finally {
+    $env:CL = $previousCl
+  }
   $binDir = Join-Path $build "Release"
   $binary = Join-Path $binDir "PPSSPPHeadless.exe"
   if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw "PPSSPPHeadless.exe was not produced" }

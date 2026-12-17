@@ -469,6 +469,8 @@ fn prepare_portable_binary_in_home(
             super::copy_dir_replace(source_dir, &dst_dir)?;
         }
         let binary = dst_dir.join(exe_name);
+        #[cfg(unix)]
+        super::packaged_libraries::stage("mesen2", source_binary, &binary, &home)?;
         let settings = dst_dir.join("settings.json");
         (binary, settings)
     } else {

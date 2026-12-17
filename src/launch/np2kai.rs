@@ -380,6 +380,8 @@ fn prepare_core_copy(
     let mut permissions = fs::metadata(&staged)?.permissions();
     permissions.set_readonly(true);
     fs::set_permissions(&staged, permissions)?;
+    #[cfg(unix)]
+    super::packaged_libraries::stage("np2kai", source, &staged, &core_dir)?;
     Ok(staged)
 }
 

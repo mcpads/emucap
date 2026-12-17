@@ -185,14 +185,18 @@ fi
 JOBS="${EMUCAP_BUILD_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
 (
   cd "$SRC"
+  # The bundle script already installs to test/ via DESTDIR. Its UI compiles
+  # PREFIX into the default core and plugin search paths.
+  unset PREFIX LIBDIR COREDIR PLUGINDIR SHAREDIR
+  # Keep generated dependency lists with host header paths out of source archives.
   M64P_COMPONENTS="core rom ui-console audio-sdl input-sdl rsp-hle video-rice" \
     ./m64p_build.sh \
+      OBJDIR=.deps/emucap \
       DEBUGGER=1 \
       NO_SPEEX=1 \
       NO_SRC=1 \
       STRINGS="${M64P_STRINGS:-strings}" \
       INSTALL_STRIP_FLAG= \
-      PREFIX="$SRC/test" \
       -j "$JOBS"
 )
 

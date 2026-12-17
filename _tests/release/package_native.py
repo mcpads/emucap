@@ -15,7 +15,7 @@ import tarfile
 import tempfile
 import tomllib
 
-from release_paths import public_member
+from release_paths import public_member, verify_native_tree
 
 
 def run(*args):
@@ -241,8 +241,14 @@ def macho_dependencies(stage, executable):
         entry = app_executable(owner) if owner else executable
         if entry != binary:
             rpaths += re.findall(r'cmd LC_RPATH\s+cmdsize \d+\s+path (.*?) \(offset', run('otool', '-l', entry))
+        # otool lists a dylib's own ID alongside the libraries it loads.
+        identities = re.findall(r'cmd LC_ID_DYLIB\s+cmdsize \d+\s+name (.*?) \(offset', details)
         for dep in [line.strip().split(' (')[0] for line in run('otool', '-L', binary).splitlines()[1:]]:
             if dep.startswith(('/System/Library/', '/usr/lib/')):
+                continue
+            if dep in identities:
+                if dep.startswith('/'):
+                    subprocess.run(['install_name_tool', '-id', '@rpath/' + Path(dep).name, str(binary)], check=True)
                 continue
             def expand(value):
                 return value.replace('@loader_path', str(binary.parent)).replace('@executable_path', str(entry.parent))
@@ -255,10 +261,6 @@ def macho_dependencies(stage, executable):
                 if brew_lib:
                     candidates.append(brew_lib / dep[7:])
             found = next((p.resolve() for p in candidates if p.is_file()), None)
-            # A dylib's install name is listed by otool alongside its dependencies.
-            identity = subprocess.run(['otool', '-D', str(binary)], capture_output=True, text=True).stdout.splitlines()[1:]
-            if dep in identity:
-                continue
             if found is None:
                 raise ValueError(f'unresolved Mach-O dependency {dep} in {binary}')
             if found.is_relative_to(stage):
@@ -544,6 +546,7 @@ def main():
             dependency_notices = source / 'native-dependencies' / args.adapter / 'share/licenses'
             if dependency_notices.is_dir():
                 copy(dependency_notices, notices / 'dependencies')
+        verify_native_tree(stage, source)
         manifest = {'adapter': args.adapter, 'target': target, 'source_revision': revision,
                     'version': version, 'executable': executable.relative_to(stage).as_posix(),
                     'packaging_revision': run('git', '-C', Path(__file__).resolve().parent, 'rev-parse', 'HEAD'),

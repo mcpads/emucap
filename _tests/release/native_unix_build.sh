@@ -90,7 +90,11 @@ else
     # closure fresh; complete native packages use the verified reuse path.
     rm -rf "$deps" "$source_root/native-dependency-sources/pcsx2"
     mkdir -p "$source_root/native-dependency-sources/pcsx2"
-    (cd "$source_root/native-dependency-sources/pcsx2"; BUILD_FFMPEG=1 bash "$upstream/.github/workflows/scripts/linux/build-dependencies-qt.sh" "$deps")
+    (
+      cd "$source_root/native-dependency-sources/pcsx2"
+      BUILD_FFMPEG=1 bash "$source_root/adapters/pcsx2/build-dependencies.sh" \
+        "$upstream/.github/workflows/scripts/linux/build-dependencies-qt.sh" "$deps"
+    )
     export CMAKE_PREFIX_PATH="$deps"
     export PKG_CONFIG_PATH="$deps/lib/pkgconfig"
     export LD_LIBRARY_PATH="$deps/lib:${LD_LIBRARY_PATH:-}"

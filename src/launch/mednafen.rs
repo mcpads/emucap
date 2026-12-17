@@ -441,6 +441,8 @@ pub fn launch(l: &Launch) -> std::io::Result<u32> {
     } else {
         let dst = run_binary_path(l.binary, &runtime_home);
         copy_run_binary(l.binary, &dst)?;
+        #[cfg(unix)]
+        super::packaged_libraries::stage("mednafen", l.binary, &dst, &runtime_home)?;
         dst
     };
     let opts = SpecOpts {

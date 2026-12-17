@@ -227,9 +227,10 @@ RECONFIGURE=""
 [ -f "$BUILD/build.ninja" ] && RECONFIGURE="--reconfigure --clearcache"
 echo "→ meson setup $RECONFIGURE ($BUILD)"
 # An optimized build: the unoptimized default capped the interpreter near 68 frames per second,
-# below any target above 100 percent.
+# below any target above 100 percent. Keep the same optimization level without
+# embedding the producer's source and build directories as debug information.
 ( cd "$POSIX" && meson setup $RECONFIGURE build-headless \
-    -Dbuildtype=debugoptimized \
+    -Doptimization=2 -Ddebug=false \
     -Dfrontend-cli=true -Dgdb-stub=true \
     -Dfrontend-gtk=false -Dfrontend-gtk2=false -Dwifi=false )
 echo "→ ninja (-j$JOBS)"

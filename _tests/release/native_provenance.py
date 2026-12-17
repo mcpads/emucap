@@ -13,6 +13,7 @@ from native_payload import (PARENTS, RECORD, SIGNATURE, MAX_RECORD_BYTES, bounde
                             digest_file, download_payload, payload_files, validate_file_map)
 from native_producer import (NATIVE_TARGETS, SHA, admit_source, command, current_producer,
                              native_inputs, parse_json, pipeline_blobs, producer_spec, resolve_producer)
+from release_paths import verify_native_tree
 
 ROOT = Path(__file__).resolve().parents[2]
 MAX_PARENTS = 256
@@ -229,6 +230,8 @@ def toolchain_identity():
 def create_record(output, source, purpose, adapter=None, platform=None, parents=(), authority=ROOT):
     producer = current_producer(authority, purpose, adapter, platform)
     revision = admit_source(source, authority)
+    if purpose == 'runtime':
+        verify_native_tree(output, source)
     if purpose == 'assembly':
         native = None
     elif parents:

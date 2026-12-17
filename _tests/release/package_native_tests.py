@@ -187,6 +187,8 @@ class PackageBoundaries(unittest.TestCase):
                             '-o', str(binary)], check=True)
             macho_dependencies(stage, binary)
             self.assertNotIn(str(original), subprocess.check_output(['otool', '-l', binary], text=True))
+            identity = subprocess.check_output(['otool', '-D', stage / 'lib' / parent.name], text=True)
+            self.assertEqual(identity.splitlines()[1], '@rpath/' + parent.name)
             # Removing the build directory proves the original library is no longer needed.
             original.rename(root / 'unavailable')
             subprocess.run([str(binary)], check=True)

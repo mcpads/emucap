@@ -179,6 +179,9 @@ $bat = @"
 call "$vcvars"
 if errorlevel 1 exit /b %ERRORLEVEL%
 cd /d "$Src"
+rem Trim __FILE__ diagnostics and the embedded PDB name in both frontends.
+set "CL=%CL% /FC /d1trimfile:"%CD%""
+set "LINK=%LINK% /PDBALTPATH:%%_PDB%%"
 cmake --fresh -S . -B build-emucap-windows -G Ninja -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=AMD64 -DCMAKE_C_FLAGS_INIT=/utf-8 -DCMAKE_BUILD_TYPE=Release -DENABLE_QT=ON -DENABLE_NOGUI=ON -DUSE_SYSTEM_LIBS=OFF
 if errorlevel 1 exit /b %ERRORLEVEL%
 cmake --build build-emucap-windows --target dolphin-emu dolphin-nogui --parallel $Jobs

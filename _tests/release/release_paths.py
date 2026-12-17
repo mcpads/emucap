@@ -1,4 +1,4 @@
-"""Keep local paths and host ownership out of release archives and Rust binaries."""
+"""Keep producer paths and host ownership out of release archives and binaries."""
 import os
 from pathlib import Path
 import subprocess
@@ -48,6 +48,37 @@ def verify_binary(path, paths):
             if root.encode(encoding) in data:
                 raise ValueError(f"{path.name} contains a producer {label} path")
     return data
+
+
+def native_spellings(root):
+    paths = {str(root), root.as_posix()}
+    if root.drive.endswith(":"):
+        # MSVC, CMake and MSYS may all name the same Windows source tree.
+        drive = root.drive[0]
+        paths.update(case + path[1:] for path in list(paths) for case in (drive.lower(), drive.upper()))
+        paths.add("/" + drive.lower() + root.as_posix()[2:])
+    return paths
+
+
+def verify_native_tree(directory, source):
+    # Inspect the uncompressed runtime on its producer, before signing. External
+    # vendor binaries may originate on other hosts with the same CI username.
+    workspace = os.environ.get("GITHUB_WORKSPACE")
+    locations = [source, Path(workspace) if workspace else Path.home()]
+    names = {name for location in locations for root in (location.absolute(), location.resolve())
+             if root != root.parent for name in native_spellings(root)}
+    patterns = [name.encode(encoding) for name in names for encoding in ("utf-8", "utf-16-le")]
+    overlap = max(map(len, patterns), default=1) - 1
+    for path in directory.rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        with path.open("rb") as stream:
+            tail = b""
+            while chunk := stream.read(1024 * 1024):
+                data = tail + chunk
+                if any(pattern in data for pattern in patterns):
+                    raise ValueError(f"{path.relative_to(directory)} contains a native producer path")
+                tail = data[-overlap:] if overlap else b""
 
 
 if __name__ == "__main__":

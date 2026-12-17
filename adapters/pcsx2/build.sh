@@ -165,7 +165,7 @@ if [ "$(uname)" = "Darwin" ]; then
   PCSX2_MACOS_DEPLOYMENT_TARGET="${EMUCAP_PCSX2_MACOS_DEPLOYMENT_TARGET:-12.0}"
   DEPS="${EMUCAP_PCSX2_DEPS:-$WORK/deps-macos-x64}"
   DEPS_SCRIPT="$SRC/.github/workflows/scripts/macos/build-dependencies.sh"
-  DEPS_SCRIPT_SHA256="$(shasum -a 256 -b "$DEPS_SCRIPT" | awk '{print $1}')"
+  DEPS_SCRIPT_SHA256="$(shasum -a 256 -b "$DEPS_SCRIPT" "$HERE/build-dependencies.sh" | awk '{print $1}' | tr -d '\n')"
   DEPS_KEY="$PCSX2_COMMIT:$DEPS_SCRIPT_SHA256:$PCSX2_MACOS_DEPLOYMENT_TARGET"
   DEPS_STAMP="$DEPS/.emucap-pcsx2-dependencies"
   if [ ! -f "$DEPS/lib/cmake/Qt6/Qt6Config.cmake" ] ||
@@ -175,7 +175,7 @@ if [ "$(uname)" = "Darwin" ]; then
     (
       cd "$WORK"
       MACOSX_DEPLOYMENT_TARGET="$PCSX2_MACOS_DEPLOYMENT_TARGET" \
-        BUILD_FFMPEG="${EMUCAP_PCSX2_BUILD_FFMPEG:-1}" "$DEPS_SCRIPT" "$DEPS"
+        BUILD_FFMPEG="${EMUCAP_PCSX2_BUILD_FFMPEG:-1}" bash "$HERE/build-dependencies.sh" "$DEPS_SCRIPT" "$DEPS"
     )
     printf '%s\n' "$DEPS_KEY" >"$DEPS_STAMP.tmp"
     mv "$DEPS_STAMP.tmp" "$DEPS_STAMP"
@@ -205,7 +205,9 @@ case "$(uname -s)" in
       -MsysRoot "$(cygpath -w /)" -Jobs "$JOBS"
     ;;
   *)
-    cmake -S "$SRC" -B "$BUILD" "${COMMON_ARGS[@]}"
+    mapping="-ffile-prefix-map=$WORK=pcsx2"
+    cmake -S "$SRC" -B "$BUILD" "${COMMON_ARGS[@]}" \
+      "-DCMAKE_C_FLAGS=${CFLAGS:+$CFLAGS }$mapping" "-DCMAKE_CXX_FLAGS=${CXXFLAGS:+$CXXFLAGS }$mapping"
     cmake --build "$BUILD" --target pcsx2-qt -j "$JOBS"
     ;;
 esac
