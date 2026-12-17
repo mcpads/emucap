@@ -504,15 +504,37 @@ fn bridge_policy_restore_reports_original_interval_and_restore_endpoint() {
     assert!(!bridge.backend_terminal());
 }
 
-/// Actual native stdio, XML reader and bridge path; requires an operator-owned prepared session.
+/// Actual native stdio, XML reader and bridge path with a prepared session or a C-BIOS cartridge.
 #[test]
-#[ignore = "requires EMUCAP_TEST_OPENMSX_BIN and EMUCAP_TEST_OPENMSX_SESSION"]
+#[ignore = "requires EMUCAP_TEST_OPENMSX_BIN and either EMUCAP_TEST_OPENMSX_SESSION or EMUCAP_TEST_GENERATED_MEDIA=1"]
 fn native_pacing_reply_loss_retires_transport_after_proven_commit() {
+    use crate::launch::openmsx::{prepare_session, OpenMsxProfile};
     use crate::openmsx_bridge::XmlControl;
     use std::time::{Duration, Instant};
     let binary = PathBuf::from(std::env::var_os("EMUCAP_TEST_OPENMSX_BIN").unwrap());
-    let manifest = PathBuf::from(std::env::var_os("EMUCAP_TEST_OPENMSX_SESSION").unwrap());
-    let session: PreparedSession = serde_json::from_slice(&fs::read(manifest).unwrap()).unwrap();
+    let manifest = std::env::var_os("EMUCAP_TEST_OPENMSX_SESSION");
+    let fixture = TempDir::new().unwrap();
+    let (profile, source, firmware) =
+        if std::env::var("EMUCAP_TEST_GENERATED_MEDIA").as_deref() == Ok("1") {
+            assert!(manifest.is_none(), "choose one test media source");
+            let cart = fixture.path().join("test.rom");
+            let mut bytes = vec![0; 16 * 1024];
+            // AB header, entry at 0x4010. DI / LD A,12h / INC A / JR back to INC A.
+            bytes[..4].copy_from_slice(b"AB\x10\x40");
+            bytes[16..22].copy_from_slice(&[0xf3, 0x3e, 0x12, 0x3c, 0x18, 0xfd]);
+            fs::write(&cart, bytes).unwrap();
+            (OpenMsxProfile::for_system("msx").unwrap(), cart, None)
+        } else {
+            let session: PreparedSession = serde_json::from_slice(
+                &fs::read(manifest.expect("set EMUCAP_TEST_OPENMSX_SESSION")).unwrap(),
+            )
+            .unwrap();
+            (
+                OpenMsxProfile::for_system(&session.system).unwrap(),
+                session.media.source_path,
+                Some(session.user_data.join("systemroms")),
+            )
+        };
     for running in [false, true] {
         // The bridge's one-second host deadline retires the deliberately stuck child.
         // openMSX replaces Tcl `after` and does not expose Tcl `clock`.
@@ -520,12 +542,12 @@ fn native_pacing_reply_loss_retires_transport_after_proven_commit() {
             let temp = TempDir::new().unwrap();
             // Runtime disk writes invalidate the old mounted copy. Start each case
             // from admitted source bytes and verify the fresh identity before spawn.
-            let prepared = crate::launch::openmsx::prepare_session(
-                crate::launch::openmsx::OpenMsxProfile::for_system(&session.system).unwrap(),
-                &session.media.source_path,
+            let prepared = prepare_session(
+                profile,
+                &source,
                 temp.path(),
                 "pacing-reply-loss",
-                Some(&session.user_data.join("systemroms")),
+                firmware.as_deref(),
             )
             .unwrap();
             let session = prepared.session;
