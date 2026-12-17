@@ -205,9 +205,16 @@ case "$(uname -s)" in
       -MsysRoot "$(cygpath -w /)" -Jobs "$JOBS"
     ;;
   *)
-    mapping="-ffile-prefix-map=$WORK=pcsx2"
+    # Clang embeds locations from inline Qt and ryml headers in both diagnostics
+    # and debug information. Linux builds these outside the emulator work tree.
+    maps="\"-ffile-prefix-map=$WORK=pcsx2\""
+    deps_root="$ROOT/native-dependencies/pcsx2"
+    if [ "$(uname -s)" = Darwin ]; then deps_root="$DEPS"; fi
+    if [ -d "$deps_root" ]; then
+      maps+=" \"-ffile-prefix-map=$(cd "$deps_root" && pwd -P)=pcsx2-deps\""
+    fi
     cmake -S "$SRC" -B "$BUILD" "${COMMON_ARGS[@]}" \
-      "-DCMAKE_C_FLAGS=${CFLAGS:+$CFLAGS }$mapping" "-DCMAKE_CXX_FLAGS=${CXXFLAGS:+$CXXFLAGS }$mapping"
+      "-DCMAKE_C_FLAGS=${CFLAGS:+$CFLAGS }$maps" "-DCMAKE_CXX_FLAGS=${CXXFLAGS:+$CXXFLAGS }$maps"
     cmake --build "$BUILD" --target pcsx2-qt -j "$JOBS"
     ;;
 esac

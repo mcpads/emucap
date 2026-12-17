@@ -27,5 +27,9 @@ export LDFLAGS="${LDFLAGS:+$LDFLAGS }-Wl,-S"
 bash "$portable" "$prefix"
 if [ "$(uname -s)" = Linux ]; then
   # NASM stores absolute input names in local ELF file symbols, outside clang's maps.
-  strip --strip-unneeded "$(readlink -f "$prefix/lib/libjpeg.so.62")"
+  for library in libjpeg.so.62 libturbojpeg.so; do
+    if [ -f "$prefix/lib/$library" ]; then
+      strip --strip-unneeded "$(readlink -f "$prefix/lib/$library")"
+    fi
+  done
 fi
