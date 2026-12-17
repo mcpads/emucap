@@ -156,6 +156,14 @@ COMMON_ARGS=(
   # The bundled fmt is pinned with the Dolphin commit instead of whichever host fmt is installed.
   -DUSE_SYSTEM_FMT=OFF
 )
+if [ "$(uname)" = Darwin ]; then
+  # Dolphin enables separate Objective-C languages for the Metal and Cocoa
+  # backends. CMake does not forward C/C++ flags to their .m and .mm files.
+  COMMON_ARGS+=(
+    "-DCMAKE_OBJC_FLAGS:STRING=${OBJCFLAGS:-} \"$source_map\""
+    "-DCMAKE_OBJCXX_FLAGS:STRING=${OBJCXXFLAGS:-} \"$source_map\""
+  )
+fi
 
 # Cached system-library paths go stale when the host package manager upgrades them, so each build
 # configures from a fresh cache. Unchanged compile commands keep their objects.
