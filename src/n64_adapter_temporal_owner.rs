@@ -115,21 +115,16 @@ impl Mupen64PlusHost {
                 Some(0)
             }
             "pause" => None,
-            "step" | "step_input_polls" => {
+            "step" | "step_input_polls" | "step_vertical_interrupts" => {
+                let unit = match request.method.as_str() {
+                    "step_input_polls" => "input_polls",
+                    "step_vertical_interrupts" => "vertical_interrupts",
+                    _ => "frames",
+                };
                 if request
                     .params
                     .get("unit")
-                    .and_then(Value::as_str)
-                    .unwrap_or(if request.method == "step_input_polls" {
-                        "input_polls"
-                    } else {
-                        "frames"
-                    })
-                    != if request.method == "step_input_polls" {
-                        "input_polls"
-                    } else {
-                        "frames"
-                    }
+                    .is_some_and(|v| v.as_str() != Some(unit))
                 {
                     return Err(N64Error::Unsupported(
                         "advance unit does not match the method".into(),
@@ -217,6 +212,16 @@ impl Mupen64PlusHost {
 }
 
 impl crate::live::reconnect::owned::OwnedHandler for Mupen64PlusHost {
+    fn recording_progress(&mut self) -> Option<crate::live::reconnect::owned::RecordingProgress> {
+        if !self.recording_ready() {
+            return None;
+        }
+        *self
+            .recording_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        Some(self.recording_progress.clone())
+    }
     fn active_parent_key(&self) -> Option<OperationKey> {
         self.producer_ownership
             .as_ref()
@@ -277,7 +282,7 @@ impl crate::live::reconnect::owned::OwnedHandler for Mupen64PlusHost {
                                     .expect("session methods")
                                     .push(json!("cancel_operation"));
                                 result["temporal_cancellation_capability"] = json!({
-                                    "methods":vec!["step","step_input_polls"], "control_service_ms":25, "stop_host_ms":2000
+                                    "methods":vec!["step","step_input_polls","step_vertical_interrupts"], "control_service_ms":25, "stop_host_ms":2000
                                 });
                             }
                         }
@@ -324,6 +329,11 @@ impl crate::live::reconnect::owned::OwnedHandler for Mupen64PlusHost {
 impl crate::live::reconnect::owned::OwnedHandler
     for std::sync::Arc<std::sync::Mutex<Mupen64PlusHost>>
 {
+    fn recording_progress(&mut self) -> Option<crate::live::reconnect::owned::RecordingProgress> {
+        self.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .recording_progress()
+    }
     fn active_parent_key(&self) -> Option<OperationKey> {
         self.lock()
             .unwrap_or_else(|e| e.into_inner())

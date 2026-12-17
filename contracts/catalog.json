@@ -13,6 +13,9 @@
     "CORE.CLEANUP.1"
   ],
   "expectations": [
+    {"id":"AUDIO.SAMPLES.1", "category":"invariant", "expression":"capture => guest_emitted_stereo_samples_before_host_pacing; bytes = 4 * (end_cursor - start_cursor); silence_is_data"},
+    {"id":"AUDIO.COMPLETE.1", "category":"invariant", "expression":"completed => exact_frame_progress and frozen and unchanged_runtime_generation and unchanged_sample_generation and unchanged_sample_rate and sink_stopped and complete_pcm_export"},
+    {"id":"AUDIO.CLEANUP.1", "category":"invariant", "expression":"capture => exact_temporal_parent; owner_loss_or_terminal => discard_sink; publication => verified_cleanup; failed_export => no_completed_artifact"},
     {"id":"CANCEL.IDENTITY.1", "category":"invariant", "expression":"cancel_effect => exact_active(runtime, attachment, owner_id, operation_id); stale_cancel => no_native_effect"},
     {"id":"CANCEL.ACK.1", "category":"observation", "expression":"ack_requested => stop_requested; cancel_ack => not cleanup_proof(ack); verified_parent_finish and effects_started => native_stopped and acquired_inputs_released and pending_work_invalidated"},
     {"id":"CANCEL.OWNERSHIP.1", "category":"invariant", "expression":"admitted_parent => retain_ownership_until(verified_cleanup or generation_retired); unverified_cleanup => reject_later_mutation"},
@@ -316,9 +319,19 @@
       "expression": "poll_history.ok => bounded(entries) and entries_are_committed_responses and generation_identified and missing_retained_prefix_reported and exclusive_sequence_cursor"
     },
     {
+      "id": "INPUT.POLL.REPLAY.1",
+      "category": "postcondition",
+      "expression": "poll_replay.queued => frozen and same_generation_epoch_cursor and bounded(entries) and ordered_selector_matched_consumption and mismatched_sample_retains_native_input"
+    },
+    {
       "id": "EXEC.STEP.POLL.1",
       "category": "postcondition",
       "expression": "step(n,unit=input_polls).completed => delta_successful_controller_responses = n and frozen(after) and no_next_poll_until_release"
+    },
+    {
+      "id": "EXEC.STEP.VI.1",
+      "category": "postcondition",
+      "expression": "step(n,unit=vertical_interrupts).completed => delta_native_vi_callbacks = n and frozen(after) and no_next_vi_until_release"
     },
     {
       "id": "EXEC.STEP.INSTR.1",
@@ -329,6 +342,11 @@
       "id": "EXEC.POWER_CYCLE.BOUNDARY.1",
       "category": "postcondition",
       "expression": "power_cycle.completed => native_power_cycle_boundary and same_generation and same_content_selection and replacement_control_session_ready"
+    },
+    {
+      "id": "STATE.BATTERY.WRITTEN.1",
+      "category": "postcondition",
+      "expression": "save_battery.ok => host_wrote(battery_file) and sha256(battery_file) = reported_sha256 and frozen(after)"
     },
     {
       "id": "STATE.LOAD.COHERENT.1",
@@ -801,6 +819,14 @@
       "expectations": ["EXEC.STEP.POLL.1", "TIME.RESPONSE.1", "TIME.PROGRESS.1", "TIME.EXACT.1", "TIME.STOP.1", "TIME.GAP.1"]
     },
     {
+      "id": "execution.step-vertical-interrupts-wire",
+      "surface": "wire",
+      "methods": ["step_vertical_interrupts"],
+      "temporal_classes": ["T1"],
+      "disposition": "retain",
+      "expectations": ["EXEC.STEP.VI.1", "TIME.RESPONSE.1", "TIME.PROGRESS.1", "TIME.EXACT.1", "TIME.STOP.1", "TIME.GAP.1"]
+    },
+    {
       "id": "input.poll-history",
       "surface": "public",
       "route": "debug",
@@ -808,6 +834,15 @@
       "temporal_classes": ["T0"],
       "disposition": "retain",
       "expectations": ["CORE.AVAIL.1", "CORE.PARAM.1", "INPUT.POLL.TRACE.1", "TIME.RESPONSE.1"]
+    },
+    {
+      "id": "input.poll-replay",
+      "surface": "public",
+      "route": "debug",
+      "methods": ["queue_input_poll_replay"],
+      "temporal_classes": ["T0"],
+      "disposition": "retain",
+      "expectations": ["CORE.AVAIL.1", "CORE.PARAM.1", "INPUT.POLL.REPLAY.1", "TIME.RESPONSE.1"]
     },
     {
       "id": "execution.step-instructions-wire",
@@ -835,12 +870,30 @@
       "expectations": ["EXEC.POWER_CYCLE.BOUNDARY.1", "TIME.RESPONSE.1", "TIME.COMPLETE.1", "TIME.GENERATION.1"]
     },
     {
+      "id": "state.battery-save",
+      "surface": "public",
+      "methods": ["save_battery"],
+      "route": "debug",
+      "temporal_classes": ["T4"],
+      "disposition": "retain",
+      "expectations": ["STATE.BATTERY.WRITTEN.1"]
+    },
+    {
       "id": "state.save",
       "surface": "public",
       "methods": ["save_state"],
       "temporal_classes": ["T4"],
       "disposition": "retain",
       "expectations": []
+    },
+    {
+      "id": "state.calibrate-saved-dispatch",
+      "surface": "public",
+      "methods": ["calibrate_saved_dispatch"],
+      "route": "debug",
+      "temporal_classes": ["T2", "T4"],
+      "disposition": "retain",
+      "expectations": ["TIME.GENERATION.1", "TIME.COMPLETE.1", "STATE.LOAD.COHERENT.1", "STATE.LOAD.MEDIA.1"]
     },
     {
       "id": "state.snapshot-capture",
@@ -861,7 +914,8 @@
     {
       "id": "state.load",
       "surface": "public",
-      "methods": ["load_state"],
+      "methods": ["load_state", "load_state_verified"],
+      "route": "load_state",
       "temporal_classes": ["T4"],
       "disposition": "retain",
       "expectations": ["STATE.LOAD.COHERENT.1", "STATE.LOAD.SERVICEABLE.1", "STATE.LOAD.MEDIA.1", "TIME.RESPONSE.1", "TIME.COMPLETE.1"]
@@ -892,6 +946,32 @@
       "expectations": ["EVENT.ONCE.1", "EVENT.ATOMIC.1"]
     },
     {
+      "id": "debug.observe-breakpoint",
+      "surface": "public",
+      "methods": ["observe_breakpoint"],
+      "route": "debug",
+      "temporal_classes": ["T2"],
+      "disposition": "retain",
+      "expectations": ["BP.ARMED.1", "EVENT.ONCE.1", "EVENT.ATOMIC.1", "TIME.PROGRESS.1", "TIME.CANCEL.1", "TIME.GENERATION.1"]
+    },
+    {
+      "id": "debug.record-audio",
+      "surface": "public",
+      "methods": ["record_audio"],
+      "route": "debug",
+      "temporal_classes": ["T2"],
+      "disposition": "retain",
+      "expectations": ["TIME.PROGRESS.1", "TIME.CANCEL.1", "TIME.GENERATION.1", "AUDIO.SAMPLES.1", "AUDIO.COMPLETE.1", "AUDIO.CLEANUP.1"]
+    },
+    {
+      "id": "debug.audio-sink",
+      "surface": "wire",
+      "methods": ["capture_audio"],
+      "temporal_classes": ["T0/P"],
+      "disposition": "retain",
+      "expectations": ["AUDIO.SAMPLES.1", "AUDIO.CLEANUP.1"]
+    },
+    {
       "id": "debug.record-window",
       "surface": "public",
       "methods": ["record_window"],
@@ -916,6 +996,64 @@
       "temporal_classes": ["T0/P"],
       "disposition": "retain",
       "expectations": ["TIME.PERSISTENT.1"]
+    },
+    {
+      "id": "debug.irq-history",
+      "surface": "public",
+      "methods": ["read_irq_transitions"],
+      "route": "debug",
+      "temporal_classes": ["T0"],
+      "disposition": "retain",
+      "expectations": ["CORE.AVAIL.1", "CORE.PARAM.1", "TRACE.AUTHORITY.1", "TIME.RESPONSE.1"]
+    },
+    {
+      "id": "debug.nes-wram-writer",
+      "surface": "public",
+      "methods": ["nes_wram_writer"],
+      "route": "debug",
+      "temporal_classes": ["T0/P"],
+      "disposition": "retain",
+      "expectations": ["CORE.AVAIL.1", "CORE.PARAM.1", "TRACE.AUTHORITY.1", "TIME.PERSISTENT.1"]
+    },
+
+    {
+      "id": "debug.nds-main-ram-writer",
+      "surface": "public",
+      "methods": ["nds_main_ram_writer"],
+      "route": "debug",
+      "temporal_classes": ["T0/P"],
+      "disposition": "retain",
+      "expectations": ["CORE.AVAIL.1", "CORE.PARAM.1", "TRACE.AUTHORITY.1", "TIME.PERSISTENT.1"]
+    },
+
+    {
+      "id": "debug.gba-ewram-writer",
+      "surface": "public",
+      "methods": ["gba_ewram_writer"],
+      "route": "debug",
+      "temporal_classes": ["T0/P"],
+      "disposition": "retain",
+      "expectations": ["CORE.AVAIL.1", "CORE.PARAM.1", "TRACE.AUTHORITY.1", "TIME.PERSISTENT.1"]
+    },
+
+    {
+      "id": "debug.gb-wram-writer",
+      "surface": "public",
+      "methods": ["gb_wram_writer"],
+      "route": "debug",
+      "temporal_classes": ["T0/P"],
+      "disposition": "retain",
+      "expectations": ["CORE.AVAIL.1", "CORE.PARAM.1", "TRACE.AUTHORITY.1", "TIME.PERSISTENT.1"]
+    },
+
+    {
+      "id": "debug.aica-trace",
+      "surface": "public",
+      "methods": ["aica_trace"],
+      "route": "debug",
+      "temporal_classes": ["T0/P"],
+      "disposition": "retain",
+      "expectations": ["CORE.AVAIL.1", "CORE.PARAM.1", "TRACE.AUTHORITY.1", "TIME.PERSISTENT.1"]
     },
     {
       "id": "debug.trace",

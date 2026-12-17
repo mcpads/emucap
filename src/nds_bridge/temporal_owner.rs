@@ -138,7 +138,7 @@ impl<G: GdbTransport> NdsBridge<G> {
             _ => {
                 return Err(NdsBridgeError::Unsupported(
                     "method is outside the NDS parent operation".into(),
-                ))
+                ));
             }
         };
         if let Some(port) = input {
@@ -159,6 +159,7 @@ impl<G: GdbTransport> NdsBridge<G> {
             ));
         }
         self.native_halt()?;
+        self.initialize_recording()?;
         self.owned_control = true;
         Ok(())
     }
@@ -206,6 +207,14 @@ impl<G: GdbTransport> NdsBridge<G> {
 }
 
 impl<G: GdbTransport + Send> crate::live::reconnect::owned::OwnedHandler for NdsBridge<G> {
+    fn recording_progress(&mut self) -> Option<crate::live::reconnect::owned::RecordingProgress> {
+        self.recording.as_ref()?;
+        *self
+            .recording_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        Some(self.recording_progress.clone())
+    }
     fn active_parent_key(&self) -> Option<OperationKey> {
         self.producer_ownership
             .as_ref()

@@ -22,7 +22,222 @@ fn image_bytes(path: &Path) -> BridgeResult<Vec<u8>> {
     Ok(bytes)
 }
 
+// These are full ROM debuggables registered by the loaded machine, including
+// peripheral ROMs which do not expose actualSHA1 through machine_info device.
+type FirmwareRom = (&'static str, &'static str, u64);
+
+fn firmware_roms(system: &str) -> BridgeResult<&'static [FirmwareRom]> {
+    match system {
+        "msx" => Ok(&[
+            ("C-BIOS Main ROM", "cbios_main_msx2+.rom", 32768),
+            ("C-BIOS Logo ROM", "cbios_logo_msx2+.rom", 16384),
+            ("C-BIOS Sub ROM", "cbios_sub.rom", 16384),
+            ("C-BIOS MSX-MUSIC ROM", "cbios_music.rom", 16384),
+        ]),
+        "msx1" => Ok(&[("MSX BIOS with BASIC ROM", "vg8020_basic-bios1.rom", 32768)]),
+        "msx2" => Ok(&[
+            ("MSX BIOS with BASIC ROM", "nms8250_basic-bios2.rom", 32768),
+            ("MSX Sub ROM", "nms8250_msx2sub.rom", 16384),
+            ("Memory Mapped FDC ROM", "nms8250_disk.rom", 16384),
+        ]),
+        "msx2p" => Ok(&[
+            (
+                "MSX BIOS with BASIC ROM",
+                "fs-a1wsx_basic-bios2p.rom",
+                32768,
+            ),
+            ("MSX Sub ROM", "fs-a1wsx_msx2psub.rom", 16384),
+            ("MSX Music ROM", "fs-a1wsx_fmbasic.rom", 16384),
+            (
+                "MSX Kanji Driver with BASIC",
+                "fs-a1wsx_kanjibasic.rom",
+                32768,
+            ),
+            ("Kanji ROM", "fs-a1wsx_kanjifont.rom", 262144),
+            ("Memory Mapped FDC ROM", "fs-a1wsx_disk.rom", 16384),
+            ("FS-A1WSX", "fs-a1wsx_firmware.rom", 2097152),
+        ]),
+        _ => Err(OpenMsxBridgeError::Protocol(
+            "unknown openMSX firmware topology".into(),
+        )),
+    }
+}
+
+fn loaded_firmware_digest(
+    system: &str,
+    mut command: impl FnMut(&str) -> BridgeResult<String>,
+) -> BridgeResult<String> {
+    let mut roms = Vec::new();
+    for &(device, name, size) in firmware_roms(system)? {
+        let actual = command(&format!("debug size {{{device}}}"))?;
+        if actual.trim().parse::<u64>().ok() != Some(size) {
+            return Err(OpenMsxBridgeError::Protocol(format!(
+                "unexpected {device} size"
+            )));
+        }
+        let mut hash = Sha1::new();
+        let mut offset = 0;
+        while offset < size {
+            let len = (size - offset).min(32768);
+            let result = command(&format!(
+                "binary encode hex [debug read_block {{{device}}} {offset} {len}]"
+            ))?;
+            let bytes = hex::decode(result.trim())
+                .map_err(|e| OpenMsxBridgeError::Protocol(e.to_string()))?;
+            if bytes.len() as u64 != len {
+                return Err(OpenMsxBridgeError::Protocol(format!(
+                    "incomplete {device} read"
+                )));
+            }
+            hash.update(bytes);
+            offset += len;
+        }
+        roms.push(crate::launch::openmsx::StagedFirmware {
+            canonical_name: name.into(),
+            sha1: hex::encode(hash.finalize()),
+            size,
+        });
+    }
+    Ok(crate::launch::openmsx::firmware_digest(&roms))
+}
+
 impl<C: OpenMsxControl> OpenMsxBridge<C> {
+    pub(super) fn require_runtime_identity(&mut self, operation: &str) -> BridgeResult<()> {
+        let machine = self.control.command("machine_info config_name")?;
+        let machine_type = self.control.command("machine_info type")?;
+        if machine != self.session.machine || machine_type != self.session.machine_type {
+            return Err(OpenMsxBridgeError::Emulator(format!(
+                "openMSX identity drift during {operation}: expected {} ({}), observed {machine} ({machine_type})",
+                self.session.machine, self.session.machine_type
+            )));
+        }
+        let media_slot = match self.session.media.kind {
+            MediaKind::Cartridge => "carta",
+            MediaKind::Disk => "diska",
+            MediaKind::Cassette => "cassetteplayer",
+        };
+        let encoded = self.control.command(&format!(
+            "binary encode hex [encoding convertto utf-8 \
+             [dict get [machine_info media {media_slot}] target]]"
+        ))?;
+        let bytes = hex::decode(encoded.trim()).map_err(|error| {
+            OpenMsxBridgeError::Protocol(format!(
+                "openMSX returned invalid mounted-media path hex: {error}"
+            ))
+        })?;
+        let observed = PathBuf::from(String::from_utf8(bytes).map_err(|error| {
+            OpenMsxBridgeError::Protocol(format!(
+                "openMSX returned a non-UTF-8 mounted-media path: {error}"
+            ))
+        })?);
+        if self.session.media.kind == MediaKind::Disk && self.disk_ejected {
+            return if observed.as_os_str().is_empty() {
+                Ok(())
+            } else {
+                Err(OpenMsxBridgeError::Emulator(
+                    "expected empty drive A".into(),
+                ))
+            };
+        }
+        let expected = fs::canonicalize(&self.session.media.mounted_path)?;
+        let observed = fs::canonicalize(&observed).map_err(|error| {
+            OpenMsxBridgeError::Emulator(format!(
+                "openMSX mounted-media path is not accessible during {operation}: {}: {error}",
+                observed.display()
+            ))
+        })?;
+        if observed != expected {
+            return Err(OpenMsxBridgeError::Emulator(format!(
+                "openMSX media identity drift during {operation}: expected {}, observed {}",
+                expected.display(),
+                observed.display()
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn firmware_manifest_sha256(&self) -> Option<&str> {
+        self.host_build
+            .as_ref()
+            .and_then(|build| build["firmware_manifest_sha256"].as_str())
+            .or(self.session.firmware_manifest_sha256.as_deref())
+    }
+
+    /// Hash the bytes exposed by the running C-BIOS machine, including the music ROM
+    /// whose MSX-MUSIC device has no actualSHA1 property in machine_info.
+    pub(super) fn recording_firmware_digest(&mut self) -> BridgeResult<String> {
+        if let Some(digest) = &self.session.firmware_manifest_sha256 {
+            return Ok(digest.clone());
+        }
+        if self.session.system != "msx" {
+            return Err(OpenMsxBridgeError::Protocol(
+                "missing staged firmware manifest".into(),
+            ));
+        }
+        loaded_firmware_digest(&self.session.system, |cmd| self.control.command(cmd))
+    }
+
+    /// Re-measure every firmware ROM on the newly active motherboard before accepting a save origin.
+    pub(super) fn require_restored_firmware(&mut self) -> BridgeResult<()> {
+        let actual = loaded_firmware_digest(&self.session.system, |cmd| self.control.command(cmd))?;
+        if self.firmware_manifest_sha256() != Some(actual.as_str()) {
+            return Err(OpenMsxBridgeError::BadState(
+                "restored openMSX firmware differs from the launch manifest".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn require_recording_content(
+        &mut self,
+        content: &crate::bundle::recording_manifest::ContentIdentity,
+    ) -> BridgeResult<()> {
+        self.require_runtime_identity("recording admission")?;
+        let media = &self.session.media;
+        let mismatch = || {
+            OpenMsxBridgeError::BadState(
+                "recording requires the live media bytes to match the declared launch content"
+                    .into(),
+            )
+        };
+        if self.disk_ejected
+            || content.bytes != media.source_size
+            || content.sha1.as_deref() != Some(media.source_sha1.as_str())
+        {
+            return Err(mismatch());
+        }
+        if media.kind == MediaKind::Cartridge {
+            let live = self.control.command(
+                "dict get [machine_info device [lindex [dict get [machine_info extension [lindex [carta] 1]] devices] 0]] actualSHA1"
+            )?;
+            if live.trim() != media.source_sha1 {
+                return Err(mismatch());
+            }
+        }
+        // Export sectors through the emulated drive to include writes cached by the guest.
+        let scratch;
+        let disk_path;
+        let path = if media.kind == MediaKind::Disk {
+            scratch = StateScratch::new(&self.runtime_home)?;
+            disk_path = scratch.disk();
+            self.control.command(&format!(
+                "diskmanipulator savedsk diska {}",
+                tcl_utf8_value(&disk_path)?
+            ))?;
+            disk_path.as_path()
+        } else {
+            media.mounted_path.as_path()
+        };
+        let (sha1, sha256, size) = crate::content_identity::hash_regular_file(path, content.bytes)?;
+        if size != content.bytes
+            || sha1 != media.source_sha1
+            || content.sha256.as_deref() != Some(sha256.as_str())
+        {
+            return Err(mismatch());
+        }
+        Ok(())
+    }
+
     pub(super) fn get_rom_info(&self) -> BridgeResult<Value> {
         Ok(json!({
             "system": self.session.system,
@@ -33,7 +248,7 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
             "sha1": self.session.media.source_sha1,
             "size": self.session.media.source_size,
             "mounted_path": if self.disk_ejected { None } else { Some(self.session.media.mounted_path.display().to_string()) },
-            "firmware_manifest_sha256": self.session.firmware_manifest_sha256,
+            "firmware_manifest_sha256": self.firmware_manifest_sha256(),
         }))
     }
 
@@ -187,3 +402,7 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
         )
     }
 }
+
+#[cfg(test)]
+#[path = "media_tests.rs"]
+mod tests;

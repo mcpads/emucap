@@ -17,7 +17,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--profile', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--mcp', type=Path, help='Control executable for this comparison')
+    parser.add_argument('--expected-build', help='require this Control revision before launch')
     args = parser.parse_args()
+    if not __debug__:
+        parser.error('run without Python optimization')
     profile = json.loads(args.profile.read_text())
     setup = profile.get('pre_origin_actions', [])
     assert all(action['tool'] in ('tap', 'step', 'change_media') for action in setup)
@@ -26,7 +30,7 @@ def main():
     env = dict(os.environ, EMUCAP_REPO_ROOT=str(ROOT), EMUCAP_PORT=str(free_port()),
                EMUCAP_EMU_HOME=str(out/'home'))
     env.update(profile.get('env', {}))
-    w = Witness(out, env)
+    w = Witness(out, env, args.mcp.resolve() if args.mcp else None)
     session = None
     rows = []
 
@@ -50,6 +54,9 @@ def main():
 
     try:
         w.process.initialize()
+        build = w.call('bootstrap')['server_build']
+        if args.expected_build:
+            assert build == args.expected_build, build
         plan = w.call('launch_plan', profile['launch_plan'])
         if not plan['ready_to_launch'] and plan.get('next_action', {}).get('kind') == 'review_input':
             (out / 'reviewed_media.json').write_text(json.dumps(plan['next_action']['review'], indent=2))
@@ -57,7 +64,8 @@ def main():
         assert plan['ready_to_launch'], plan
         session = Session(w, {**plan['preferred_launcher']['args'], **profile.get('launch', {})})
         status = session.start()
-        (out/'identity.json').write_text(json.dumps({'launch': session.launch, 'status': status}, indent=2))
+        identity = {'build': build, 'launch': session.launch, 'status': status}
+        (out/'identity.json').write_text(json.dumps(identity, indent=2))
         w.speed({'mode': 'unlimited'})
         warmup(w, status, profile.get('warmup_frames', 60))
         # Explicit game/media preparation remains in the same owned generation and request log.

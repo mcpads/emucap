@@ -11,6 +11,7 @@ use crate::args::{WriteMemoryArgs, WriteMemoryFileArgs};
 
 pub(crate) const FILE_LOAD_TIMEOUT_MS: u64 = 2_000;
 
+#[derive(Debug)]
 pub(crate) struct PreparedWrite {
     pub(crate) bytes: Vec<u8>,
     source_kind: &'static str,
@@ -32,10 +33,21 @@ pub(crate) fn generation_marker(capabilities: &Capabilities) -> Option<String> {
         })
 }
 
-pub(crate) async fn prepare_write(args: &WriteMemoryArgs) -> Result<PreparedWrite, LinkError> {
+pub(crate) async fn prepare_write(
+    args: &WriteMemoryArgs,
+    import_root: Option<&emucap::mcp_files::MemoryImportRoot>,
+) -> Result<PreparedWrite, LinkError> {
     match (&args.hex, &args.input_file) {
         (Some(hex), None) => prepare_inline(hex),
-        (None, Some(input_file)) => prepare_file(input_file).await,
+        (None, Some(input_file)) => {
+            let root = import_root.ok_or_else(|| {
+                bad_params(format!(
+                    "input_file is disabled; set {} to an existing directory and restart the MCP server, or use inline hex",
+                    emucap::mcp_files::EMUCAP_MEMORY_IMPORT_ROOT
+                ))
+            })?;
+            prepare_file(input_file, root).await
+        }
         (Some(_), Some(_)) => Err(bad_params(
             "write_memory accepts exactly one of hex or input_file, not both",
         )),
@@ -57,7 +69,10 @@ fn prepare_inline(hex: &str) -> Result<PreparedWrite, LinkError> {
     Ok(prepared(bytes, "hex"))
 }
 
-async fn prepare_file(input: &WriteMemoryFileArgs) -> Result<PreparedWrite, LinkError> {
+async fn prepare_file(
+    input: &WriteMemoryFileArgs,
+    import_root: &emucap::mcp_files::MemoryImportRoot,
+) -> Result<PreparedWrite, LinkError> {
     let path = PathBuf::from(&input.path);
     if !path.is_absolute() {
         return Err(bad_params("input_file.path must be an absolute path"));
@@ -71,7 +86,9 @@ async fn prepare_file(input: &WriteMemoryFileArgs) -> Result<PreparedWrite, Link
         .ok_or_else(|| bad_params("input_file offset+length overflows"))?;
     let expected_sha256 = input.sha256.as_deref().map(normalize_sha256).transpose()?;
 
-    let task = tokio::task::spawn_blocking(move || read_file_slice(&path, offset, length));
+    let import_root = import_root.clone();
+    let task =
+        tokio::task::spawn_blocking(move || read_file_slice(&import_root, &path, offset, length));
     let bytes = tokio::time::timeout(Duration::from_millis(FILE_LOAD_TIMEOUT_MS), task)
         .await
         .map_err(|_| LinkError::Timeout)?
@@ -90,18 +107,18 @@ async fn prepare_file(input: &WriteMemoryFileArgs) -> Result<PreparedWrite, Link
     Ok(result)
 }
 
-fn read_file_slice(path: &Path, offset: u64, length: usize) -> Result<Vec<u8>, LinkError> {
-    let path_metadata = std::fs::symlink_metadata(path)
-        .map_err(|error| bad_params(format!("cannot inspect input_file: {error}")))?;
-    if path_metadata.file_type().is_symlink() {
-        return Err(bad_params("input_file.path must not be a symbolic link"));
-    }
-    if !path_metadata.is_file() {
-        return Err(bad_params("input_file.path must name a regular file"));
-    }
-
-    let mut file = std::fs::File::open(path)
-        .map_err(|error| bad_params(format!("cannot open input_file: {error}")))?;
+fn read_file_slice(
+    import_root: &emucap::mcp_files::MemoryImportRoot,
+    path: &Path,
+    offset: u64,
+    length: usize,
+) -> Result<Vec<u8>, LinkError> {
+    let mut file = import_root.open_file(path).map_err(|_| {
+        bad_params(format!(
+            "input_file is not an authorized regular member of {}",
+            emucap::mcp_files::EMUCAP_MEMORY_IMPORT_ROOT
+        ))
+    })?;
     let metadata = file
         .metadata()
         .map_err(|error| bad_params(format!("cannot inspect opened input_file: {error}")))?;

@@ -111,6 +111,9 @@ const METHODS: &[&str] = &[
 
 /// Requests that neither change guest memory nor move the stop.
 const OBSERVATION_METHODS: &[&str] = &[
+    "read_irq_transitions",
+    ram_writer::METHOD,
+    "read_input_polls",
     "hello",
     "status",
     "get_rom_info",
@@ -276,6 +279,14 @@ pub struct NdsBridge<G> {
     arm9: CpuConn<G>,
     arm7: Option<CpuConn<G>>,
     env: GdbBridgeEnv,
+    processor_clock: bool,
+    instruction_stops: bool,
+    irq_history: bool,
+    ram_writer: bool,
+    ram_open: Option<ram_writer::Opening>,
+    dma_irq_archive: bool,
+    dma_archive: bool,
+    irq_frame_archive: bool,
     bps: BTreeMap<u64, NdsBreakpoint>,
     next_bp: u64,
     events: Vec<Value>,
@@ -284,6 +295,11 @@ pub struct NdsBridge<G> {
     boundary_seq: u64,
     control_unverified: bool,
     owned_control: bool,
+    recording: Option<recording::Recorder>,
+    keys: key_reads::State,
+    recording_progress: crate::live::reconnect::owned::RecordingProgress,
+    recording_deadline: Option<Instant>,
+    last_recording: Option<Value>,
     request_cancellation: Option<crate::live::link::RequestCancellation>,
     producer_ownership: Option<crate::live::temporal::owner::ProducerOwnership>,
 }
@@ -294,12 +310,25 @@ impl<G: GdbTransport> NdsBridge<G> {
             arm9: CpuConn::new(CpuId::Arm9, arm9),
             arm7: arm7.map(|g| CpuConn::new(CpuId::Arm7, g)),
             env,
+            processor_clock: false,
+            instruction_stops: false,
+            irq_history: false,
+            ram_writer: false,
+            ram_open: None,
+            dma_irq_archive: false,
+            dma_archive: false,
+            irq_frame_archive: false,
             bps: BTreeMap::new(),
             next_bp: 1,
             events: Vec::new(),
             boundary_seq: 0,
             control_unverified: false,
             owned_control: false,
+            recording: None,
+            keys: Default::default(),
+            recording_progress: Default::default(),
+            recording_deadline: None,
+            last_recording: None,
             request_cancellation: None,
             producer_ownership: None,
         }
@@ -324,6 +353,12 @@ impl<G: GdbTransport> NdsBridge<G> {
         let result = match req.method.as_str() {
             "hello" => self.hello(),
             "status" => self.status(),
+            "read_irq_transitions" if self.irq_history => self.read_irq_transitions(&req.params),
+            ram_writer::METHOD if self.ram_writer => self.main_ram_writer(&req.params),
+            "read_input_polls" if self.keys.available => self.read_keys(&req.params),
+            "queue_input_poll_replay" if self.keys.available => self.queue_keys(&req.params),
+            "record_window" if self.recording.is_some() => self.record_window(&req.params),
+            "abort_recording" if self.recording.is_some() => Ok(json!({"status":"not_active"})),
             "get_rom_info" => self.get_rom_info(),
             "read_memory" => self.read_memory(&req.params),
             "write_memory" => self.write_memory(&req.params),
@@ -348,6 +383,7 @@ impl<G: GdbTransport> NdsBridge<G> {
             "press_buttons" => self.press_buttons(&req.params),
             "touch" => self.touch(&req.params),
             "save_state" => self.save_state(&req.params),
+            "load_state_verified" => self.load_state_verified(&req.params),
             "load_state" => self.load_state(&req.params),
             "disassemble" => self.disassemble(&req.params),
             "call_stack" => self.call_stack(&req.params),
@@ -391,9 +427,18 @@ impl<G: GdbTransport> NdsBridge<G> {
 mod breakpoints;
 mod cpu;
 mod debug;
+mod direct_entry;
+mod dispatch;
+mod dma_archive;
 mod input_state;
+pub mod irq;
+mod irq_archive;
+mod key_reads;
 mod observation;
 mod owned_frame;
+mod ram_writer;
+mod recording;
+mod saved_state;
 mod service;
 mod support;
 mod temporal_owner;

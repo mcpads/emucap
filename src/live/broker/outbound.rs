@@ -19,7 +19,7 @@ impl Outbound {
             .name("broker-producer-writer".into())
             .spawn(move || {
                 while let Ok(line) = receiver.recv() {
-                    if super::write_line(&mut writer, &line).is_err() {
+                    if super::write_line(&mut writer, line).is_err() {
                         break;
                     }
                 }

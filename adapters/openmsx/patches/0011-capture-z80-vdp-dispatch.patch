@@ -1,0 +1,304 @@
+--- /dev/null
++++ b/src/cpu/EmucapZ80Trace.hh
+@@ -0,0 +1,136 @@
++#ifndef EMUCAPZ80TRACE_HH
++#define EMUCAPZ80TRACE_HH
++
++#include "CPURegs.hh"
++#include "CommandException.hh"
++
++#include <array>
++#include <cstdint>
++#include <limits>
++#include <string>
++#include <vector>
++
++namespace openmsx {
++
++// One native outer M1 dispatch. Prefix decoding and operand fetches share its ordinal.
++class EmucapZ80Trace
++{
++public:
++	static constexpr unsigned ROW_BYTES = 46;
++	static constexpr unsigned MAX_ROWS = 65536;
++	struct Fence {
++		int frame = -1;
++		uint64_t ordinal = 0, tick = 0, epoch = 0;
++		std::string text() const {
++			return std::to_string(frame) + " " + std::to_string(ordinal) + " " +
++			       std::to_string(tick) + " " + std::to_string(epoch);
++		}
++	};
++
++	void newEpoch() {
++		clear();
++		last = {};
++		ordinal = 0;
++		if (nextEpoch < std::numeric_limits<uint64_t>::max()) ++nextEpoch;
++		epoch = nextEpoch;
++	}
++
++	// Reserve before fetching: a non-cached opcode read can run a VDP callback.
++	void begin(const CPURegs& cpu, uint64_t tick) {
++		const auto n = ordinal;
++		if (ordinal < std::numeric_limits<uint64_t>::max()) ++ordinal;
++		if (state != State::ARMED) return;
++		if (n == ordinal || rows.size() == capacity || pendingByte) {
++			state = State::FAILED;
++			return;
++		}
++		auto& row = rows.emplace_back();
++		unsigned i = 0;
++		auto put = [&](uint64_t value, unsigned width) {
++			for (unsigned j = 0; j < width; ++j) {
++				row[i++] = uint8_t(value);
++				value >>= 8;
++			}
++		};
++		put(n, 8); put(tick, 8); put(cpu.getPC(), 2); put(0, 1);
++		for (uint16_t value : {cpu.getAF(), cpu.getBC(), cpu.getDE(), cpu.getHL(),
++		                       cpu.getAF2(), cpu.getBC2(), cpu.getDE2(), cpu.getHL2(),
++		                       cpu.getIX(), cpu.getIY(), cpu.getSP()}) put(value, 2);
++		for (uint8_t value : {cpu.getI(), cpu.getR(), cpu.getIM(),
++		                      uint8_t(cpu.getIFF1()), uint8_t(cpu.getIFF2())}) put(value, 1);
++		pendingByte = true;
++	}
++	void fetched(uint8_t opcode) {
++		if (pendingByte) {
++			rows.back()[18] = opcode;
++			pendingByte = false;
++		}
++	}
++	void fence(int frame, uint64_t tick) {
++		last = {frame, ordinal, tick, epoch};
++		if (state == State::ARMED) {
++			bool valid = frame > 0 && opening.frame == frame - 1 && opening.epoch == epoch &&
++			             tick >= opening.tick && ordinal >= opening.ordinal &&
++			             ordinal - opening.ordinal == rows.size();
++			state = valid ? State::SEALED : State::FAILED;
++			closing = last;
++		}
++	}
++	const Fence& position(uint64_t now) const {
++		if (last.frame < 0 || last.ordinal != ordinal || last.tick != now ||
++		    epoch == std::numeric_limits<uint64_t>::max() ||
++		    ordinal == std::numeric_limits<uint64_t>::max()) {
++			throw CommandException("Z80 is not at the retained VDP dispatch fence");
++		}
++		return last;
++	}
++	std::string start(int frame, int bound, uint64_t now) {
++		if (state != State::IDLE || bound < 1 || unsigned(bound) > MAX_ROWS)
++			throw CommandException("invalid Z80 trace state or record bound");
++		opening = position(now);
++		if (opening.frame != frame) throw CommandException("VDP trace frame changed");
++		rows.reserve(unsigned(bound));
++		capacity = unsigned(bound);
++		state = State::ARMED;
++		return opening.text();
++	}
++	std::string finish() const {
++		if (state != State::SEALED || pendingByte)
++			throw CommandException("Z80 trace incomplete or record bound exceeded");
++		return closing.text() + " " + std::to_string(rows.size());
++	}
++	std::string part(int offset, int count) const {
++		if (state != State::SEALED || pendingByte || offset < 0 || count < 1 || count > 1024 ||
++		    size_t(offset) > rows.size() || size_t(count) > rows.size() - size_t(offset))
++			throw CommandException("invalid Z80 trace range");
++		constexpr char hex[] = "0123456789abcdef";
++		std::string result;
++		result.reserve(size_t(count) * 2 * ROW_BYTES);
++		for (int n = 0; n < count; ++n) {
++			for (auto b : rows[size_t(offset + n)]) {
++				result.push_back(hex[b >> 4]);
++				result.push_back(hex[b & 15]);
++			}
++		}
++		return result;
++	}
++	void clear() {
++		rows.clear();
++		pendingByte = false;
++		state = State::IDLE;
++	}
++
++private:
++	enum class State { IDLE, ARMED, SEALED, FAILED };
++	inline static uint64_t nextEpoch = 0; // Machine instances and resets within the host process.
++	uint64_t epoch = 0, ordinal = 0;
++	Fence last, opening, closing;
++	State state = State::IDLE;
++	unsigned capacity = 0;
++	bool pendingByte = false;
++	std::vector<std::array<uint8_t, ROW_BYTES>> rows;
++};
++
++} // namespace openmsx
++
++#endif
+--- a/src/cpu/CPUCore.hh
++++ b/src/cpu/CPUCore.hh
+@@ -2,6 +2,7 @@
+ #define CPUCORE_HH
+ 
+ #include "CPURegs.hh"
++#include "EmucapZ80Trace.hh"
+ #include "CacheLine.hh"
+ #include "Probe.hh"
+ #include "EmuTime.hh"
+@@ -64,6 +65,7 @@
+ 	 * Reset the CPU.
+ 	 */
+ 	void doReset(EmuTime time);
++	EmucapZ80Trace emucapTrace;
+ 
+ 	void execute(bool fastForward);
+ 
+--- a/src/cpu/CPUCore.cc
++++ b/src/cpu/CPUCore.cc
+@@ -339,6 +339,7 @@
+ 
+ template<typename T> void CPUCore<T>::doReset(EmuTime time)
+ {
++	if constexpr (!T::IS_R800) emucapTrace.newEpoch();
+ 	// AF and SP are 0xFFFF
+ 	// PC, R, IFF1, IFF2, HALT and IM are 0x0
+ 	// all others are random
+@@ -820,6 +821,12 @@
+ template<typename T>
+ void CPUCore<T>::executeInstructions()
+ {
++	auto beginDispatch = [&]() {
++		if constexpr (!T::IS_R800) emucapTrace.begin(*this, (T::getTimeFast() - EmuTime::zero()).length());
++	};
++	auto fetchedOpcode = [&](uint8_t opcode) {
++		if constexpr (!T::IS_R800) emucapTrace.fetched(opcode);
++	};
+ 	checkNoCurrentFlags();
+ #ifdef USE_COMPUTED_GOTO
+ 	// Addresses of all main-opcode routines,
+@@ -866,6 +873,7 @@
+ 	T::add(ii.cycles); \
+ 	T::R800Refresh(*this); \
+ 	if (!T::limitReached()) [[likely]] { \
++		beginDispatch(); \
+ 		incR(1); \
+ 		unsigned address = getPC(); \
+ 		const uint8_t* line = readCacheLine[address >> CacheLine::BITS]; \
+@@ -873,6 +881,7 @@
+ 			T::template PRE_MEM<false, false>(address); \
+ 			T::template POST_MEM<      false>(address); \
+ 			uint8_t op = line[address]; \
++			fetchedOpcode(op); \
+ 			goto *(opcodeTable[op]); \
+ 		} else { \
+ 			goto fetchSlow; \
+@@ -931,7 +940,9 @@
+ start:
+ #endif
+ 	unsigned ixy; // for dd_cb/fd_cb
++	beginDispatch();
+ 	uint8_t opcodeMain = RDMEM_OPCODE<0>(T::CC_MAIN);
++	fetchedOpcode(opcodeMain);
+ 	incR(1);
+ #ifdef USE_COMPUTED_GOTO
+ 	goto *(opcodeTable[opcodeMain]);
+@@ -939,6 +950,7 @@
+ fetchSlow: {
+ 	unsigned address = getPC();
+ 	uint8_t opcodeSlow = RDMEMslow<false, false>(address, T::CC_MAIN);
++	fetchedOpcode(opcodeSlow);
+ 	goto *(opcodeTable[opcodeSlow]);
+ }
+ #endif
+@@ -4394,6 +4406,7 @@
+ template<typename T> template<typename Archive>
+ void CPUCore<T>::serialize(Archive& ar, unsigned version)
+ {
++	if constexpr (Archive::IS_LOADER && !T::IS_R800) emucapTrace.newEpoch();
+ 	T::serialize(ar, version);
+ 	ar.serialize("regs", static_cast<CPURegs&>(*this));
+ 	if (ar.versionBelow(version, 2)) {
+--- a/src/cpu/MSXCPU.hh
++++ b/src/cpu/MSXCPU.hh
+@@ -135,6 +135,7 @@
+ 	void setZ80Freq(unsigned freq);
+ 
+ 	void setInterface(MSXCPUInterface* interface);
++	void emucapVdpFence(int frame);
+ 
+ 	/** (un)pause CPU. During pause the CPU executes NOP instructions
+ 	  * continuously (just like during HALT). Used by turbor hw pause. */
+@@ -192,6 +193,11 @@
+ 			     TclObject& result) const override;
+ 		[[nodiscard]] std::string help(std::span<const TclObject> tokens) const override;
+ 	} timeInfo;
++	struct TraceInfoTopic final : InfoTopic {
++		explicit TraceInfoTopic(InfoCommand& info);
++		void execute(std::span<const TclObject> tokens, TclObject& result) const override;
++		[[nodiscard]] std::string help(std::span<const TclObject>) const override;
++	} traceInfo;
+ 
+ 	class CPUFreqInfoTopic final : public InfoTopic {
+ 	public:
+--- a/src/cpu/MSXCPU.cc
++++ b/src/cpu/MSXCPU.cc
+@@ -43,6 +43,7 @@
+ 			diHaltCallback, EmuTime::zero())
+ 		: nullptr)
+ 	, timeInfo(motherboard.getMachineInfoCommand())
++	, traceInfo(motherboard.getMachineInfoCommand())
+ 	, z80FreqInfo(motherboard.getMachineInfoCommand(), "z80_freq", *z80)
+ 	, r800FreqInfo(r800
+ 		? std::make_unique<CPUFreqInfoTopic>(
+@@ -369,6 +370,39 @@
+ 
+ 
+ // class TimeInfoTopic
++
++void MSXCPU::emucapVdpFence(int frame)
++{
++	if (!r800) z80->emucapTrace.fence(frame, (z80->getCurrentTime() - EmuTime::zero()).length());
++}
++
++MSXCPU::TraceInfoTopic::TraceInfoTopic(InfoCommand& info)
++	: InfoTopic(info, "emucap_z80_trace") {}
++
++std::string MSXCPU::TraceInfoTopic::help(std::span<const TclObject>) const
++{
++	return "Capture one Z80 dispatch interval between native VDP fences.";
++}
++
++void MSXCPU::TraceInfoTopic::execute(std::span<const TclObject> tokens, TclObject& result) const
++{
++	const auto& cpu = OUTER(MSXCPU, traceInfo);
++	if (cpu.r800) throw CommandException("Z80-only machine required");
++	auto& trace = cpu.z80->emucapTrace;
++	auto now = (cpu.z80->getCurrentTime() - EmuTime::zero()).length();
++	if (tokens.size() == 3) {
++		if (tokens[2] == "position") { result = trace.position(now).text(); return; }
++		if (tokens[2] == "finish") { result = trace.finish(); return; }
++		if (tokens[2] == "clear") { trace.clear(); return; }
++	} else if (tokens.size() == 5) {
++		auto x = tokens[3].getOptionalInt(), y = tokens[4].getOptionalInt();
++		if (x && y) {
++			if (tokens[2] == "start") { result = trace.start(*x, *y, now); return; }
++			if (tokens[2] == "part") { result = trace.part(*x, *y); return; }
++		}
++	}
++	throw CommandException("expected position, start frame bound, finish, part offset count, or clear");
++}
+ 
+ MSXCPU::TimeInfoTopic::TimeInfoTopic(InfoCommand& machineInfoCommand)
+ 	: InfoTopic(machineInfoCommand, "time")
+--- a/src/video/VDP.cc
++++ b/src/video/VDP.cc
+@@ -634,6 +634,7 @@
+ 	// TODO: Do this via VDPVRAM?
+ 	renderer->frameStart(time);
+ 	spriteChecker->frameStart(time);
++	if (frameCount > 0) cpu.emucapVdpFence(frameCount);
+ 
+ 	/*
+ 	   cout << "--> frameStart = " << frameStartTime

@@ -29,7 +29,7 @@ def digest(path):
 
 def runtime_binary(launch):
     source = Path(launch['binary'])
-    runtime = Path(launch['emucap_home']) / 'runtime'
+    runtime = Path(launch['emucap_home']) / 'emulators/dolphin/runtime'
     bundle = next((p for p in source.parents if p.suffix == '.app'), None)
     return runtime / bundle.name / source.relative_to(bundle) if bundle else runtime / source.name
 

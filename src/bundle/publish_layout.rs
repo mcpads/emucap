@@ -62,7 +62,7 @@ pub(super) fn validate_final_layout(
     if request.input_movie.is_some() {
         members.push(("input.movie", File));
     }
-    if request.initial_state.is_some() {
+    if request.state_member().is_some() {
         members.push(("initial.state", File));
     }
     if !request.initial_snapshots.is_empty() {

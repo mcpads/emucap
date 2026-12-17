@@ -32,7 +32,13 @@ fn write_pinned_build(repo: &Path) -> PathBuf {
          OPENMSX_DISK_STATE_PATCH_SHA256=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\n\
          OPENMSX_REALTIME_PATCH_SHA256=1111111111111111111111111111111111111111111111111111111111111111\n\
          OPENMSX_CONSOLE_PATCH_SHA256=2222222222222222222222222222222222222222222222222222222222222222\n\
-         OPENMSX_HOST_API=6\n",
+         OPENMSX_CPU_CLOCK_PATCH_SHA256=3333333333333333333333333333333333333333333333333333333333333333\n\
+         OPENMSX_PKG_CONFIG_PATCH_SHA256=4444444444444444444444444444444444444444444444444444444444444444\n\
+         OPENMSX_MSYS2_PATCH_SHA256=5555555555555555555555555555555555555555555555555555555555555555\n\
+         OPENMSX_LINK_RESPONSE_PATCH_SHA256=6666666666666666666666666666666666666666666666666666666666666666\n\
+         OPENMSX_DISPATCH_PATCH_SHA256=7777777777777777777777777777777777777777777777777777777777777777\n\
+         OPENMSX_FETCH_SLOTS_PATCH_SHA256=8888888888888888888888888888888888888888888888888888888888888888\n\
+         OPENMSX_HOST_API=8\n",
     )
     .unwrap();
     let binary = binary_dir.join(if cfg!(windows) {
@@ -54,7 +60,19 @@ fn write_pinned_build(repo: &Path) -> PathBuf {
             raster_patch_sha256: "e".repeat(64),
             disk_state_patch_sha256: "f".repeat(64),
             realtime_patch_sha256: "1".repeat(64),
+            cpu_clock_patch_sha256: "3".repeat(64),
             console_patch_sha256: "2".repeat(64),
+            pkg_config_patch_sha256: "4".repeat(64),
+            msys2_patch_sha256: "5".repeat(64),
+            link_response_patch_sha256: "6".repeat(64),
+            dispatch_patch_sha256: "7".repeat(64),
+            rom_fetch_patch_sha256: None,
+            reset_trace_patch_sha256: None,
+            saved_trace_patch_sha256: None,
+            psg_trace_patch_sha256: None,
+            program_patch_sha256: None,
+            fetch_slots_patch_sha256: Some("8".repeat(64)),
+            binary_sha256: hex::encode(Sha256::digest(b"fixture")),
             native_patch: true,
         })
         .unwrap(),
@@ -74,6 +92,39 @@ fn compatible_build_requires_exact_pinned_sidecar_and_native_patch() {
         serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
     metadata.native_patch = false;
     std::fs::write(sidecar, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    assert!(require_compatible_build(repo.path(), &binary).is_err());
+}
+
+#[test]
+fn recording_host_identity_binds_binary_and_every_pinned_patch() {
+    let repo = tempfile::tempdir().unwrap();
+    let binary = write_pinned_build(repo.path());
+    let build = require_compatible_build(repo.path(), &binary).unwrap();
+    let identity = build.recording_host_identity();
+    assert_eq!(identity["binary_sha256"], build.binary_sha256);
+    assert_eq!(
+        identity["commit"],
+        format!("{}@sha256:{}", build.version, build.archive_sha256)
+    );
+    assert_eq!(identity["fetch_slots"], true);
+    let mut old = build.clone();
+    old.fetch_slots_patch_sha256 = None;
+    assert_eq!(old.recording_host_identity()["fetch_slots"], false);
+    assert_ne!(
+        old.recording_host_identity()["patchset_sha256"],
+        identity["patchset_sha256"]
+    );
+    let mut changed = build;
+    changed.dispatch_patch_sha256 = "9".repeat(64);
+    assert_ne!(
+        identity["patchset_sha256"],
+        changed.recording_host_identity()["patchset_sha256"]
+    );
+    let sidecar = binary.parent().unwrap().join("emucap-openmsx-build.json");
+    std::fs::write(&sidecar, serde_json::to_vec(&changed).unwrap()).unwrap();
+    assert!(require_compatible_build(repo.path(), &binary).is_err());
+    let binary = write_pinned_build(repo.path());
+    std::fs::write(&binary, b"changed executable").unwrap();
     assert!(require_compatible_build(repo.path(), &binary).is_err());
 }
 

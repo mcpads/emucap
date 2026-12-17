@@ -1,0 +1,28 @@
+--- a/core/hw/aica/aica_if.cpp
++++ b/core/hw/aica/aica_if.cpp
+@@ -5,6 +5,7 @@
+ */
+ 
+ #include "aica_if.h"
++#include "emucap.h"
+ #include "emucap.h"
+ #include "aica_mem.h"
+ #include "hw/holly/sb.h"
+@@ -240,6 +241,7 @@
+ 	SB_ADSUSP |= 0x10;
+ 
+ 	asic_RaiseInterrupt(holly_SPU_DMA);
++	emucap_wave_dma_completed(sh4_sched_now64(), SB_ISTNRM, SB_ADST, SB_ADSUSP);
+ 
+ 	return 0;
+ }
+@@ -399,6 +401,9 @@
+ 				DEBUG_LOG(AICA, "AICA-DMA : SB_ADDIR==0:DMA Write to 0x%X from 0x%X %x bytes", dst, src, SB_ADLEN);
+ 
+ 			WriteMemBlock_nommu_dma(dst, src, len);
++            if (SB_ADDIR == 0 && emucap_wave_dma_range(src, dst, len))
++                emucap_wave_dma_copied(src, dst, len, sh4_sched_now64(),
++                    &mem_b[src & RAM_MASK], &aica_ram[dst & ARAM_MASK]);
+ 
+ 			// indicate that dma is in progress
+ 			SB_ADST = 1;

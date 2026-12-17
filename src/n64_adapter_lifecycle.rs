@@ -57,6 +57,49 @@ pub(super) fn current_readiness(display: bool) -> AdapterReadiness {
     )
 }
 
+impl Mupen64PlusHost {
+    pub fn release_initial_pause(&self) -> N64Result<()> {
+        wait_until("debugger initialization", OPERATION_DEADLINE, || {
+            DEBUG_READY.load(Ordering::Acquire)
+        })?;
+        if self.entry_requested {
+            wait_until("post-HLE first debugger stop", OPERATION_DEADLINE, || {
+                UPDATE_COUNT.load(Ordering::Acquire) > 0 && self.cold_entry(0).is_some()
+            })?;
+            return Ok(());
+        }
+        check_core("DebugSetRunState(running)", unsafe {
+            (self.api.debug_set_run_state)(M64P_DBG_RUNSTATE_RUNNING)
+        })?;
+        check_core("DebugStep(initial release)", unsafe {
+            (self.api.debug_step)()
+        })?;
+        INITIAL_RELEASED.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub(super) fn readiness(&self) -> lifecycle::AdapterReadiness {
+        if self.entry_requested
+            && UPDATE_COUNT.load(Ordering::Acquire) != 0
+            && !EXECUTION_TERMINAL.load(Ordering::Acquire)
+        {
+            lifecycle::AdapterReadiness::Ready
+        } else {
+            current_readiness(self.display)
+        }
+    }
+    pub(super) fn describe_cold_launch(&self, value: &mut Value) {
+        if self.entry_requested {
+            value["host_features"] = json!(["scoped_controller_input", "controlled_start"]);
+            if let Some(f) = self.cold_entry(0) {
+                value["launch_start"] = json!({"controlled":true,"boundary":"pre_first_instruction",
+                    "boot":"pif_hle_cartridge_ipl3_in_sp_dmem","pc":0xa4000040u32,"physical_address":0x04000040,
+                    "entry_opcode":f[4],"ipl3_copy_source":self.recording_identity.as_ref().and_then(|v|v.fetch_source(0x10000040,f[4])),"ordinal":0,"epoch":f[1],"tick":f[3]});
+            }
+        }
+    }
+}
+
 impl Drop for Mupen64PlusHost {
     fn drop(&mut self) {
         frame::shutdown_frame_gate();
@@ -146,5 +189,6 @@ pub(super) extern "C" fn debug_update_callback(pc: u32) {
 }
 
 pub(super) extern "C" fn debug_vi_callback() {
-    VI_COUNT.fetch_add(1, Ordering::AcqRel);
+    let sequence = VI_COUNT.fetch_add(1, Ordering::AcqRel) + 1;
+    frame::vi_callback(sequence);
 }

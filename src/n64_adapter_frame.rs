@@ -6,11 +6,18 @@ use std::time::{Duration, Instant};
 
 use super::{N64Error, N64Result, FRAME_COUNT, FRAME_SEEN, SCREENSHOT_RESULT};
 
+impl super::Mupen64PlusHost {
+    pub(super) fn public_frame(&self) -> u64 {
+        FRAME_COUNT.load(Ordering::Acquire)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum FrameGateTrigger {
     #[default]
     NextFrame,
     NextPoll,
+    NextVi,
     ScreenshotCompleted,
 }
 
@@ -239,21 +246,27 @@ pub(super) extern "C" fn frame_callback(frame: u32) {
     FRAME_COUNT.store(completed, Ordering::Release);
     FRAME_SEEN.store(true, Ordering::Release);
 
-    completed_boundary(completed, false);
+    completed_boundary(completed, FrameGateTrigger::NextFrame);
 }
 
 pub(super) fn poll_callback(sequence: u64) {
-    completed_boundary(sequence, true);
+    completed_boundary(sequence, FrameGateTrigger::NextPoll);
 }
 
-fn completed_boundary(completed: u64, poll: bool) {
+pub(super) fn vi_callback(sequence: u64) {
+    completed_boundary(sequence, FrameGateTrigger::NextVi);
+}
+
+fn completed_boundary(completed: u64, boundary: FrameGateTrigger) {
     let (lock, condvar) = frame_gate();
     let mut gate = lock.lock().unwrap_or_else(|error| error.into_inner());
     let trigger_reached = match gate.trigger {
-        FrameGateTrigger::NextFrame => !poll,
-        FrameGateTrigger::NextPoll => poll,
+        FrameGateTrigger::NextFrame | FrameGateTrigger::NextPoll | FrameGateTrigger::NextVi => {
+            gate.trigger == boundary
+        }
         FrameGateTrigger::ScreenshotCompleted => {
-            !poll && SCREENSHOT_RESULT.load(Ordering::Acquire) != -1
+            boundary == FrameGateTrigger::NextFrame
+                && SCREENSHOT_RESULT.load(Ordering::Acquire) != -1
         }
     };
     if gate.arm_next && trigger_reached && !gate.shutdown {
@@ -283,7 +296,7 @@ pub(super) fn validate_observed_frame(
 ) -> N64Result<()> {
     if matches!(
         trigger,
-        FrameGateTrigger::NextFrame | FrameGateTrigger::NextPoll
+        FrameGateTrigger::NextFrame | FrameGateTrigger::NextPoll | FrameGateTrigger::NextVi
     ) && observed_before_verified
         && observed != observed_before + 1
     {

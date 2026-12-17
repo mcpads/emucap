@@ -18,6 +18,9 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
                 ));
             }
             self.read_cpu_state()?;
+            if self.trace_requested {
+                self.verify_dispatch()?;
+            }
             if !self.controlled_start {
                 self.gdb.send_no_reply("c")?;
                 self.wait_running()?;
@@ -54,6 +57,7 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
                 "max_sync_operation_ms": crate::live::temporal::MAX_SYNC_OPERATION_MS,
             },
             "host_api": status["api"],
+            "instruction_count_capability":self.instruction_count_capability(),
             "memory_batch_capability": Self::memory_batch_capability(),
             "execution_speed_capability": Self::execution_speed_capability(),
             "machine_inputs": self.machine_identity.value(),
@@ -74,6 +78,7 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
             "build".into(),
             json!(self.env.build.as_deref().unwrap_or("unknown")),
         );
+        self.describe_dispatch(&mut value, true)?;
         Ok(value)
     }
 
@@ -83,7 +88,7 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
         let extension = self.extension_status()?;
         let running = machine["running"].as_bool().unwrap_or(false);
         let input_engaged = extension["input-engaged"].as_bool().unwrap_or(false);
-        Ok(json!({
+        let mut value = json!({
             "connected": true,
             "system": "xbox",
             "adapter": "xemu-rust-qmp-gdb",
@@ -97,6 +102,7 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
             "qmp_status": machine["status"],
             "frame": extension["frame-boundary"],
             "clock_profile": extension["clock-profile"],
+            "instruction_count_capability":self.instruction_count_capability(),
             "apu_continuation": extension["apu-continuation"],
             "scheduler_diagnostics": {
                 "virtual_ns": extension["virtual-ns"],
@@ -137,7 +143,9 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
             "machine_inputs": self.machine_identity.value(),
             "host_build": self.state_environment.host_build,
             "launch_start": self.launch_start_value(),
-        }))
+        });
+        self.describe_dispatch(&mut value, false)?;
+        Ok(value)
     }
 
     pub(super) fn launch_start_value(&self) -> Value {
@@ -208,11 +216,17 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
             "input-engaged",
             "pacing-percent",
             "pacing-revision",
-            "virtual-ns",
         ] {
             if value.get(key).is_none() {
                 return Err(XemuBridgeError::Emulator(format!(
                     "xemu extension status omitted {key}"
+                )));
+            }
+        }
+        for name in ["instructions", "virtual-ns"] {
+            if value[name].as_u64().is_none() {
+                return Err(XemuBridgeError::Emulator(format!(
+                    "xemu extension status omitted a valid {name} counter"
                 )));
             }
         }
@@ -314,7 +328,11 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
         self.debug_stop_observed = false;
         let previous_timeout = self.gdb.get_timeout()?;
         let deadline = crate::live::temporal::OperationDeadline::after(
-            crate::live::temporal::MAX_SYNC_OPERATION_TIME,
+            self.recording_deadline
+                .map_or(crate::live::temporal::MAX_SYNC_OPERATION_TIME, |end| {
+                    end.saturating_duration_since(Instant::now())
+                        .min(crate::live::temporal::MAX_SYNC_OPERATION_TIME)
+                }),
         );
         let outcome = (|| {
             let timeout = deadline.remaining_timeout().ok_or_else(|| {
@@ -362,7 +380,7 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
                 }
                 break packet;
             }
-            if deadline.expired() {
+            if deadline.expired() || self.recording_cancel.is_cancelled() {
                 deadline_stop = true;
                 let timeout = self.gdb.get_timeout()?;
                 self.gdb.set_timeout(FRAME_SETTLE_TIMEOUT)?;
@@ -483,11 +501,13 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
 
             if exec_armed {
                 let state = initial_state;
-                if self.record_instruction_exec_hit("bridge:pre-step-pc-match", &state) {
+                if let Some(observation) =
+                    self.record_instruction_exec_hit("bridge:pre-step-pc-match", &state)?
+                {
                     return Ok(json!({
                         "status":"interrupted", "reason":"debugger_stop",
                         "unit":"instructions", "count":0, "requested":count,
-                        "state":"frozen"
+                        "state":"frozen", "processor_observation":observation
                     }));
                 }
             }
@@ -536,11 +556,13 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
                 }
                 if exec_armed {
                     let state = self.read_cpu_state()?;
-                    if self.record_instruction_exec_hit(&response, &state) {
+                    if let Some(observation) =
+                        self.record_instruction_exec_hit(&response, &state)?
+                    {
                         return Ok(json!({
                             "status":"interrupted", "reason":"debugger_stop",
                             "unit":"instructions", "count":completed + 1,
-                            "requested":count, "state":"frozen"
+                            "requested":count, "state":"frozen", "processor_observation":observation
                         }));
                     }
                     last_state = Some(state);
@@ -553,7 +575,8 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
             };
             Ok(json!({
                 "status":"completed", "unit":"instructions", "count":count,
-                "pc":state["cpu.eip"], "state":state
+                "pc":state["cpu.eip"], "state":state,
+                "processor_observation":self.processor_observation(&state,"gdb_single_step")?
             }))
         })();
         let restore = self
@@ -572,9 +595,13 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
         }
     }
 
-    fn record_instruction_exec_hit(&mut self, raw: &str, state: &Value) -> bool {
+    fn record_instruction_exec_hit(
+        &mut self,
+        raw: &str,
+        state: &Value,
+    ) -> XemuResult<Option<Value>> {
         let Some(pc) = state.get("cpu.eip").and_then(Value::as_u64) else {
-            return false;
+            return Ok(None);
         };
         let Some((id, breakpoint)) = self
             .breakpoints
@@ -582,16 +609,18 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
             .find(|(_, breakpoint)| breakpoint.kind == "exec" && breakpoint.absolute == pc)
             .map(|(id, breakpoint)| (*id, breakpoint.clone()))
         else {
-            return false;
+            return Ok(None);
         };
+        let observation = self.processor_observation(state, "instruction_step_pc_match")?;
         self.debug_stop_observed = true;
         self.events.push(json!({
             "type":"breakpoint_hit", "signal":"05", "raw":raw,
+            "processor_observation":observation,
             "source":"instruction_step_pc_match", "pc":pc, "regs":state,
             "id":id, "breakpoint_id":id, "kind":"exec",
             "address":breakpoint.start, "memory_type":breakpoint.memory_type,
         }));
-        true
+        Ok(Some(observation))
     }
 
     fn synchronize_gdb_stop(&mut self) -> XemuResult<Value> {
@@ -606,6 +635,7 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
         self.pause()?;
         self.release_input_override()?;
         self.debug_stop_observed = false;
+        self.new_clock_epoch()?;
         self.qmp.execute("system_reset", None)?;
         self.wait_frozen()?;
         self.drain_gdb_stops(false)?;

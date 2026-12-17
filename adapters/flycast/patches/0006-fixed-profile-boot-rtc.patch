@@ -1,0 +1,19 @@
+--- a/core/hw/aica/aica_if.cpp
++++ b/core/hw/aica/aica_if.cpp
+@@ -5,6 +5,7 @@
+ */
+ 
+ #include "aica_if.h"
++#include "emucap.h"
+ #include "aica_mem.h"
+ #include "hw/holly/sb.h"
+ #include "hw/holly/holly_intc.h"
+@@ -36,6 +37,8 @@
+ 
+ u32 GetRTC_now()
+ {
++	u32 fixed;
++	if (emucap_fixed_boot_rtc(fixed)) return fixed;
+ 	// rtc kept static for netplay when savestate is not loaded
+ 	if (config::GGPOEnable)
+ 		// 1/1/70 00:00:00

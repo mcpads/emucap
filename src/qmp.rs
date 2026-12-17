@@ -37,6 +37,18 @@ pub type QmpResult<T> = Result<T, QmpError>;
 pub trait QmpTransport {
     fn execute(&mut self, command: &str, arguments: Option<Value>) -> QmpResult<Value>;
 
+    fn execute_until(
+        &mut self,
+        command: &str,
+        arguments: Option<Value>,
+        deadline: Instant,
+    ) -> QmpResult<Value> {
+        if Instant::now() >= deadline {
+            return Err(QmpError::Io(std::io::ErrorKind::TimedOut.into()));
+        }
+        self.execute(command, arguments)
+    }
+
     fn drain_events(&mut self) -> Vec<Value> {
         Vec::new()
     }
@@ -302,6 +314,18 @@ impl QmpTransport for QmpClient {
         self.execute_inner(command, arguments, Instant::now() + self.timeout)
     }
 
+    fn execute_until(
+        &mut self,
+        command: &str,
+        arguments: Option<Value>,
+        deadline: Instant,
+    ) -> QmpResult<Value> {
+        self.execute_inner(
+            command,
+            arguments,
+            deadline.min(Instant::now() + self.timeout),
+        )
+    }
     fn drain_events(&mut self) -> Vec<Value> {
         self.event_bytes = 0;
         self.events.drain(..).collect()

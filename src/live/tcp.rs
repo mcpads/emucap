@@ -766,11 +766,12 @@ fn discover_runtime_reservations(store: &super::runtime::RuntimeStore, base: u16
             .and_then(|record| record.lease.as_ref())
             .map(|lease| super::continuity::lease_view(lease, &holder))
             .unwrap_or_else(super::runtime::LeaseView::unknown);
-        let private_capability_available = store
-            .read_auth(port, &current.launch_id)
-            .ok()
-            .flatten()
-            .is_some_and(|token| is_current_reclaim_token(&token));
+        let private_capability_available = current.broker_binding.is_none()
+            && store
+                .read_auth(port, &current.launch_id)
+                .ok()
+                .flatten()
+                .is_some_and(|token| is_current_reclaim_token(&token));
         let backend_alive =
             bridge_state.is_none_or(|state| state == super::runtime::ProcessState::Alive);
         let can_reattach = emulator_state == super::runtime::ProcessState::Alive
@@ -794,7 +795,9 @@ fn discover_runtime_reservations(store: &super::runtime::RuntimeStore, base: u16
                 } else {
                     serde_json::json!({
                         "available": false,
-                        "reason": if !private_capability_available {
+                        "reason": if current.broker_binding.is_some() {
+                            "dedicated_broker_required"
+                        } else if !private_capability_available {
                             "reclaim_capability_unavailable"
                         } else if emulator_state != super::runtime::ProcessState::Alive || !backend_alive {
                             "execution_not_alive"
@@ -844,6 +847,9 @@ pub(crate) fn select_runtime_generation(
         // port out of fresh allocation unless the stable control identity below proves that this
         // process is its successor and can reattach the exact generation.
         reserved_ports.push(port);
+        if current.broker_binding.is_some() {
+            continue;
+        }
         let record =
             match store.read_link_json::<super::continuity::LinkRecord>(port, &current.launch_id) {
                 Ok(record) => record.filter(|record| record.launch_id == current.launch_id),

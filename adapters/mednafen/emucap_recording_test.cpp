@@ -2,12 +2,32 @@
 #include <cstdio>
 #include "emucap_recording.h"
 #include "emucap_input.h"
+#include "emucap_saturn_sound.h"
 
 #include <cassert>
 #include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
+
+// Native observation sources the recorder links against; a unit build has no emulator core.
+EmucapMdSchedulerPosition emucap_md_scheduler_position() { return {}; }
+EmucapMdFmFence emucap_md_fm_fence() { return {}; }
+namespace MDFN_IEN_SS {
+EmucapSaturnSlaveStatus emucap_ss_slave_status() { return {}; }
+EmucapTracePosition emucap_ss_master_position() { return {}; }
+EmucapTracePosition emucap_ss_joint_position() { return {}; }
+ScuWordFence emucap_scu_word_fence() { return {}; }
+std::array<std::uint8_t,32> emucap_ss_shared_digest() { return {}; }
+const SaturnSharedWindow& emucap_ss_shared_window() { static const SaturnSharedWindow window{}; return window; }
+const SaturnSoundHistory& emucap_ss_sound_history() { static const SaturnSoundHistory history{}; return history; }
+bool emucap_ss_sound_reset_pending() { return false; }
+bool emucap_ss_sound_enabled() { return false; }
+bool emucap_ss_sound_stopped() { return false; }
+}
+namespace MDFN_IEN_WSWAN {
+const EmucapWsDmaHistory& emucap_ws_dma_history() { static const EmucapWsDmaHistory history{}; return history; }
+}
 
 class TestSink : public EmucapRecordingSink {
  public:
@@ -161,7 +181,280 @@ std::vector<std::string> movie_schedule(std::uint64_t host_step_ms) {
   return order;
 }
 
+// A missing emitted opcode must still change the independently sampled native
+// counter at the closing fence. Pending reset/idle can legitimately dispatch zero.
+void md_dispatch_fences() {
+  for (unsigned actual : {0u, 1u, 2u, 3u}) {
+    EmucapRecordingRequest value = request(1);
+    value.trace = &EMUCAP_MD_TRACE;
+    value.reset_release = true;
+    value.limits.max_events = 16;
+    TestSink* sink = new TestSink();
+    EmucapRecording recording(value, 3, 100, std::unique_ptr<EmucapRecordingSink>(sink));
+    EmucapTracePosition start{0, 9, true};
+    assert(recording.tick(3, 100, &start, 1) == EmucapRecordingEffect::none);
+    if (actual) {
+      EmucapMdInstruction op{};
+      op.position = {0, 14, true};
+      op.pc = 0x200;
+      op.opcode = 0x4e71;
+      recording.md_instruction(op, 1, actual == 3 ? 101 + value.limits.max_host_ms : 100);
+    }
+    EmucapTracePosition end{actual, 18, true};
+    assert(recording.tick(4, 101, &end, 1) == EmucapRecordingEffect::terminal);
+    const auto result = recording.result(101);
+    assert(result.sink_released && result.f_end == 4);
+    if (actual == 3) {
+      assert(result.reason == "host_deadline_exceeded" && result.events == 2);
+      assert(result.integrity == "unverifiable");
+    } else if (actual == 2) {
+      assert(result.reason == "md_dispatch_fence_mismatch");
+      assert(result.integrity == "unverifiable");
+    } else {
+      assert(result.integrity == "complete");
+      assert(result.events == actual + 3);
+    }
+  }
+}
+// The native counters advance for unowned transactions too. A VDP/Z80 read
+// cannot be reported as an access made by the last dispatched 68000 opcode.
+void md_pad_accounting() {
+  for (unsigned scenario = 0; scenario < 4; ++scenario) {
+    EmucapRecordingRequest value = request(1);
+    value.include_frame_completed = true;
+    value.limits.max_events = 12;
+    value.trace = &EMUCAP_MD_TRACE;
+    value.md_pad = true;
+    EmucapMdPadPosition pad;
+    pad.valid = pad.direct = true;
+    pad.topology = 1;
+    value.pad_position = [&pad] { return pad; };
+    auto sink = new TestSink();
+    EmucapRecording recording(value, 3, 100, std::unique_ptr<EmucapRecordingSink>(sink));
+    EmucapTracePosition begin{0, 14, true};
+    recording.tick(3, 100, &begin, 1);
+    EmucapMdInstruction op{};
+    op.position = {0, 14, true};
+    op.pc = 0x200; op.opcode = 0x1039;
+    recording.md_instruction(op, 1, 100);
+    EmucapMdPadTransaction sample;
+    sample.position = pad; sample.owner = op.position;
+    sample.pc = op.pc; sample.opcode = op.opcode;
+    sample.kind = 0; sample.width = 1; sample.address = 0xa10003;
+    sample.master_tick = 126; sample.owner_valid = scenario != 1;
+    sample.response_seen = true;
+    if (scenario != 2) recording.md_pad_transaction(sample, 1, 100);
+    ++pad.transactions; ++pad.reads;
+    if (scenario == 3) ++pad.topology;
+    EmucapTracePosition end{1, 22, true};
+    recording.tick(4, 101, &end, 1);
+    const auto result = recording.result(101);
+    if (!scenario) assert(result.integrity == "complete" && result.events == 8);
+    else assert(result.integrity != "complete");
+  }
+}
+
+
+// Native decode IDs include real exception-producing instructions and scheduler pseudo-ops.
+void saturn_dispatch_accounting() {
+  MDFN_IEN_SS::EmucapSaturnDispatch cpu;
+  auto dispatch = [&](unsigned decoded, bool wait) {
+    if (!cpu.begin(decoded, wait)) return false;
+    cpu.advance();
+    return true;
+  };
+  for (unsigned pseudo : {0x7eu, 0xfeu, 0x7fu, 0xffu}) assert(!dispatch(pseudo, false));
+  for (unsigned guest : {0x00u, 0x80u, 0x7du, 0xfdu, 0x01u, 0x81u}) assert(dispatch(guest, false));
+  assert(cpu.ordinal == 6);
+  assert(dispatch(0x78, true));
+  for (unsigned i = 0; i < 100; ++i) assert(!dispatch(0x78, true));
+  assert(!dispatch(0x78, false));  // Waking the pending SLEEP.
+  assert(cpu.ordinal == 7 && cpu.sleep_phase == 0);
+  assert(dispatch(0xf8, false));    // A new slot SLEEP entering standby.
+  assert(!dispatch(0x7e, false));
+  assert(cpu.ordinal == 8);
+  cpu.sleep_phase = 2;             // Old state restored at a possibly-dispatched SLEEP.
+  assert(!cpu.valid());
+  assert(!dispatch(0x78, true) && !cpu.valid());
+  assert(!dispatch(0x78, false) && cpu.valid());
+  cpu.ordinal = std::numeric_limits<std::uint64_t>::max() - 1;
+  assert(dispatch(0x01, false) && !cpu.valid());
+  cpu.advance();
+  assert(cpu.ordinal == std::numeric_limits<std::uint64_t>::max());
+}
+
+void md_joint_fences() {
+  for (bool lose_main : {false, true}) {
+    auto req = request(1);
+    req.trace = &EMUCAP_MD_JOINT_TRACE;
+    req.limits.max_events = 16;
+    TestSink* sink = new TestSink();
+    EmucapRecording rec(req, 30, 100, std::unique_ptr<EmucapRecordingSink>(sink));
+    EmucapMdSchedulerPosition pos{};
+    pos.frontier = {17, 70, true};
+    pos.m68k = {10, 10, true};
+    pos.z80.position = {7, 990, true};
+    auto endpoint = emucap_trace_position(pos.frontier);
+    assert(rec.tick(30, 100, &endpoint, 2, nullptr, nullptr, nullptr, &pos) == EmucapRecordingEffect::none);
+    EmucapMdZ80Instruction z{};
+    z.position = pos.z80.position;
+    z.opcode = 0x76;
+    ++pos.z80.position.ordinal;
+    ++pos.frontier.ordinal;
+    pos.frontier.tick = 98;
+    rec.md_joint_instruction({pos, nullptr, &z}, 2, 100);
+    EmucapMdInstruction main{};
+    main.position = pos.m68k;
+    main.opcode = 0x4e71;
+    ++pos.m68k.ordinal;
+    ++pos.frontier.ordinal;
+    if (!lose_main) rec.md_joint_instruction({pos, &main, nullptr}, 2, 100);
+    pos.m68k.tick = 14;
+    endpoint = emucap_trace_position(pos.frontier);
+    assert(rec.tick(31, 101, &endpoint, 2, nullptr, nullptr, nullptr, &pos) == EmucapRecordingEffect::terminal);
+    const auto result = rec.result(101);
+    if (lose_main) {
+      assert(result.reason == "md_dispatch_fence_mismatch" && result.integrity == "unverifiable");
+    } else {
+      assert(result.status == "completed");
+      assert(sink->bytes().find("\"cpu_id\":1,\"local_ordinal\":7,\"cpu_tick\":990") != std::string::npos);
+      assert(sink->bytes().find("\"cpu_id\":0,\"local_ordinal\":10,\"cpu_tick\":10") != std::string::npos);
+    }
+  }
+}
+
+void pce_irq_frame_accounting() {
+  enum Scenario { normal, missing_service, missing_handler, wrong_handler, wrong_epoch, wrong_index, overflow };
+  for (auto scenario : {normal, missing_service, missing_handler, wrong_handler, wrong_epoch, wrong_index, overflow}) {
+    EmucapRecordingRequest r = request(1);
+    r.include_frame_completed = true;
+    r.trace = &EMUCAP_PCE_TRACE;
+    r.limits.max_events = 20000;
+    r.limits.max_bytes = 16 * 1024 * 1024;
+    EmucapTracePosition counter{5, 200, true}, cursor{11, 200, true};
+    r.pce_irq_position = [&] { return counter; };
+    auto* sink = new TestSink();
+    EmucapRecording rec(r, 5, 100, std::unique_ptr<EmucapRecordingSink>(sink));
+    assert(rec.tick(5, 100, &cursor, 7) == EmucapRecordingEffect::none);
+    const std::uint8_t mpr[8] = {0xff, 0xf8, 0, 0, 0, 0, 0, 0};
+    for (unsigned i = 0; i < (scenario == overflow ? 8193u : 1u); ++i) {
+      EmucapPceAcceptedIrq irq{};
+      irq.before = cursor;
+      irq.after = {cursor.ordinal, cursor.tick + 24, true};
+      irq.interrupted_pc = 0x4400; irq.vector = 0xfffa; irq.handler_pc = 0x9876;
+      irq.sp = 1; irq.handler_sp = 0xfe; irq.handler_p = 4; irq.stack_bank = 0xf8; irq.speed = 1;
+      const auto index = counter.ordinal++;
+      if (scenario != missing_service)
+        rec.pce_irq({index + (scenario == wrong_index ? 1u : 0u), irq}, scenario == wrong_epoch ? 8 : 7, 100);
+      cursor = irq.after;
+      if (scenario != missing_handler) {
+        const EmucapPceInstruction handler{cursor, 0x1876,
+            static_cast<std::uint16_t>(irq.handler_pc + (scenario == wrong_handler)), 0x40,
+            0, 0, 0, irq.handler_sp, irq.handler_p, irq.speed, mpr, {}, nullptr, 0};
+        rec.pce_instruction(handler, 7, 100);
+        ++cursor.ordinal;
+        cursor.tick += 24;
+      }
+    }
+    counter.tick = cursor.tick;
+    assert(rec.tick(6, 102, &cursor, 7) == EmucapRecordingEffect::terminal);
+    const auto result = rec.result(102);
+    assert((result.integrity == "complete") == (scenario == normal));
+    if (scenario == normal) {
+      assert(result.events == 8);
+      assert(sink->bytes().find("\"index\":5,\"next_cpu_ordinal\":11") != std::string::npos);
+      assert(sink->bytes().find("\"accepted\":6,\"next_cpu_ordinal\":12,\"closing\":true") != std::string::npos);
+    }
+    if (scenario == overflow) assert(result.dropped && result.integrity == "lossy");
+  }
+}
+
+void pce_rti_frame_accounting() {
+  enum Scenario { normal, skip_completion, wrong_pop, wrong_epoch, wrong_index,
+                  wrong_opcode, extra_native_return, overflow };
+  for (auto scenario : {normal, skip_completion, wrong_pop, wrong_epoch, wrong_index,
+                        wrong_opcode, extra_native_return, overflow}) {
+    EmucapRecordingRequest r = request(1);
+    r.include_frame_completed = true;
+    r.trace = &EMUCAP_PCE_TRACE;
+    r.limits.max_events = 70000;
+    r.limits.max_bytes = 64 * 1024 * 1024;
+    EmucapTracePosition cursor{11, 200, true}, irq{0, 200, true}, rti{3, 200, true};
+    r.pce_irq_position = [&] { return irq; };
+    r.pce_rti_position = [&] { return rti; };
+    auto* sink = new TestSink();
+    EmucapRecording rec(r, 5, 100, std::unique_ptr<EmucapRecordingSink>(sink));
+    assert(rec.tick(5, 100, &cursor, 7) == EmucapRecordingEffect::none);
+    const std::uint8_t mpr[8] = {0xff, 0xf8, 0, 0, 0, 0, 0, 0};
+    for (unsigned i = 0; i < (scenario == overflow ? 32769u : 1u); ++i) {
+      EmucapPceInstruction op{cursor, 0x100, 0xe100, 0x40, 0, 0, 0, 0xfe, 4, 1, mpr, {}, nullptr, 0};
+      if (scenario == wrong_opcode) op.opcode = 0xea;
+      rec.pce_instruction(op, 7, 100);
+      const EmucapPceRtiReturn e{cursor, {cursor.ordinal + 1, cursor.tick + 21, true},
+        op.pc, 0xe100, op.s, 1, op.p, 0xc1, std::uint8_t(scenario == wrong_pop ? 1 : 0xc1),
+        0, 0xe1, mpr[1], op.speed};
+      const auto index = rti.ordinal++;
+      if (scenario != skip_completion)
+        rec.pce_rti({index + (scenario == wrong_index), e}, scenario == wrong_epoch ? 8 : 7, 100);
+      cursor = e.after;
+    }
+    irq.tick = rti.tick = cursor.tick;
+    if (scenario == extra_native_return) ++rti.ordinal;
+    assert(rec.tick(6, 102, &cursor, 7) == EmucapRecordingEffect::terminal);
+    const auto result = rec.result(102);
+    assert((result.integrity == "complete") == (scenario == normal));
+    if (scenario == normal) {
+      assert(result.events == 10);
+      assert(sink->bytes().find("\"cpu_ordinal\":11,\"next_cpu_ordinal\":12") != std::string::npos);
+      assert(sink->bytes().find("\"completed\":4,\"next_cpu_ordinal\":12,\"closing\":true") != std::string::npos);
+    }
+    if (scenario == overflow) assert(result.dropped && result.integrity == "lossy");
+  }
+}
+
+void psx_transition_accounting() {
+  enum Scenario { normal, skipped, duplicate, wrong_owner, wrong_epoch, wrong_clock, overflowing };
+  for (auto scenario : {normal, skipped, duplicate, wrong_owner, wrong_epoch, wrong_clock, overflowing}) {
+    EmucapRecordingRequest r = request(1);
+    r.include_frame_completed = true;
+    r.trace = &EMUCAP_PSX_TRACE;
+    r.limits.max_events = 70000;
+    r.limits.max_bytes = 64 * 1024 * 1024;
+    EmucapTracePosition cpu{8, 100, true}, count{5, 100, true};
+    r.psx_transition_position = [&] { return count; };
+    auto* sink = new TestSink();
+    EmucapRecording rec(r, 5, 10, std::unique_ptr<EmucapRecordingSink>(sink));
+    assert(rec.tick(5, 10, &cpu, 3) == EmucapRecordingEffect::none);
+    std::uint32_t gpr[32]{};
+    for (unsigned i = 0; i < (scenario == overflowing ? 32769u : 1u); ++i) {
+      EmucapPsxInstruction op{cpu,0x80000080,0xc,0x80000084,0,0,0,32,0,0,32,0x80000080,gpr};
+      rec.psx_instruction(op, 3, 10);
+      ++cpu.ordinal;
+      cpu.tick += 5;
+      EmucapPsxTransition e{EmucapPsxTransitionKind::instruction_exception,cpu,op.position.tick,
+                            8,op.pc,op.next_pc,op.opcode,0,0,0,32,op.pc,0,0,0x80000080};
+      if (scenario == wrong_owner) e.pc += 4;
+      const auto index = count.ordinal++;
+      if (scenario != skipped) rec.psx_transition({index,e}, scenario == wrong_epoch ? 4 : 3, 10);
+      if (scenario == duplicate) rec.psx_transition({index,e},3,10);
+    }
+    count.tick = cpu.tick + (scenario == wrong_clock);
+    assert(rec.tick(6,11,&cpu,3) == EmucapRecordingEffect::terminal);
+    auto result = rec.result(11);
+    assert((result.integrity == "complete") == (scenario == normal));
+    if (scenario == normal) {
+      assert(result.events == 8);
+      assert(sink->bytes().find("\"count\":6,\"next_cpu_ordinal\":9,\"closing\":true") != std::string::npos);
+    }
+    if (scenario == overflowing) assert(result.dropped && result.integrity == "lossy");
+  }
+}
+
 int main(int argc, char** argv) {
+  psx_transition_accounting();
+  pce_rti_frame_accounting();
+  pce_irq_frame_accounting();
+  saturn_dispatch_accounting();
   assert(argc > 0);
   const std::string movie_path = std::string(argv[0]) + ".movie";
   std::string admitted, admission_error;
@@ -212,6 +505,36 @@ int main(int argc, char** argv) {
       EMUCAP_RECORDING_FRAME_CONTRACT_SHA256 + "\"}]}";
   assert(emucap_recording_exact_event_classes(boundary, completed));
   assert(!completed);
+  auto add_class = [](const std::string& list, const char* id, const char* digest) {
+    return list.substr(0, list.size() - 2) + ",{\"id\":\"" + id +
+        "\",\"contract_sha256\":\"" + digest + "\"}]}";
+  };
+  const std::string instruction = add_class(boundary, "md_cpu_instruction", EMUCAP_MD_INSTRUCTION_CONTRACT);
+  const std::string fence = add_class(boundary, "md_instruction_fence", EMUCAP_MD_FENCE_CONTRACT);
+  const std::string trace = add_class(fence, "md_cpu_instruction", EMUCAP_MD_INSTRUCTION_CONTRACT);
+  const EmucapTraceContracts* selection = nullptr;
+  assert(!emucap_recording_exact_event_classes(instruction, completed, &selection, &EMUCAP_MD_TRACE));
+  assert(!emucap_recording_exact_event_classes(fence, completed, &selection, &EMUCAP_MD_TRACE));
+  assert(emucap_recording_exact_event_classes(trace, completed, &selection, &EMUCAP_MD_TRACE) && selection == &EMUCAP_MD_TRACE);
+  assert(!emucap_recording_exact_event_classes(trace, completed));
+  const auto z80f = add_class(boundary, EMUCAP_MD_Z80_TRACE.fence, EMUCAP_MD_Z80_TRACE.fence_hash);
+  const auto z80 = add_class(z80f, EMUCAP_MD_Z80_TRACE.opcode, EMUCAP_MD_Z80_TRACE.opcode_hash);
+  assert(emucap_recording_exact_event_classes(z80, completed, &selection, &EMUCAP_MD_TRACE));
+  assert(selection == &EMUCAP_MD_Z80_TRACE);
+  assert(!emucap_recording_exact_event_classes(z80f, completed, &selection, &EMUCAP_MD_TRACE));
+  assert(!emucap_recording_exact_event_classes(add_class(z80f, EMUCAP_MD_TRACE.opcode, EMUCAP_MD_TRACE.opcode_hash),
+                                             completed, &selection, &EMUCAP_MD_TRACE));
+  assert(!emucap_recording_exact_event_classes(z80, completed, &selection, &EMUCAP_NGP_TRACE));
+
+  const auto ngp_fence = add_class(boundary, EMUCAP_NGP_Z80_TRACE.fence, EMUCAP_NGP_Z80_TRACE.fence_hash);
+  const auto ngp_sound = add_class(ngp_fence, EMUCAP_NGP_Z80_TRACE.opcode, EMUCAP_NGP_Z80_TRACE.opcode_hash);
+  assert(emucap_recording_exact_event_classes(ngp_sound, completed, &selection, &EMUCAP_NGP_TRACE));
+  assert(selection == &EMUCAP_NGP_Z80_TRACE);
+  assert(!emucap_recording_exact_event_classes(ngp_sound, completed, &selection, &EMUCAP_MD_TRACE));
+  assert(!emucap_recording_exact_event_classes(ngp_fence, completed, &selection, &EMUCAP_NGP_TRACE));
+  assert(!emucap_recording_exact_event_classes(
+      add_class(ngp_sound, EMUCAP_NGP_TRACE.opcode, EMUCAP_NGP_TRACE.opcode_hash), completed, &selection, &EMUCAP_NGP_TRACE));
+
   const std::string both =
       boundary.substr(0, boundary.size() - 2) +
       ",{\"contract_sha256\":\"" + EMUCAP_RECORDING_COMPLETED_CONTRACT_SHA256 +
@@ -248,6 +571,9 @@ int main(int argc, char** argv) {
         "0:a\n2:b\n", 2, lookup, masks, error));
   }
 
+  md_dispatch_fences();
+  md_pad_accounting();
+  md_joint_fences();
   exact_capture(1, false);
   exact_capture(300, false);
   exact_capture(3, true);

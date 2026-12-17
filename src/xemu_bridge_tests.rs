@@ -190,6 +190,7 @@ fn extension(frame: u64, active: bool, remaining: u64, input: bool) -> Value {
         "pacing-percent":100,
         "pacing-revision":0,
         "virtual-ns":frame * 16_666_666,
+        "instructions":frame * 123,
     })
 }
 
@@ -626,7 +627,8 @@ fn save_state_publishes_generation_media_eeprom_and_host_identity() {
     let saved = save_state_container(temp.path(), &path);
     assert_eq!(saved["state"], "frozen");
     assert_eq!(saved["scope"], "same_generation");
-    assert_eq!(saved["boundary"], "frame_boundary");
+    assert_eq!(saved["boundary"], "frozen");
+    assert!(saved["vblank"].is_null());
     assert_eq!(saved["frame"], 42);
 
     let container: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
@@ -642,6 +644,63 @@ fn save_state_publishes_generation_media_eeprom_and_host_identity() {
         temp.path().join("game.xiso").display().to_string()
     );
     assert_eq!(container["controller"]["port"], 0);
+}
+
+#[test]
+fn save_state_accepts_only_an_empty_reserved_destination_in_fresh_output_mode() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("reserved-xbox-state.json");
+    std::fs::write(&path, []).unwrap();
+    let mut bridge = state_bridge(
+        FakeQmp::new(vec![
+            ("query-status", machine(false)),
+            ("xemu-emucap-status", extension(0, false, 0, false)),
+            ("query-block", state_block_layout(temp.path())),
+            ("snapshot-save", json!({})),
+            ("query-jobs", concluded_job("emucap-save-1", "save")),
+            ("job-dismiss", json!({})),
+            ("query-status", machine(false)),
+            ("xemu-emucap-status", extension(42, false, 0, false)),
+        ]),
+        FakeGdb::empty(),
+        temp.path(),
+    );
+    let saved = result(bridge.handle_request(Request::new(
+        101,
+        "save_state",
+        json!({"path":path,"require_fresh_outputs":true}),
+    )));
+    assert_eq!(saved["state"], "frozen");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&std::fs::read(&path).unwrap()).unwrap()["format"],
+        "emucap-xemu-state"
+    );
+    bridge.qmp.assert_drained();
+
+    let protected = temp.path().join("protected.json");
+    std::fs::write(&protected, b"caller-data").unwrap();
+    let mut rejected = state_bridge(
+        FakeQmp::new(vec![
+            ("query-status", machine(false)),
+            ("xemu-emucap-status", extension(0, false, 0, false)),
+            ("query-block", state_block_layout(temp.path())),
+        ]),
+        FakeGdb::empty(),
+        temp.path(),
+    );
+    let response = rejected.handle_request(Request::new(
+        102,
+        "save_state",
+        json!({"path":protected,"require_fresh_outputs":true}),
+    ));
+    assert!(!response.ok);
+    assert_eq!(std::fs::read(&protected).unwrap(), b"caller-data");
+    assert!(response
+        .error
+        .unwrap()
+        .message
+        .contains("empty reserved file"));
+    rejected.qmp.assert_drained();
 }
 
 #[test]
@@ -839,6 +898,7 @@ fn failed_load_restores_the_prior_frozen_snapshot_and_keeps_control_serviceable(
         [0xaa_u8; 256]
     );
     assert!(bridge.state_integrity_error.is_none());
+    assert_eq!(bridge.clock_epoch, 1);
     bridge.qmp.assert_drained();
 }
 
@@ -1082,6 +1142,7 @@ fn exec_breakpoint_preempts_instruction_loop_at_the_resulting_pc() {
         FakeQmp::new(vec![
             ("query-status", machine(false)),
             ("xemu-emucap-status", extension(300, false, 0, false)),
+            ("xemu-emucap-status", extension(300, false, 0, false)),
         ]),
         FakeGdb::with_replies(vec![("g", &before), ("s", "T05thread:01;"), ("g", &hit)]),
         temp.path(),
@@ -1109,6 +1170,14 @@ fn exec_breakpoint_preempts_instruction_loop_at_the_resulting_pc() {
     assert_eq!(interrupted["count"], 1);
     assert_eq!(bridge.events[0]["breakpoint_id"], 1);
     assert_eq!(bridge.events[0]["pc"], 0x1234);
+    assert_eq!(
+        bridge.events[0]["processor_observation"],
+        interrupted["processor_observation"]
+    );
+    assert_eq!(
+        interrupted["processor_observation"]["clock"]["value"],
+        36900
+    );
     assert_eq!(bridge.gdb.calls, ["g", "s", "g"]);
     bridge.qmp.assert_drained();
 }
@@ -1153,13 +1222,43 @@ fn i386_register_packet_is_exposed_with_named_fields() {
         bytes.extend_from_slice(&value.to_le_bytes());
     }
     let mut bridge = bridge(
-        FakeQmp::new(vec![("query-status", machine(false))]),
+        FakeQmp::new(vec![
+            ("query-status", machine(false)),
+            ("xemu-emucap-status", extension(3, false, 0, false)),
+        ]),
         FakeGdb::with_replies(vec![("g", &hex::encode(bytes))]),
         temp.path(),
     );
     let state = result(bridge.handle_request(Request::new(8, "get_state", json!({}))));
     assert_eq!(state["state"]["cpu.eax"], 0);
     assert_eq!(state["state"]["cpu.eip"], 8);
+    assert_eq!(state["processor_observation"]["clock"]["value"], 369);
+    assert_eq!(
+        state["processor_observation"]["cs"],
+        state["state"]["cpu.cs"]
+    );
+}
+
+#[test]
+fn frozen_instruction_count_rejects_missing_or_negative_native_counters() {
+    for (field, invalid) in [("instructions", Value::Null), ("virtual-ns", json!(-1))] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut native = extension(0, false, 0, false);
+        native[field] = invalid;
+        let registers = i386_register_packet(0x700);
+        let mut bridge = bridge(
+            FakeQmp::new(vec![
+                ("query-status", machine(false)),
+                ("xemu-emucap-status", native),
+            ]),
+            FakeGdb::with_replies(vec![("g", &registers)]),
+            temp.path(),
+        );
+        let response = bridge.handle_request(Request::new(8, "get_state", json!({})));
+        assert!(!response.ok);
+        assert!(response.error.unwrap().message.contains(field));
+        bridge.qmp.assert_drained();
+    }
 }
 
 #[test]
@@ -1908,4 +2007,18 @@ fn overwriting_a_copied_container_never_deletes_its_original_snapshot() {
         serde_json::from_slice::<Value>(&std::fs::read(&copied).unwrap()).unwrap(),
         new
     );
+}
+
+#[test]
+fn xbox_device_observations_bound_overwrite_and_epoch_relations() {
+    let sample = |seq| [seq, 0, 0, 11, 200, 1, 201, 0xc00, 0, 8, 0, 0x40, 4, 1];
+    let rows: Vec<_> = (45..301).map(sample).collect();
+    let valid = device_events::snapshot(&json!([9, 1, 45, 301, rows]).to_string(), 9).unwrap();
+    assert_eq!(valid["overwritten"], 44);
+    assert_eq!(valid["events"][0]["last_cpu_dispatch"]["ordinal"], 199);
+    assert_eq!(valid["events"][255]["sequence"], 300);
+    assert!(device_events::snapshot(&json!([9, 1, 45, 301, []]).to_string(), 9).is_err());
+    assert!(device_events::snapshot(&json!([9, 1, 45, 301, rows]).to_string(), 10).is_err());
+    let stale = [300, 1, 299, 11, 200, 1, 201, 0xc00, 0, 0, 0x100, 2, 4, 8];
+    assert!(device_events::snapshot(&json!([10, 300, 300, 301, [stale]]).to_string(), 10).is_err());
 }

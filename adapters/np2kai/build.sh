@@ -64,6 +64,13 @@ PATCHES=(
   "$HERE/patches/0011-link-ymz-adpcm.patch"
   "$HERE/patches/0012-scope-gdi-state-to-windows-frontend.patch"
   "$HERE/patches/0013-use-windows-link-attributes-in-libretro.patch"
+  "$HERE/patches/0014-observe-ia32-work-clock.patch"
+  "$HERE/patches/0015-record-ia32-decoder-dispatch.patch"
+  "$HERE/patches/0016-add-managed-fixed-calendar.patch"
+  "$HERE/patches/0017-restore-marked-ia32-frame.patch"
+  "$HERE/patches/0018-record-opna-joystick-reads.patch"
+  "$HERE/patches/0019-arm-initial-ia32-reset-vector.patch"
+  "$HERE/patches/0020-observe-scheduler-cpu-resetreq.patch"
 )
 ACTUAL_PATCHSET_SHA256="$(for source_patch in "${PATCHES[@]}"; do cat "$source_patch"; done | sha256_path /dev/stdin)"
 if [ "$ACTUAL_PATCHSET_SHA256" != "$NP2KAI_PATCHSET_SHA256" ]; then
@@ -88,8 +95,12 @@ tar -xzf "$ARCHIVE" -C "$SRC" --strip-components=1
 perl -pi -e 's/\r$//' \
   "$SRC/sdl/Makefile.common" \
   "$SRC/sdl/Makefile.libretro" \
+  "$SRC/i386c/ia32/ia32.mcr" \
   "$SRC/i386c/ia32/cpu.c" \
+  "$SRC/i386c/ia32/exception.c" \
   "$SRC/i386c/cpumem.c" \
+  "$SRC/calendar.c" "$SRC/io/np2sysp.c" \
+  "$SRC/cbus/board86.c" \
   "$SRC/pccore.c" \
   "$SRC/sdl/libretro/libretro.c" \
   "$SRC/sdl/libretro/libretro_core_options.h" \

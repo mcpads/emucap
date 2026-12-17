@@ -1,0 +1,52 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 24652be1447a26a29eefd5932cef2269c646c3af..534a5a8f1ffad973cae979ef0ec64925fe61cd0d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1257,7 +1257,6 @@ set(BigFontAssets
+ set(NativeAssets
+ 	assets/asciifont_atlas.zim
+ 	assets/asciifont_atlas.meta
+-	assets/debugger
+ 	assets/upload
+ 	assets/lang
+ 	assets/shaders
+@@ -1477,6 +1476,7 @@ if(TargetBin)
+ 		file(GLOB_RECURSE SHADER_FILES assets/shaders/*)
+ 		file(GLOB_RECURSE THEME_FILE assets/themes/*)
+ 		file(GLOB_RECURSE DEBUGGER_FILES assets/debugger/*)
++		list(FILTER DEBUGGER_FILES EXCLUDE REGEX "/[.]git(/|$)")
+ 		file(GLOB_RECURSE WEB_UPLOAD_FILES assets/upload/*)
+ 
+ 		if(NOT IOS)
+@@ -1537,6 +1537,31 @@ endif()
+ # installs
+ if(NOT ANDROID)
+ 	file(INSTALL ${BigFontAssets} DESTINATION assets)
++	# The debugger submodule can have a Git directory or a worktree link.
++	# Never copy either into the asset manifest or the application bundle.
++	# Migrate only the exact submodule marker copied by older builds.
++	function(emucap_check_debugger_assets root)
++		set(link "${CMAKE_CURRENT_BINARY_DIR}/${root}/debugger/.git")
++		if(EXISTS "${link}" OR IS_SYMLINK "${link}")
++			get_filename_component(real "${link}" REALPATH)
++			if(NOT "${real}" STREQUAL "${link}" OR IS_SYMLINK "${link}" OR IS_DIRECTORY "${link}")
++				message(FATAL_ERROR "Unexpected debugger metadata in ${root}. Use a fresh build directory.")
++			endif()
++			string(SHA256 expected "gitdir: ../../.git/modules/ppsspp-debugger\n")
++			file(SHA256 "${link}" actual)
++			if(NOT actual STREQUAL expected)
++				message(FATAL_ERROR "Unrecognized debugger metadata in ${root}. Use a fresh build directory.")
++			endif()
++			file(REMOVE "${link}")
++			if(EXISTS "${link}")
++				message(FATAL_ERROR "Could not remove the old debugger marker from ${root}")
++			endif()
++		endif()
++	endfunction()
++	emucap_check_debugger_assets(assets)
++	emucap_check_debugger_assets(Release/assets)
++	emucap_check_debugger_assets(PPSSPPSDL.app/Contents/Resources/assets)
++	file(COPY assets/debugger DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/assets" PATTERN ".git" EXCLUDE)
+ 	file(INSTALL ${NativeAssets} DESTINATION assets)
+ 	file(INSTALL ${UIImages} DESTINATION assets/ui_images)
+ 	file(INSTALL assets/flash0 DESTINATION assets)

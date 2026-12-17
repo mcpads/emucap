@@ -67,6 +67,29 @@ fn main() -> anyhow::Result<()> {
     let dependency =
         ProcessDependency::from_process_env().context("load emulator process dependency")?;
 
+    if std::env::var("EMUCAP_XEMU_GUEST_DISPATCH").as_deref() == Ok("1") {
+        let runtime = std::env::var("EMUCAP_LAUNCH_ID")
+            .context("Xbox recording needs managed launch identity")?;
+        bridge.request_dispatch();
+        bridge.select_snapshot_image(
+            std::env::var("EMUCAP_XEMU_SNAPSHOT_SELECTED").as_deref() == Ok("1"),
+        );
+        return emucap::live::reconnect::owned::serve_reconnecting_owned(
+            emucap_port,
+            "xemu-rust",
+            bridge,
+            move || {
+                dependency
+                    .as_ref()
+                    .and_then(ProcessDependency::terminal_reason)
+            },
+            emucap::live::reconnect::cancellation::TemporalAdmission {
+                runtime,
+                methods: vec![],
+            },
+        )
+        .context("serve owned Xbox recording");
+    }
     serve_reconnecting_controlled(
         emucap_port,
         "xemu-rust",

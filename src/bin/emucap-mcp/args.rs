@@ -136,7 +136,10 @@ pub(crate) struct RecordWindowLimitsArgs {
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum RecordWindowOriginArgs {
+    ExternalSaveAlignment,
     NextFrameBoundary,
+    NextVerticalInterrupt,
+    LaunchFirstInstruction,
     ResetRelease,
     StateLoad,
 }
@@ -207,9 +210,9 @@ pub(crate) struct RecordWindowEventArmingArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RecordWindowArgs {
-    /// Existing absolute directory; Core creates one capture child.
+    /// Existing real directory below `EMUCAP_EXPORT_ROOT`; Core creates one capture child.
     pub(crate) output_root: String,
-    /// Guest frames to capture; returns frozen.
+    /// Number of advertised intervals. For next_vertical_interrupt this counts native vertical interrupts.
     pub(crate) frames: u64,
     /// Guest frames before selected observation-only classes are armed.
     #[serde(default)]
@@ -228,14 +231,20 @@ pub(crate) struct RecordWindowArgs {
     /// Advertised origin; omit for next_frame_boundary.
     #[serde(default)]
     pub(crate) origin: Option<RecordWindowOriginArgs>,
-    /// Absolute dense movie path; check live capability.
+    /// Absolute dense movie below `EMUCAP_MEMORY_IMPORT_ROOT`; check live capability.
     #[serde(default)]
     pub(crate) input_path: Option<String>,
+    /// Ordered input values for the advertised CPU and controller recording profile. poll_replay_origins lists its supported starting boundaries.
+    pub(crate) poll_replay: Option<emucap::bundle::recording_manifest::ControllerPollReplay>,
     /// Producer-managed frozen state to load before a state_load recording origin. The live
     /// capability may require an explicit dense input movie, including an all-empty movie for
     /// neutral input.
     #[serde(default)]
     pub(crate) initial_state: Option<RecordWindowInitialStateArgs>,
+    /// External save bytes below `EMUCAP_MEMORY_IMPORT_ROOT`, producer-specific alignment interval,
+    /// and exact first instruction.
+    #[serde(default)]
+    pub(crate) save_start: Option<emucap::bundle::save_start::SaveStartInput>,
     /// Selected stoppable event occurrence.
     #[serde(default)]
     pub(crate) stop_on: Option<RecordWindowStopArgs>,
@@ -350,7 +359,7 @@ pub(crate) struct DisassembleArgs {
     /// Number of instructions to decode. Default: 8; maximum: 256.
     #[serde(default = "default_disas_count")]
     pub(crate) count: u64,
-    /// Write JSON results to this path and return a summary. Omit for inline results.
+    /// Fresh absolute file below `EMUCAP_EXPORT_ROOT`. Omit for inline results.
     #[serde(default)]
     pub(crate) output_path: Option<String>,
     /// Select an id from status.cpu_targets. Omit to use the target marked default.
@@ -377,7 +386,9 @@ pub(crate) struct CallStackArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct WriteMemoryFileArgs {
-    /// Absolute path to a raw binary file read by Control MCP, not the adapter.
+    /// Absolute path to a raw binary file below `EMUCAP_MEMORY_IMPORT_ROOT`, read by Control MCP
+    /// without following links. The file must have one filesystem link (hard links are rejected).
+    /// The adapter receives only the selected bytes.
     pub(crate) path: String,
     /// Byte offset at which to start reading the file. Default: 0.
     #[serde(default)]
@@ -427,7 +438,7 @@ pub(crate) struct FindPatternArgs {
     /// Return only matches at offsets divisible by this value. Default: 1.
     #[serde(default = "one")]
     pub(crate) align: u64,
-    /// Write JSON results to this path and return a summary. Omit for inline results.
+    /// Fresh absolute file below `EMUCAP_EXPORT_ROOT`. Omit for inline results.
     #[serde(default)]
     pub(crate) output_path: Option<String>,
 }
@@ -629,14 +640,6 @@ impl TapArgs {
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ReadInputPollsArgs {
-    #[serde(default)]
-    pub(crate) after_sequence: u64,
-    #[serde(default)]
-    pub(crate) limit: Option<u64>,
-}
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub(crate) struct HoldUntilArgs {
     #[serde(default)]
     pub(crate) port: u64,
@@ -657,22 +660,13 @@ fn three_hundred() -> u64 {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PathArgs {
+    /// Fresh absolute directory below `EMUCAP_EXPORT_ROOT`.
     pub(crate) path: String,
 }
 
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SaveStateArgs {
-    pub(crate) path: String,
-    /// Preserve a producer-managed receipt for a later state-backed recording window.
-    /// This requires an absolute path and an advertised state_load capability.
-    #[serde(default)]
-    pub(crate) preserve_for_recording: bool,
-    /// Required by instruction_snapshot_capture profiles. Select a fresh 1..64 character
-    /// lowercase ASCII key before saving; repeating it never serializes again.
-    #[serde(default)]
-    pub(crate) snapshot_key: Option<String>,
-}
+#[path = "args/state.rs"]
+mod state;
+pub(crate) use state::{CalibrateSavedDispatchArgs, LoadStateArgs, SaveStateArgs};
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -869,7 +863,7 @@ pub(crate) struct GetTraceArgs {
     /// Number of recent instructions to return. Maximum: 256.
     #[serde(default = "two_fifty_six")]
     pub(crate) count: u64,
-    /// Write JSON results to this path and return a summary. Omit for inline results.
+    /// Fresh absolute file below `EMUCAP_EXPORT_ROOT`. Omit for inline results.
     #[serde(default)]
     pub(crate) output_path: Option<String>,
 }
@@ -879,7 +873,7 @@ fn two_fifty_six() -> u64 {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PollEventsArgs {
-    /// Write JSON results to this path and return a summary. Omit for inline results.
+    /// Fresh absolute file below `EMUCAP_EXPORT_ROOT`. Omit for inline results.
     #[serde(default)]
     pub(crate) output_path: Option<String>,
 }
@@ -898,7 +892,7 @@ pub(crate) struct ClearBpArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ScreenshotArgs {
-    /// Also save the PNG to this path when specified.
+    /// Also publish the PNG to this fresh absolute file below `EMUCAP_EXPORT_ROOT`.
     #[serde(default)]
     pub(crate) save_path: Option<String>,
 }
@@ -944,7 +938,8 @@ pub(crate) struct SetLayerEnableArgs {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RegressionRunArgs {
-    /// Regression suite directory containing case subdirectories.
+    /// Existing regression suite directory below `EMUCAP_MEMORY_IMPORT_ROOT`. Its bounded case,
+    /// movie and state members are copied from retained handles before emulator contact.
     pub(crate) suite_dir: String,
 }
 
@@ -968,109 +963,13 @@ pub(crate) struct AnalysisArgs {
     pub(crate) arguments: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct LaunchPlanArgs {
-    /// ROM, disc, or disk path to launch. Omit when unknown and use the returned
-    /// system identifiers and required_user_input fields.
-    #[serde(default)]
-    pub(crate) content_path: Option<String>,
-    /// Explicit system identifier. Provide it for ambiguous media such as CUE,
-    /// CHD, or BIN. Use bootstrap(include=["systems"]) for the full catalog.
-    #[serde(default)]
-    pub(crate) system: Option<String>,
-    /// PC-98 execution backend. Omit for the MAME debugger backend; select
-    /// np2kai explicitly for HDI compatibility when launch_plan recommends it.
-    #[serde(default)]
-    pub(crate) pc98_backend: Option<Pc98BackendArgs>,
-    /// Exact server-produced review value for files named indirectly by a
-    /// descriptor. Echo the value returned by launch_plan; do not construct it.
-    #[serde(default)]
-    pub(crate) indirect_media_approval: Option<emucap::content_identity::IndirectMediaApproval>,
-}
-
-#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct LaunchArgs {
-    /// Required ROM, disc, or disk path. launch performs execution, not planning.
-    pub(crate) content_path: String,
-    /// Optional second disc or disk for titles that must boot with two media
-    /// mounted concurrently. Currently used by PC-98 two-drive titles; other
-    /// adapters ignore it.
-    #[serde(default)]
-    pub(crate) content_path2: Option<String>,
-    /// Explicit system identifier. Provide it when media type is ambiguous.
-    #[serde(default)]
-    pub(crate) system: Option<String>,
-    /// PC-98 execution backend. Omit for MAME. NP2kai is an explicit
-    /// compatibility choice and is never selected automatically.
-    #[serde(default)]
-    pub(crate) pc98_backend: Option<Pc98BackendArgs>,
-    /// Exact server-produced review value for files named indirectly by a
-    /// descriptor. Obtain it from launch_plan before launching composite media.
-    #[serde(default)]
-    pub(crate) indirect_media_approval: Option<emucap::content_identity::IndirectMediaApproval>,
-    /// Optional connection name exposed as `status.emulator_identity.name`.
-    #[serde(default)]
-    pub(crate) name: Option<String>,
-    /// Show an isolated native HITL window when supported. Default: false;
-    /// unsupported adapters ignore this field.
-    #[serde(default)]
-    pub(crate) display: Option<bool>,
-    /// Enable audio output independently of display. Default: false.
-    /// launch_plan.sound_contract reports support for the selected adapter.
-    #[serde(default)]
-    pub(crate) sound: Option<bool>,
-    /// Optional emulated sound board for PC-98. This is independent of host
-    /// audio output: set `sound:true` as well to hear the selected board.
-    /// Omit this field to keep the C-bus sound slot empty.
-    #[serde(default)]
-    pub(crate) pc98_sound_board: Option<Pc98SoundBoardArgs>,
-    /// Return only after the adapter is connected at a guest-time-closed frozen
-    /// entry boundary. Default: false. Unsupported adapters reject true before
-    /// spawning a process.
-    #[serde(default)]
-    pub(crate) start_frozen: bool,
-    /// Optional execution conditions selected before launch. `repeatable`
-    /// implies start_frozen and is currently available only for SNES on the
-    /// compatible Mesen host.
-    #[serde(default)]
-    pub(crate) execution_profile: Option<LaunchExecutionProfileArgs>,
-    /// Explicitly replace a live process recorded by the current capsule. The
-    /// launcher terminates only a generation whose PID and process-start identity
-    /// both match; unverifiable ownership is rejected.
-    #[serde(default)]
-    pub(crate) replace: bool,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Pc98SoundBoardArgs {
-    Pc9801_26,
-    Pc9801_86,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum Pc98BackendArgs {
-    Mame,
-    Np2kai,
-}
-
-impl Pc98SoundBoardArgs {
-    pub(crate) fn mame_slot(self) -> &'static str {
-        match self {
-            Self::Pc9801_26 => "pc9801_26",
-            Self::Pc9801_86 => "pc9801_86",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum LaunchExecutionProfileArgs {
-    Repeatable,
-}
+#[path = "args/launch.rs"]
+mod launch_args;
+#[cfg(test)]
+pub(crate) use launch_args::Pc98SoundBoardArgs;
+pub(crate) use launch_args::{
+    LaunchArgs, LaunchExecutionProfileArgs, LaunchPlanArgs, Pc98BackendArgs,
+};
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1092,8 +991,8 @@ pub(crate) struct ReattachArgs {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct VerifyDeterminismArgs {
-    /// Regression case directory containing case.json and movie or savestate
-    /// data. Uses reproduction and ROM fields; ignores the predicate.
+    /// Existing regression case directory below `EMUCAP_MEMORY_IMPORT_ROOT`, containing case.json
+    /// and bounded movie or savestate data. Uses reproduction and ROM fields; ignores the predicate.
     pub(crate) case_dir: String,
     /// Observation type: auto (default), memory, screenshot, or state.
     #[serde(default)]
@@ -1116,7 +1015,8 @@ pub(crate) struct VerifyDeterminismArgs {
 #[serde(deny_unknown_fields)]
 pub(crate) struct SnapshotReceiptArgs {
     pub(crate) snapshot_key: String,
-    /// Optional absolute snapshot copy to compare with the producer's retained receipt.
+    /// Optional absolute single-link regular snapshot copy below `EMUCAP_MEMORY_IMPORT_ROOT` to
+    /// compare with the producer's retained receipt.
     #[serde(default)]
     pub(crate) path: Option<String>,
     /// Optional expected source launch. Omission verifies historical integrity only.

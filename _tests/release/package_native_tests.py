@@ -152,6 +152,21 @@ class PackageBoundaries(unittest.TestCase):
             self.assertEqual(value['binary_sha256'], sha(executable))
             self.assertEqual(value['patchset_sha256'], '3' * 64)
 
+    def test_relocated_mupen_plugins_refresh_independently_from_core(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            core = root / 'libmupen64plus.so.2'
+            core.write_bytes(b'relocated core')
+            metadata = root / 'emucap-mupen64plus-build.json'
+            plugins = ['mupen64plus-video-rice', 'mupen64plus-input-sdl', 'mupen64plus-rsp-hle']
+            for name in plugins:
+                (root / (name + '.so')).write_bytes(name.encode())
+            metadata.write_text(json.dumps({'core_sha256': '0' * 64, 'plugin_sha256': dict.fromkeys(plugins, '1' * 64)}))
+            refresh_executable_metadata(root, core)
+            value = json.loads(metadata.read_text())
+            self.assertEqual(value['core_sha256'], sha(core))
+            self.assertEqual(value['plugin_sha256'], {name: sha(root / (name + '.so')) for name in plugins})
+
     @unittest.skipUnless(sys.platform == 'darwin', 'Mach-O loader fixture')
     def test_relocated_library_resolves_original_loader_relative_dependency(self):
         with tempfile.TemporaryDirectory() as d:
@@ -168,8 +183,10 @@ class PackageBoundaries(unittest.TestCase):
             subprocess.run(['cc', '-dynamiclib', str(original / 'parent.c'), str(leaf),
                             '-o', str(parent), '-Wl,-install_name,' + str(parent)], check=True)
             binary = stage / 'probe'
-            subprocess.run(['cc', str(root / 'main.c'), str(parent), '-o', str(binary)], check=True)
+            subprocess.run(['cc', str(root / 'main.c'), str(parent), '-Wl,-rpath,' + str(original),
+                            '-o', str(binary)], check=True)
             macho_dependencies(stage, binary)
+            self.assertNotIn(str(original), subprocess.check_output(['otool', '-l', binary], text=True))
             # Removing the build directory proves the original library is no longer needed.
             original.rename(root / 'unavailable')
             subprocess.run([str(binary)], check=True)
@@ -183,11 +200,15 @@ class PackageBoundaries(unittest.TestCase):
             (root / 'host-header').write_text('private host bytes')
             (src / 'system-headers').symlink_to('../host-header')
             (src / 'source.c').write_text('int main(void) { return 0; }')
+            (src / 'absolute').symlink_to((root / 'host-header').resolve())
+            (src / 'internal').symlink_to((src / 'source.c').resolve())
             archive = source_archive(repo, src, 'xemu', output, 'example')
             with tarfile.open(archive) as packed:
                 self.assertNotIn('example-source/upstream/system-headers', packed.getnames())
                 data = json.load(packed.extractfile('example-source/EXTERNAL-SYMLINKS.json'))
-                self.assertEqual(data, {'system-headers': '../host-header'})
+                self.assertEqual(data, {'system-headers': '../host-header', 'absolute': None})
+                self.assertEqual(packed.getmember('example-source/upstream/internal').linkname, 'source.c')
+                self.assertFalse(packed.getmember('example-source/upstream/source.c').uname)
                 packed.extractall(root / 'restored', filter='data')
             self.assertFalse((root / 'restored/example-source/upstream/system-headers').exists())
 

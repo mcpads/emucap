@@ -1,0 +1,23 @@
+--- a/core/hw/sh4/interpr/sh4_opcodes.cpp
++++ b/core/hw/sh4/interpr/sh4_opcodes.cpp
+@@ -4,6 +4,7 @@
+ #include "types.h"
+ 
+ #include "hw/sh4/sh4_mem.h"
++#include "emucap.h"
+ #include "hw/sh4/sh4_mmr.h"
+ #include "hw/sh4/sh4_core.h"
+ #include "hw/sh4/modules/mmu.h"
+@@ -216,7 +217,11 @@
+ {
+ 	u32 n = GetN(op);
+ 	u32 m = GetM(op);
+-	WriteMemU32(ctx->r[n], ctx->r[m]);
++	const u32 address = ctx->r[n], data = ctx->r[m];
++	WriteMemU32(address, data);
++	// Returning from this exact instruction confirms the aligned uncached direct store completed.
++	if ((address & 0xffe00003u) == 0xa0800000u)
++		emucap_sh4_arm_upload(ctx->pc - 2, op, address, data);
+ }
+ 
+ // mov.b <REG_M>,@-<REG_N>

@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -230,9 +231,43 @@ pub fn log_artifact(
 ) -> Result<String, OpsError> {
     // Validate the destination record before doing potentially expensive I/O. This is read-only;
     // the ledger is not changed unless the bounded hash completes successfully.
-    let mut run = load(root, rom_sha1, run_id)?;
-    let mut file =
-        crate::path_safety::open_regular_file_no_follow(abs_path).map_err(TrackError::Io)?;
+    let run = load(root, rom_sha1, run_id)?;
+    let file = crate::path_safety::open_regular_file_no_follow(abs_path).map_err(TrackError::Io)?;
+    finish_log_artifact(root, rom_sha1, run_id, gen, kind, abs_path, file, meta, run)
+}
+
+/// Register an artifact from an already-authorized open file.
+///
+/// MCP callers use this entry point so hashing continues from the retained import handle instead
+/// of reopening a caller-selected pathname after authorization. The ordinary path-based API above
+/// remains available to trusted in-process callers.
+#[allow(clippy::too_many_arguments)]
+pub fn log_artifact_from_file(
+    root: &Path,
+    rom_sha1: &str,
+    run_id: &str,
+    gen: &dyn IdGen,
+    kind: &str,
+    abs_path: &Path,
+    file: File,
+    meta: Option<serde_json::Value>,
+) -> Result<String, OpsError> {
+    let run = load(root, rom_sha1, run_id)?;
+    finish_log_artifact(root, rom_sha1, run_id, gen, kind, abs_path, file, meta, run)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_log_artifact(
+    root: &Path,
+    rom_sha1: &str,
+    run_id: &str,
+    gen: &dyn IdGen,
+    kind: &str,
+    abs_path: &Path,
+    mut file: File,
+    meta: Option<serde_json::Value>,
+    mut run: Run,
+) -> Result<String, OpsError> {
     if file.metadata().map_err(TrackError::Io)?.len() > MAX_TRACK_ARTIFACT_BYTES {
         return Err(TrackError::Io(io::Error::new(
             io::ErrorKind::InvalidData,

@@ -10,7 +10,7 @@ use zip::{write::SimpleFileOptions, ZipArchive, ZipWriter};
 use super::{BridgeResult, OpenMsxBridgeError, PreparedSession, OPENMSX_HOST_API};
 
 const MAX_PAYLOAD: u64 = 64 * 1024 * 1024;
-const MAX_ARCHIVE: u64 = 2 * MAX_PAYLOAD + 1024 * 1024;
+pub(super) const MAX_ARCHIVE: u64 = 2 * MAX_PAYLOAD + 1024 * 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -143,7 +143,8 @@ pub(super) fn prepare(
         serde_json::from_slice(&metadata).map_err(|e| invalid(e.to_string()))?;
     if manifest.format != "emucap-openmsx-disk-state"
         || manifest.version != 1
-        || manifest.host_api != OPENMSX_HOST_API
+        // APIs 7 and 8 add debugger observations. The disk snapshot format is shared.
+        || !matches!(manifest.host_api, 6 | 7 | OPENMSX_HOST_API)
         || manifest.system != session.system
         || manifest.machine != session.machine
         || manifest.firmware_manifest_sha256 != session.firmware_manifest_sha256

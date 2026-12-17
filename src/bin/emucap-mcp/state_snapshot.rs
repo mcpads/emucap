@@ -11,11 +11,104 @@ use std::time::Duration;
 
 use crate::request_ownership::{Admission, CancelOnDrop};
 
+pub(crate) fn read_snapshot_copy(
+    root: Option<&emucap::mcp_files::MemoryImportRoot>,
+    path: Option<&str>,
+) -> Result<Option<Vec<u8>>, CallToolResult> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let root = root.ok_or_else(|| {
+        crate::invalid_request_result(format!(
+            "snapshot copy import is disabled; set {} to an existing directory and restart the MCP server",
+            emucap::mcp_files::EMUCAP_MEMORY_IMPORT_ROOT
+        ))
+    })?;
+    root.read_bounded_file(
+        std::path::Path::new(path),
+        emucap::bundle::snapshot::MAX_SNAPSHOT_BYTES,
+    )
+    .map(Some)
+    .map_err(|error| {
+        crate::invalid_request_result(format!("snapshot copy import rejected: {error}"))
+    })
+}
+
+pub(crate) struct AdapterSaveAuthority {
+    main: emucap::mcp_files::McpExportSlot,
+    _sidecar: Option<emucap::mcp_files::McpExportSlot>,
+}
+
+impl AdapterSaveAuthority {
+    fn path(&self) -> String {
+        self.main.path().display().to_string()
+    }
+
+    fn reserve(&self) -> Result<(), emucap::live::link::LinkError> {
+        self.main.publish_new(&[]).map_err(save_export_error)?;
+        Ok(())
+    }
+}
+
+fn save_export_error(error: std::io::Error) -> emucap::live::link::LinkError {
+    emucap::live::link::LinkError::Protocol(format!(
+        "failed to reserve save-state destination: {error}"
+    ))
+}
+
+pub(crate) fn np2kai_sidecar_required(
+    link: &mut dyn emucap::live::link::EmulatorLink,
+) -> Result<bool, emucap::live::link::LinkError> {
+    // Lazy direct and broker links use different protocol sentinels, but neither has a method
+    // surface before its first status exchange.
+    if link.capabilities().methods.is_empty() {
+        link.call("status", serde_json::json!({}))?;
+    }
+    Ok(link.capabilities().identity.adapter.as_deref() == Some("np2kai-libretro"))
+}
+
+pub(crate) fn admit_adapter_save_authority(
+    root: &emucap::mcp_files::McpExportRoot,
+    requested: &str,
+    np2kai_sidecar: bool,
+) -> Result<AdapterSaveAuthority, emucap::live::link::LinkError> {
+    let main = root
+        .admit_new_file(std::path::Path::new(requested))
+        .map_err(|error| {
+            emucap::live::link::LinkError::Protocol(format!("save-state export rejected: {error}"))
+        })?;
+    let sidecar = if np2kai_sidecar {
+        let mut path = main.path().as_os_str().to_os_string();
+        path.push(".emucap.json");
+        Some(
+            root.admit_new_file(std::path::PathBuf::from(path))
+                .map_err(|error| {
+                    emucap::live::link::LinkError::Protocol(format!(
+                        "save-state sidecar export rejected: {error}"
+                    ))
+                })?,
+        )
+    } else {
+        None
+    };
+    Ok(AdapterSaveAuthority {
+        main,
+        _sidecar: sidecar,
+    })
+}
+
 pub async fn save(
     link: SharedLink,
     args: SaveStateArgs,
+    export_root: emucap::mcp_files::McpExportRoot,
     context: RequestContext<RoleServer>,
 ) -> CallToolResult {
+    if args.mark_external_origin && (args.preserve_for_recording || args.snapshot_key.is_some()) {
+        return error_result(
+            "bad_params",
+            "mark_external_origin takes a path and owns its preview and restore",
+        );
+    }
     if args.preserve_for_recording && args.snapshot_key.is_some() {
         return error_result(
             "bad_params",
@@ -29,24 +122,57 @@ pub async fn save(
     let mut worker = tokio::task::spawn_blocking(move || {
         let _admission = admission;
         let mut link = link.lock().unwrap_or_else(|e| e.into_inner());
-        if args.preserve_for_recording {
-            tools::save_state_for_recording(&mut *link, &args.path)
+        let np2kai_sidecar = np2kai_sidecar_required(&mut *link)?;
+        let admit = |path: &str| {
+            export_root
+                .admit_new_file(std::path::Path::new(path))
+                .map_err(|error| {
+                    emucap::live::link::LinkError::Protocol(format!(
+                        "save-state export rejected: {error}"
+                    ))
+                })
+        };
+        if args.mark_external_origin {
+            let export = admit(&args.path)?;
+            let path = export.path().display().to_string();
+            let result = tools::save_marked_origin(&mut *link, &path);
+            drop(export);
+            result
+        } else if args.preserve_for_recording {
+            let export = admit_adapter_save_authority(&export_root, &args.path, np2kai_sidecar)?;
+            export.reserve()?;
+            let path = export.path();
+            let result = tools::save_state_for_recording_fresh_outputs(&mut *link, &path);
+            drop(export);
+            result
         } else if snapshot::supported(&*link) {
             let key = args.snapshot_key.as_deref().ok_or_else(|| {
                 emucap::live::link::LinkError::Protocol(
                     "snapshot_key is required before instruction snapshot saving".into(),
                 )
             })?;
-            snapshot::save_with_cancellation(
+            snapshot::save_with_cancellation_in_export_root(
                 &mut *link,
                 &args.path,
                 key,
                 &RuntimeStore::discover()
                     .map_err(|e| emucap::live::link::LinkError::Protocol(e.to_string()))?,
                 worker_cancel,
+                &export_root,
             )
+        } else if args.snapshot_key.is_some() {
+            Err(emucap::live::link::LinkError::Protocol(
+                "instruction snapshot capture is not advertised".into(),
+            ))
         } else {
-            tools::save_state_with_key(&mut *link, &args.path, args.snapshot_key.as_deref())
+            // Adapter-backed saves may replace their destination. Reserve a fresh private leaf so
+            // the only path they can replace is the one created for this operation.
+            let export = admit_adapter_save_authority(&export_root, &args.path, np2kai_sidecar)?;
+            export.reserve()?;
+            let path = export.path();
+            let result = tools::save_state_with_key_fresh_outputs(&mut *link, &path, None);
+            drop(export);
+            result
         }
     });
     let mut ticks = tokio::time::interval(Duration::from_secs(1));

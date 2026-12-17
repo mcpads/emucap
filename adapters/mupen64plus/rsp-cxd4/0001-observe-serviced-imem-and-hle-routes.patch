@@ -1,0 +1,201 @@
+diff --git i/emucap_rsp_trace.inc w/emucap_rsp_trace.inc
+new file mode 100644
+index 0000000..d68c690
+--- /dev/null
++++ w/emucap_rsp_trace.inc
+@@ -0,0 +1,85 @@
++/* Read and arm only when the core is parked outside DoRspCycles (or before CPU execution).
++ * The interpreter exclusively owns the counters and writes complete pre-handler observations. */
++#include <stdint.h>
++#include <stdlib.h>
++#ifndef EMULATE_STATIC_PC
++#error "RSP trace requires the pinned static-PC dispatch loop"
++#endif
++#define RSP_TRACE_MAX 4096u
++#define RSP_TRACE_WORDS (3u + 32u + 128u + 12u + 3u)
++static uint64_t rsp_epoch, rsp_ordinal, rsp_tasks, rsp_gfx_bypass, rsp_audio_bypass;
++static uint32_t (*rsp_rows)[RSP_TRACE_WORDS];
++static unsigned rsp_limit, rsp_size;
++static uint64_t rsp_first;
++static int rsp_lost, rsp_online;
++
++EXPORT void CALL DebugEmucapRspClear(void)
++{
++    free(rsp_rows); rsp_rows = NULL; rsp_size = rsp_limit = 0; rsp_lost = 0;
++}
++
++void emucap_rsp_open(void)
++{
++    DebugEmucapRspClear();
++    rsp_online = 1; ++rsp_epoch; rsp_ordinal = rsp_tasks = rsp_gfx_bypass = rsp_audio_bypass = 0;
++}
++
++void emucap_rsp_close(void)
++{
++    DebugEmucapRspClear(); rsp_online=0;
++}
++
++void emucap_rsp_task(unsigned route)
++{
++    if (route == 1) ++rsp_gfx_bypass;
++    else if (route == 2) ++rsp_audio_bypass;
++    else ++rsp_tasks;
++}
++
++EXPORT int CALL DebugEmucapRspPosition(uint64_t* out, unsigned n)
++{
++    if (!out || n != 5 || !rsp_online || !rsp_epoch) return 0;
++    out[0] = rsp_epoch; out[1] = rsp_ordinal; out[2] = rsp_tasks;
++    out[3] = rsp_gfx_bypass; out[4] = rsp_audio_bypass;
++    return 1;
++}
++
++EXPORT int CALL DebugEmucapRspStart(unsigned capacity, uint64_t* out, unsigned n)
++{
++    if (!capacity || capacity > RSP_TRACE_MAX || rsp_rows || !DebugEmucapRspPosition(out, n)) return 0;
++    rsp_rows = calloc(capacity, sizeof(*rsp_rows));
++    if (!rsp_rows) return 0;
++    rsp_limit = capacity; rsp_first = rsp_ordinal;
++    return 1;
++}
++
++static void emucap_rsp_dispatch(unsigned pc, unsigned opcode, unsigned slot)
++{
++    if (rsp_ordinal == UINT64_MAX) { rsp_lost = 1; return; }
++    uint64_t ordinal = rsp_ordinal++;
++    if (!rsp_rows || rsp_lost) return;
++    if (rsp_size == rsp_limit || ordinal != rsp_first + rsp_size) { rsp_lost = 1; return; }
++    uint32_t* w = rsp_rows[rsp_size++];
++    *w++ = 0x04001000 | pc; *w++ = opcode; *w++ = slot;
++    for (unsigned i=0; i<32; ++i) *w++ = SR[i];
++    for (unsigned i=0; i<32; ++i)
++        for (unsigned k=0; k<8; k+=2)
++            *w++ = (uint16_t)VR[i][k] | (uint32_t)(uint16_t)VR[i][k+1]<<16;
++    for (unsigned i=0; i<3; ++i)
++        for (unsigned k=0; k<8; k+=2)
++            *w++ = (uint16_t)VACC[i][k] | (uint32_t)(uint16_t)VACC[i][k+1]<<16;
++    *w++ = get_VCO(); *w++ = get_VCC(); *w++ = get_VCE();
++}
++
++EXPORT int CALL DebugEmucapRspFinish(uint64_t* out, unsigned n)
++{
++    if (!rsp_rows || !DebugEmucapRspPosition(out,n)) return 0;
++    return !rsp_lost && rsp_ordinal - rsp_first == rsp_size ? 1 : -2;
++}
++
++EXPORT int CALL DebugEmucapRspRead(unsigned index, uint32_t* out, unsigned words)
++{
++    if (!rsp_rows || rsp_lost || !out || words != RSP_TRACE_WORDS || index>=rsp_size) return 0;
++    memcpy(out, rsp_rows[index], sizeof(*rsp_rows));
++    return 1;
++}
+diff --git i/module.c w/module.c
+index f1c8e9d..1080a10 100644
+--- i/module.c
++++ w/module.c
+@@ -233,6 +233,10 @@ EXPORT m64p_error CALL PluginGetVersion(m64p_plugin_type *PluginType, int *Plugi
+     return M64ERR_SUCCESS;
+ }
+ 
++void emucap_rsp_open(void);
++void emucap_rsp_task(unsigned route);
++void emucap_rsp_close(void);
++
+ EXPORT int CALL RomOpen(void)
+ {
+     if (!l_PluginInit)
+@@ -397,6 +401,7 @@ EXPORT unsigned int CALL DoRspCycles(unsigned int cycles)
+             SP_STATUS_SIG2 | SP_STATUS_BROKE | SP_STATUS_HALT
+         ;
+ #if defined(M64P_PLUGIN_API)
++        emucap_rsp_task(1);
+         if (GET_RSP_INFO(ProcessDlistList) == NULL)
+             { /* branch */ }
+         else
+@@ -419,6 +424,7 @@ EXPORT unsigned int CALL DoRspCycles(unsigned int cycles)
+             break;
+ 
+ #if defined(M64P_PLUGIN_API)
++        emucap_rsp_task(2);
+         if (GET_RSP_INFO(ProcessAlistList) == NULL)
+             { /* branch */ }
+         else
+@@ -466,6 +472,9 @@ EXPORT unsigned int CALL DoRspCycles(unsigned int cycles)
+ #ifdef WAIT_FOR_CPU_HOST
+     for (i = 0; i < NUMBER_OF_SCALAR_REGISTERS; i++)
+         MFC0_count[i] = 0;
++#endif
++#ifdef M64P_PLUGIN_API
++    emucap_rsp_task(0);
+ #endif
+     run_task();
+ 
+@@ -533,6 +542,9 @@ EXPORT void CALL InitiateRSP(RSP_INFO Rsp_Info, pu32 CycleCount)
+         return; /* DMA is not executed just because plugin initiates. */
+     DMEM = GET_RSP_INFO(DMEM);
+     IMEM = GET_RSP_INFO(IMEM);
++#ifdef M64P_PLUGIN_API
++    emucap_rsp_open();
++#endif
+ 
+     CR[0x0] = &GET_RCP_REG(SP_MEM_ADDR_REG);
+     CR[0x1] = &GET_RCP_REG(SP_DRAM_ADDR_REG);
+@@ -587,6 +599,9 @@ EXPORT void CALL InitiateRSP(RSP_INFO Rsp_Info, pu32 CycleCount)
+ 
+ EXPORT void CALL RomClosed(void)
+ {
++#ifdef M64P_PLUGIN_API
++    emucap_rsp_close();
++#endif
+     GET_RCP_REG(SP_PC_REG) = 0x04001000;
+ 
+ /*
+diff --git i/rsp_api_export.ver w/rsp_api_export.ver
+index f6ffc25..203e9bf 100644
+--- i/rsp_api_export.ver
++++ w/rsp_api_export.ver
+@@ -4,6 +4,11 @@ PluginShutdown;
+ PluginGetVersion;
+ RomOpen;
+ DoRspCycles;
++DebugEmucapRspPosition;
++DebugEmucapRspStart;
++DebugEmucapRspFinish;
++DebugEmucapRspRead;
++DebugEmucapRspClear;
+ InitiateRSP;
+ RomClosed;
+ local: *; };
+diff --git i/su.c w/su.c
+index 1bf31c4..c308599 100644
+--- i/su.c
++++ w/su.c
+@@ -1954,6 +1954,12 @@ PROFILE_MODE void COP2(u32 inst)
+     }
+ }
+ 
++#if defined(M64P_PLUGIN_API)
++#include "emucap_rsp_trace.inc"
++#else
++#define emucap_rsp_dispatch(pc, op, slot) ((void)0)
++#endif
++
+ NOINLINE void run_task(void)
+ {
+     register u32 PC;
+@@ -1961,6 +1967,7 @@ NOINLINE void run_task(void)
+     PC = FIT_IMEM(GET_RCP_REG(SP_PC_REG));
+     for (;;) {
+         inst_word = *(pi32)(IMEM + FIT_IMEM(PC));
++        emucap_rsp_dispatch(FIT_IMEM(PC), inst_word, 0);
+ #ifdef EMULATE_STATIC_PC
+         PC = (PC + 0x004);
+ EX:
+@@ -2087,6 +2094,7 @@ EX:
+         continue;
+ set_branch_delay:
+         inst_word = *(pi32)(IMEM + FIT_IMEM(PC));
++        emucap_rsp_dispatch(FIT_IMEM(PC), inst_word, 1);
+         PC = FIT_IMEM(temp_PC);
+         goto EX;
+ #endif

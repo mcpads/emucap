@@ -1,0 +1,39 @@
+diff --git a/Core/HLE/sceRtc.cpp b/Core/HLE/sceRtc.cpp
+index 1df8baa9fe645ac6ea628bd9b603613ac86c7e16..43cd81b1865b9384be072e85f9b1fcce8c0f3c0c 100644
+--- a/Core/HLE/sceRtc.cpp
++++ b/Core/HLE/sceRtc.cpp
+@@ -42,6 +42,7 @@
+ #include "Core/MemMapHelpers.h"
+ 
+ #include "Core/HLE/sceKernel.h"
++#include "Core/HLE/sceKernelTime.h"
+ #include "Core/HLE/sceRtc.h"
+ 
+ #ifdef HAVE_LIBNX
+@@ -165,6 +166,8 @@ void __RtcInit()
+ 		g_Config.iTimeZone = 0;
+ 		g_Config.bDayLightSavings = false;
+ 		rtcBaseTime.tv_sec = fixedRtcSeconds;
++		// Kernel time initializes before the RTC and has its own libc base.
++		KernelTimeSetBase(fixedRtcSeconds);
+ 	} else {
+ 		timeval tv;
+ 		gettimeofday(&tv, nullptr);
+@@ -182,10 +185,13 @@ void __RtcDoState(PointerWrap &p)
+ 		return;
+ 
+ 	Do(p, rtcBaseTime);
+-	if (p.mode == PointerWrap::MODE_READ && fixedGuestRtc &&
+-		(rtcBaseTime.tv_sec != fixedRtcSeconds || rtcBaseTime.tv_usec != 0)) {
+-		p.SetError(p.ERROR_FAILURE);
+-		return;
++	if (p.mode == PointerWrap::MODE_READ && fixedGuestRtc) {
++		if (rtcBaseTime.tv_sec != fixedRtcSeconds || rtcBaseTime.tv_usec != 0) {
++			p.SetError(p.ERROR_FAILURE);
++			return;
++		}
++		// Older fixed saves restored a host timestamp in sceKernelTime.
++		KernelTimeSetBase(fixedRtcSeconds);
+ 	}
+ 	// Update the precalc, pointless to savestate this as it's just based on the other value.
+ 	RtcUpdateBaseTicks();

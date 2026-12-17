@@ -21,6 +21,13 @@ On timeout or disconnect, inspect `status` continuity and `get_failure_context()
 
 Wait for each dependent call's terminal response and verify its execution state and successful cleanup. Split advances at live bounds. A running guest advances between calls.
 
+Host-file authority is opt-in. File exports require `EMUCAP_EXPORT_ROOT` and a fresh destination
+under an existing parent; omit the path to keep JSON or screenshots inline. File-backed imports
+require `EMUCAP_MEMORY_IMPORT_ROOT`: `write_memory`, declared battery, recording movie/external-save
+and optional snapshot-receipt copy files, plus regression suite/case directories. Regression members
+are bounded and privately staged from retained handles. Inline `write_memory.hex` remains available
+without the root. Check `host_file_authority` and the live constraints before selecting a path.
+
 For collection speed or human handoff, describe `debug`, query `execution_speed`, set an advertised rate, and check the returned policy and state.
 
 For several memory ranges, pause a running guest and use advertised `read_memory_batch` within its live windows and limits. Use region-relative offsets, `status.cpu_targets` for CPU/mode selection, and `status.state_groups` for `get_state`.
@@ -31,6 +38,6 @@ Use advertised `probe` for atomic restore/advance/read. Read screenshot raster p
 
 ## Record evidence
 
-Use `debug(operation="record_window")` for bounded guest-time captures; `debug(operation="describe")` supplies setup and interpretation rules.
+Use `debug(operation="record_window")` for bounded event captures and advertised `record_audio` for guest audio files; `debug(operation="describe")` supplies setup and interpretation rules.
 
 Use Tracking MCP for experiment records. Pass `get_rom_info.rom_sha1` unchanged to `run_start`; resolve composite identity through `launch_plan`. Record relevant mutations as interventions and observations as gates or metrics."#;

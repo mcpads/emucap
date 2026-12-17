@@ -150,7 +150,7 @@ fn write_memory_exposes_host_input_bounds() {
     let value = enriched(&["write_memory"]);
     assert_eq!(
         value.pointer("/contracts/constraints/memory.write.input_sources"),
-        Some(&serde_json::json!(["hex", "file"]))
+        Some(&serde_json::json!(["hex"]))
     );
     assert_eq!(
         value.pointer("/contracts/constraints/memory.write.max_bytes"),
@@ -227,6 +227,8 @@ fn recording_status_projects_only_the_negotiated_generic_capability() {
         }],
         event_order: None,
         class_accounting: false,
+        poll_replay: None,
+        poll_replay_origins: vec![],
         input_movie: None,
         state_load: None,
         initial_snapshots: None,
@@ -317,6 +319,8 @@ fn connected_status_exposes_recording_only_for_a_bound_direct_generation() {
         }],
         event_order: None,
         class_accounting: false,
+        poll_replay: None,
+        poll_replay_origins: vec![],
         input_movie: None,
         state_load: None,
         initial_snapshots: None,
@@ -368,7 +372,7 @@ fn connected_status_exposes_recording_only_for_a_bound_direct_generation() {
             binding,
         };
         let mut value = serde_json::json!({"connected": true});
-        enrich_connected_status(&mut value, &link);
+        enrich_connected_status(&mut value, &link).unwrap();
         assert_eq!(
             value.get("recording_capability").is_some(),
             exposed,
@@ -489,6 +493,9 @@ impl EmulatorLink for ReconnectingRecordingLink {
                     "final_execution_state": "frozen",
                     "final_frame": 42,
                     "counters": {"frames": 2, "events": 2, "bytes": 256, "dropped": 0},
+                    "event_classes": [{
+                        "id": "frame_boundary", "armed": true, "observed": 2, "dropped": 0
+                    }],
                     "cleanup": {
                         "hooks": "released",
                         "transient_input": "not_acquired",
@@ -654,7 +661,9 @@ fn connected_status_reconciles_an_abandoned_exact_generation_capture() {
     assert!(reconcile_connected_recording_with_store(&mut link, store).unwrap());
     let recovered = repository.read().unwrap().unwrap();
     assert_eq!(recovered.state, CaptureState::PublicationFailed);
+    assert!(recovered.generation_mutation_blocker().is_none());
     let terminal = recovered.terminal.unwrap();
+    assert!(terminal.bundle_path.is_none() && terminal.manifest_sha256.is_none());
     assert!(terminal
         .reason
         .as_deref()
@@ -1947,4 +1956,73 @@ fn changed_snapshot_limits_invalidate_the_consumers_cached_capability() {
         revision
     );
     assert!(changed.get("snapshot_capability").is_some());
+}
+
+#[test]
+fn verified_state_load_is_an_optional_public_load_argument() {
+    let status = enriched(&["status", "load_state", "load_state_verified"]);
+    assert_eq!(status["verified_state_load"]["argument"], "expected_sha256");
+    assert!(has_method(&status, "load_state"));
+    assert!(!has_method(&status, "load_state_verified"));
+    let legacy = enriched_from(
+        serde_json::json!({"connected":true,"verified_state_load":true}),
+        &["load_state"],
+    );
+    assert!(legacy.get("verified_state_load").is_none());
+}
+
+#[test]
+fn marked_save_requires_the_connected_producer_method() {
+    let status = enriched(&["status", "save_state", "save_state_marked"]);
+    assert_eq!(
+        status["marked_external_save"]["argument"],
+        "mark_external_origin"
+    );
+    assert!(has_method(&status, "save_state"));
+    assert!(!has_method(&status, "save_state_marked"));
+    assert_eq!(
+        status["marked_external_save"]["restores_after_preview"],
+        true
+    );
+    let pending = enriched(&[
+        "status",
+        "save_state",
+        "save_state_marked",
+        "calibrate_saved_dispatch",
+    ]);
+    assert_eq!(
+        pending["marked_external_save"]["calibration"]["operation"],
+        "calibrate_saved_dispatch"
+    );
+    assert_eq!(
+        pending["marked_external_save"]["calibration"]["requires_separate_launch"],
+        true
+    );
+    assert!(pending["marked_external_save"]
+        .get("restores_after_preview")
+        .is_none());
+    let legacy = enriched_from(
+        serde_json::json!({"connected":true,"marked_external_save":true}),
+        &["save_state"],
+    );
+    assert!(legacy.get("marked_external_save").is_none());
+}
+
+#[test]
+fn explicit_repo_root_without_adapter_markers_is_not_replaced_by_a_discovered_root() {
+    let installed = find_repo_root().expect("repo root");
+    let partial = std::env::temp_dir().join(format!("emucap-partial-root-{}", std::process::id()));
+    std::fs::create_dir_all(partial.join("adapters/mesen2")).unwrap();
+    std::fs::write(partial.join("adapters/mesen2/launch.sh"), "").unwrap();
+    let selected = select_repo_root(Some(partial.clone()), vec![installed.clone()]);
+    std::fs::remove_dir_all(&partial).unwrap();
+    assert_eq!(selected, None);
+    assert_eq!(
+        select_repo_root(Some(installed.clone()), Vec::new()),
+        Some(installed.clone())
+    );
+    assert_eq!(
+        select_repo_root(None, vec![partial, installed.clone()]),
+        Some(installed)
+    );
 }

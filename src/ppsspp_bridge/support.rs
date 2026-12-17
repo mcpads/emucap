@@ -228,22 +228,6 @@ pub(super) fn required_str<'a>(params: &'a Value, key: &str) -> BridgeResult<&'a
         .ok_or_else(|| BridgeError::BadParams(format!("missing required param: {key}")))
 }
 
-/// sha1 of a content image's bytes, for `get_rom_info` (matches the NDS/PC-98 bridges' own
-/// `sha1_file`).
-pub(super) fn sha1_file(path: &Path) -> std::io::Result<String> {
-    let mut hasher = Sha1::new();
-    let mut file = File::open(path)?;
-    let mut buf = vec![0u8; 1024 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
-}
-
 pub(super) fn absolute_display(path: &Path) -> String {
     path.canonicalize()
         .unwrap_or_else(|_| path.to_path_buf())

@@ -1,5 +1,6 @@
 use super::path_safety::{
-    atomic_copy_file, atomic_write_file, is_hyphenated_ascii_id, is_portable_file_name,
+    atomic_copy_file, atomic_copy_file_with_temp_for_test, atomic_write_file,
+    atomic_write_file_with_temp_for_test, is_hyphenated_ascii_id, is_portable_file_name,
     is_portable_relative_member, open_regular_member_no_follow,
     read_bounded_regular_file_no_follow, read_bounded_utf8_regular_file_no_follow,
     regular_member_path,
@@ -123,6 +124,34 @@ fn atomic_file_publication_replaces_existing_content_without_staging_files() {
         .filter(|name| name.starts_with(".output.bin."))
         .collect::<Vec<_>>();
     assert!(staging_files.is_empty(), "staging files: {staging_files:?}");
+}
+
+#[test]
+fn atomic_file_publication_preserves_colliding_unowned_staging_files() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source.bin");
+    let output = root.path().join("output.bin");
+    let write_collision = root.path().join("write-collision.tmp");
+    let copy_collision = root.path().join("copy-collision.tmp");
+    std::fs::write(&source, b"copied content").unwrap();
+    std::fs::write(&write_collision, b"caller write sentinel").unwrap();
+    std::fs::write(&copy_collision, b"caller copy sentinel").unwrap();
+
+    assert!(
+        atomic_write_file_with_temp_for_test(&output, b"replacement", &write_collision).is_err()
+    );
+    assert_eq!(
+        std::fs::read(&write_collision).unwrap(),
+        b"caller write sentinel"
+    );
+    assert!(!output.exists());
+
+    assert!(atomic_copy_file_with_temp_for_test(&source, &output, &copy_collision).is_err());
+    assert_eq!(
+        std::fs::read(&copy_collision).unwrap(),
+        b"caller copy sentinel"
+    );
+    assert!(!output.exists());
 }
 
 #[cfg(unix)]

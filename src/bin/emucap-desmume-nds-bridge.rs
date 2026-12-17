@@ -69,6 +69,7 @@ fn main() -> anyhow::Result<()> {
     };
 
     let mut bridge = NdsBridge::new(arm9, arm7, bridge_env);
+    bridge.probe_processor_clock()?;
     let dependency =
         ProcessDependency::from_process_env().context("load emulator process dependency")?;
 

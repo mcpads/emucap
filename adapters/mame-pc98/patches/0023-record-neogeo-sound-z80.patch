@@ -1,0 +1,257 @@
+--- /dev/null
++++ b/src/emu/emucap_neogeo_z80.h
+@@ -0,0 +1,43 @@
++// license:BSD-3-Clause
++#pragma once
++#include "emucap_cpu_trace.h"
++
++class emucap_neogeo_z80 : public emucap_cpu_trace<61,131072>
++{
++public:
++	bool enabled = false;
++	bool cd_ram = false;
++	const u8 *halted = nullptr;
++	memory_bank *main_bank = nullptr, *banks[4]{};
++	const u8 *cart = nullptr, *bios = nullptr;
++	u32 cart_size = 0, bios_size = 0;
++	u64 refreshes = 0, irq_entries = 0, nmi_entries = 0, resets = 0;
++
++	void enable(const void *cpu)
++	{
++		if (!enabled) { bind(cpu); enabled = true; new_epoch(); }
++	}
++	void epoch()
++	{
++		if (enabled) { new_epoch(); refreshes = irq_entries = nmi_entries = resets = 0; }
++	}
++	bool source(u16 pc, u8 &kind, u32 &offset) const
++	{
++		if (cd_ram) { kind = 4; offset = pc; return true; }
++		if (pc >= 0xf800) { kind = 3; offset = pc - 0xf800; return true; }
++		const unsigned slot = pc >= 0xf000 ? 0 : pc >= 0xe000 ? 1 : pc >= 0xc000 ? 2 : 3;
++		const memory_bank *bank = pc < 0x8000 ? main_bank : banks[slot];
++		if (!bank || !bank->base()) return false;
++		static constexpr u16 start[] = {0xf000, 0xe000, 0xc000, 0x8000};
++		const auto address = reinterpret_cast<uintptr_t>(bank->base()) + pc - (pc < 0x8000 ? 0 : start[slot]);
++		auto mapped = [&](const u8 *region, u32 size) {
++			auto base = reinterpret_cast<uintptr_t>(region);
++			if (!region || address < base || address - base >= size) return false;
++			offset = u32(address - base);
++			return true;
++		};
++		if (mapped(cart, cart_size)) { kind = 1; return true; }
++		if (mapped(bios, bios_size)) { kind = 2; return true; }
++		return false;
++	}
++};
+--- a/src/devices/cpu/z80/z80.h
++++ b/src/devices/cpu/z80/z80.h
+@@ -6,6 +6,7 @@
+ #pragma once
+ 
+ #include "machine/z80daisy.h"
++#include "emucap_neogeo_z80.h"
+ 
+ enum
+ {
+@@ -28,6 +29,9 @@
+ class z80_device : public cpu_device, public z80_daisy_chain_interface
+ {
+ public:
++	emucap_neogeo_z80 m_emucap_sound;
++	void emucap_first_m1(u8 opcode);
++	void emucap_sound_epoch() { m_emucap_sound.epoch(); }
+ 	z80_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock);
+ 
+ 	void z80_set_m1_cycles(u8 m1_cycles) { m_m1_cycles = m1_cycles; }
+@@ -55,7 +59,7 @@
+ 	virtual void device_start() override ATTR_COLD;
+ 	virtual void device_reset() override ATTR_COLD;
+ 	virtual void device_pre_save() override ATTR_COLD { m_af.b.l = get_f(); }
+-	virtual void device_post_load() override ATTR_COLD { set_f(m_af.b.l); }
++	virtual void device_post_load() override ATTR_COLD { set_f(m_af.b.l); emucap_sound_epoch(); }
+ 
+ 	// device_execute_interface implementation
+ 	virtual bool cpu_is_interruptible() const override { return true; }
+--- a/src/devices/cpu/z80/z80.cpp
++++ b/src/devices/cpu/z80/z80.cpp
+@@ -111,6 +111,29 @@
+  * reading opcodes. In case of system with memory mapped I/O,
+  * this function can be used to greatly speed up emulation
+  ***************************************************************/
++void z80_device::emucap_first_m1(u8 opcode)
++{
++	if (!m_emucap_sound.enabled) return;
++	u64 ordinal;
++	auto *row = m_emucap_sound.append(ordinal);
++	if (!row) return;
++	u8 kind; u32 offset;
++	if (!m_emucap_sound.source(PC, kind, offset)) { m_emucap_sound.fail(); return; }
++	unsigned at = 0;
++	auto put = [&](u64 value, unsigned width) {
++		for (unsigned i = 0; i < width; ++i, value >>= 8) (*row)[at++] = u8(value);
++	};
++	put(ordinal,8); put(total_cycles(),8); put(PC,2); put(opcode,1);
++	put((u16(A) << 8) | get_f(),2); put(BC,2); put(DE,2); put(HL,2);
++	put(m_af2.w,2); put(m_bc2.w,2); put(m_de2.w,2); put(m_hl2.w,2);
++	put(IX,2); put(IY,2); put(SP,2); put(WZ,2);
++	put(I,1); put((R & 127) | (R2 & 128),1); put(m_im,1);
++	put(m_iff1,1); put(m_iff2,1); put(Q,1); put(QT,1);
++	put(kind,1); put(offset,4);
++	put(m_emucap_sound.cd_ram ? 0xffff : m_emucap_sound.main_bank->entry(),2);
++	for (auto *bank : m_emucap_sound.banks) put(m_emucap_sound.cd_ram ? 0 : bank->entry(),1);
++}
++
+ u8 z80_device::opcode_read()
+ {
+ 	return m_opcodes.read_byte(PC);
+@@ -642,6 +665,8 @@
+ 
+ void z80_device::device_start()
+ {
++	m_emucap_sound.halted = &m_halt;
++	machine().add_notifier(MACHINE_NOTIFY_RESET, machine_notify_delegate(&z80_device::emucap_sound_epoch, this));
+ 	save_item(NAME(PRVPC));
+ 	save_item(NAME(PC));
+ 	save_item(NAME(SP));
+@@ -760,6 +785,7 @@
+  ****************************************************************************/
+ void z80_device::device_reset()
+ {
++	if (m_emucap_sound.enabled) ++m_emucap_sound.resets;
+ 	leave_halt();
+ 
+ 	m_ref = 0xffff00;
+--- a/src/devices/cpu/z80/z80.lst
++++ b/src/devices/cpu/z80/z80.lst
+@@ -44,6 +44,20 @@
+ 	@wm_sp %dd >> 8
+ 	@wm_sp %dd
+ 
++macro   first_rop
++	m_m1_cycles-2 !! TDAT8 = opcode_read(); if (!access_to_be_redone_noclear()) emucap_first_m1(TDAT8);
++	// TODO based on ULA contention analyzes refresh must send already incremented R.
++	if (refresh_en)
++		m_refresh_cb((I << 8) | (R2 & 0x80) | (R & 0x7f), 0x00, 0xff);
++	+ 2
++	PC++;
++	R++;
++	Q = QT;
++	QT = YXF;
++
++macro   r800:first_rop
++	@rop
++
+ macro   rop
+ 	m_m1_cycles-2 !! TDAT8 = opcode_read();
+ 	// TODO based on ULA contention analyzes refresh must send already incremented R.
+@@ -888,6 +902,7 @@
+ 	goto process;
+ 
+ macro   take_nmi
++	if (m_emucap_sound.enabled) ++m_emucap_sound.nmi_entries;
+ 	// Check if processor was halted
+ 	leave_halt();
+ 	if (HAS_LDAIR_QUIRK)
+@@ -949,6 +964,7 @@
+ }
+ 
+ macro   take_interrupt
++	if (m_emucap_sound.enabled) ++m_emucap_sound.irq_entries;
+ 	// check if processor was halted
+ 	leave_halt();
+ 	// clear both interrupt flip flops
+@@ -1089,13 +1105,14 @@
+ 		if (m_halt) { // SA_HALT
+ 			debugger_wait_hook();
+ 			@rop
++			if (m_emucap_sound.enabled) ++m_emucap_sound.refreshes;
+ 			PC--;
+ 			continue;
+ 		}
+ 	}
+ 	PRVPC = PC;
+ 	debugger_instruction_hook(PC);
+-	@rop
++	@first_rop
+ 	m_ref = (0x00 << 16) | (TDAT8 << 8);
+ 	goto process;
+ 
+--- a/src/mame/snk/neogeo.cpp
++++ b/src/mame/snk/neogeo.cpp
+@@ -1347,6 +1347,15 @@
+ 	m_bank_audio_cart[1]->set_entry(0x0e);
+ 	m_bank_audio_cart[2]->set_entry(0x06);
+ 	m_bank_audio_cart[3]->set_entry(0x02);
++
++	auto &trace = downcast<z80_device &>(*m_audiocpu).m_emucap_sound;
++	trace.enable(m_audiocpu.target());
++	trace.cd_ram = false;
++	trace.main_bank = m_bank_audio_main.target();
++	std::copy_n(m_bank_audio_cart, 4, trace.banks);
++	trace.cart = ROM; trace.cart_size = len;
++	trace.bios = m_region_audiobios ? m_region_audiobios->base() : nullptr;
++	trace.bios_size = m_region_audiobios ? m_region_audiobios->bytes() : 0;
+ }
+ 
+ void neogeo_base_state::init_ym()
+@@ -1635,9 +1644,8 @@
+ 
+ void neogeo_base_state::device_post_load()
+ {
+-	// The CD models map the sound CPU to RAM and have no audio ROM bank.
+-	if (m_bank_audio_main)
+-		m_bank_audio_main->set_entry(m_use_cart_audio);
++	// memory_bank saves its actual selected entry. In particular AES can boot
++	// with entry 1 while the fixed-layer control latch is still 0.
+ 	set_pens();
+ }
+ 
+--- a/src/mame/snk/neogeocd.cpp
++++ b/src/mame/snk/neogeocd.cpp
+@@ -24,6 +24,7 @@
+ ****************************************************************************/
+ 
+ #include "emu.h"
++#include "cpu/z80/z80.h"
+ #include "neogeo.h"
+ 
+ #include "megacdcd.h"
+@@ -844,6 +845,9 @@
+ 
+ void ngcd_state::machine_start()
+ {
++	auto &trace = downcast<z80_device &>(*m_audiocpu).m_emucap_sound;
++	trace.enable(m_audiocpu.target());
++	trace.cd_ram = true;
+ 	aes_base_state::machine_start();
+ 
+ 	// set curr_slot to 0, so to allow checking m_slots[m_curr_slot] != nullptr
+--- a/src/frontend/mame/luaengine_debug.cpp
++++ b/src/frontend/mame/luaengine_debug.cpp
+@@ -19,6 +19,7 @@
+ #include "debug/textbuf.h"
+ #include "debugger.h"
+ #include "emucap_m68k_trace.h"
++#include "emucap_neogeo_z80.h"
+ #include "emucap_i386_trace.h"
+ #include "emucap_media_generation.h"
+ #include "diimage.h"
+@@ -419,6 +420,17 @@
+ 					steps = num.as<int>();
+ 				dev.single_step(steps);
+ 			});
++	device_debug_type.set_function("emucap_neoz80_trace", [] (device_debug &debug, std::string cmd, u64 arg, u64 count) -> std::string {
++		auto *base = emucap_neogeo_z80::find(&debug.device());
++		if (!base) return "UNAVAILABLE";
++		auto &trace = static_cast<emucap_neogeo_z80 &>(*base);
++		if (cmd == "available") return "OK";
++		auto &exec = debug.device().execute();
++		if (cmd == "status") return std::to_string(trace.refreshes) + " " + std::to_string(trace.irq_entries) + " " +
++			std::to_string(trace.nmi_entries) + " " + std::to_string(trace.resets) + " " +
++			std::to_string(exec.suspended(SUSPEND_REASON_HALT)) + " " + std::to_string(exec.suspended(SUSPEND_REASON_RESET)) + " " + std::to_string(*trace.halted != 0);
++		return trace.command(cmd, arg, count, exec.total_cycles());
++	});
+ 	device_debug_type.set_function("emucap_m68k_trace", [] (device_debug &debug, std::string cmd, u64 arg, u64 count) -> std::string {
+ 		auto *trace = emucap_m68k_trace::find(&debug.device());
+ 		if (!trace) return "UNAVAILABLE";

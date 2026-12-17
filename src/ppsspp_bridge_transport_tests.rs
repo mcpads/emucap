@@ -653,6 +653,24 @@ fn cancellation_interrupts_a_continuously_readable_fragmented_message() {
     let (port, server) = websocket_server(move |socket| {
         frame_protocol_capability(socket);
         let step = read_json(socket);
+        // Keep the producer busy until it sees cancel, but bound the backlog
+        // of two-byte frames queued ahead of its terminal reply on Linux.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let limit: libc::c_int = 128 * 1024;
+            // SAFETY: the accepted socket is live and limit is a valid integer option.
+            let rc = unsafe {
+                libc::setsockopt(
+                    socket.get_ref().as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&limit as *const libc::c_int).cast(),
+                    std::mem::size_of_val(&limit) as libc::socklen_t,
+                )
+            };
+            assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+        }
         socket.get_mut().write_all(&[0x01, 0]).unwrap();
         let mut stream = socket.get_ref().try_clone().unwrap();
         let running = Arc::new(AtomicBool::new(true));
@@ -700,5 +718,49 @@ fn cancellation_interrupts_a_continuously_readable_fragmented_message() {
     assert_eq!(result["reason"], "cancelled");
     assert!(start.elapsed() < Duration::from_secs(1));
     trigger.join().unwrap();
+    server.join().unwrap();
+}
+
+#[test]
+fn verified_recording_stop_consumes_only_one_new_matching_notification() {
+    let frame = 19u64;
+    let tick = 1_353_441_239u64;
+    let notice = json!({"event":"cpu.stepping","pc":0x8000000,"ticks":tick,
+        "reason":"ui.frameAdvance","relatedAddress":frame});
+    let mut keep = vec![notice.clone()];
+    for (key, value) in [
+        ("ticket", json!("other-command")),
+        ("hit", json!({"kind":"exec"})),
+        ("relatedAddress", json!(frame - 1)),
+        ("ticks", json!(tick + 1)),
+        ("reason", json!("cpu.breakpoint")),
+    ] {
+        let mut other = notice.clone();
+        other[key] = value;
+        keep.push(other);
+    }
+    let queued = keep.clone();
+    let (port, server) = websocket_server(move |socket| {
+        for batch in [
+            vec![queued[0].clone()],
+            [vec![notice], queued[1..].to_vec()].concat(),
+        ] {
+            let request = read_json(socket);
+            for msg in batch {
+                socket.send(Message::Text(msg.to_string().into())).unwrap();
+            }
+            socket
+                .send(Message::Text(request.to_string().into()))
+                .unwrap();
+        }
+    });
+    let mut ws =
+        TungsteniteWs::connect(port, Duration::from_secs(2), TEST_NATIVE_DEBUG_TOKEN).unwrap();
+    ws.call("before", json!({})).unwrap();
+    ws.mark_recording_step();
+    ws.call("finish", json!({})).unwrap();
+    ws.consume_recording_stop(frame, tick);
+    ws.consume_recording_stop(frame, tick);
+    assert_eq!(ws.drain_events(), keep);
     server.join().unwrap();
 }

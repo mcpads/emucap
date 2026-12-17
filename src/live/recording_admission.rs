@@ -24,6 +24,8 @@ struct Candidate {
     deadline: Instant,
 }
 
+/// A deliberate stop while waiting for a producer returns `Ok(None)`.
+/// Authentication deadlines and socket failures remain errors.
 pub(super) fn accept_authenticated(
     listener: &TcpListener,
     token: &str,
@@ -31,11 +33,11 @@ pub(super) fn accept_authenticated(
     deadline: Instant,
     stop: &AtomicBool,
     poll: Duration,
-) -> Result<BufReader<TcpStream>, String> {
+) -> Result<Option<BufReader<TcpStream>>, String> {
     let mut candidates = VecDeque::<Candidate>::new();
     loop {
         if stop.load(Ordering::Acquire) {
-            return Err("recording sink stopped before authentication".into());
+            return Ok(None);
         }
         if Instant::now() >= deadline {
             return Err("recording sink authentication deadline exceeded".into());
@@ -109,7 +111,7 @@ pub(super) fn accept_authenticated(
                             .get_ref()
                             .set_read_timeout(Some(poll))
                             .map_err(|e| e.to_string())?;
-                        return Ok(candidate.reader);
+                        return Ok(Some(candidate.reader));
                     }
                 }
                 // An unauthenticated peer owns no recording lifecycle or failure outcome.

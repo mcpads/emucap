@@ -1,9 +1,15 @@
 //! Initial Nintendo 64 adapter backed by a debugger-enabled Mupen64Plus core.
 
+#[path = "n64_adapter_capabilities.rs"]
+mod capabilities;
 #[path = "n64_adapter_input.rs"]
 mod input;
+#[path = "n64_adapter_pi_dma.rs"]
+mod pi_dma;
 #[path = "n64_adapter_poll.rs"]
 mod poll;
+#[path = "n64_adapter_rsp.rs"]
+mod rsp;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{c_char, c_int, c_void, CStr};
@@ -33,6 +39,10 @@ mod lifecycle;
 mod observation;
 #[path = "n64_adapter_prepare.rs"]
 mod prepare;
+#[path = "n64_adapter_provenance.rs"]
+mod provenance;
+#[path = "n64_adapter_recording.rs"]
+mod recording;
 use prepare::set_config_int;
 #[path = "n64_adapter_temporal_owner.rs"]
 mod temporal_owner;
@@ -47,8 +57,8 @@ use library::{
     close_library, cstr, load_api, open_library, path_cstring, platform_library, symbol,
 };
 use lifecycle::{
-    current_readiness, debug_init_callback, debug_log_callback, debug_update_callback,
-    debug_vi_callback, reset_observation_state, state_callback,
+    debug_init_callback, debug_log_callback, debug_update_callback, debug_vi_callback,
+    reset_observation_state, state_callback,
 };
 
 const CORE_API_VERSION: c_int = 0x020001;
@@ -74,6 +84,7 @@ const M64P_CPU_PC: c_int = 1;
 const M64P_CPU_REG_REG: c_int = 2;
 const M64P_CPU_REG_HI: c_int = 3;
 const M64P_CPU_REG_LO: c_int = 4;
+const M64P_CPU_REG_COP0: c_int = 5;
 const M64PLUGIN_RSP: c_int = 1;
 const M64PLUGIN_GFX: c_int = 2;
 const M64PLUGIN_INPUT: c_int = 4;
@@ -192,7 +203,11 @@ type PluginShutdown = unsafe extern "C" fn() -> c_int;
 
 #[derive(Clone, Copy)]
 struct Api {
+    trace: Option<recording::Exports>,
     core_set_state_boundary_callback: unsafe extern "C" fn(u32, extern "C" fn()) -> c_int,
+    core_set_poll_replay_callback:
+        unsafe extern "C" fn(u32, extern "C" fn(u32, u64, u64) -> u32) -> c_int,
+    core_poll_position: unsafe extern "C" fn(*mut u64) -> u64,
     core_set_poll_callback: unsafe extern "C" fn(u32, extern "C" fn(u32)) -> c_int,
     core_emucap_input: unsafe extern "C" fn(u32, u32, u32, u32, i32, i32) -> c_int,
     core_shutdown: CoreShutdown,
@@ -206,6 +221,7 @@ struct Api {
     debug_get_state: DebugGetState,
     debug_step: DebugStep,
     debug_get_cpu_data_ptr: DebugGetCpuDataPtr,
+    debug_last_dispatch: unsafe extern "C" fn(*mut u64, u32) -> c_int,
     debug_mem_read8: DebugMemRead8,
     debug_mem_read_rdram: DebugMemReadRdram,
     debug_mem_write8: DebugMemWrite8,
@@ -260,6 +276,7 @@ pub struct Mupen64PlusHost {
     core_handle: *mut c_void,
     plugins: Vec<Plugin>,
     rom_path: PathBuf,
+    recording_identity: Option<provenance::RecordingIdentity>,
     name: Option<String>,
     launch_id: Option<String>,
     build: String,
@@ -268,6 +285,16 @@ pub struct Mupen64PlusHost {
     frozen: bool,
     frame_paused: bool,
     request_cancellation: crate::live::link::RequestCancellation,
+    recording: Option<crate::live::recording_capability::RecordingCapability>,
+    recording_progress: crate::live::reconnect::owned::RecordingProgress,
+    entry_requested: bool,
+    launch_trace: Option<(u64, u32)>,
+    compact_trace: Option<recording::CompactFrame>,
+    rsp_profile: Option<rsp::Api>,
+    trace_on_vi: bool,
+    pi_dma_active: bool,
+    recording_deadline: Option<std::time::Instant>,
+    last_recording: Option<Value>,
     producer_ownership: Option<crate::live::temporal::owner::ProducerOwnership>,
     frame_clock_synchronized: bool,
     controller: input::ControllerState,
@@ -306,20 +333,6 @@ impl Mupen64PlusHost {
         MupenExecution(self.api)
     }
 
-    pub fn release_initial_pause(&self) -> N64Result<()> {
-        wait_until("debugger initialization", OPERATION_DEADLINE, || {
-            DEBUG_READY.load(Ordering::Acquire)
-        })?;
-        check_core("DebugSetRunState(running)", unsafe {
-            (self.api.debug_set_run_state)(M64P_DBG_RUNSTATE_RUNNING)
-        })?;
-        check_core("DebugStep(initial release)", unsafe {
-            (self.api.debug_step)()
-        })?;
-        INITIAL_RELEASED.store(true, Ordering::Release);
-        Ok(())
-    }
-
     pub fn terminal_reason() -> Option<String> {
         if observation::CONTROL_UNVERIFIED.load(Ordering::Acquire) {
             return Some("execution_speed policy is unverified".into());
@@ -347,23 +360,39 @@ impl Mupen64PlusHost {
             "hello" => self.hello(),
             "status" => self.status(),
             "get_rom_info" => self.get_rom_info(),
+            "record_window" if self.records_rsp() => rsp::record(self, &request.params),
+            "save_state" | "load_state" | "load_state_verified" if self.rsp_profile.is_some() => {
+                Err(N64Error::BadState(
+                    "cxd4 internal state is outside the native save format".into(),
+                ))
+            }
+            "record_window" if self.recording_ready() => self.record_window(&request.params),
+            "abort_recording" if self.recording_ready() => Ok(json!({"status":"not_active"})),
             "get_state" => self.get_state(),
             "read_memory" => self.read_memory(&request.params),
             "write_memory" => self.write_memory(&request.params),
             "pause" => self.pause(&request.params),
             "resume" => self.resume(&request.params),
             "step" => self.step(&request.params),
+            "step_vertical_interrupts" => {
+                self.step_with_frame_gate(&request.params, FrameGateTrigger::NextVi)
+            }
             "step_input_polls" => {
                 self.step_with_frame_gate(&request.params, FrameGateTrigger::NextPoll)
             }
             "read_input_polls" => self.read_input_polls(&request.params),
+            "queue_input_poll_replay" => self.queue_input_poll_replay(&request.params),
             "run_frames" => self.run_frames(&request.params),
             "step_instructions" => self.step_instructions(&request.params),
             "set_input" => self.set_input(&request.params),
             "press_buttons" => self.press_buttons(&request.params),
             "screenshot" => self.screenshot(),
             "save_state" => self.save_state(&request.params),
-            "load_state" => self.load_state(&request.params),
+            "load_state" | "load_state_verified" => self.load_state(
+                &request.params,
+                request.method == "load_state_verified"
+                    || request.params.get("expected_sha256").is_some(),
+            ),
             "reset" => self.reset(&request.params),
             "set_breakpoint" => self.set_breakpoint(&request.params),
             "clear_breakpoint" => self.clear_breakpoint(&request.params),
@@ -395,65 +424,9 @@ impl Mupen64PlusHost {
         }
     }
 
-    fn hello(&self) -> N64Result<Value> {
-        let methods = self.methods();
-        let active_exceptions = self.active_exceptions();
-        let mut value = json!({
-            "protocol_version": PROTOCOL_VERSION,
-            "system": "n64",
-            "adapter": "mupen64plus-native",
-            "backend": "mupen64plus-core",
-            "debugger": true,
-            "methods": methods,
-            "memory_types": ["rdram"],
-            "state_groups": ["cpu"],
-            "cpu_targets": [{
-                "id":"main", "aliases":["r4300", "maincpu", "mips"], "default":true,
-                "disassembly_modes":["auto", "mips"]
-            }],
-            "region_sizes": {"rdram": RDRAM_SIZE},
-            "breakpoint_kinds": debug::breakpoint_kinds(),
-            "input_buttons": INPUT_BUTTONS,
-            "input_axes": input::axes_capability(),
-            "input_poll_capability":poll::capability(),
-            "input_poll_count":poll::POLL_COUNT.load(Ordering::Acquire),
-            "host_features": if self.launch_id.is_some() { vec!["scoped_controller_input"] } else { vec![] },
-            "execution_limits": {
-                "max_sync_advance_count": MAX_STEP_COUNT,
-                "max_sync_operation_ms":
-                    crate::live::temporal::MAX_SYNC_OPERATION_TIME.as_millis() as u64,
-                "frame": {
-                    "max_count": MAX_STEP_COUNT
-                }
-            },
-            "contracts": crate::contracts::advertisement_value(&active_exceptions),
-            "capability_notes": {
-                "implemented_methods": methods,
-                "step_units": json!(["frames", "instructions", "input_polls"]),
-                "step_cpus": ["r4300"],
-                "execution_mode": "pure_interpreter",
-                "rsp_observation": "not_exposed",
-                "frame_source": "rendered_frame_callback",
-                "display": self.display
-            },
-            "content": self.rom_path.display().to_string(),
-            "build": self.build,
-            "memory_batch_capability": Self::memory_batch_capability(),
-            "execution_speed_capability": Self::execution_speed_capability(),
-        });
-        let object = value.as_object_mut().expect("N64 hello object");
-        if let Some(name) = &self.name {
-            object.insert("name".into(), json!(name));
-        }
-        if let Some(launch_id) = &self.launch_id {
-            object.insert("launch_id".into(), json!(launch_id));
-        }
-        Ok(value)
-    }
-
     fn status(&mut self) -> N64Result<Value> {
         self.drain_debug_update()?;
-        let readiness = current_readiness(self.display);
+        let readiness = self.readiness();
         let connected = readiness.is_ready();
         if connected {
             self.frozen = (self.frame_paused && frame_gate_is_blocked())
@@ -480,18 +453,18 @@ impl Mupen64PlusHost {
             "input_buttons": INPUT_BUTTONS,
             "input_axes": input::axes_capability(),
             "input_poll_capability":poll::capability(),
+            "processor_clock_capability":debug::clock_capability(self.recording_identity.is_some()),
             "input_poll_count":poll::POLL_COUNT.load(Ordering::Acquire),
             "host_features": if self.launch_id.is_some() { vec!["scoped_controller_input"] } else { vec![] },
-            "execution_limits": {
-                "max_sync_advance_count": MAX_STEP_COUNT,
-                "max_sync_operation_ms":
-                    crate::live::temporal::MAX_SYNC_OPERATION_TIME.as_millis() as u64,
-                "frame": {
-                    "max_count": MAX_STEP_COUNT
-                }
-            },
+            "execution_limits": Self::execution_limits(),
             "input_override": self.controller.public(),
         });
+        if self.recording_ready() {
+            value["recording"] = json!({"capability_revision":self.recording.as_ref().unwrap().revision,
+                "active":false,"capture_id":null,"frame":self.public_frame(),"frame_domain":"rendered_frame_callback",
+                "last":self.last_recording});
+        }
+        self.describe_cold_launch(&mut value);
         if let Some((operation, baseline)) = &self.input_baseline {
             value["input_override"]["scope"] = json!("request");
             value["input_override"]["operation_id"] = json!(operation);
@@ -689,15 +662,17 @@ impl Mupen64PlusHost {
     ) -> N64Result<Value> {
         require_r4300(params)?;
         self.require_frozen("callback step")?;
-        let polling = first_trigger == FrameGateTrigger::NextPoll;
-        let unit = if polling { "input_polls" } else { "frames" };
-        let clock = || {
-            if polling {
-                poll::POLL_COUNT.load(Ordering::Acquire)
-            } else {
-                FRAME_COUNT.load(Ordering::Acquire)
+        let rendering = first_trigger == FrameGateTrigger::NextFrame;
+        let (unit, counter) = match first_trigger {
+            FrameGateTrigger::NextFrame => ("frames", &FRAME_COUNT),
+            FrameGateTrigger::NextPoll => ("input_polls", &poll::POLL_COUNT),
+            FrameGateTrigger::NextVi => ("vertical_interrupts", &VI_COUNT),
+            FrameGateTrigger::ScreenshotCompleted => {
+                return Err(N64Error::BadParams("invalid callback step trigger".into()));
             }
         };
+        let clock = || counter.load(Ordering::Acquire);
+        let vi_before = VI_COUNT.load(Ordering::Acquire);
         let public_before = self.public_frame();
         let poll_before = poll::POLL_COUNT.load(Ordering::Acquire);
         let count = optional_num(params, "count")?
@@ -708,17 +683,28 @@ impl Mupen64PlusHost {
                 "frame step count must be in 1..={MAX_STEP_COUNT}, got {count}"
             )));
         }
-        let deadline = crate::live::temporal::OperationDeadline::after(
-            crate::live::temporal::MAX_SYNC_OPERATION_TIME,
-        );
-        // A frame takes longer at a slow target; the stuck-render bound scales with it.
-        let frame_wait = self.native_pacing().map_or(OPERATION_DEADLINE, |pacing| {
-            pacing.frame_wait(OPERATION_DEADLINE)
-        });
+        let budget = self
+            .recording_deadline
+            .map_or(crate::live::temporal::MAX_SYNC_OPERATION_TIME, |at| {
+                at.saturating_duration_since(std::time::Instant::now())
+            });
+        if budget.is_zero() {
+            return Err(N64Error::Timeout("recording frame budget"));
+        }
+        let deadline = crate::live::temporal::OperationDeadline::after(budget);
+        // A recording may execute millions of instrumented dispatches before the
+        // next park. Its admitted wall-clock budget also bounds that wait.
+        let frame_wait = if self.recording_deadline.is_some() {
+            budget
+        } else {
+            self.native_pacing().map_or(OPERATION_DEADLINE, |pacing| {
+                pacing.frame_wait(OPERATION_DEADLINE)
+            })
+        };
 
         let mut release_debugger_pause = !self.frame_paused;
         let mut frame_before = clock();
-        let mut frame_before_verified = polling || self.frame_clock_synchronized;
+        let mut frame_before_verified = !rendering || self.frame_clock_synchronized;
         let mut current_frame = frame_before;
         for index in 0..count {
             if self.request_cancellation.is_cancelled() {
@@ -735,12 +721,12 @@ impl Mupen64PlusHost {
                 return Ok(json!({
                     "status": "interrupted", "reason": "host_deadline", "unit": unit,
                     "count": index, "requested": count, "completed": index, "cpu": "r4300",
-                    "frame": if polling {self.public_frame()} else {current_frame}, "state": "frozen",
+                    "frame": if !rendering {self.public_frame()} else {current_frame}, "state": "frozen",
                 }));
             }
             let continuing_from_frame_barrier = self.frame_paused;
             let observed_before = clock();
-            let observed_before_verified = polling || self.frame_clock_synchronized;
+            let observed_before_verified = !rendering || self.frame_clock_synchronized;
             let debug_before = UPDATE_COUNT.load(Ordering::Acquire);
             let trigger = first_trigger;
             arm_frame_gate(trigger)?;
@@ -809,7 +795,7 @@ impl Mupen64PlusHost {
                                 ));
                             }
                             self.frame_paused = true;
-                            if !polling {
+                            if rendering {
                                 self.frame_clock_synchronized = true;
                             }
                             index + 1
@@ -891,7 +877,7 @@ impl Mupen64PlusHost {
                 frame_before = observed.saturating_sub(1);
                 frame_before_verified = true;
             }
-            if !polling {
+            if rendering {
                 self.frame_clock_synchronized = true;
             }
             current_frame = observed;
@@ -909,40 +895,12 @@ impl Mupen64PlusHost {
             "cpu": "r4300",
             "state": "frozen",
             "pc": LAST_PC.load(Ordering::Acquire),
-            "frame_before": if polling {public_before} else {frame_before},
+            "frame_before": if !rendering {public_before} else {frame_before},
+            "vi_before":vi_before,
             "input_polls_before":poll_before,
             "input_polls_after":poll::POLL_COUNT.load(Ordering::Acquire),
-            "frame": if polling {self.public_frame()} else {current_frame},
+            "frame": if !rendering {self.public_frame()} else {current_frame},
             "frame_before_verified": frame_before_verified,
-            "vi_count": VI_COUNT.load(Ordering::Acquire)
-        }))
-    }
-
-    fn get_state(&self) -> N64Result<Value> {
-        self.require_frozen("get_state")?;
-        let pc_ptr = unsafe { (self.api.debug_get_cpu_data_ptr)(M64P_CPU_PC) } as *const u32;
-        let regs_ptr = unsafe { (self.api.debug_get_cpu_data_ptr)(M64P_CPU_REG_REG) } as *const u64;
-        let hi_ptr = unsafe { (self.api.debug_get_cpu_data_ptr)(M64P_CPU_REG_HI) } as *const u64;
-        let lo_ptr = unsafe { (self.api.debug_get_cpu_data_ptr)(M64P_CPU_REG_LO) } as *const u64;
-        if pc_ptr.is_null() || regs_ptr.is_null() || hi_ptr.is_null() || lo_ptr.is_null() {
-            return Err(N64Error::BadState(
-                "Mupen64Plus returned a null R4300 state pointer".into(),
-            ));
-        }
-        let mut registers = serde_json::Map::new();
-        for index in 0..32 {
-            registers.insert(format!("r{index}"), json!(unsafe { *regs_ptr.add(index) }));
-        }
-        registers.insert("pc".into(), json!(unsafe { *pc_ptr }));
-        registers.insert("hi".into(), json!(unsafe { *hi_ptr }));
-        registers.insert("lo".into(), json!(unsafe { *lo_ptr }));
-        Ok(json!({
-            "cpu": "r4300",
-            "state": registers,
-            "frame": self.public_frame(),
-            "rendered_frame": FRAME_COUNT.load(Ordering::Acquire),
-            "rendered_frame_observed": FRAME_SEEN.load(Ordering::Acquire),
-            "rendered_frame_synchronized": self.frame_clock_synchronized,
             "vi_count": VI_COUNT.load(Ordering::Acquire)
         }))
     }
@@ -985,7 +943,7 @@ impl Mupen64PlusHost {
     }
 
     fn require_connected(&self) -> N64Result<()> {
-        let readiness = current_readiness(self.display);
+        let readiness = self.readiness();
         if readiness.is_ready() {
             Ok(())
         } else {
@@ -994,18 +952,6 @@ impl Mupen64PlusHost {
                 readiness.label()
             )))
         }
-    }
-
-    fn methods(&self) -> Vec<&'static str> {
-        methods_for(self.display)
-    }
-
-    fn public_frame(&self) -> u64 {
-        FRAME_COUNT.load(Ordering::Acquire)
-    }
-
-    fn active_exceptions(&self) -> Vec<&'static str> {
-        exceptions_for(self.display)
     }
 
     fn require_frozen(&self, operation: &str) -> N64Result<()> {
@@ -1093,7 +1039,9 @@ fn methods_for(_display: bool) -> Vec<&'static str> {
     let mut methods = BASE_METHODS.to_vec();
     methods.extend([
         "step_input_polls",
+        "step_vertical_interrupts",
         "read_input_polls",
+        "queue_input_poll_replay",
         "save_state",
         "load_state",
         "step",

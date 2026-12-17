@@ -1,0 +1,21 @@
+--- a/core/reios/reios.cpp
++++ b/core/reios/reios.cpp
+@@ -1,2 +1,3 @@
++#include "emucap.h"
+ /*
+ 	Extremely primitive bios replacement
+@@ -662,4 +663,5 @@
+ 			throw FlycastException(strprintf(i18n::T("Failed to open ELF %s"), settings.content.path.c_str()));
+ 		reios_setup_state(0x8C010000);
++		emucap_elf_loaded();
+ 	}
+ 	else {
+--- a/core/hw/sh4/interpr/sh4_interpreter.cpp
++++ b/core/hw/sh4/interpr/sh4_interpreter.cpp
+@@ -30,4 +30,6 @@
+ {
+ 	u32 addr = ctx->pc;
++	if (g_emucap_elf_entry_pending)
++		emucap_elf_entry_before_fetch(addr);
+ 	if (!mmu_enabled() && (addr & 1))
+ 		// address error

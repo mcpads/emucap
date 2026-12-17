@@ -1,5 +1,5 @@
 use super::*;
-use std::io::Read;
+use std::io::{Read, Write};
 
 pub(super) const INPUT_BUTTONS: &[&str] = &[
     "0",
@@ -416,6 +416,19 @@ pub(super) fn sha256_file(path: &Path) -> Np2kaiResult<String> {
 
 pub(super) fn atomic_write(path: &Path, data: &[u8]) -> Np2kaiResult<()> {
     crate::path_safety::atomic_write_file(path, data)?;
+    Ok(())
+}
+
+pub(super) fn write_new(path: &Path, data: &[u8]) -> Np2kaiResult<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| Np2kaiError::BadParams("missing output parent".into()))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(data)?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist_noclobber(path)
+        .map_err(|error| error.error)?;
     Ok(())
 }
 

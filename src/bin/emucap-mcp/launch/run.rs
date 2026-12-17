@@ -2,100 +2,26 @@ use super::plan::*;
 use super::*;
 use crate::args::LaunchExecutionProfileArgs;
 
-fn transition_rejection(
-    reason: EntryReason,
-    status: serde_json::Value,
-    current: Option<&emucap::live::runtime::CurrentManifest>,
-) -> serde_json::Value {
-    let (message, next_action) = match reason {
-        EntryReason::RuntimeMetadataInvalid => (
-            "runtime current capsule is unreadable; refusing to guess ownership",
-            "Inspect status.runtime_diagnostics and repair or isolate the exact runtime metadata before launching.",
-        ),
-        EntryReason::ListenerBlocked | EntryReason::RuntimeCandidateAmbiguity => (
-            "listening_port is already occupied or has ambiguous runtime candidates; refusing launch",
-            "Inspect status and resolve the exact listener or runtime candidate without editing session files.",
-        ),
-        EntryReason::ListenerUnavailable => (
-            "listening_port is unavailable; refusing launch",
-            "Call bootstrap or status again to establish a listener.",
-        ),
-        EntryReason::FailurePreserved => (
-            "the current generation is preserving failure evidence; refusing replacement",
-            "Call get_failure_context before dismissing or replacing the failed generation.",
-        ),
-        EntryReason::TransportUncertain => (
-            "adapter control status is stalled or malformed; refusing to infer disconnection",
-            "Call status again or stop the exact managed generation before starting another launch.",
-        ),
-        EntryReason::LiveManagedGeneration => (
-            "an emulator is already connected or the current launch generation is still alive",
-            "Inspect status and reattach. Use replace=true only for an intentional replacement.",
-        ),
-        EntryReason::LiveUnmanagedGeneration => (
-            "an emulator is already connected but legacy or unmanaged ownership cannot be proven",
-            "Inspect status and stop the existing emulator through its verified owner before launching.",
-        ),
-        EntryReason::LeaseOccupied => (
-            "the current generation lease is held by another live controller",
-            "Wait for the current controller to release the lease.",
-        ),
-        EntryReason::LeaseUnknown => (
-            "the current generation lease holder is unverifiable",
-            "Inspect status and restore verifiable ownership; do not edit lease or link files.",
-        ),
-        EntryReason::BridgeExited => (
-            "the current emulator is alive but its required bridge exited",
-            "Inspect status and use replace=true only if terminating the exact managed generation is intended.",
-        ),
-        EntryReason::BridgeIdentityUnknown => (
-            "current bridge process identity is unknown; refusing unsafe transition",
-            "Verify bridge process identity and act only on the exact managed generation.",
-        ),
-        EntryReason::ProcessIdentityUnknown => (
-            "current process liveness is unknown; refusing unsafe transition",
-            "Verify process-start identity before retrying launch or replacement.",
-        ),
-        EntryReason::TransportReattach => (
-            "the current launch generation should be reattached instead of duplicated",
-            "Call status to reattach to the same generation.",
-        ),
-        EntryReason::ReadyNoHistory
-        | EntryReason::TerminalHistory
-        | EntryReason::OwnedHelperCleanupPending => (
-            "generation transition was rejected after its readiness classification changed",
-            "Call status and retry against the current generation.",
-        ),
-    };
-    let mut value = serde_json::json!({
-        "launched": false,
-        "reason": message,
-        "entry_reason": reason,
-        "status": status,
-        "next_action": next_action,
-    });
-    if let Some(current) = current {
-        value["runtime_instance"] = current.public_value();
-    }
-    if matches!(
-        reason,
-        EntryReason::LiveManagedGeneration | EntryReason::LiveUnmanagedGeneration
-    ) {
-        value["connected_emulator"] = value["status"]
-            .get("emulator_identity")
-            .cloned()
-            .unwrap_or(serde_json::Value::Null);
-    }
-    value
-}
+#[path = "transition_rejection.rs"]
+mod transition_rejection;
+use transition_rejection::transition_rejection;
 
 /// Actually launch an emulator (the `launch` tool): ensure the listener, capture this session's port +
 /// token, pick the adapter from the system/extension, and dispatch to that adapter's Rust orchestrator.
 /// Returns a JSON outcome. A system without a Rust orchestrator yet points back at launch_plan, so no
 /// existing flow breaks. The per-adapter spawn logic lives in emucap::launch::<adapter>, not here.
+#[cfg(test)]
 pub(crate) fn make_launch(
     link: &mut (dyn EmulatorLink + Send),
     a: &LaunchArgs,
+) -> serde_json::Value {
+    make_launch_with_import_root(link, a, None)
+}
+
+pub(crate) fn make_launch_with_import_root(
+    link: &mut (dyn EmulatorLink + Send),
+    a: &LaunchArgs,
+    import_root: Option<&emucap::mcp_files::MemoryImportRoot>,
 ) -> serde_json::Value {
     let control = match observe_control_state(link) {
         Ok(observation) => observation,
@@ -155,6 +81,17 @@ pub(crate) fn make_launch(
         });
     }
     let (adapter, module) = adapter_for_system_and_pc98_backend(system, a.pc98_backend);
+    if a.xbox_snapshot_hdd.is_some()
+        && (adapter != "xemu"
+            || a.execution_profile != Some(LaunchExecutionProfileArgs::InstructionRecording))
+    {
+        return serde_json::json!({"launched":false, "reason":"xbox_snapshot_hdd requires the Xbox instruction_recording profile"});
+    }
+    if adapter == "pcsx2" {
+        if let Err(error) = pcsx2_launch::check_boot_media(Path::new(&a.content_path)) {
+            return serde_json::json!({"launched": false, "reason": error.to_string(), "adapter": adapter});
+        }
+    }
     if adapter == "np2kai" && (a.display == Some(true) || a.content_path2.is_some()) {
         return serde_json::json!({
             "launched": false,
@@ -179,12 +116,101 @@ pub(crate) fn make_launch(
             "adapter": adapter,
         });
     }
+    if matches!(
+        a.execution_profile,
+        Some(
+            LaunchExecutionProfileArgs::RspLle
+                | LaunchExecutionProfileArgs::RspLleRepeatable
+                | LaunchExecutionProfileArgs::RspLleViRepeatable
+                | LaunchExecutionProfileArgs::RspLleViJointRepeatable
+        )
+    ) && (adapter != "mupen64plus" || a.display == Some(true))
+    {
+        return serde_json::json!({"launched":false,"reason":"rsp_lle requires a hidden Nintendo 64 launch"});
+    }
+    if matches!(
+        a.execution_profile,
+        Some(
+            LaunchExecutionProfileArgs::Pcsx2IopInterpreter
+                | LaunchExecutionProfileArgs::Pcsx2Vu0Micro
+                | LaunchExecutionProfileArgs::Pcsx2Vu1Micro
+        )
+    ) && (adapter != "pcsx2" || a.display == Some(true) || a.start_frozen)
+    {
+        return serde_json::json!({"launched":false,"reason":"the secondary interpreter profile requires a hidden PS2 launch with ordinary startup"});
+    }
+    if matches!(
+        a.execution_profile,
+        Some(
+            LaunchExecutionProfileArgs::FlycastAicaInterpreter
+                | LaunchExecutionProfileArgs::FlycastAicaRepeatable
+        )
+    ) && (adapter != "flycast" || a.display == Some(true) || a.start_frozen)
+    {
+        return serde_json::json!({"launched":false,"reason":"flycast_aica_interpreter requires a hidden Dreamcast launch with ordinary startup"});
+    }
+    let ps2_bios = a.execution_profile == Some(LaunchExecutionProfileArgs::Pcsx2BiosReset);
+    if ps2_bios && (adapter != "pcsx2" || a.display == Some(true) || !a.start_frozen) {
+        return serde_json::json!({"launched":false,"reason":"pcsx2_bios_reset requires a hidden PS2 launch with start_frozen=true"});
+    }
+    let ps2_entry = a.execution_profile == Some(LaunchExecutionProfileArgs::Pcsx2ElfEntry);
+    if ps2_entry
+        && (adapter != "pcsx2"
+            || a.display == Some(true)
+            || !a.start_frozen
+            || !std::path::Path::new(&a.content_path)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("elf")))
+    {
+        return serde_json::json!({"launched": false, "reason": "pcsx2_elf_entry requires a hidden standalone PS2 ELF and start_frozen=true"});
+    }
     let repeatable = a.execution_profile == Some(LaunchExecutionProfileArgs::Repeatable);
+    if a.execution_profile == Some(LaunchExecutionProfileArgs::InstructionRecording)
+        && (a.display == Some(true)
+            || !(adapter == "flycast"
+                || adapter == "dolphin"
+                || adapter == "mame_neogeo" && a.start_frozen
+                || adapter == "xemu" && cfg!(target_os = "macos") && a.start_frozen))
+    {
+        return serde_json::json!({
+            "launched": false,
+            "reason": "execution_profile=instruction_recording requires a hidden Dreamcast, headless GameCube/Wii, or a hidden Xbox (macOS) or Neo Geo launch with start_frozen=true",
+            "system": system,
+            "adapter": adapter,
+        });
+    }
+    if a.battery_path.is_some() && !super::battery::supported(adapter, system) {
+        return serde_json::json!({
+            "launched": false,
+            "reason": "battery_path is not supported by the selected adapter and system",
+            "system": system,
+            "adapter": adapter,
+        });
+    }
+    // Acquire byte-oriented caller input before a lease, process, or runtime generation changes.
+    // The retained import-root handle fixes both the selected member and the bytes used below.
+    let battery = match super::battery::declared(a, import_root) {
+        Ok(battery) => battery,
+        Err(error) => {
+            return serde_json::json!({
+                "launched": false,
+                "reason": "battery_path import was rejected",
+                "error": error.to_string(),
+            })
+        }
+    };
     if a.start_frozen
         && adapter != "mesen2"
         && adapter != "mednafen"
         && adapter != "np2kai"
+        && !ps2_bios
+        && !ps2_entry
+        && !(adapter == "mupen64plus" && !a.display.unwrap_or(false))
+        && adapter != "desmume_nds"
         && adapter != "xemu"
+        && !(matches!(adapter, "dolphin" | "flycast" | "mame_neogeo")
+            && a.execution_profile == Some(LaunchExecutionProfileArgs::InstructionRecording))
+        && !(adapter == "ppsspp" && !a.display.unwrap_or(false))
     {
         return serde_json::json!({
             "launched": false,
@@ -193,10 +219,14 @@ pub(crate) fn make_launch(
             "adapter": adapter,
         });
     }
-    if repeatable && system != "snes" && system != "md" {
+    if repeatable
+        && !matches!(system, "nes" | "snes" | "gb" | "gbc" | "gamegear" | "md")
+        && adapter != "np2kai"
+        && !(adapter == "ppsspp" && !a.display.unwrap_or(false))
+    {
         return serde_json::json!({
             "launched": false,
-            "reason": "execution_profile=repeatable is currently supported only for SNES and Mega Drive",
+            "reason": "execution_profile=repeatable requires NES, SNES, GB/GBC, Game Gear/Master System, Mega Drive, headless PSP, or PC-98 with the NP2kai backend",
             "system": system,
             "adapter": adapter,
         });
@@ -346,6 +376,25 @@ pub(crate) fn make_launch(
         });
     }
 
+    // Verify the selected broker before a replacement could signal an
+    // existing host. Shared relays have no port and direct links stage below.
+    let broker_binding = match link.stage_broker_launch(prepared.launch_id()) {
+        Ok(binding) => binding,
+        Err(error) => {
+            let _ = prepared.abort();
+            return serde_json::json!({
+                "launched": false,
+                "reason": "dedicated broker launch rejected before process transition",
+                "error": error.to_string(),
+            });
+        }
+    };
+    let mut abort_transition = || {
+        if broker_binding.is_some() {
+            link.finish_broker_launch(false);
+        }
+        let _ = prepared.abort();
+    };
     if let Some(current) = before_signal.as_ref() {
         match (current.process_state(), current.bridge_process_state()) {
             (ProcessState::Unknown, _) => {
@@ -354,18 +403,18 @@ pub(crate) fn make_launch(
                     status,
                     Some(current),
                 );
-                let _ = prepared.abort();
+                abort_transition();
                 return response;
             }
             (_, Some(ProcessState::Unknown)) => {
                 let response =
                     transition_rejection(EntryReason::BridgeIdentityUnknown, status, Some(current));
-                let _ = prepared.abort();
+                abort_transition();
                 return response;
             }
             (ProcessState::Alive, _) => {
                 if let Err(error) = current.terminate_owned_processes() {
-                    let _ = prepared.abort();
+                    abort_transition();
                     return serde_json::json!({
                         "launched": false,
                         "reason": "verified current generation could not be terminated for replacement",
@@ -376,7 +425,7 @@ pub(crate) fn make_launch(
             }
             (ProcessState::Exited, Some(ProcessState::Alive)) => {
                 if let Err(error) = current.terminate_owned_processes() {
-                    let _ = prepared.abort();
+                    abort_transition();
                     return serde_json::json!({
                         "launched": false,
                         "reason": "the emulator exited but its verified bridge could not be cleaned up",
@@ -389,23 +438,27 @@ pub(crate) fn make_launch(
         }
     }
 
-    let direct_reclaim = match link.stage_reclaim_token(prepared.reclaim_token()) {
-        Ok(true) => Some(prepared.reclaim_token()),
-        Ok(false) if token.is_none() => None,
-        Ok(false) => {
-            let _ = prepared.abort();
-            return serde_json::json!({
-                "launched": false,
-                "reason": "direct link cannot install a launch-generation reclaim capability",
-            });
-        }
-        Err(e) => {
-            let _ = prepared.abort();
-            return serde_json::json!({
-                "launched": false,
-                "reason": "failed to install launch reclaim capability",
-                "error": e.to_string(),
-            });
+    let direct_reclaim = if broker_binding.is_some() {
+        None
+    } else {
+        match link.stage_reclaim_token(prepared.reclaim_token()) {
+            Ok(true) => Some(prepared.reclaim_token()),
+            Ok(false) if token.is_none() => None,
+            Ok(false) => {
+                let _ = prepared.abort();
+                return serde_json::json!({
+                    "launched": false,
+                    "reason": "direct link cannot install a launch-generation reclaim capability",
+                });
+            }
+            Err(e) => {
+                let _ = prepared.abort();
+                return serde_json::json!({
+                    "launched": false,
+                    "reason": "failed to install launch reclaim capability",
+                    "error": e.to_string(),
+                });
+            }
         }
     };
 
@@ -420,6 +473,7 @@ pub(crate) fn make_launch(
         emucap::live::producer_auth::Boundary::BrokerProducer
     };
     let Some(front_root) = direct_reclaim.or(token.as_deref()) else {
+        link.finish_broker_launch(false);
         let _ = prepared.abort();
         return serde_json::json!({
             "launched": false,
@@ -447,8 +501,23 @@ pub(crate) fn make_launch(
     };
     let producer_key = Some(front_key.as_str());
     let mut outcome = match adapter {
-        "mesen2" => launch_mesen(port, producer_key, runtime, system, effective_args),
-        "mednafen" => launch_mednafen(port, producer_key, runtime, module, effective_args),
+        "mesen2" => launch_mesen(
+            port,
+            producer_key,
+            runtime,
+            system,
+            effective_args,
+            &battery,
+        ),
+        "mednafen" => launch_mednafen(
+            port,
+            producer_key,
+            runtime,
+            module,
+            effective_args,
+            content_identity.as_ref(),
+            &battery,
+        ),
         "flycast" => launch_flycast(port, producer_key, runtime, effective_args),
         "mame_pc98" => launch_mame(port, producer_key, runtime, effective_args),
         "np2kai" => launch_np2kai(port, producer_key, runtime, effective_args),
@@ -464,8 +533,14 @@ pub(crate) fn make_launch(
             super::openmsx::launch_openmsx(port, producer_key, runtime, system, effective_args)
         }
         "desmume_nds" => launch_desmume_nds(port, producer_key, runtime, effective_args),
-        "ppsspp" => launch_ppsspp(port, producer_key, runtime, effective_args),
-        "pcsx2" => launch_pcsx2(port, producer_key, runtime, effective_args),
+        "ppsspp" => super::ppsspp::launch_ppsspp(port, producer_key, runtime, effective_args),
+        "pcsx2" => super::pcsx2::launch_pcsx2(
+            port,
+            producer_key,
+            runtime,
+            effective_args,
+            content_identity.as_ref(),
+        ),
         "dolphin" => launch_dolphin(port, producer_key, runtime, system, effective_args),
         "xemu" => super::xemu::launch_xemu(port, producer_key, runtime, effective_args),
         _ => serde_json::json!({
@@ -527,6 +602,13 @@ pub(crate) fn make_launch(
         .get("execution_profile")
         .and_then(|value| serde_json::from_value(value.clone()).ok());
     manifest.content_identity = content_identity;
+    manifest.initial_file_identity = outcome
+        .get("initial_file_identity")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    manifest.battery_input = outcome
+        .get("battery_input")
+        .and_then(|value| serde_json::from_value(value.clone()).ok());
+    manifest.broker_binding = broker_binding;
     manifest.start_frozen = a.start_frozen || repeatable;
     let emulator_state = manifest.process_state();
     let bridge_state = manifest.bridge_process_state();
@@ -537,11 +619,13 @@ pub(crate) fn make_launch(
             let _ = emucap::launch::terminate_detached(bridge_pid);
         }
         let _ = emucap::launch::terminate_detached(emulator_pid);
+        let log_tail = super::log_tail::read(&outcome);
         let token_cleanup_error = abort_staged_reclaim(link, direct_reclaim);
         let _ = prepared.abort();
         let mut failure = serde_json::json!({
             "launched": false,
             "reason": "a launch process was not verifiably alive before the runtime generation became current",
+            "log_tail": log_tail,
             "emulator_process_state": emulator_state,
             "bridge_process_state": bridge_state,
             "launcher_outcome": outcome,
@@ -568,6 +652,8 @@ pub(crate) fn make_launch(
         |status| {
             if adapter == "dolphin" {
                 dolphin_launch::audio_output_ready(status, a.sound.unwrap_or(false))
+            } else if adapter == "mesen2" {
+                mesen_display_ready(status, a.display)
             } else {
                 Ok(true)
             }
@@ -576,18 +662,28 @@ pub(crate) fn make_launch(
         Ok(status) => status,
         Err(error) => {
             let _ = manifest.terminate_owned_processes();
+            let log_tail = super::log_tail::read(&outcome);
             let token_cleanup_error = abort_staged_reclaim(link, direct_reclaim);
             let _ = prepared.abort();
             let mut failure = serde_json::json!({
                 "launched": false,
                 "reason": "adapter did not become ready",
                 "error": error,
+                "log_tail": log_tail,
                 "launcher_outcome": outcome,
             });
             record_token_cleanup_error(&mut failure, token_cleanup_error);
             return failure;
         }
     };
+    if manifest.broker_binding.is_some()
+        && link.capabilities().identity.launch_id.as_deref() != Some(prepared.launch_id())
+    {
+        let _ = manifest.terminate_owned_processes();
+        link.finish_broker_launch(false);
+        let _ = prepared.abort();
+        return serde_json::json!({"launched":false, "reason":"broker attached a different generation"});
+    }
     if let Some(reason) = controlled_launch_contract_error(
         a.start_frozen || repeatable,
         repeatable,
@@ -637,8 +733,12 @@ pub(crate) fn make_launch(
     }
     if let Err(e) = prepared.commit(&manifest) {
         let _ = manifest.terminate_owned_processes();
+        if manifest.broker_binding.is_some() {
+            link.finish_broker_launch(false);
+        }
         let token_cleanup_error = token
             .as_deref()
+            .filter(|_| direct_reclaim.is_some())
             .and_then(|old| link.replace_reclaim_token(old).err())
             .map(|error| error.to_string());
         let _ = prepared.abort();
@@ -649,6 +749,9 @@ pub(crate) fn make_launch(
         });
         record_token_cleanup_error(&mut failure, token_cleanup_error);
         return failure;
+    }
+    if manifest.broker_binding.is_some() {
+        link.finish_broker_launch(true);
     }
     if let Some(obj) = outcome.as_object_mut() {
         obj.insert("launch_id".into(), serde_json::json!(prepared.launch_id()));
@@ -676,6 +779,9 @@ fn abort_staged_reclaim(
     link: &mut (dyn EmulatorLink + Send),
     reclaim_token: Option<&str>,
 ) -> Option<String> {
+    if reclaim_token.is_none() {
+        link.finish_broker_launch(false);
+    }
     reclaim_token.and_then(|token| {
         link.abort_staged_reclaim_token(token)
             .err()
@@ -699,10 +805,9 @@ fn record_token_cleanup_error(outcome: &mut serde_json::Value, error: Option<Str
 }
 
 pub(super) fn adapter_ready_timeout(adapter: &str) -> std::time::Duration {
-    // Mesen starts an Avalonia window and then loads the command-line Lua script. On macOS a cold
-    // display wake can make that path exceed the generic bridge budget even though the process is
-    // healthy. Both built-in and fallback paths use the same bounded 30-second budget; the
-    // built-in path additionally polls authenticated adapter readiness and process liveness.
+    // Both Mesen hosts load the adapter after starting the core. The GUI can also
+    // need a cold display wake on macOS. Keep the same bounded readiness budget
+    // while checking the live process and the authenticated native mode report.
     if adapter == "mesen2" || adapter == "xemu" {
         std::time::Duration::from_secs(30)
     } else {
@@ -816,7 +921,20 @@ pub(super) fn launch_mupen64plus(
         runtime: Some(runtime),
         display,
     };
-    match mupen64plus_launch::launch(&launch) {
+    let rsp_lle = match a.execution_profile {
+        Some(LaunchExecutionProfileArgs::RspLleViJointRepeatable) => {
+            Some(mupen64plus_launch::RspProfile::ViJointRepeatable)
+        }
+        Some(LaunchExecutionProfileArgs::RspLleViRepeatable) => {
+            Some(mupen64plus_launch::RspProfile::ViRepeatable)
+        }
+        Some(LaunchExecutionProfileArgs::RspLle) => Some(mupen64plus_launch::RspProfile::Lle),
+        Some(LaunchExecutionProfileArgs::RspLleRepeatable) => {
+            Some(mupen64plus_launch::RspProfile::Repeatable)
+        }
+        _ => None,
+    };
+    match mupen64plus_launch::launch_with_rsp_mode(&launch, a.start_frozen, rsp_lle) {
         Ok(launched) => serde_json::json!({
             "launched": true,
             "adapter": "mupen64plus",
@@ -825,6 +943,7 @@ pub(super) fn launch_mupen64plus(
             "port": port,
             "binary": binary.display().to_string(),
             "plugin_root": plugin_root.display().to_string(),
+            "execution_profile":rsp_lle.map(mupen64plus_launch::RspProfile::identity),
             "emucap_home": launched.runtime_home.display().to_string(),
             "host_build": host_build,
             "log": log.display().to_string(),
@@ -858,6 +977,7 @@ pub(super) fn launch_desmume_nds(
     };
     let display = a.display.unwrap_or(false);
     let spec = desmume_nds_launch::Launch {
+        start_frozen: a.start_frozen,
         binary: &binary,
         bridge: &bridge,
         content: &a.content_path,
@@ -889,161 +1009,6 @@ pub(super) fn launch_desmume_nds(
     }
 }
 
-/// PPSSPP/PSP leg of `make_launch`: spawn headless PPSSPP (debugger WebSocket) + the PSP WS bridge;
-/// a 2-process launch like NDS/MAME PC-98. Mirrors adapters/ppsspp/launch.sh.
-pub(super) fn launch_ppsspp(
-    port: u16,
-    token: Option<&str>,
-    runtime: RuntimeEnv<'_>,
-    a: &LaunchArgs,
-) -> serde_json::Value {
-    let Some(root) = find_repo_root() else {
-        return serde_json::json!({ "launched": false, "error": "emucap repository root was not found; set EMUCAP_REPO_ROOT" });
-    };
-    let display = a.display.unwrap_or(false);
-    // display=true (HITL) launches the PPSSPPSDL GUI build (a real window a human sees and plays);
-    // default headless launches PPSSPPHeadless. Both carry the same fork patch stack and speak the
-    // same debugger WebSocket, so the agent drives either identically.
-    let binary = if display {
-        let Some(gui) = ppsspp_launch::resolve_gui_binary(&root) else {
-            return serde_json::json!({ "launched": false, "reason": "PPSSPPSDL GUI binary was not found; for display=true, build the PPSSPPSDL target with adapters/ppsspp/build.sh or set EMUCAP_PPSSPP_GUI_BIN" });
-        };
-        gui
-    } else {
-        let Some(headless) = ppsspp_launch::resolve_binary(&root) else {
-            return serde_json::json!({ "launched": false, "reason": "PPSSPPHeadless binary was not found; build it with adapters/ppsspp/build.sh or set EMUCAP_PPSSPP_BIN" });
-        };
-        headless
-    };
-    let Some(bridge) = ppsspp_launch::resolve_bridge(&root) else {
-        return serde_json::json!({ "launched": false, "reason": "PSP bridge binary was not found; build emucap-ppsspp-bridge in release mode or set EMUCAP_PSP_BRIDGE_BIN" });
-    };
-    let log = match adapter_log_path(port, runtime, "ppsspp.log") {
-        Ok(path) => path,
-        Err(error) => return serde_json::json!({"launched": false, "error": error.to_string()}),
-    };
-    let spec = ppsspp_launch::Launch {
-        binary: &binary,
-        bridge: &bridge,
-        content: &a.content_path,
-        log_path: &log,
-        port,
-        name: a.name.as_deref(),
-        session_token: token,
-        runtime: Some(runtime),
-        display,
-    };
-    match ppsspp_launch::launch(&spec) {
-        Ok(launched) => serde_json::json!({
-            "launched": true,
-            "adapter": "ppsspp",
-            "pid": launched.ppsspp_pid,
-            "ppsspp_pid": launched.ppsspp_pid,
-            "bridge_pid": launched.bridge_pid,
-            "ws_port": launched.ws_port,
-            "display": display,
-            "port": port,
-            "binary": binary.display().to_string(),
-            "bridge": bridge.display().to_string(),
-            "log": log.display().to_string(),
-            "note": if display {
-                "Two-process launch with PPSSPP GUI and the PSP debugger WebSocket bridge. Opens a HITL window for human play through PPSSPP's native input mappings. The GUI boots without startBreak so the game runs immediately. On macOS, caffeinate keeps the display awake."
-            } else {
-                "Two-process launch with PPSSPPHeadless and the PSP debugger WebSocket bridge. PPSSPPHeadless runs without --timeout because that option terminates independently of WebSocket activity. If bridge spawn fails after PPSSPP starts, the Rust launcher terminates PPSSPP."
-            },
-            "next_action": "launch returns after the adapter connects",
-        }),
-        Err(e) => serde_json::json!({ "launched": false, "error": e.to_string() }),
-    }
-}
-
-/// PCSX2/PS2 leg of `make_launch`: start the pinned PINE fork with an isolated data root and relay
-/// its PINE socket through the Rust bridge.
-pub(super) fn launch_pcsx2(
-    port: u16,
-    token: Option<&str>,
-    runtime: RuntimeEnv<'_>,
-    a: &LaunchArgs,
-) -> serde_json::Value {
-    let Some(root) = find_repo_root() else {
-        return serde_json::json!({ "launched": false, "error": "emucap repository root was not found; set EMUCAP_REPO_ROOT" });
-    };
-    let Some(binary) = pcsx2_launch::resolve_binary(&root) else {
-        return serde_json::json!({
-            "launched": false,
-            "kind": "pcsx2-patch-required",
-            "reason": "compatible PCSX2 binary not found; run adapters/pcsx2/build.sh or set EMUCAP_PCSX2_BIN",
-        });
-    };
-    let host_build = match pcsx2_launch::require_compatible_build(&root, &binary) {
-        Ok(build) => build,
-        Err(error) => {
-            return serde_json::json!({
-                "launched": false,
-                "kind": "pcsx2-patch-required",
-                "error": error.to_string(),
-                "next_action": "adapters/pcsx2/build.sh",
-            });
-        }
-    };
-    let Some(bridge) = pcsx2_launch::resolve_bridge(&root) else {
-        return serde_json::json!({
-            "launched": false,
-            "reason": "PS2 bridge binary not found; run cargo build --release --bin emucap-pcsx2-bridge or set EMUCAP_PCSX2_BRIDGE_BIN",
-        });
-    };
-    let bios = match pcsx2_launch::resolve_bios() {
-        Ok(path) => path,
-        Err(error) => {
-            return serde_json::json!({
-                "launched": false,
-                "reason": error.to_string(),
-                "required_user_input": "Set EMUCAP_PCSX2_BIOS to an absolute path for a legally obtained PS2 BIOS file.",
-            });
-        }
-    };
-    let display = a.display.unwrap_or(false);
-    let log = match adapter_log_path(port, runtime, "pcsx2.log") {
-        Ok(path) => path,
-        Err(error) => return serde_json::json!({"launched": false, "error": error.to_string()}),
-    };
-    let launch = pcsx2_launch::Launch {
-        binary: &binary,
-        bridge: &bridge,
-        bios: &bios,
-        content: &a.content_path,
-        log_path: &log,
-        port,
-        name: a.name.as_deref(),
-        session_token: token,
-        runtime: Some(runtime),
-        display,
-    };
-    match pcsx2_launch::launch(&launch) {
-        Ok(launched) => serde_json::json!({
-            "launched": true,
-            "adapter": "pcsx2",
-            "system": "ps2",
-            "pid": launched.pcsx2_pid,
-            "pcsx2_pid": launched.pcsx2_pid,
-            "bridge_pid": launched.bridge_pid,
-            "pine_slot": launched.pine_slot,
-            "pine_socket": launched.pine_socket.map(|path| path.display().to_string()),
-            "data_root": launched.data_root.display().to_string(),
-            "display": display,
-            "port": port,
-            "binary": binary.display().to_string(),
-            "bridge": bridge.display().to_string(),
-            "host_build": host_build,
-            "bios": bios.display().to_string(),
-            "log": log.display().to_string(),
-            "isolation": "PCSX2 uses an emucap-owned launch-generation data root; the selected BIOS is referenced in place.",
-            "next_action": "launch returns after the adapter connects",
-        }),
-        Err(error) => serde_json::json!({ "launched": false, "error": error.to_string() }),
-    }
-}
-
 /// Flycast leg of `make_launch` (Dreamcast): resolve the built app and hand off with the isolated
 /// config seeding. Mute defaults on and the GDB stub off (the exec-BP path enables it explicitly).
 pub(super) fn launch_flycast(
@@ -1070,10 +1035,20 @@ pub(super) fn launch_flycast(
         mute: !a.sound.unwrap_or(false),
         gdb: false,
     };
-    match emucap::launch::flycast::launch(&spec) {
+    let recording = a.execution_profile == Some(LaunchExecutionProfileArgs::InstructionRecording);
+    let fixed_aica = a.execution_profile == Some(LaunchExecutionProfileArgs::FlycastAicaRepeatable);
+    let aica = fixed_aica
+        || a.execution_profile == Some(LaunchExecutionProfileArgs::FlycastAicaInterpreter);
+    match emucap::launch::flycast::launch_interpreters(
+        &spec,
+        recording || fixed_aica,
+        a.start_frozen,
+        aica,
+    ) {
         Ok(pid) => serde_json::json!({
             "launched": true,
             "adapter": "flycast",
+            "execution_profile": if fixed_aica {Some(emucap::launch::flycast::aica_repeatable_profile())} else {recording.then(emucap::launch::flycast::instruction_recording_profile)},
             "sound": a.sound.unwrap_or(false),
             "pid": pid,
             "port": port,
@@ -1136,10 +1111,13 @@ pub(super) fn launch_dolphin(
         display,
         sound: a.sound.unwrap_or(false),
     };
-    match dolphin_launch::launch(&launch) {
+    let recording = a.execution_profile == Some(LaunchExecutionProfileArgs::InstructionRecording);
+    match dolphin_launch::launch_recording_at_entry(&launch, recording, a.start_frozen) {
         Ok(pid) => serde_json::json!({
             "launched": true,
             "adapter": "dolphin",
+            "start_frozen":a.start_frozen,
+            "execution_profile": recording.then(|| dolphin_launch::recording_profile_for_host(system, host_build.host_api)),
             "system": system,
             "pid": pid,
             "display": display,

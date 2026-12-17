@@ -1,0 +1,206 @@
+diff --git i/src/cpu/CPUCore.cc w/src/cpu/CPUCore.cc
+index 5161e26..aae21e5 100644
+--- i/src/cpu/CPUCore.cc
++++ w/src/cpu/CPUCore.cc
+@@ -587,16 +587,17 @@ NEVER_INLINE uint8_t CPUCore<T>::RDMEMslow(unsigned address, unsigned cc, const
+ 	return result;
+ }
+ template<typename T> template<bool PRE_PB, bool POST_PB>
+-ALWAYS_INLINE uint8_t CPUCore<T>::RDMEM_impl2(unsigned address, unsigned cc)
++ALWAYS_INLINE uint8_t CPUCore<T>::RDMEM_impl2(unsigned address, unsigned cc, const uint8_t** source)
+ {
+ 	const uint8_t* line = readCacheLine[address >> CacheLine::BITS];
+ 	if (uintptr_t(line) > 1) [[likely]] {
+ 		// cached, fast path
+ 		T::template PRE_MEM<PRE_PB, POST_PB>(address);
+ 		T::template POST_MEM<       POST_PB>(address);
++		if (source) *source = &line[address];
+ 		return line[address];
+ 	} else {
+-		return RDMEMslow<PRE_PB, POST_PB>(address, cc); // not inlined
++		return RDMEMslow<PRE_PB, POST_PB>(address, cc, source); // not inlined
+ 	}
+ }
+ template<typename T> template<bool PRE_PB, bool POST_PB>
+@@ -618,6 +619,14 @@ template<typename T> template<unsigned PC_OFFSET> ALWAYS_INLINE uint8_t CPUCore<
+ 	// faster to only update PC once per instruction instead of after each
+ 	// fetch.
+ 	unsigned address = narrow_cast<uint16_t>(getPC() + PC_OFFSET);
++	if constexpr (!T::IS_R800) {
++		if (emucapTrace.programActive()) {
++			const uint8_t* source = nullptr;
++			auto value = RDMEM_impl2<false, false>(address, cc, &source);
++			emucapTrace.programByte(uint16_t(address), value, source);
++			return value;
++		}
++	}
+ 	return RDMEM_impl<false, false>(address, cc);
+ }
+ template<typename T> ALWAYS_INLINE uint8_t CPUCore<T>::RDMEM(unsigned address, unsigned cc)
+@@ -656,6 +665,28 @@ ALWAYS_INLINE uint16_t CPUCore<T>::RD_WORD_impl(unsigned address, unsigned cc)
+ template<typename T> template<unsigned PC_OFFSET> ALWAYS_INLINE uint16_t CPUCore<T>::RD_WORD_PC(unsigned cc)
+ {
+ 	unsigned addr = narrow_cast<uint16_t>(getPC() + PC_OFFSET);
++	if constexpr (!T::IS_R800) {
++		if (emucapTrace.programActive()) {
++			const uint8_t* line = readCacheLine[addr >> CacheLine::BITS];
++			if (((addr & CacheLine::LOW) != CacheLine::LOW) && uintptr_t(line) > 1) {
++				T::template PRE_WORD<false, false>(addr);
++				T::template POST_WORD<false>(addr);
++				auto word = Endian::read_UA_L16(&line[addr]);
++				emucapTrace.programByte(uint16_t(addr), uint8_t(word), &line[addr]);
++				emucapTrace.programByte(uint16_t(addr + 1), uint8_t(word >> 8), &line[addr + 1]);
++				return word;
++			}
++			auto read = [&](uint16_t a, unsigned cycle) {
++				const uint8_t* source = nullptr;
++				auto value = RDMEM_impl2<false, false>(a, cycle, &source);
++				emucapTrace.programByte(a, value, source);
++				return value;
++			};
++			auto lo = read(uint16_t(addr), cc);
++			auto hi = read(uint16_t(addr + 1), cc + T::CC_RDMEM);
++			return uint16_t(lo | (uint16_t(hi) << 8));
++		}
++	}
+ 	return RD_WORD_impl<false, false>(addr, cc);
+ }
+ template<typename T> ALWAYS_INLINE uint16_t CPUCore<T>::RD_WORD(
+diff --git i/src/cpu/CPUCore.hh w/src/cpu/CPUCore.hh
+index 1f971fc..086eec3 100644
+--- i/src/cpu/CPUCore.hh
++++ w/src/cpu/CPUCore.hh
+@@ -185,7 +185,7 @@ private:
+ 	template<bool PRE_PB, bool POST_PB>
+ 	uint8_t RDMEMslow(unsigned address, unsigned cc, const uint8_t** source = nullptr);
+ 	template<bool PRE_PB, bool POST_PB>
+-	inline uint8_t RDMEM_impl2(unsigned address, unsigned cc);
++	inline uint8_t RDMEM_impl2(unsigned address, unsigned cc, const uint8_t** source = nullptr);
+ 	template<bool PRE_PB, bool POST_PB>
+ 	inline uint8_t RDMEM_impl (unsigned address, unsigned cc);
+ 	template<unsigned PC_OFFSET>
+diff --git i/src/cpu/EmucapZ80Trace.hh w/src/cpu/EmucapZ80Trace.hh
+index 077aa03..95dec2c 100644
+--- i/src/cpu/EmucapZ80Trace.hh
++++ w/src/cpu/EmucapZ80Trace.hh
+@@ -21,6 +21,7 @@ public:
+ 	static constexpr unsigned ROW_BYTES = 46;
+ 	static constexpr unsigned SLOT_ROW_BYTES = ROW_BYTES + 2;
+ 	static constexpr unsigned ROM_ROW_BYTES = SLOT_ROW_BYTES + 6;
++	static constexpr unsigned PROGRAM_ROW_BYTES = ROM_ROW_BYTES + 1 + 3 * 8;
+ 	static constexpr unsigned MAX_ROWS = 65536;
+ 	static constexpr unsigned MAX_PSG = 1024;
+ 	struct Fence {
+@@ -70,9 +71,26 @@ public:
+ 		put(primary, 1); put(secondary, 1);
+ 		pendingByte = true;
+ 	}
+-	void bindRom(const uint8_t* base, size_t raw, size_t total, unsigned mapper) {
++	void bindRom(const uint8_t* base, size_t raw, size_t total, unsigned mapper, bool program = false) {
++		programArmed = program;
+ 		romBase = uintptr_t(base); rawSize = raw; totalSize = total; romMapper = uint8_t(mapper);
+ 	}
++	bool programActive() const { return programArmed && state == State::ARMED; }
++	void programByte(uint16_t address, uint8_t value, const uint8_t* source) {
++		if (!programActive() || rows.empty() || pendingByte) return;
++		auto& row = rows.back();
++		auto& count = row[ROM_ROW_BYTES];
++		if (count >= 3) { state = State::FAILED; return; }
++		unsigned pos = ROM_ROW_BYTES + 1 + 8 * count++;
++		row[pos++] = uint8_t(address);
++		row[pos++] = uint8_t(address >> 8);
++		row[pos++] = value;
++		auto delta = uintptr_t(source) - romBase;
++		uint8_t kind = !source ? 3 : delta < rawSize ? 1 : delta < totalSize ? 2 : 0;
++		row[pos++] = kind;
++		uint32_t offset = kind == 1 ? uint32_t(delta) : 0;
++		for (unsigned j = 0; j < 4; ++j) row[pos++] = uint8_t(offset >> (8 * j));
++	}
+ 	void fetched(uint8_t opcode, const uint8_t* source = nullptr) {
+ 		if (pendingByte) {
+ 			auto& row = rows.back();
+@@ -245,14 +263,15 @@ public:
+ 			throw CommandException("Z80 trace incomplete or record bound exceeded");
+ 		return closing.text() + " " + std::to_string(rows.size());
+ 	}
+-	std::string part(int offset, int count, bool slots = false, bool rom = false) const {
++	std::string part(int offset, int count, bool slots = false, bool rom = false, bool program = false) const {
+ 		if (state != State::SEALED || pendingByte || offset < 0 || count < 1 || count > 1024 ||
+ 		    size_t(offset) > rows.size() || size_t(count) > rows.size() - size_t(offset))
+ 			throw CommandException("invalid Z80 trace range");
+ 		constexpr char hex[] = "0123456789abcdef";
+ 		std::string result;
+ 		if (rom && !romBase) throw CommandException("no ROM source was armed");
+-		const unsigned width = rom ? ROM_ROW_BYTES : slots ? SLOT_ROW_BYTES : ROW_BYTES;
++		if (program && !programArmed) throw CommandException("program reads were not armed");
++		const unsigned width = program ? PROGRAM_ROW_BYTES : rom ? ROM_ROW_BYTES : slots ? SLOT_ROW_BYTES : ROW_BYTES;
+ 		result.reserve(size_t(count) * 2 * width);
+ 		for (int n = 0; n < count; ++n) {
+ 			for (unsigned j = 0; j < width; ++j) {
+@@ -268,7 +287,7 @@ public:
+ 		psgArmed = psgPlanFailed = false;
+ 		psgRows.clear();
+ 		psgPlan.clear();
+-		savedArmed = false;
++		savedArmed = programArmed = false;
+ 		romBase = 0;
+ 		pendingByte = false;
+ 		state = State::IDLE;
+@@ -303,10 +322,11 @@ private:
+ 	bool psgArmed = false, psgReplay = false, psgPlanFailed = false;
+ 	std::vector<PsgRow> psgRows;
+ 	std::vector<uint8_t> psgPlan;
++	bool programArmed = false;
+ 	uint8_t romMapper = 0;
+ 	uintptr_t romBase = 0;
+ 	size_t rawSize = 0, totalSize = 0;
+-	std::vector<std::array<uint8_t, ROM_ROW_BYTES>> rows;
++	std::vector<std::array<uint8_t, PROGRAM_ROW_BYTES>> rows;
+ };
+ 
+ } // namespace openmsx
+diff --git i/src/cpu/MSXCPU.cc w/src/cpu/MSXCPU.cc
+index 79f262d..969be10 100644
+--- i/src/cpu/MSXCPU.cc
++++ w/src/cpu/MSXCPU.cc
+@@ -432,7 +432,7 @@ void MSXCPU::TraceInfoTopic::execute(std::span<const TclObject> tokens, TclObjec
+ 		return;
+ 	}
+ 	if (tokens.size() >= 4 && (tokens[2] == "rom_info" || tokens[2] == "rom_part" ||
+-	                          (tokens[2] == "start_rom" || tokens[2] == "start_reset_rom"))) {
++	                          (tokens[2] == "start_rom" || tokens[2] == "start_reset_rom" || tokens[2] == "start_program"))) {
+ 		auto* device = dynamic_cast<MSXRom*>(cpu.motherboard.findDevice(tokens[3].getString()));
+ 		if (!device || !device->emucapMapper()) throw CommandException("unsupported cartridge mapper");
+ 		const auto& rom = device->emucapRom();
+@@ -455,10 +455,10 @@ void MSXCPU::TraceInfoTopic::execute(std::span<const TclObject> tokens, TclObjec
+ 				}
+ 				result = std::move(out); return;
+ 			}
+-			if (x && y && tokens.size() == 7 && (tokens[2] == "start_rom" || tokens[2] == "start_reset_rom") &&
++			if (x && y && tokens.size() == 7 && (tokens[2] == "start_rom" || tokens[2] == "start_reset_rom" || tokens[2] == "start_program") &&
+ 			    tokens[6].getString() == std::to_string(device->emucapInstance())) {
+ 				result = trace.start(*x, *y, now, tokens[2] == "start_reset_rom");
+-				trace.bindRom(rom.data().data(), raw, rom.size(), device->emucapMapper());
++				trace.bindRom(rom.data().data(), raw, rom.size(), device->emucapMapper(), tokens[2] == "start_program");
+ 				return;
+ 			}
+ 		}
+@@ -467,6 +467,7 @@ void MSXCPU::TraceInfoTopic::execute(std::span<const TclObject> tokens, TclObjec
+ 	if (tokens.size() == 3) {
+ 		if (tokens[2] == "psg_position") { (void)trace.position(now); result = std::to_string(trace.psgFenceCount()); return; }
+ 		if (tokens[2] == "reset_position") { result = trace.resetPosition(now).text(); return; }
++		if (tokens[2] == "program_version") { result = 1; return; }
+ 		if (tokens[2] == "position") { result = trace.position(now).text(); return; }
+ 		if (tokens[2] == "finish") { result = trace.finish(); return; }
+ 		if (tokens[2] == "clear") { trace.clear(); return; }
+@@ -476,8 +477,8 @@ void MSXCPU::TraceInfoTopic::execute(std::span<const TclObject> tokens, TclObjec
+ 			if (tokens[2] == "start" || tokens[2] == "start_reset") {
+ 				result = trace.start(*x, *y, now, tokens[2] == "start_reset"); return;
+ 			}
+-			if (tokens[2] == "part" || tokens[2] == "part_slots" || tokens[2] == "part_rom") {
+-				result = trace.part(*x, *y, tokens[2] == "part_slots", tokens[2] == "part_rom"); return;
++			if (tokens[2] == "part" || tokens[2] == "part_slots" || tokens[2] == "part_rom" || tokens[2] == "part_program") {
++				result = trace.part(*x, *y, tokens[2] == "part_slots", tokens[2] == "part_rom", tokens[2] == "part_program"); return;
+ 			}
+ 		}
+ 	}

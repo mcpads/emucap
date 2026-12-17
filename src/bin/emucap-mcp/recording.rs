@@ -59,6 +59,8 @@ fn next_progress_value(
 pub(crate) async fn run_record_window(
     link: SharedLink,
     args: RecordWindowArgs,
+    input_file: Option<std::fs::File>,
+    save_start_file: Option<std::fs::File>,
     context: RequestContext<RoleServer>,
 ) -> CallToolResult {
     let request = RecordWindowRequest {
@@ -100,11 +102,18 @@ pub(crate) async fn run_record_window(
             })
             .collect(),
         origin: args.origin.map(|origin| match origin {
+            RecordWindowOriginArgs::NextVerticalInterrupt => RecordingOrigin::NextVerticalInterrupt,
             RecordWindowOriginArgs::NextFrameBoundary => RecordingOrigin::NextFrameBoundary,
+            RecordWindowOriginArgs::LaunchFirstInstruction => {
+                RecordingOrigin::LaunchFirstInstruction
+            }
             RecordWindowOriginArgs::ResetRelease => RecordingOrigin::ResetRelease,
+            RecordWindowOriginArgs::ExternalSaveAlignment => RecordingOrigin::ExternalSaveAlignment,
             RecordWindowOriginArgs::StateLoad => RecordingOrigin::StateLoad,
         }),
+        poll_replay: args.poll_replay,
         input_path: args.input_path.map(PathBuf::from),
+        save_start: args.save_start,
         initial_state: args.initial_state.map(|state| RecordingStateInput {
             snapshot_id: state.snapshot_id,
         }),
@@ -157,10 +166,14 @@ pub(crate) async fn run_record_window(
         let mut link = worker_link
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        recording::record_window(
+        recording::record_window_with_import_files(
             &mut *link,
             RuntimeStore::discover()?,
             request,
+            recording::RecordWindowImportFiles {
+                input_movie: input_file,
+                save_start: save_start_file,
+            },
             worker_cancellation,
             &mut |progress| {
                 progress_tx.send_replace(Some(progress.clone()));

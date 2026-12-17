@@ -6,9 +6,13 @@ use super::*;
 use crate::live::link::EmulatorIdentity;
 use crate::live::runtime::TerminationState;
 
+#[path = "continuity_observation_tests.rs"]
+mod observation;
+
 enum Outcome {
     Ok(Value),
     Timeout,
+    Disconnect,
 }
 
 struct SequenceLink {
@@ -51,6 +55,10 @@ impl EmulatorLink for SequenceLink {
         match self.outcomes.pop_front().expect("test outcome") {
             Outcome::Ok(value) => Ok(value),
             Outcome::Timeout => Err(LinkError::Timeout),
+            Outcome::Disconnect => {
+                self.caps = Capabilities::empty();
+                Err(LinkError::NotConnected)
+            }
         }
     }
 
@@ -105,6 +113,7 @@ fn continuity_surfaces_durable_requested_stop_without_erasing_other_evidence() {
 
 #[test]
 fn timeout_preserves_last_good_and_success_recovers_failure() {
+    let _env = crate::test_env::lock_env();
     let tmp = tempfile::tempdir().unwrap();
     let store = RuntimeStore::new(tmp.path().join("sessions"));
     let current = current(&store, 47820);
@@ -119,8 +128,10 @@ fn timeout_preserves_last_good_and_success_recovers_failure() {
     );
     inner.caps.identity.session_token = Some("reclaim-must-not-persist".into());
     let mut link = ObservedLink::with_store(inner, store.clone());
+    let writes = || store.link_writes.load(std::sync::atomic::Ordering::Relaxed);
 
     link.call("status", serde_json::json!({})).unwrap();
+    assert_eq!(writes(), 1);
     let first = link.continuity();
     assert_eq!(first.transport.state, TransportState::Connected);
     assert_eq!(first.execution.state, ExecutionState::Frozen);
@@ -131,6 +142,7 @@ fn timeout_preserves_last_good_and_success_recovers_failure() {
         link.call("status", serde_json::json!({})),
         Err(LinkError::Timeout)
     ));
+    assert_eq!(writes(), 2);
     let failed = link.continuity();
     assert_eq!(failed.transport.state, TransportState::Stalled);
     assert_eq!(failed.execution.state, ExecutionState::Unknown);
@@ -150,6 +162,7 @@ fn timeout_preserves_last_good_and_success_recovers_failure() {
     assert!(!raw_link.contains("reclaim-must-not-persist"));
 
     link.call("status", serde_json::json!({})).unwrap();
+    assert_eq!(writes(), 3);
     let recovered = link.continuity();
     assert_eq!(recovered.transport.state, TransportState::Connected);
     assert_eq!(recovered.execution.state, ExecutionState::Running);
@@ -777,6 +790,343 @@ fn temporal_key(runtime: &str) -> crate::live::reconnect::cancellation::Operatio
         owner_id: "attachment-a".into(),
         operation_id: "parent-operation".into(),
     }
+}
+
+#[test]
+fn step_interruption_leaves_the_previous_status_and_durable_owner() {
+    let _env = crate::test_env::lock_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let store = RuntimeStore::new(tmp.path().join("sessions"));
+    let current = current(&store, 47930);
+    let key = temporal_key(&current.launch_id);
+    let mut link = ObservedLink::with_store(
+        SequenceLink::new(
+            current.port,
+            &current.launch_id,
+            [
+                Outcome::Ok(serde_json::json!({"state":"frozen","frame":9})),
+                Outcome::Ok(serde_json::json!({"status":"completed"})),
+            ],
+        ),
+        store.clone(),
+    );
+    link.call("status", serde_json::json!({})).unwrap();
+    link.begin_temporal_control(&key).unwrap();
+    let read = || {
+        store
+            .read_link_json::<LinkRecord>(current.port, &current.launch_id)
+            .unwrap()
+            .unwrap()
+    };
+    let admitted = read();
+    assert_eq!(
+        admitted.temporal_operation.as_ref().unwrap().state,
+        TemporalState::Active
+    );
+    link.call(
+        "step",
+        serde_json::json!({"frames":1, "_temporal_owner":key}),
+    )
+    .unwrap();
+    drop(link);
+    assert_eq!(read(), admitted);
+    assert_eq!(admitted.last_status.unwrap()["frame"], 9);
+    let mut replacement = ObservedLink::with_store(
+        SequenceLink::new(current.port, &current.launch_id, []),
+        store.clone(),
+    );
+    assert!(replacement
+        .call("step", serde_json::json!({"frames":1}))
+        .is_err());
+    assert!(read().temporal_operation.is_some());
+}
+
+#[test]
+fn active_input_and_audio_effects_are_visible_before_the_step_finishes() {
+    let _env = crate::test_env::lock_env();
+    for (method, params) in [
+        (
+            "set_input",
+            serde_json::json!({"_input_scope":"acquire","buttons":["a"]}),
+        ),
+        ("capture_audio", serde_json::json!({"action":"begin"})),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RuntimeStore::new(tmp.path().join("sessions"));
+        let current = current(&store, 47936);
+        let key = temporal_key(&current.launch_id);
+        let mut link = ObservedLink::with_store(
+            SequenceLink::new(
+                current.port,
+                &current.launch_id,
+                (0..4).map(|_| Outcome::Ok(serde_json::json!({"status":"completed"}))),
+            ),
+            store.clone(),
+        );
+        let read = || {
+            store
+                .read_link_json::<LinkRecord>(current.port, &current.launch_id)
+                .unwrap()
+                .unwrap()
+        };
+        link.begin_temporal_control(&key).unwrap();
+        let admitted = read();
+        let mut child = |method: &str, mut params: Value| {
+            params["_temporal_owner"] = serde_json::json!(key);
+            link.call(method, params).unwrap();
+        };
+        child("begin_temporal_operation", serde_json::json!({}));
+        if method == "set_input" {
+            child(method, serde_json::json!({"_input_scope":"validate"}));
+        }
+        assert_eq!(read(), admitted);
+        child(method, params);
+        let active = read();
+        assert_eq!(active.last_method.as_deref(), Some(method));
+        assert_eq!(active.temporal_operation, admitted.temporal_operation);
+        assert!(
+            active.lease.as_ref().unwrap().refreshed_at_unix_ms
+                >= active.last_response_unix_ms.unwrap()
+        );
+        child("step", serde_json::json!({"frames":1}));
+        assert_eq!(read(), active);
+    }
+}
+
+#[test]
+fn step_rechecks_the_marker_and_controller_before_each_dispatch() {
+    let _env = crate::test_env::lock_env();
+    for fault in [
+        "lost-marker",
+        "lost-lease",
+        "other-key",
+        "other-controller",
+        "replacement",
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = RuntimeStore::new(tmp.path().join("sessions"));
+        let initial = current(&store, 47931);
+        let key = temporal_key(&initial.launch_id);
+        let mut link = ObservedLink::with_store(
+            SequenceLink::new(initial.port, &initial.launch_id, []),
+            store.clone(),
+        );
+        link.begin_temporal_control(&key).unwrap();
+        if fault == "replacement" {
+            current(&store, initial.port);
+        } else {
+            store
+                .update_link_json::<LinkRecord, _>(initial.port, &initial.launch_id, |record| {
+                    let mut record = record.unwrap();
+                    match fault {
+                        "lost-marker" => record.temporal_operation = None,
+                        "lost-lease" => record.lease = None,
+                        "other-key" => record
+                            .temporal_operation
+                            .as_mut()
+                            .unwrap()
+                            .key
+                            .operation_id
+                            .push('x'),
+                        "other-controller" => {
+                            record.lease.as_mut().unwrap().control_session_key =
+                                Some("changed".into())
+                        }
+                        _ => unreachable!(),
+                    }
+                    Ok(record)
+                })
+                .unwrap();
+        }
+        let read = || {
+            store
+                .read_link_json::<LinkRecord>(initial.port, &initial.launch_id)
+                .unwrap()
+        };
+        let before = read();
+        assert!(
+            link.call(
+                "step",
+                serde_json::json!({"frames":1, "_temporal_owner":key})
+            )
+            .is_err(),
+            "{fault}"
+        );
+        assert!(link.finish_temporal_control(&key, true).is_err(), "{fault}");
+        assert_eq!(read(), before, "{fault}");
+    }
+}
+
+#[test]
+fn failed_child_publishes_last_success_and_failure_before_cleanup() {
+    let _env = crate::test_env::lock_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let store = RuntimeStore::new(tmp.path().join("sessions"));
+    let current = current(&store, 47932);
+    let key = temporal_key(&current.launch_id);
+    let mut link = ObservedLink::with_store(
+        SequenceLink::new(
+            current.port,
+            &current.launch_id,
+            [
+                Outcome::Ok(serde_json::json!({"status":"admitted"})),
+                Outcome::Timeout,
+            ],
+        ),
+        store.clone(),
+    );
+    link.begin_temporal_control(&key).unwrap();
+    link.call(
+        "begin_temporal_operation",
+        serde_json::json!({"_temporal_owner":key}),
+    )
+    .unwrap();
+    assert!(matches!(
+        link.call("step", serde_json::json!({"_temporal_owner":key})),
+        Err(LinkError::Timeout)
+    ));
+    let read = || {
+        store
+            .read_link_json::<LinkRecord>(current.port, &current.launch_id)
+            .unwrap()
+            .unwrap()
+    };
+    let failed = read();
+    assert_eq!(
+        failed.last_method.as_deref(),
+        Some("begin_temporal_operation")
+    );
+    assert_eq!(failed.transport_state, TransportState::Stalled);
+    assert_eq!(failed.consecutive_timeouts, 1);
+    assert!(failed.last_failure.as_ref().unwrap().active);
+    assert_eq!(
+        failed.temporal_operation.unwrap().state,
+        TemporalState::Active
+    );
+    link.finish_temporal_control(&key, false).unwrap();
+    let final_record = read();
+    assert_eq!(
+        final_record.temporal_operation.unwrap().state,
+        TemporalState::Unverified
+    );
+    assert_eq!(final_record.last_failure, failed.last_failure);
+}
+
+#[test]
+fn lost_broker_does_not_turn_a_pending_success_into_a_connected_terminal() {
+    let _env = crate::test_env::lock_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let store = RuntimeStore::new(tmp.path().join("sessions"));
+    let current = current(&store, 47933);
+    let key = temporal_key(&current.launch_id);
+    let mut link = ObservedLink::with_store(
+        ExclusiveBrokerLink(SequenceLink::new(
+            0,
+            &current.launch_id,
+            [
+                Outcome::Ok(serde_json::json!({"status":"admitted"})),
+                Outcome::Disconnect,
+            ],
+        )),
+        store.clone(),
+    );
+    link.begin_temporal_control(&key).unwrap();
+    let params = serde_json::json!({"_temporal_owner":key});
+    link.call("begin_temporal_operation", params.clone())
+        .unwrap();
+    assert!(matches!(
+        link.call("step", params),
+        Err(LinkError::NotConnected)
+    ));
+    let read = || {
+        store
+            .read_link_json::<LinkRecord>(current.port, &current.launch_id)
+            .unwrap()
+            .unwrap()
+    };
+    let failed = read();
+    assert_eq!(failed.last_failure.as_ref().unwrap().operation, "step");
+    assert_eq!(
+        failed.last_method.as_deref(),
+        Some("begin_temporal_operation")
+    );
+    link.finish_temporal_control(&key, false).unwrap();
+    let terminal = read();
+    assert_eq!(terminal.transport_state, TransportState::Disconnected);
+    assert_eq!(terminal.last_failure, failed.last_failure);
+    assert_eq!(
+        terminal.temporal_operation.unwrap().state,
+        TemporalState::Unverified
+    );
+}
+
+#[test]
+fn failed_completion_write_never_opens_the_runtime_for_other_work() {
+    let _env = crate::test_env::lock_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let store = RuntimeStore::new(tmp.path().join("sessions"));
+    let current = current(&store, 47934);
+    let key = temporal_key(&current.launch_id);
+    let mut link = ObservedLink::with_store(
+        SequenceLink::new(
+            current.port,
+            &current.launch_id,
+            [Outcome::Ok(serde_json::json!({}))],
+        ),
+        store.clone(),
+    );
+    link.begin_temporal_control(&key).unwrap();
+    link.call(
+        "finish_temporal_operation",
+        serde_json::json!({"_temporal_owner":key}),
+    )
+    .unwrap();
+    let path = store.link_path(current.port, &current.launch_id);
+    let before = std::fs::read(&path).unwrap();
+    let lock = path.with_file_name(".link.lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    assert!(link.finish_temporal_control(&key, true).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    std::fs::remove_dir(&lock).unwrap();
+    assert!(link
+        .call("step", serde_json::json!({"_temporal_owner":key}))
+        .is_err());
+    drop(link);
+    let mut replacement = ObservedLink::with_store(
+        SequenceLink::new(current.port, &current.launch_id, []),
+        store,
+    );
+    assert!(matches!(replacement.call("reset",serde_json::json!({})),
+        Err(LinkError::Emulator { kind,.. }) if kind == "temporal_quarantined"));
+}
+
+#[test]
+fn a_marker_for_another_runtime_cannot_be_ignored_by_an_ordinary_mutation() {
+    let _env = crate::test_env::lock_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let store = RuntimeStore::new(tmp.path().join("sessions"));
+    let current = current(&store, 47935);
+    let mut owner = ObservedLink::with_store(
+        SequenceLink::new(current.port, &current.launch_id, []),
+        store.clone(),
+    );
+    owner
+        .begin_temporal_control(&temporal_key(&current.launch_id))
+        .unwrap();
+    drop(owner);
+    store
+        .update_link_json::<LinkRecord, _>(current.port, &current.launch_id, |record| {
+            let mut record = record.unwrap();
+            record.temporal_operation.as_mut().unwrap().key.runtime = "other".into();
+            Ok(record)
+        })
+        .unwrap();
+    let mut replacement = ObservedLink::with_store(
+        SequenceLink::new(current.port, &current.launch_id, []),
+        store,
+    );
+    assert!(replacement.call("reset", serde_json::json!({})).is_err());
 }
 
 #[test]

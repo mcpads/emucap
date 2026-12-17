@@ -1,3 +1,5 @@
+import hashlib
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -6,6 +8,23 @@ from windows_native_payload import collect_imports, stage
 
 
 class PayloadTests(unittest.TestCase):
+    def test_standalone_recording_hosts_keep_matching_metadata(self):
+        for adapter, name in [('flycast', 'flycast'), ('desmume-nds', 'desmume'),
+                              ('mame-pc98', 'mame'), ('mame-neogeo', 'mame')]:
+            with self.subTest(adapter=adapter), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                binary = root / 'host.exe'
+                binary.write_bytes(b'original')
+                metadata = root / f'emucap-{name}-build.json'
+                with self.assertRaisesRegex(ValueError, 'missing'):
+                    stage(binary, root / 'missing', adapter=adapter)
+                metadata.write_text(json.dumps({'binary_sha256': hashlib.sha256(b'original').hexdigest()}))
+                stage(binary, root / 'good', adapter=adapter)
+                self.assertEqual((root / 'good' / metadata.name).read_bytes(), metadata.read_bytes())
+                binary.write_bytes(b'changed')
+                with self.assertRaisesRegex(ValueError, 'does not match'):
+                    stage(binary, root / 'wrong', adapter=adapter)
+
     def test_transitive_imports_preserve_assets_and_exclude_system_libraries(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

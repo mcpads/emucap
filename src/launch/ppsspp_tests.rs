@@ -97,6 +97,8 @@ fn launch_for<'a>(binary: &'a Path, bridge: &'a Path, log: &'a Path) -> Launch<'
         session_token: Some("token"),
         runtime: None,
         display: false,
+        start_frozen: false,
+        repeatable: false,
     }
 }
 
@@ -134,7 +136,7 @@ fn emu_spec_passes_content_positionally_not_as_mount_flag() {
     let log = dir.path().join("ppsspp.log");
     let l = launch_for(&binary, &bridge, &log);
     let profile = dir.path().join("profile");
-    let spec = emu_spec(&l, &profile, 48900, "native-debug-token").unwrap();
+    let spec = emu_spec(&l, &profile, 48900, "native-debug-token", false).unwrap();
     assert_eq!(
         spec.args,
         vec!["--debugger=48900", "--graphics=software", "/roms/game.iso"]
@@ -180,7 +182,7 @@ fn emu_spec_display_drops_software_graphics_for_a_real_window() {
     let mut l = launch_for(&binary, &bridge, &log);
     l.display = true;
     let profile = dir.path().join("profile");
-    let spec = emu_spec(&l, &profile, 48900, "native-debug-token").unwrap();
+    let spec = emu_spec(&l, &profile, 48900, "native-debug-token", false).unwrap();
     // Display (HITL) mode keeps the same --debugger=<port> and positional content, but omits
     // --graphics=software so the GUI window renders with the real GPU backend.
     assert_eq!(spec.args, vec!["--debugger=48900", "/roms/game.iso"]);
@@ -212,7 +214,7 @@ fn emu_spec_display_isolates_the_profile_from_the_real_home() {
     let expected_home = emu_home
         .path()
         .join("sessions/47850/generations/test/emulators/ppsspp");
-    let spec = emu_spec(&l, &expected_home, 48900, "native-debug-token").unwrap();
+    let spec = emu_spec(&l, &expected_home, 48900, "native-debug-token", false).unwrap();
 
     // HOME points at the emucap-owned generation dir, not the real HOME.
     let home = &spec
@@ -418,4 +420,76 @@ fn resolve_bridge_honors_explicit_env() {
     make_executable(&explicit);
     std::env::set_var("EMUCAP_PSP_BRIDGE_BIN", &explicit);
     assert_eq!(resolve_bridge(dir.path()), Some(explicit));
+}
+
+#[test]
+fn headless_recording_verifies_boot_and_private_asset_copy() {
+    use super::recording;
+    use sha2::{Digest, Sha256};
+    let t = tempfile::tempdir().unwrap();
+    let bin = t.path().join("PPSSPPHeadless");
+    let boot = t.path().join("loop.prx");
+    let flash = t.path().join("assets/flash0");
+    std::fs::create_dir_all(&flash).unwrap();
+    std::fs::write(&bin, b"headless").unwrap();
+    std::fs::write(&boot, b"guest").unwrap();
+    std::fs::write(flash.join("font"), b"font bytes").unwrap();
+    let digest = |data: &[u8]| hex::encode(Sha256::digest(data));
+    let members = serde_json::json!({"flash0/font":digest(b"font bytes")});
+    let asset_hash = digest(&serde_json::to_vec(&members).unwrap());
+    let lock: std::collections::HashMap<_, _> = include_str!("../../adapters/ppsspp/upstream.lock")
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .collect();
+    let meta = serde_json::json!({"upstream":lock["PPSSPP_REPO"],"commit":lock["PPSSPP_COMMIT"],
+        "patchset_sha256":lock["PPSSPP_PATCHSET_SHA256"],"binary_sha256":digest(b"headless"),"assets_sha256":asset_hash});
+    std::fs::write(
+        t.path().join("emucap-ppsspp-build.json"),
+        serde_json::to_vec(&meta).unwrap(),
+    )
+    .unwrap();
+    let mut launch = launch_for(&bin, &bin, &boot);
+    launch.content = boot.to_str().unwrap();
+    launch.runtime = Some(crate::launch::RuntimeEnv {
+        launch_id: "test",
+        adapter_failure_path: &boot,
+    });
+    let session = tempfile::tempdir().unwrap();
+    let files = recording::prepare(&launch, session.path())
+        .unwrap()
+        .unwrap();
+    assert_eq!(std::fs::read(&files.boot).unwrap(), b"guest");
+    assert_eq!(
+        std::fs::read(files.assets.join("flash0/font")).unwrap(),
+        b"font bytes"
+    );
+    let identity: serde_json::Value = serde_json::from_str(&files.identity).unwrap();
+    assert_eq!(identity["runtime_components_sha256"], asset_hash);
+    assert_eq!(identity["primary_content_sha256"], digest(b"guest"));
+    assert!(emu_spec(&launch, session.path(), 48_900, "test", true)
+        .unwrap()
+        .args
+        .contains(&"--cpu=interpreter".to_owned()));
+    std::fs::write(flash.join("font"), b"changed").unwrap();
+    let rejected = tempfile::tempdir().unwrap();
+    let error = recording::prepare(&launch, rejected.path()).err().unwrap();
+    assert!(error.to_string().contains("staged VFS differs"));
+    assert!(!rejected.path().join("recording-media").exists());
+}
+
+#[test]
+fn fixed_conditions_match_profile_and_native_readback() {
+    use super::{REPEATABLE_CONDITIONS_SHA256, REPEATABLE_PROFILE_ID};
+    use sha2::{Digest, Sha256};
+    let bytes = include_bytes!("../../adapters/ppsspp/repeatable-conditions.json");
+    assert_eq!(
+        hex::encode(Sha256::digest(bytes)),
+        REPEATABLE_CONDITIONS_SHA256
+    );
+    let doc: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(doc["profile"], REPEATABLE_PROFILE_ID);
+    assert!(
+        include_str!("../../adapters/ppsspp/patches/0000-baseline.patch")
+            .contains(REPEATABLE_CONDITIONS_SHA256)
+    );
 }

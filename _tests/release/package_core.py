@@ -14,6 +14,8 @@ import threading
 import tomllib
 import zipfile
 
+from release_paths import public_member, roots, verify_binary
+
 CORE = ("emucap", "emucap-mcp", "emucap-track-mcp", "emucap-broker")
 
 
@@ -67,12 +69,16 @@ def smoke(root, version, revision, scratch):
                 initialized = request(1, "initialize", {
                     "protocolVersion": "2025-11-25", "capabilities": {},
                     "clientInfo": {"name": "release-package-check", "version": "1"}})
+                assert initialized["serverInfo"]["name"] == name, initialized
                 assert initialized["serverInfo"]["version"] == version, initialized
+                instructions = initialized["instructions"]
+                assert isinstance(instructions, str) and instructions.strip()
                 process.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
                 process.stdin.flush()
                 catalog = request(2, "tools/list", {})
                 assert catalog["tools"], catalog
                 evidence[name] = {"serverInfo": initialized["serverInfo"],
+                                  "instructions_sha256": hashlib.sha256(instructions.encode()).hexdigest(),
                                   "tool_count": len(catalog["tools"])}
                 if name == "emucap-mcp":
                     result = request(3, "tools/call", {"name": "status", "arguments": {}})
@@ -127,10 +133,11 @@ def main():
         package_metadata = next(p for p in metadata["packages"] if p["name"] == "emucap")
         binaries = sorted(t["name"] for t in package_metadata["targets"] if "bin" in t["kind"])
         assert set(CORE).issubset(binaries)
+        paths = roots(source)
         for binary in binaries:
             path = bindir / (binary + suffix)
             shutil.copy2(source / "target" / args.target / "release" / path.name, path)
-            digests[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+            digests[path.name] = hashlib.sha256(verify_binary(path, paths)).hexdigest()
         manifest = dict(version=args.version, source_revision=args.revision,
                         target=args.target, binaries=digests,
                         rustc=compiler)
@@ -147,7 +154,7 @@ def main():
         else:
             package = output / (name + ".tar.gz")
             with tarfile.open(package, "w:gz") as packed:
-                packed.add(stage, arcname=name)
+                packed.add(stage, arcname=name, filter=public_member)
         extracted = temporary / "extracted"
         extracted.mkdir()
         if suffix:

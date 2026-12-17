@@ -5,6 +5,8 @@
 //! Each launch therefore uses private settings, memory cards, caches, logs, and PINE endpoint while
 //! referring to the operator-supplied BIOS in place.
 
+mod recording;
+
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::net::TcpListener;
@@ -18,10 +20,57 @@ use super::{
     RuntimeEnv,
 };
 
-pub const REQUIRED_HOST_API: u32 = 9;
+pub const REQUIRED_HOST_API: u32 = 23;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Secondary {
+    Iop,
+    Vu0,
+    Vu1,
+}
+
+impl Secondary {
+    pub fn identity(self) -> crate::live::runtime::ExecutionProfileIdentity {
+        match self {
+            Self::Iop => iop_profile(),
+            Self::Vu1 => {
+                use sha2::{Digest, Sha256};
+                crate::live::runtime::ExecutionProfileIdentity {
+                    id: "pcsx2_vu1_micro".into(),
+                    conditions_sha256: hex::encode(Sha256::digest(b"pcsx2-vu1-micro-v1;ee-and-vu1-interpreters;mtvu-and-instant-off;default-ee-cycle-rate;vif1-observed-mpg-words-and-actual-start;native-vsync;pair-work")),
+                }
+            }
+            Self::Vu0 => {
+                use sha2::{Digest, Sha256};
+                crate::live::runtime::ExecutionProfileIdentity {
+                    id: "pcsx2_vu0_micro".into(),
+                    conditions_sha256: hex::encode(Sha256::digest(b"pcsx2-vu0-micro-v1;ee-and-vu0-interpreters;default-ee-cycle-rate;native-vsync-window;micro-pair-accounted-work;no-ee-cop2-macro")),
+                }
+            }
+        }
+    }
+    pub(crate) fn api(self) -> u32 {
+        match self {
+            Self::Iop => 17,
+            Self::Vu0 => 18,
+            Self::Vu1 => 19,
+        }
+    }
+    pub(crate) fn pine_base(self) -> u8 {
+        match self {
+            Self::Iop => 0xB1,
+            Self::Vu0 => 0xB7,
+            Self::Vu1 => 0xBD,
+        }
+    }
+}
+pub(crate) fn supported_api(api: u32) -> bool {
+    (12..=REQUIRED_HOST_API).contains(&api)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildMetadata {
+    pub binary_sha256: String,
     pub upstream: String,
     pub commit: String,
     pub patches_upstream: String,
@@ -63,7 +112,7 @@ pub fn read_build_metadata(binary: &Path) -> io::Result<BuildMetadata> {
             path.display()
         ))
     })?;
-    if metadata.host_api != REQUIRED_HOST_API {
+    if !supported_api(metadata.host_api) {
         return Err(patch_required(format!(
             "host API {} is incompatible; expected {}",
             metadata.host_api, REQUIRED_HOST_API
@@ -111,6 +160,13 @@ pub fn read_build_metadata(binary: &Path) -> io::Result<BuildMetadata> {
     {
         return Err(patch_required("metadata patchset_sha256 is invalid"));
     }
+    if crate::content_identity::hash_regular_file(&binary.canonicalize()?, u64::MAX)?.1
+        != metadata.binary_sha256
+    {
+        return Err(patch_required(
+            "selected executable differs from sidecar binary_sha256",
+        ));
+    }
     Ok(metadata)
 }
 
@@ -141,8 +197,15 @@ pub fn require_compatible_build(root: &Path, binary: &Path) -> io::Result<BuildM
         || metadata.patches_commit != expected_patches_commit
         || metadata.patches_tree != expected_patches_tree
         || metadata.patches_archive_sha256 != expected_patches_archive
-        || metadata.host_api != expected_api
-        || metadata.patchset_sha256 != expected_patchset
+        || !((metadata.host_api == expected_api && metadata.patchset_sha256 == expected_patchset)
+            || (supported_api(metadata.host_api)
+                && metadata.host_api < expected_api
+                && lock_value(
+                    &lock,
+                    &format!("PCSX2_API{}_PATCHSET_SHA256", metadata.host_api),
+                )
+                .as_deref()
+                    == Some(metadata.patchset_sha256.as_str())))
     {
         return Err(patch_required(format!(
             "build sidecar does not match {}",
@@ -310,6 +373,9 @@ fn prepare_session(
     bios: &Path,
     pine_slot: u16,
     runtime: Option<RuntimeEnv<'_>>,
+    elf_entry: bool,
+    bios_reset: bool,
+    secondary: Option<Secondary>,
 ) -> io::Result<PreparedSession> {
     let home = super::emu_generation_dir("pcsx2", port, runtime)?;
     let data_root = home.join("data");
@@ -363,7 +429,7 @@ fn prepare_session(
                 "EMUCAP_PCSX2_BIOS filename must be valid UTF-8",
             )
         })?;
-    let ini = format!(
+    let mut ini = format!(
         "[UI]\nSettingsVersion = 1\nSetupWizardIncomplete = false\nConfirmShutdown = false\nLanguage = en-US\n\n\
          [Folders]\nBios = {}\n\n\
          [Filenames]\nBIOS = {}\n\n\
@@ -373,6 +439,27 @@ fn prepare_session(
         bios_name,
         pine_slot
     );
+    if bios_reset {
+        ini.push_str("\n[EmuCore]\nManuallySetRealTimeClock = true\nRtcYear = 20\nRtcMonth = 3\nRtcDay = 4\nRtcHour = 0\nRtcMinute = 0\nRtcSecond = 0\n");
+    }
+    let engine = if elf_entry || bios_reset || secondary.is_some() {
+        Ok("interpreter".to_owned())
+    } else {
+        std::env::var("EMUCAP_PCSX2_EE_ENGINE")
+    };
+    match engine.as_deref() {
+        Ok("interpreter") if secondary == Some(Secondary::Vu0) => ini.push_str("\n[EmuCore/CPU/Recompiler]\nEnableEE = false\nEnableVU0 = false\n[EmuCore/Speedhacks]\nEECycleRate = 0\n"),
+        Ok("interpreter") if secondary == Some(Secondary::Vu1) => ini.push_str("\n[EmuCore/CPU/Recompiler]\nEnableEE = false\nEnableVU1 = false\n[EmuCore/Speedhacks]\nvuThread = false\nvu1Instant = false\nEECycleRate = 0\n"),
+        Ok("interpreter") if secondary == Some(Secondary::Iop) => ini.push_str("\n[EmuCore/CPU/Recompiler]\nEnableEE = false\nEnableIOP = false\n"),
+        Ok("interpreter") => ini.push_str("\n[EmuCore/CPU/Recompiler]\nEnableEE = false\n"),
+        Err(std::env::VarError::NotPresent) => {}
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "EMUCAP_PCSX2_EE_ENGINE must be interpreter when set",
+            ))
+        }
+    }
     crate::private_fs::write_private_file(&settings.join("PCSX2.ini"), ini.as_bytes())?;
     Ok(PreparedSession {
         pine_socket,
@@ -382,10 +469,38 @@ fn prepare_session(
     })
 }
 
+pub fn elf_entry_profile() -> crate::live::runtime::ExecutionProfileIdentity {
+    use sha2::{Digest, Sha256};
+    crate::live::runtime::ExecutionProfileIdentity {
+        id: "pcsx2_elf_entry".into(),
+        conditions_sha256: hex::encode(Sha256::digest(b"pcsx2-direct-elf-entry-v1;fastboot;ee-interpreter;single-staged-elf32-mips;frozen-before-first-elf-dispatch;absolute-vsync-ee-ordinal-q3;firmware-bound"))
+    }
+}
+
+pub fn bios_reset_profile() -> crate::live::runtime::ExecutionProfileIdentity {
+    use sha2::{Digest, Sha256};
+    crate::live::runtime::ExecutionProfileIdentity {
+        id: "pcsx2_bios_reset".into(),
+        conditions_sha256: hex::encode(Sha256::digest(b"pcsx2-bios-reset-v1;ee-interpreter;fresh-vm;pinned-firmware-members;before-ordinal-zero-at-bfc00000;manual-cdvd-rtc=2020-03-04T00:00:00-bios-local;vsync-frame-zero"))
+    }
+}
+
+pub fn iop_profile() -> crate::live::runtime::ExecutionProfileIdentity {
+    use sha2::{Digest, Sha256};
+    crate::live::runtime::ExecutionProfileIdentity {
+        id: "pcsx2_iop_interpreter".into(),
+        conditions_sha256: hex::encode(Sha256::digest(b"pcsx2-iop-interpreter-v1;ee-and-iop-interpreters;exclusive-native-vsync-window;native-iop-cycle;guest-decode")),
+    }
+}
+
 pub struct Launch<'a> {
+    pub elf_entry: bool,
+    pub bios_reset: bool,
+    pub secondary: Option<Secondary>,
     pub binary: &'a Path,
     pub bridge: &'a Path,
     pub bios: &'a Path,
+    pub content_graph: Option<&'a crate::content_identity::ContentIdentity>,
     pub content: &'a str,
     pub log_path: &'a Path,
     pub port: u16,
@@ -411,6 +526,22 @@ fn emulator_spec(
     native_token: &str,
 ) -> LaunchSpec {
     let mut spec = LaunchSpec::new(launch.binary, launch.log_path)
+        .env(
+            "EMUCAP_PCSX2_BIOS_RESET",
+            if launch.bios_reset { "1" } else { "" },
+        )
+        .env(
+            "EMUCAP_PCSX2_SIF1_OBSERVE",
+            if launch.secondary == Some(Secondary::Iop) {
+                "1"
+            } else {
+                ""
+            },
+        )
+        .env(
+            "EMUCAP_PCSX2_ELF_ENTRY",
+            if launch.elf_entry { launch.content } else { "" },
+        )
         .arg("-batch")
         .arg("-fastboot")
         .arg("-nofullscreen")
@@ -534,16 +665,86 @@ fn write_pidfile(log_path: &Path, name: &str, pid: u32) {
     }
 }
 
+/// The pinned CDVD reader selects a flat sector stream for unknown file types.
+/// It cannot interpret a CUE track/index table.
+pub fn check_boot_media(content: &Path) -> io::Result<()> {
+    if content
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cue"))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the pinned PCSX2 CDVD reader does not support CUE track/index descriptors",
+        ));
+    }
+    Ok(())
+}
+
 pub fn launch(launch: &Launch<'_>) -> io::Result<Launched> {
+    check_boot_media(Path::new(launch.content))?;
     let pine = resolve_pine_slot()?;
-    let prepared = prepare_session(launch.port, launch.bios, pine.slot, launch.runtime)?;
+    let recording = recording::prepare(launch)?;
+    if launch.elf_entry
+        && (recording.is_none()
+            || read_build_metadata(launch.binary)?.host_api < 15
+            || !Path::new(launch.content)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("elf")))
+    {
+        return Err(io::Error::other(
+            "EE entry requires an identified direct ELF and PCSX2 host API 15",
+        ));
+    }
+    if launch.bios_reset
+        && (recording.is_none()
+            || launch.elf_entry
+            || read_build_metadata(launch.binary)?.host_api < 16)
+    {
+        return Err(io::Error::other(
+            "EE BIOS reset requires API16 and an identified managed recording",
+        ));
+    }
+    if let Some(cpu) = launch.secondary {
+        if recording.is_none()
+            || launch.bios_reset
+            || launch.elf_entry
+            || read_build_metadata(launch.binary)?.host_api < cpu.api()
+        {
+            return Err(io::Error::other("secondary processor recording requires its native interpreter and identified managed media"));
+        }
+    }
+    let bios = recording
+        .as_ref()
+        .map_or(launch.bios, |files| files.bios.as_path());
+    let prepared = prepare_session(
+        launch.port,
+        bios,
+        pine.slot,
+        launch.runtime,
+        launch.elf_entry,
+        launch.bios_reset,
+        launch.secondary,
+    )?;
+    let boot = recording
+        .as_ref()
+        .map(|files| {
+            files
+                .boot
+                .to_str()
+                .ok_or_else(|| io::Error::other("invalid PS2 staged boot path"))
+        })
+        .transpose()?;
+    let guest = Launch {
+        content: boot.unwrap_or(launch.content),
+        ..*launch
+    };
     let native_token = super::new_native_debug_token();
     if let Some(path) = prepared.pine_socket.as_deref() {
         let _ = std::fs::remove_file(path);
     }
     drop(pine.reservation);
 
-    let pcsx2_pid = spawn_detached(&emulator_spec(launch, &prepared, pine.slot, &native_token))?;
+    let pcsx2_pid = spawn_detached(&emulator_spec(&guest, &prepared, pine.slot, &native_token))?;
     write_pidfile(launch.log_path, "pcsx2.pid", pcsx2_pid);
     if let Err(error) = wait_pine_ready(
         pcsx2_pid,
@@ -559,6 +760,38 @@ pub fn launch(launch: &Launch<'_>) -> io::Result<Launched> {
     }
 
     let bridge = match bridge_spec(launch, &prepared, pine.slot, &native_token)
+        .env(
+            "EMUCAP_PCSX2_RECORDING_IDENTITY",
+            recording
+                .as_ref()
+                .map_or("", |files| files.identity.as_str()),
+        )
+        .env(
+            "EMUCAP_PCSX2_SECONDARY_RECORDING",
+            match launch.secondary {
+                Some(Secondary::Iop) => "iop",
+                Some(Secondary::Vu0) => "vu0",
+                Some(Secondary::Vu1) => "vu1",
+                None => "",
+            },
+        )
+        .env("EMUCAP_PCSX2_BOOT_PATH", boot.unwrap_or(""))
+        .env(
+            "EMUCAP_PCSX2_BIOS_RESET",
+            if launch.bios_reset {
+                bios.to_str().unwrap_or("")
+            } else {
+                ""
+            },
+        )
+        .env(
+            "EMUCAP_PCSX2_ELF_ENTRY",
+            if launch.elf_entry {
+                boot.unwrap_or("")
+            } else {
+                ""
+            },
+        )
         .emulator_dependency(pcsx2_pid)
     {
         Ok(spec) => spec,

@@ -3,22 +3,63 @@
 This directory pins openMSX 21.0 for the `msx`, `msx1`, `msx2`, and `msx2p`
 system profiles.
 `emucap-openmsx-bridge` remains a separate Rust process that owns the emulator's XML stdio
-control channel. Four pinned host patches add readback-checked joystick ownership, a renderer-independent
-VDP frame-boundary probe, completed-raster retention with native frame provenance, and transactional disk-state relocation.
+control channel. The pinned host patches provide readback-checked joystick ownership, a renderer-independent
+VDP frame-boundary probe, completed-raster retention with native frame provenance, transactional disk-state relocation, integer CPU-time observations, and fenced Z80 opcode recording.
 
-Build the pinned source and the bridge:
+For a managed runtime that survives Control replacement through a broker,
+start `emucap-broker` first. Set `EMUCAP_BROKER=1`, `EMUCAP_BROKER_MANAGED=1`,
+the same stable `EMUCAP_SESSION_ID` and the same two distinct ports
+(`EMUCAP_PORT`, `EMUCAP_BROKER_SESSION_PORT`) on both programs. Leave
+`EMUCAP_NAME` unset. Use a dedicated broker and the same private runtime
+directory. Confirm the exact launch ID on every reconnect. After an
+interrupted operation, inspect recovery status before doing more work.
+An ordinary shared broker cannot launch or stop a local runtime.
+
+Build the pinned source and the bridge
 
 ```sh
 ./adapters/openmsx/build.sh
-cargo build --locked --release --bin emucap-openmsx-bridge --bin emucap-mcp
+cargo build --locked --release --bin emucap-openmsx-bridge --bin emucap-mcp --bin emucap-broker
 ```
 
 The script downloads the exact release archive, applies the pinned upstream SDL2 compatibility
-backport and all five emucap host patches, builds only inside the ignored `work/` tree, verifies the
-generated executable with `-testconfig`, and writes every patch hash and host API 6 next to
+backport and the emucap patches, builds only inside the ignored `work/` tree, verifies the
+generated executable with `-testconfig`, and writes the binary hash, every patch hash and host API 8 next to
 the binary. Linux builds install runtime resources inside the selected work directory.
 macOS builds include them in the app bundle and use existing Homebrew development libraries. No generated source,
 firmware, ROM, or binary is committed.
+
+The Z80 bridge samples the active CPU’s native EmuTime as unsigned integer ticks at
+3,436,363,200 ticks per emulated second. A frozen `get_state` samples registers, time
+and frame sequence in one Tcl command. Exec breakpoint events capture their registers and
+clock in the pre-instruction callback. Read/write watchpoints label the memory callback.
+Compare clock values within the same launch and clock epoch. Reset and committed state
+replacement change the epoch. Clock deltas include modeled machine wait time and scale
+with the actual CPU speed. API 6 disk-state containers remain readable.
+
+On Z80-only machines, `msx_z80_instruction` records the first byte the CPU actually fetched, its PC, the pre-fetch EmuTime tick and registers, including the alternate register pairs and interrupt flip-flops. The refresh register is sampled before its M1 increment. An entire prefix chain shares one dispatch. Block-repeat instructions that re-fetch their opcode receive a new ordinal for each iteration. HALT enters once, while subsequent idle time and interrupt entry advance the CPU clock independently.
+
+Select `msx_z80_instruction_fence` alongside the instruction class for a window with origin `next_frame_boundary`. The native VDP frame callback samples the CPU's next dispatch ordinal before it signals the frame probe. Each frame accepts up to 65,536 records. A budget overflow rejects the frame. The native transport exposes sealed data in chunks of up to 1,024 fixed-width records. [Native budget, fence and chunk checks](test-z80-dispatch.tcl)
+
+With patch 0014, `origin="reset_release"` requests a warm hardware reset on the frozen machine. Select `frame_boundary`, one available Z80 instruction class, `msx_z80_reset_fence` and `frame_completed`. The VDP restarts its frame number at zero and the native CPU opens a new epoch after resetting its registers. The pre-fetch ordinal is zero. Absolute EmuTime continues from the reset operation. The reset origin therefore describes the first BIOS instruction of a powered machine and retains the machine's existing RAM and mounted media. A state restore opens a new epoch without supplying this reset boundary.
+
+The next window uses `next_frame_boundary` with `msx_z80_instruction_fence` and the same instruction class. The campaign reader checks the first PC, stack, accumulator/flags and interrupt state, and joins successive VDP windows by tick and ordinal. From a restored pre-reset save, `reset_recording.py` compares split and uninterrupted recordings on four machine profiles. With `--handoff-frames` it retains the entire BIOS run through the first cartridge instruction, checks that byte against the supplied image and verifies the campaign. [Warm reset and cartridge handoff](../../_tests/live/openmsx/reset_recording.py)
+
+With native patch 0012, select `msx_z80_slot_instruction` and the same fence to record the primary and secondary slot at each first M1 fetch. The executing Z80 samples the selector for page `PC >> 14` before the read and retains the byte returned by the read. An unexpanded primary slot has `expanded=false` and secondary index zero. Slot numbers identify the selected bus page. Mapping that page into a ROM file or a memory-mapper segment needs additional device state. The existing instruction class remains available for older hosts and archives.
+
+With patch 0013, a supported raw cartridge in slot A also advertises `msx_z80_cartridge_instruction`. Select it with the same fence. At admission the bridge hashes the selected native ROM buffer up to the original file length and compares its size and SHA-256 with the staged source. Each frame binds the same native cartridge instance. Plain, generic 8/16 KiB, ASCII8, ASCII16, Konami and Konami SCC mapper families are eligible. The bridge excludes mutable flash/SRAM configurations, patched or windowed ROMs and disk media from this view.
+
+Each dispatch carries the mapper family, slot tuple, and the source of its first M1 byte. A pointer into the raw cartridge supplies the zero-based `rom_offset` (kind 1). Other cached backing including RAM/BIOS (kind 0), the selected ROM's appended padding (kind 2), and a device read without a cache pointer (kind 3) carry offset zero. The native read path samples the address it actually dereferenced, including a cache refill. The Z80 dispatch count covers the first byte of each outer instruction. Further prefix bytes and operands have no per-byte source observation in this contract.
+
+Run `emucap lookup-msx-cart-fetch BUNDLE --manifest-sha256 DIGEST --rom RAW --address PC` to verify the media and all reported cartridge bytes, then group matching PC hits by physical slot, source bank and file offset. The reader checks the byte and within-bank displacement against the supplied file. The producer supplies the bank identity when two banks contain equal bytes. [Bank-switch and native restore test](../../_tests/live/openmsx/cartridge_fetch.py)
+
+A device access can reach the VDP callback inside an instruction. The callback retains the frame, next dispatch ordinal and tick. At a later stop in that frame the reader can resume at that fence if the ordinal is unchanged, the original fetch has returned, and the CPU clock has reached or passed the saved tick. A new M1 invalidates that opening. The generated cartridge calls the same PC in cartridge and RAM and checks both slot identities, two adjacent native windows, a continuous restored run and the original register-only view. [Slot-switch recording test](../../_tests/live/openmsx/slot_recording.py)
+
+A successful `save_state` returns `serialization_observation` with the byte count, SHA-256 and the frozen coordinates observed before and after serialization. The bridge compares the Z80 registers, active CPU EmuTime and epoch, monitor frame and native VDP frame before publishing the file. The cartridge witness saves at an execution breakpoint and checks the same registers and clock after restoring into a fresh epoch on each of the four machines. Disk saves cover both the serialized machine and the exported disk in one hashed archive. Pass the returned SHA-256 to `load_state(path, expected_sha256)` to restore a private copy of the verified file. The same check applies to a disk archive and returns the byte count and digest of the entire archive. [Execution breakpoint and restore](../../_tests/live/openmsx/main_bios_slots.py) · [Disk archive check](../../_tests/live/openmsx/z80_recording_media.py)
+
+The main BIOS instruction view uses the same native first-M1 source pointer as the cartridge view. At admission it hashes the active 32 KiB main BIOS device against the image pinned for the machine. It retains the device instance through each frame. Select `msx_z80_main_bios_instruction` with the VDP or advertised warm-reset fence. Run `emucap lookup-msx-main-bios-fetch BUNDLE --manifest-sha256 DIGEST --bios ORIGINAL --address PC` to check every main BIOS opcode against that file and count fetches at the requested PC. In these four machine definitions the main BIOS occupies primary slot 0, subslot 0, at `$0000..$7FFF`; its file offset equals the PC while that slot supplies M1. Switching page 1 to cartridge changes the source even at the same PC with the same opcode. Sub-ROM, disk ROM and RAM do not receive a main BIOS file coordinate. [Reset and file validation](../../_tests/live/openmsx/reset_recording.py) · [Identical RET from two slots](../../_tests/live/openmsx/main_bios_slots.py)
+
+The managed bridge uses the native VDP frame number for event coordinates, recording progress and terminal reports. The debugger's public step counter begins at monitor attachment. Campaign receipts bind the binary, patch set, media content and firmware manifest. On C-BIOS the bridge reads the four active ROM buffers. On the Philips and Panasonic profiles it uses the verified firmware inventory for the selected machine. Cartridge admission checks the live ROM digest and staged bytes. Disk admission exports the current drive sectors and compares them with the declared content before execution. A changed or ejected disk requires a new matching launch for this recording origin. [Four-machine campaign](../../_tests/live/openmsx/z80_recording.py) · [Drive media admission](../../_tests/live/openmsx/z80_recording_media.py)
 
 Pacing waits share the event queue's mutex and predicate. A queued command returns from the
 wait immediately; a command arriving during the wait wakes it. The wait reports a completed
@@ -135,7 +176,7 @@ rotation into the screenshot source. Reset, restore and renderer reinitializatio
 A missing or stale completed raster returns `bad_state`; callers choose whether to advance.
 Capture never inserts a hidden step. Managed capture disables deinterlace and deflicker so each
 image represents one completed field; a changed capture policy is rejected. Headless capture
-remains unsupported. Host API 6 and the pinned patch digests are required; rebuild the native host,
+remains unsupported. Host API 8 and the pinned patch digests are required; rebuild the native host,
 Control and bridge together.
 
 The opt-in native witness uses a generated black/white border-toggle cartridge and checks pixels
@@ -233,3 +274,30 @@ real-time pacing sleep, so commands stay responsive at any percentage without sh
 
 Rebuild Control and the openMSX bridge and reconnect to discover these operations. The native
 host API remains unchanged. Other adapters advertise these capabilities only when implemented.
+
+### Restored Z80 dispatch boundary
+
+Patch 0015 adds two native operations under `machine_info emucap_z80_trace` for Z80-only machines. `saved_position` reports the restored VDP frame, next dispatch ordinal zero, restored CPU EmuTime and new execution epoch. `start_saved <frame> <bound>` consumes this position and captures through the next VDP fence. `finish` requires at least one actual outer M1 dispatch. Its first instruction must match the restored PC and tick. Ordinary `part` and `part_slots` expose the fetched opcode and pre-dispatch registers. A pending interrupt, HALT or debugger edit that changes that initial dispatch can make the interval unverifiable.
+
+For a single raw cartridge, `restore_machine <save> -emucap-cart <active-staged-path>` loads a candidate machine. It checks the saved mapper and resolved SHA-1 against the running launch, resolves the cartridge against the new path, and checks the instantiated backing's filename and bytes before returning the candidate. Patched/windowed ROM configurations and additional extensions are outside this operation. The caller separately verifies the declared save and media SHA-256. The generated test in `_tests/live/openmsx/saved-first-m1.py` uses independent processes, deletes the original cartridge file, and checks a different mapper, different bytes and a diverted first M1.
+
+The managed `record_window` operation advertises `external_save_alignment` for a single raw cartridge on the four supported Z80 machines. Set `save_start.alignment_frames` to zero and supply the saved file path, byte length, SHA-256 and [Z80 alignment fields](../../src/bundle/msx_save_boundary.rs). Select `frame_boundary`, `msx_z80_instruction_fence`, `msx_z80_instruction` and `frame_completed`. The bridge checks the serialized registers, VDP frame, EmuTime, cartridge and firmware identities, then reads back the restored firmware buffers and checks the pending opcode before committing the machine switch. The receipt binds ordinal zero to the first actual M1 at the declared PC and tick. Subsequent windows use `next_frame_boundary`.
+
+The [managed replay test](../../_tests/live/openmsx/external_save.py) compares one two-frame capture against two adjacent one-frame captures on independent launches. Supply `--content <raw-cart> --pc <executed-address>` for an operator-supplied cartridge. Disk-backed external recording remains open.
+
+
+The native [PSG read comparison](../../_tests/live/openmsx/saved-psg-reads.py) starts at a saved Z80 `IN A,($A2)` with PSG register 14 selected. It changes the held joystick value at a known CPU boundary, reads the second joystick via register 15 bit 6, then reads tone register 0 through the same I/O port. On C-BIOS MSX2+, VG-8020 and NMS 8250 the program stored `be ad 9b 53`. On FS-A1WSX it stored `fe ed db 53`. Each machine reproduced its original values and five PC/EmuTime/A samples after restoring the relocated cartridge in a fresh process. These samples use the native joystick override. Patch 0016 captures guest reads of PSG input register 14 through CPU port $A2. The address comes from the executing input operation, including the decremented B used by block input. Each sample carries the owning dispatch ordinal, EmuTime, selected connector, physical pins, applied six-bit active-low word, preserved machine signals and the byte returned to the CPU. Debugger reads and tone-register reads leave the replay cursor in place.
+
+The [managed PSG campaign](../../_tests/live/openmsx/psg_campaign.py) exercises immediate, register and block input. It checks the returned bytes in guest RAM, compares independently launched split and continuous recordings and verifies the input stream offline. For raw-cartridge Z80 sessions, request the four Z80/frame classes plus `msx_psg_read` and `msx_psg_read_fence` at the advertised VDP or external-save origin. Omit the plan to observe physical input or submit `msx_psg_poll_replay_v1` with one ordered selector and six-bit word per read.
+
+### Typed Z80 cartridge instructions
+
+With the 0017 host, request one or more fields from `next_frame_boundary` with the four event classes `frame_boundary`, `msx_z80_program_instruction`, `msx_z80_instruction_fence`, and `frame_completed`. Select an absolute dispatch ordinal from the result.
+
+```sh
+emucap verify-msx-cartridge-decode "$bundle" --manifest-sha256 "$digest" --rom "$cartridge" --ordinal "$ordinal"
+```
+
+The first M1 supplies the dispatch PC, pre-fetch clock and slot selectors. Subsequent prefix, displacement and immediate reads carry the addresses, values and backing pointers used by the CPU's byte and word paths. The reader checks the supplied raw cartridge digest, each file offset's position in its mapper bank, and the byte at each offset. It requires contiguous 16-bit guest instruction addresses and an exact decode/encode round trip in the pinned documented Z80 profile. The returned control-flow projection uses the dispatch PC. `observed_next_pc` gives the following recorded dispatch when present. The producer timestamps the dispatch and assigns its serviced program reads to that dispatch. Individual suffix-read timestamps are unavailable.
+
+Cartridge file coordinates apply to reads served from the selected cartridge's raw backing. RAM, ROM padding, and uncached device reads have distinct source tags. An incomplete encoding at a field boundary, an undocumented encoding outside the typed profile, or a selected instruction with mixed backing cannot yield a typed cartridge receipt. For older `msx_z80_cartridge_instruction` archives, the same command can verify a complete single-byte instruction. Its operand bytes are unavailable. VDP fences bind native dispatch counts; file, bank and value checks detect contradictory changes. Identical byte values in distinct banks require retaining the original producer's pointer provenance to distinguish them.

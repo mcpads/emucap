@@ -1,6 +1,7 @@
 //! Isolated launcher for the debugger-enabled Mupen64Plus N64 adapter.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -9,7 +10,7 @@ use super::{find_on_path, is_runnable_file, spawn_detached, LaunchSpec, RuntimeE
 // Compatibility generation of the published host ABI, not a patch revision.
 // Additive exports retain this generation; the loader checks required symbols
 // and managed launch separately checks the exact pinned patchset.
-pub const REQUIRED_HOST_API: u32 = 8;
+pub const REQUIRED_HOST_API: u32 = 9;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildMetadata {
@@ -21,6 +22,12 @@ pub struct BuildMetadata {
     pub patchset_sha256: String,
     pub test_rom_sha256: String,
     pub debugger: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub core_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub plugin_sha256: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub data_sha256: BTreeMap<String, String>,
 }
 
 pub struct Launch<'a> {
@@ -148,6 +155,13 @@ pub fn require_compatible_root(
         ));
     }
 
+    let metadata = read_build_metadata(root)?;
+    let lock = std::fs::read_to_string(repo_root.join("adapters/mupen64plus/upstream.lock"))?;
+    validate_build_metadata(&metadata, &lock)?;
+    Ok(metadata)
+}
+
+pub(crate) fn read_build_metadata(root: &Path) -> io::Result<BuildMetadata> {
     let metadata_path = root.join("emucap-mupen64plus-build.json");
     let metadata_bytes =
         crate::path_safety::read_bounded_regular_file_no_follow(&metadata_path, 256 * 1024)?;
@@ -160,31 +174,33 @@ pub fn require_compatible_root(
             ),
         )
     })?;
-    let lock = std::fs::read_to_string(repo_root.join("adapters/mupen64plus/upstream.lock"))?;
-    let expected_api = required_lock_value(&lock, "M64P_HOST_API")?
+    Ok(metadata)
+}
+
+pub(crate) fn validate_build_metadata(metadata: &BuildMetadata, lock: &str) -> io::Result<()> {
+    let expected_api = required_lock_value(lock, "M64P_HOST_API")?
         .parse::<u32>()
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "M64P_HOST_API is invalid"))?;
-    let matches_lock = metadata.upstream == required_lock_value(&lock, "M64P_BUNDLE_URL")?
-        && metadata.version == required_lock_value(&lock, "M64P_VERSION")?
-        && metadata.core_commit == required_lock_value(&lock, "M64P_CORE_COMMIT")?
+    let matches_lock = metadata.upstream == required_lock_value(lock, "M64P_BUNDLE_URL")?
+        && metadata.version == required_lock_value(lock, "M64P_VERSION")?
+        && metadata.core_commit == required_lock_value(lock, "M64P_CORE_COMMIT")?
         && metadata.host_api == expected_api
         && metadata.host_api == REQUIRED_HOST_API
-        && metadata.bundle_sha256 == required_lock_value(&lock, "M64P_BUNDLE_SHA256")?
-        && metadata.patchset_sha256 == required_lock_value(&lock, "M64P_PATCHSET_SHA256")?
-        && metadata.test_rom_sha256 == required_lock_value(&lock, "M64P_TEST_ROM_SHA256")?
+        && metadata.bundle_sha256 == required_lock_value(lock, "M64P_BUNDLE_SHA256")?
+        && (metadata.patchset_sha256 == required_lock_value(lock, "M64P_PATCHSET_SHA256")?
+            || lock_value(lock, "M64P_RSP_TASK_PATCHSET_SHA256").as_deref()
+                == Some(metadata.patchset_sha256.as_str())
+            || lock_value(lock, "M64P_RENDER_FENCE_PATCHSET_SHA256").as_deref()
+                == Some(metadata.patchset_sha256.as_str()))
+        && metadata.test_rom_sha256 == required_lock_value(lock, "M64P_TEST_ROM_SHA256")?
         && metadata.debugger;
     if !matches_lock {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "Mupen64Plus build metadata does not match {}; rebuild or install the native bundle pinned by this checkout",
-                repo_root
-                    .join("adapters/mupen64plus/upstream.lock")
-                    .display()
-            ),
+            "Mupen64Plus build metadata does not match upstream.lock; rebuild or install the pinned native bundle",
         ));
     }
-    Ok(metadata)
+    Ok(())
 }
 
 pub fn validate_content(content: &Path) -> io::Result<()> {
@@ -228,10 +244,99 @@ pub fn launch_spec(launch: &Launch<'_>, runtime_home: &Path) -> LaunchSpec {
 }
 
 pub fn launch(launch: &Launch<'_>) -> io::Result<Launched> {
+    launch_at_entry(launch, false)
+}
+pub fn launch_at_entry(launch: &Launch<'_>, controlled_entry: bool) -> io::Result<Launched> {
+    launch_with_rsp_profile(launch, controlled_entry, false)
+}
+
+#[derive(Clone, Copy)]
+pub enum RspProfile {
+    Lle,
+    Repeatable,
+    ViRepeatable,
+    ViJointRepeatable,
+}
+impl RspProfile {
+    pub fn identity(self) -> crate::live::runtime::ExecutionProfileIdentity {
+        use sha2::{Digest, Sha256};
+        let common = "cxd4-2.6.0;pure-r4300;headless;gfx-hle=0;audio-hle=0;wait-for-cpu=0;cpu-semaphore=0;emitted-imem-dispatch";
+        let repeatable = format!("{common};cold-process;rsp-power-on=zero-gpr-vr-acc-flags;rdp-undefined=zero;pi-si-interrupt-jitter=off");
+        let (id, conditions) = match self {
+            Self::Lle => ("mupen64plus_rsp_lle", common.to_owned()),
+            Self::Repeatable => ("mupen64plus_rsp_lle_repeatable", repeatable),
+            Self::ViJointRepeatable => (
+                "mupen64plus_rsp_lle_vi_joint_repeatable",
+                format!(
+                    "{repeatable};trace-boundary=vertical-interrupt;joint-blocks-and-task-spans"
+                ),
+            ),
+            Self::ViRepeatable => (
+                "mupen64plus_rsp_lle_vi_repeatable",
+                format!("{repeatable};trace-boundary=vertical-interrupt"),
+            ),
+        };
+        crate::live::runtime::ExecutionProfileIdentity {
+            id: id.into(),
+            conditions_sha256: hex::encode(Sha256::digest(conditions.as_bytes())),
+        }
+    }
+}
+
+pub fn rsp_lle_profile() -> crate::live::runtime::ExecutionProfileIdentity {
+    RspProfile::Lle.identity()
+}
+
+pub fn launch_with_rsp_profile(
+    launch: &Launch<'_>,
+    controlled_entry: bool,
+    rsp_lle: bool,
+) -> io::Result<Launched> {
+    launch_with_rsp_mode(launch, controlled_entry, rsp_lle.then_some(RspProfile::Lle))
+}
+
+pub fn launch_with_rsp_mode(
+    launch: &Launch<'_>,
+    controlled_entry: bool,
+    rsp: Option<RspProfile>,
+) -> io::Result<Launched> {
+    if rsp.is_some()
+        && (launch.display || !launch.root.join("rsp-cxd4/emucap-rsp-cxd4.json").is_file())
+    {
+        return Err(io::Error::other("RSP LLE needs a hidden launch and the optional pinned cxd4 plugin; run adapters/mupen64plus/rsp-cxd4/build.sh"));
+    }
+    if controlled_entry && launch.display {
+        return Err(io::Error::other("controlled N64 launch is headless"));
+    }
     validate_content(launch.content)?;
     require_compatible_root(launch.repo_root, launch.root, launch.display)?;
     let runtime_home = super::emu_generation_dir("mupen64plus", launch.port, launch.runtime)?;
-    let pid = spawn_detached(&launch_spec(launch, &runtime_home))?;
+    let spec = launch_spec(launch, &runtime_home)
+        .env(
+            "EMUCAP_N64_TRACE_VI",
+            match rsp {
+                Some(RspProfile::ViRepeatable) => "1",
+                Some(RspProfile::ViJointRepeatable) => "joint",
+                _ => "0",
+            },
+        )
+        .env(
+            "EMUCAP_N64_RSP_LLE",
+            match rsp {
+                Some(
+                    RspProfile::Repeatable
+                    | RspProfile::ViRepeatable
+                    | RspProfile::ViJointRepeatable,
+                ) => "repeatable",
+                Some(RspProfile::Lle) => "1",
+                None => "0",
+            },
+        )
+        .env(
+            "EMUCAP_N64_CONTROLLED_ENTRY",
+            if controlled_entry { "1" } else { "0" },
+        );
+    let pid = spawn_detached(&spec)?;
     if launch.display {
         super::spawn_display_caffeinate(pid);
     }

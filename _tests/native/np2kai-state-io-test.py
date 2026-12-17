@@ -26,7 +26,8 @@ typedef unsigned UINT;
 typedef long FILELEN;
 typedef int FILEH;
 #define FILEH_INVALID 0
-static int mode, loads, closes, deletes;
+static int mode, loads, closes, deletes, epochs;
+static void emucap_debug_clock_new_epoch(void) { ++epochs; }
 static char *file_getcd(const char *p) { return (char *)p; }
 static int statsave_save_d(const char *p) { return mode == 1; }
 static FILEH file_open_rb(const char *p) { return mode == 2 ? 0 : 1; }
@@ -46,9 +47,10 @@ int main(void) {
   assert(retro_unserialize(data, sizeof(data)));
   assert(!retro_unserialize(data, 0));
   for (mode = 2; mode <= 5; ++mode) {
-    loads = closes = deletes = 0;
+    loads = closes = deletes = epochs = 0;
     assert(!retro_unserialize(data, sizeof(data)));
     assert(loads == (mode == 5));
+    assert(epochs == loads);
     assert(closes == (mode != 2));
     assert(deletes == (mode != 2));
   }

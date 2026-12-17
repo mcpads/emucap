@@ -9,10 +9,10 @@ pub(super) struct ProgressState<'a> {
     last_completed_frames: Option<u64>,
     last_events: u64,
     last_bytes: u64,
-    pub(super) first: bool,
     requested_frames: u64,
     require_explicit_frames: bool,
     last_phase: Option<WorkingProgressPhase>,
+    pub(super) saved_frame: Option<u64>,
 }
 
 impl<'a> ProgressState<'a> {
@@ -30,19 +30,41 @@ impl<'a> ProgressState<'a> {
             last_completed_frames: None,
             last_events: 0,
             last_bytes: 0,
-            first: true,
             requested_frames,
             require_explicit_frames,
             last_phase: None,
+            saved_frame: None,
         }
     }
 
-    pub(super) fn validate(&mut self, progress: &WorkingProgress) -> Result<(), LinkError> {
+    pub(super) fn validate(
+        &mut self,
+        progress: &WorkingProgress,
+    ) -> Result<Option<u64>, LinkError> {
+        use WorkingProgressPhase::{Recording, Restoring};
+        // A pre-restore heartbeat belongs to the old guest timeline. The first
+        // recording heartbeat moves to the exact frame declared in the verified save.
+        let restored = self.last_phase == Some(Restoring) && progress.phase == Some(Recording);
+        let at_saved_frame = self
+            .saved_frame
+            .zip(progress.frames)
+            .and_then(|(base, completed)| base.checked_add(completed))
+            == Some(progress.frame);
+        let invalid_preparation = progress.phase == Some(Restoring)
+            && (self.saved_frame.is_none()
+                || progress.frames != Some(0)
+                || progress.events != 0
+                || progress.bytes != 0);
+        let invalid_recording_frame =
+            self.saved_frame.is_some() && progress.phase == Some(Recording) && !at_saved_frame;
         if progress.capture_id != self.capture_id
             || progress.sequence != self.next_sequence
-            || self
-                .last_frame
-                .is_some_and(|previous| progress.frame < previous)
+            || invalid_preparation
+            || invalid_recording_frame
+            || !restored
+                && self
+                    .last_frame
+                    .is_some_and(|previous| progress.frame < previous)
             || self.require_explicit_frames && progress.frames.is_none()
             || self.last_completed_frames.is_some() && progress.frames.is_none()
             || progress
@@ -70,7 +92,7 @@ impl<'a> ProgressState<'a> {
         self.last_events = progress.events;
         self.last_bytes = progress.bytes;
         self.last_phase = progress.phase;
-        Ok(())
+        Ok(if restored { self.saved_frame } else { None })
     }
 }
 
@@ -78,10 +100,11 @@ fn phase_transition_is_valid(
     previous: Option<WorkingProgressPhase>,
     current: Option<WorkingProgressPhase>,
 ) -> bool {
-    use WorkingProgressPhase::{Aligning, Recording, Warming};
+    use WorkingProgressPhase::{Aligning, Recording, Restoring, Warming};
     matches!(
         (previous, current),
         (None, _)
+            | (Some(Restoring), Some(Restoring | Recording))
             | (Some(Warming), Some(Warming | Aligning | Recording))
             | (Some(Aligning), Some(Aligning | Recording))
             | (Some(Recording), Some(Recording))

@@ -303,6 +303,9 @@ mkdir -p "$(dirname "$LOG")" "$RUN_DIR"
 export EMUCAP_PORT="$PORT"
 export EMUCAP_CONTENT="$CONTENT"
 export MEDNAFEN_ALLOWMULTI="${MEDNAFEN_ALLOWMULTI:-1}"
+# Only the managed launcher validates and stages the complete CUE graph.
+unset EMUCAP_MEDNAFEN_CUE_GRAPH_SHA256
+
 if [ -n "$MEDNAFEN_BINARY_SHA256" ]; then
   export EMUCAP_MEDNAFEN_BINARY_SHA256="$MEDNAFEN_BINARY_SHA256"
   export EMUCAP_MEDNAFEN_UPSTREAM="$MEDNAFEN_UPSTREAM"

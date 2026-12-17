@@ -7,7 +7,7 @@ import sys
 core = ctypes.CDLL(str(Path(sys.argv[1]).resolve()))
 core.emucap_np2_debug_api_version.restype = ctypes.c_uint32
 core.retro_api_version.restype = ctypes.c_uint
-assert core.emucap_np2_debug_api_version() == 3
+assert core.emucap_np2_debug_api_version() == 4
 assert core.retro_api_version() == 1
 # Invalid requests must remain safe even before a guest is initialized.
 core.emucap_np2_read_memory.argtypes = [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_size_t]

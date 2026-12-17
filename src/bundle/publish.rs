@@ -2,14 +2,15 @@ pub(crate) const RECOVERY_OWNER_MEMBER: &str = ".emucap-capture-owner";
 
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
 use super::error::{PublishError, PublishedBundleError};
 use super::manifest::{parse_manifest, BundleManifest};
-use super::publish_movie::validate_input_movie_member;
+use super::publish_members::Members;
+use super::publish_movie::validate_input_movie;
 use super::recording::{
     validate_recording, ProducerTerminalReport, RecordingValidationInput, ValidatedRecording,
 };
@@ -22,12 +23,13 @@ use super::recording_manifest::{
 use crate::event_contracts::EventContractRegistry;
 
 const EVENTS_DIR: &str = "events";
-const EVENTS_MEMBER: &str = "events/segment-000.ndjson";
-const INPUT_MOVIE_MEMBER: &str = "input.movie";
-const INITIAL_SNAPSHOTS_DIR: &str = "initial-snapshots";
-const SNAPSHOTS_DIR: &str = "snapshots";
-const TERMINAL_STATE_MEMBER: &str = "terminal-state.json";
-const MANIFEST_MEMBER: &str = "manifest.json";
+pub(super) const EVENTS_MEMBER: &str = "events/segment-000.ndjson";
+pub(super) const INPUT_MOVIE_MEMBER: &str = "input.movie";
+pub(super) const INITIAL_SNAPSHOTS_DIR: &str = "initial-snapshots";
+pub(super) const SNAPSHOTS_DIR: &str = "snapshots";
+pub(super) const TERMINAL_STATE_MEMBER: &str = "terminal-state.json";
+pub(super) const MANIFEST_MEMBER: &str = "manifest.json";
+pub(super) const MAX_MANIFEST_BYTES: u64 = 128 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct RecordingBundleInput {
@@ -48,6 +50,12 @@ pub struct PublishedRecording {
 
 #[derive(Debug)]
 pub struct VerifiedPublishedRecording {
+    pub(super) pcsx2_sio2: Option<super::cpu_controller_interval::Evidence>,
+    pub(super) np2kai_opna: Option<super::cpu_controller_interval::Evidence>,
+    pub(super) xbox_xid: Option<super::xbox_xid_interval::Evidence>,
+    pub(super) dc_maple: Option<super::dc_maple_interval::Evidence>,
+    pub(super) wii_acl: Option<super::wii_acl_interval::Evidence>,
+    pub(super) gc_si: Option<super::gc_si_interval::Evidence>,
     pub bundle_path: PathBuf,
     pub manifest_sha256: String,
     pub manifest: RecordingManifest,
@@ -78,7 +86,7 @@ pub struct RecordingStaging {
 
 #[derive(Debug)]
 pub struct BoundedEventWriter {
-    pub(super) file: File,
+    pub(super) file: BufWriter<File>,
     pub(super) max_events: u64,
     pub(super) max_bytes: u64,
     pub(super) max_line_bytes: u64,
@@ -90,72 +98,13 @@ pub(super) fn valid_hex_digest(value: &str, bytes: usize) -> bool {
     value.len() == bytes * 2 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn valid_capture_id(value: &str) -> bool {
+pub(super) fn valid_capture_id(value: &str) -> bool {
     crate::path_safety::is_hyphenated_ascii_id(value, 96)
 }
 
-fn ensure_identity(input: &RecordingBundleInput) -> Result<(), PublishError> {
-    crate::live::recording_capability::validate_recording_limits(&input.validation.request.limits)
-        .map_err(|error| PublishError::InvalidIdentity(error.to_string()))?;
-    if !valid_capture_id(&input.capture_id) {
-        return Err(PublishError::InvalidCaptureId(input.capture_id.clone()));
-    }
-    if !valid_hex_digest(&input.request_digest_sha256, 32) {
-        return Err(PublishError::InvalidIdentity(
-            "request_digest_sha256 must be 64 hexadecimal characters".into(),
-        ));
-    }
-    let runtime = &input.runtime;
-    for (name, value) in [
-        ("system", runtime.system.as_str()),
-        ("adapter_id", runtime.adapter_id.as_str()),
-        ("server_build", runtime.server_build.as_str()),
-        ("adapter_build", runtime.adapter_build.as_str()),
-        ("emulator_id", runtime.emulator_id.as_str()),
-        ("emulator_build", runtime.emulator_build.as_str()),
-        (
-            "emulator_upstream_revision",
-            runtime.emulator_upstream_revision.as_str(),
-        ),
-        ("launch_id", runtime.launch_id.as_str()),
-    ] {
-        if value.is_empty() {
-            return Err(PublishError::InvalidIdentity(format!(
-                "{name} must not be empty"
-            )));
-        }
-    }
-    if !valid_hex_digest(&runtime.emulator_patchset_sha256, 32) {
-        return Err(PublishError::InvalidIdentity(
-            "emulator_patchset_sha256 must be a SHA-256".into(),
-        ));
-    }
-    if !valid_hex_digest(&runtime.capability_revision, 32) {
-        return Err(PublishError::InvalidIdentity(
-            "capability_revision must be a SHA-256".into(),
-        ));
-    }
-    let content = &runtime.content;
-    if content.sha1.is_none() && content.sha256.is_none() {
-        return Err(PublishError::InvalidIdentity(
-            "content requires sha1 or sha256".into(),
-        ));
-    }
-    if content
-        .sha1
-        .as_deref()
-        .is_some_and(|value| !valid_hex_digest(value, 20))
-        || content
-            .sha256
-            .as_deref()
-            .is_some_and(|value| !valid_hex_digest(value, 32))
-    {
-        return Err(PublishError::InvalidIdentity(
-            "content digest has an invalid shape".into(),
-        ));
-    }
-    Ok(())
-}
+#[path = "publish_identity.rs"]
+mod publish_identity;
+use publish_identity::ensure_identity;
 
 fn create_private_dir(path: &Path) -> Result<(), std::io::Error> {
     crate::private_fs::create_private_dir(path)
@@ -300,7 +249,7 @@ impl RecordingStaging {
         let file = OpenOptions::new().write(true).open(path)?;
         self.writer_opened = true;
         Ok(BoundedEventWriter {
-            file,
+            file: BufWriter::new(file),
             max_events,
             max_bytes,
             max_line_bytes,
@@ -474,7 +423,8 @@ impl RecordingStaging {
         ensure_identity(&input)?;
         let events_path = self.events_path();
         regular_owned_member(&events_path)?;
-        validate_input_movie_member(&self.staging_path, &input.validation.request)?;
+        let source = Members::Directory(self.staging_path.clone());
+        validate_input_movie(&source, &input.validation.request)?;
         super::publish_state::validate_initial_state_member(
             &self.staging_path,
             &input.validation.request,
@@ -483,12 +433,10 @@ impl RecordingStaging {
         let mut snapshot_members =
             validate_initial_snapshot_members(&self.staging_path, &input.validation.request)?;
         snapshot_members.extend(validate_terminal_snapshot_members(
-            &self.staging_path,
+            &source,
             &input.validation.request,
         )?);
-        if let Some(member) =
-            validate_terminal_state_member(&self.staging_path, &input.validation.request)?
-        {
+        if let Some(member) = validate_terminal_state_member(&source, &input.validation.request)? {
             snapshot_members.push(member);
         }
         if fs::symlink_metadata(&self.destination_path).is_ok() {
@@ -598,8 +546,8 @@ fn build_manifest(
             records: Some(identity.frames),
         });
     }
-    if let Some(receipt) = &input.validation.request.initial_state {
-        members.push(super::publish_state::member_descriptor(receipt));
+    if let Some(identity) = input.validation.request.state_member() {
+        members.push(super::publish_state::member_descriptor(&identity));
     }
     members.extend(snapshot_members);
     Ok(RecordingManifest {
@@ -642,7 +590,7 @@ fn build_manifest(
     })
 }
 
-fn valid_snapshot_label(label: &str) -> bool {
+pub(super) fn valid_snapshot_label(label: &str) -> bool {
     crate::path_safety::is_hyphenated_ascii_id(label, 64)
 }
 
@@ -747,12 +695,11 @@ fn validate_initial_snapshot_members(
 }
 
 fn validate_terminal_snapshot_members(
-    bundle_path: &Path,
+    source: &Members,
     request: &super::recording_manifest::RecordingRequest,
 ) -> Result<Vec<MemberDescriptor>, PublishError> {
-    let directory = bundle_path.join(SNAPSHOTS_DIR);
     if request.terminal_snapshots.is_empty() {
-        if fs::symlink_metadata(&directory).is_ok() {
+        if source.contains(SNAPSHOTS_DIR) {
             return Err(PublishError::InvalidIdentity(
                 "unexpected terminal snapshot directory".into(),
             ));
@@ -767,9 +714,12 @@ fn validate_terminal_snapshot_members(
             "terminal snapshot member count exceeds the Core bound".into(),
         ));
     }
-    let metadata = fs::symlink_metadata(&directory)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(PublishError::UnsafeMember(directory));
+    if let Some(root) = source.directory() {
+        let directory = root.join(SNAPSHOTS_DIR);
+        let metadata = fs::symlink_metadata(&directory)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(PublishError::UnsafeMember(directory));
+        }
     }
     let mut labels = BTreeSet::new();
     let mut expected_names = BTreeSet::new();
@@ -799,11 +749,7 @@ fn validate_terminal_snapshot_members(
         }
         let file_name = format!("{}.bin", snapshot.label);
         expected_names.insert(file_name.clone());
-        let bytes = crate::path_safety::read_bounded_regular_member(
-            bundle_path,
-            &format!("{SNAPSHOTS_DIR}/{file_name}"),
-            snapshot.length,
-        )?;
+        let bytes = source.read(&format!("{SNAPSHOTS_DIR}/{file_name}"), snapshot.length)?;
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) != snapshot.length {
             return Err(PublishError::InvalidIdentity(format!(
                 "terminal snapshot {} size mismatch",
@@ -818,24 +764,26 @@ fn validate_terminal_snapshot_members(
             records: None,
         });
     }
-    let actual_names = fs::read_dir(&directory)?
-        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
-        .collect::<Result<BTreeSet<_>, _>>()?;
-    if actual_names != expected_names {
-        return Err(PublishError::InvalidIdentity(
-            "terminal snapshot directory contains missing or extra members".into(),
-        ));
+    // The archive codec already requires exactly the declared member names.
+    if let Some(root) = source.directory() {
+        let actual_names = fs::read_dir(root.join(SNAPSHOTS_DIR))?
+            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<BTreeSet<_>, _>>()?;
+        if actual_names != expected_names {
+            return Err(PublishError::InvalidIdentity(
+                "terminal snapshot directory contains missing or extra members".into(),
+            ));
+        }
     }
     Ok(members)
 }
 
 fn validate_terminal_state_member(
-    bundle_path: &Path,
+    source: &Members,
     request: &super::recording_manifest::RecordingRequest,
 ) -> Result<Option<MemberDescriptor>, PublishError> {
-    let path = bundle_path.join(TERMINAL_STATE_MEMBER);
     let Some(identity) = &request.terminal_state else {
-        if fs::symlink_metadata(&path).is_ok() {
+        if source.contains(TERMINAL_STATE_MEMBER) {
             return Err(PublishError::InvalidIdentity(
                 "unexpected terminal state member".into(),
             ));
@@ -847,8 +795,7 @@ fn validate_terminal_state_member(
             "terminal state request identity is invalid".into(),
         ));
     }
-    let bytes = crate::path_safety::read_bounded_regular_member(
-        bundle_path,
+    let bytes = source.read(
         TERMINAL_STATE_MEMBER,
         crate::live::recording_capability::CORE_MAX_TERMINAL_STATE_BYTES,
     )?;
@@ -862,7 +809,9 @@ fn validate_terminal_state_member(
     }
     let value: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|error| PublishError::InvalidIdentity(error.to_string()))?;
-    if !value.is_object() || crate::track::observe::canonical_json(&value).as_bytes() != bytes {
+    if !value.is_object()
+        || crate::track::observe::canonical_json(&value).as_bytes() != bytes.as_ref()
+    {
         return Err(PublishError::InvalidIdentity(
             "terminal state member is not canonical object JSON".into(),
         ));
@@ -888,7 +837,6 @@ pub(crate) fn verify_published_recording_checked(
     registry: &EventContractRegistry,
     check: impl FnOnce(&Path, &RecordingManifest) -> Result<(), PublishedBundleError>,
 ) -> Result<VerifiedPublishedRecording, PublishedBundleError> {
-    const MAX_MANIFEST_BYTES: u64 = 128 * 1024;
     let metadata = fs::symlink_metadata(bundle_path)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(PublishedBundleError::Invalid(
@@ -917,12 +865,35 @@ pub(crate) fn verify_published_recording_checked(
         BundleManifest::Recording(manifest) => *manifest,
     };
     check(&bundle_path, &manifest)?;
+    let source = Members::Directory(bundle_path.clone());
+    let validated = verify_recording_members(&source, &manifest, registry)?;
+    Ok(VerifiedPublishedRecording {
+        xbox_xid: validated.xbox_xid,
+        np2kai_opna: validated.np2kai_opna,
+        pcsx2_sio2: validated.pcsx2_sio2,
+        dc_maple: validated.dc_maple,
+        wii_acl: validated.wii_acl,
+        gc_si: validated.gc_si,
+        bundle_path,
+        manifest_sha256: hex::encode(Sha256::digest(&manifest_bytes)),
+        manifest,
+    })
+}
+
+/// The directory reader checks the filesystem. The archive codec checks
+/// canonical headers, layout, member lengths and hashes before this call.
+/// Both sources must then pass the same publication and event contracts.
+pub(super) fn verify_recording_members(
+    source: &Members,
+    manifest: &RecordingManifest,
+    registry: &EventContractRegistry,
+) -> Result<ValidatedRecording, PublishedBundleError> {
     if manifest.format_version != RECORDING_FORMAT_VERSION
         || manifest.capture_kind != super::recording_manifest::CaptureKind::RecordWindow
         || manifest.terminal.publication != PublicationOutcome::Published
         || manifest.members.len()
             != 1 + usize::from(manifest.request.input_movie.is_some())
-                + usize::from(manifest.request.initial_state.is_some())
+                + usize::from(manifest.request.state_member().is_some())
                 + manifest.request.terminal_snapshots.len()
                 + manifest.request.initial_snapshots.len()
                 + usize::from(manifest.request.terminal_state.is_some())
@@ -931,37 +902,40 @@ pub(crate) fn verify_published_recording_checked(
             "recording manifest shape or publication state mismatch".into(),
         ));
     }
+    let validation = RecordingValidationInput {
+        request: manifest.request.clone(),
+        origin: manifest.scope.origin,
+        f_start: manifest.scope.f_start,
+        f_end: manifest.scope.f_end,
+        observation_start: manifest.scope.observation_start.clone(),
+        terminal: ProducerTerminalReport {
+            operation_outcome: manifest.terminal.operation_outcome,
+            execution_outcome: manifest.terminal.execution_outcome,
+            claimed_integrity: manifest.terminal.integrity,
+            final_execution_state: manifest.terminal.final_execution_state,
+            final_frame: manifest.terminal.final_frame,
+            f_origin: manifest.scope.f_origin,
+            counters: manifest.counters.clone(),
+            loss: manifest.loss.clone(),
+            cleanup: manifest.cleanup.clone(),
+            stop_event: manifest.terminal.stop_event.clone(),
+            reason: manifest.terminal.reason.clone(),
+            event_classes: manifest.terminal.event_classes.clone(),
+        },
+    };
     ensure_identity(&RecordingBundleInput {
         capture_id: manifest.capture_id.clone(),
         created_at_unix_ms: manifest.created_at_unix_ms,
         request_digest_sha256: manifest.request_digest_sha256.clone(),
         runtime: manifest.runtime.clone(),
         event_order: manifest.scope.event_order,
-        validation: RecordingValidationInput {
-            request: manifest.request.clone(),
-            origin: manifest.scope.origin,
-            f_start: manifest.scope.f_start,
-            f_end: manifest.scope.f_end,
-            observation_start: manifest.scope.observation_start.clone(),
-            terminal: ProducerTerminalReport {
-                operation_outcome: manifest.terminal.operation_outcome,
-                execution_outcome: manifest.terminal.execution_outcome,
-                claimed_integrity: manifest.terminal.integrity,
-                final_execution_state: manifest.terminal.final_execution_state,
-                final_frame: manifest.terminal.final_frame,
-                f_origin: manifest.scope.f_origin,
-                counters: manifest.counters.clone(),
-                loss: manifest.loss.clone(),
-                cleanup: manifest.cleanup.clone(),
-                stop_event: manifest.terminal.stop_event.clone(),
-                reason: manifest.terminal.reason.clone(),
-                event_classes: manifest.terminal.event_classes.clone(),
-            },
-        },
+        validation: validation.clone(),
     })
     .map_err(|error| PublishedBundleError::Invalid(error.to_string()))?;
-    super::publish_layout::validate_final_layout(&bundle_path, &manifest.request)
-        .map_err(|error| PublishedBundleError::Invalid(error.to_string()))?;
+    if let Some(root) = source.directory() {
+        super::publish_layout::validate_final_layout(root, &manifest.request)
+            .map_err(|error| PublishedBundleError::Invalid(error.to_string()))?;
+    }
     let event_members: Vec<_> = manifest
         .members
         .iter()
@@ -973,20 +947,31 @@ pub(crate) fn verify_published_recording_checked(
         ));
     }
     let member = event_members[0];
-    validate_input_movie_member(&bundle_path, &manifest.request)
+    validate_input_movie(source, &manifest.request)
         .map_err(|error| PublishedBundleError::Invalid(error.to_string()))?;
-    super::publish_state::validate_initial_state_member(
-        &bundle_path,
-        &manifest.request,
-        &manifest.runtime,
-    )
-    .map_err(|error| PublishedBundleError::Invalid(error.to_string()))?;
-    let initial_snapshot_members =
-        validate_initial_snapshot_members(&bundle_path, &manifest.request)
-            .map_err(|error| PublishedBundleError::Invalid(error.to_string()))?;
-    let snapshot_members = validate_terminal_snapshot_members(&bundle_path, &manifest.request)
+    let initial_snapshot_members = if let Some(root) = source.directory() {
+        super::publish_state::validate_initial_state_member(
+            root,
+            &manifest.request,
+            &manifest.runtime,
+        )
         .map_err(|error| PublishedBundleError::Invalid(error.to_string()))?;
-    let terminal_state_member = validate_terminal_state_member(&bundle_path, &manifest.request)
+        validate_initial_snapshot_members(root, &manifest.request)
+            .map_err(|error| PublishedBundleError::Invalid(error.to_string()))?
+    } else {
+        // Direct archive replay supports windows without imported initial data.
+        if manifest.request.state_member().is_some()
+            || !manifest.request.initial_snapshots.is_empty()
+        {
+            return Err(PublishedBundleError::Invalid(
+                "buffered replay cannot verify initial state or snapshots".into(),
+            ));
+        }
+        Vec::new()
+    };
+    let snapshot_members = validate_terminal_snapshot_members(source, &manifest.request)
+        .map_err(|error| PublishedBundleError::Invalid(error.to_string()))?;
+    let terminal_state_member = validate_terminal_state_member(source, &manifest.request)
         .map_err(|error| PublishedBundleError::Invalid(error.to_string()))?;
     if let Some(identity) = &manifest.request.input_movie {
         let movie_members: Vec<_> = manifest
@@ -1005,8 +990,8 @@ pub(crate) fn verify_published_recording_checked(
             ));
         }
     }
-    if let Some(receipt) = &manifest.request.initial_state {
-        if !super::publish_state::descriptor_matches(&manifest.members, receipt) {
+    if let Some(identity) = manifest.request.state_member() {
+        if !super::publish_state::descriptor_matches(&manifest.members, &identity) {
             return Err(PublishedBundleError::Invalid(
                 "initial state member descriptor mismatch".into(),
             ));
@@ -1047,34 +1032,12 @@ pub(crate) fn verify_published_recording_checked(
             "terminal state member descriptor mismatch".into(),
         ));
     }
-    let events_path = bundle_path.join(EVENTS_MEMBER);
-    regular_owned_member(&events_path)
-        .map_err(|error| PublishedBundleError::Invalid(error.to_string()))?;
-    let validated = super::recording::validate_recording_file(
-        crate::path_safety::open_regular_member_no_follow(&bundle_path, EVENTS_MEMBER)?,
-        registry,
-        RecordingValidationInput {
-            request: manifest.request.clone(),
-            origin: manifest.scope.origin,
-            f_start: manifest.scope.f_start,
-            f_end: manifest.scope.f_end,
-            observation_start: manifest.scope.observation_start.clone(),
-            terminal: ProducerTerminalReport {
-                operation_outcome: manifest.terminal.operation_outcome,
-                execution_outcome: manifest.terminal.execution_outcome,
-                claimed_integrity: manifest.terminal.integrity,
-                final_execution_state: manifest.terminal.final_execution_state,
-                final_frame: manifest.terminal.final_frame,
-                f_origin: manifest.scope.f_origin,
-                counters: manifest.counters.clone(),
-                loss: manifest.loss.clone(),
-                cleanup: manifest.cleanup.clone(),
-                stop_event: manifest.terminal.stop_event.clone(),
-                reason: manifest.terminal.reason.clone(),
-                event_classes: manifest.terminal.event_classes.clone(),
-            },
-        },
-    )?;
+    if let Some(root) = source.directory() {
+        regular_owned_member(&root.join(EVENTS_MEMBER))
+            .map_err(|error| PublishedBundleError::Invalid(error.to_string()))?;
+    }
+    let validated =
+        super::recording::validate_recording_stream(source.events()?, registry, validation)?;
     let stream = validated.stream();
     if validated.integrity() != manifest.terminal.integrity
         || stream.sha256 != member.sha256
@@ -1087,9 +1050,5 @@ pub(crate) fn verify_published_recording_checked(
             "recording member hash, counters, or integrity mismatch".into(),
         ));
     }
-    Ok(VerifiedPublishedRecording {
-        bundle_path,
-        manifest_sha256: hex::encode(Sha256::digest(&manifest_bytes)),
-        manifest,
-    })
+    Ok(validated)
 }

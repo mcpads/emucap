@@ -153,9 +153,10 @@ pub(crate) async fn execute(server: &Emucap, arguments: RoutedOperationArgs) -> 
                 "pointer operation=describe accepts no arguments or capability revision",
             );
         }
-        return tool_output_result(ToolOutput::Json(describe(
-            &server.surface_description_status(),
-        )));
+        return match server.surface_description_status() {
+            Ok(status) => tool_output_result(ToolOutput::Json(describe(&status))),
+            Err(error) => error,
+        };
     }
 
     let status = match server.current_surface_status() {

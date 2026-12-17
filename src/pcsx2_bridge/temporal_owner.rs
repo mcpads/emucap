@@ -228,6 +228,11 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
 }
 
 impl<T: PineTransport + Send> crate::live::reconnect::owned::OwnedHandler for Pcsx2Bridge<T> {
+    fn recording_progress(&mut self) -> Option<crate::live::reconnect::owned::RecordingProgress> {
+        self.record_identity
+            .as_ref()
+            .map(|_| self.recording_progress.clone())
+    }
     fn active_parent_key(&self) -> Option<OperationKey> {
         self.producer_ownership
             .as_ref()

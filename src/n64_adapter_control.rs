@@ -58,6 +58,9 @@ impl Mupen64PlusHost {
     pub(super) fn set_input(&mut self, params: &Value) -> N64Result<Value> {
         self.require_connected()?;
         let state = self.validate_input(params)?;
+        if params.get("_input_scope").and_then(Value::as_str) != Some("release") {
+            self.require_no_pending_poll_replay()?;
+        }
         if let Some(action) = params.get("_input_scope").and_then(Value::as_str) {
             let token = params
                 .pointer("/_temporal_owner/operation_id")
@@ -107,6 +110,7 @@ impl Mupen64PlusHost {
     pub(super) fn press_buttons(&mut self, params: &Value) -> N64Result<Value> {
         require_port_zero(params)?;
         self.require_connected()?;
+        self.require_no_pending_poll_replay()?;
         let pulse = normalize_buttons(params.get("buttons"))?;
         if pulse.is_empty() {
             return Err(N64Error::BadParams(
@@ -235,8 +239,10 @@ impl Mupen64PlusHost {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let partial = state_partial_sibling(&path)?;
-        let _ = fs::remove_file(&partial);
+        // Mupen64Plus creates the state by pathname. Keep that pathname inside an exclusively
+        // created operation-owned directory instead of deleting a caller-derived sibling.
+        let staging = state_staging_directory(&path)?;
+        let partial = staging.path().join("state.partial");
         let frame_before = self.public_frame();
         let poll_before = poll::POLL_COUNT.load(Ordering::Acquire);
         let vi_before = VI_COUNT.load(Ordering::Acquire);
@@ -266,7 +272,6 @@ impl Mupen64PlusHost {
                 ));
             }
             crate::launch::copy_file_replace(&partial, &path)?;
-            fs::remove_file(&partial)?;
             let (bytes, sha256) = sha256_regular_file(&path)?;
             Ok(json!({
                 "status": "completed",
@@ -281,16 +286,33 @@ impl Mupen64PlusHost {
                 "frame": stepped["frame"],
             }))
         })();
-        if result.is_err() {
-            let _ = fs::remove_file(&partial);
-        }
         result
     }
 
-    pub(super) fn load_state(&mut self, params: &Value) -> N64Result<Value> {
+    pub(super) fn load_state(&mut self, params: &Value, verified: bool) -> N64Result<Value> {
+        if verified && self.recording_identity.is_none() {
+            return Err(N64Error::Unsupported(
+                "verified native state loading requires a qualified host".into(),
+            ));
+        }
         self.require_frozen("load_state")?;
         let path = absolute_requested_path(params, "path")?;
-        if !path.is_file() || fs::metadata(&path)?.len() == 0 {
+        let snapshot = if verified {
+            let expected = params["expected_sha256"]
+                .as_str()
+                .ok_or_else(|| N64Error::BadParams("expected_sha256 required".into()))?;
+            Some(verified_native_state(&path, expected, &self.runtime_home)?)
+        } else {
+            None
+        };
+        if let (Some(snapshot), Some(bytes)) = (&snapshot, params.get("expected_bytes")) {
+            if bytes.as_u64() != Some(snapshot.bytes as u64) {
+                return Err(N64Error::BadParams(
+                    "native save-state declared byte count differs".into(),
+                ));
+            }
+        }
+        if snapshot.is_none() && (!path.is_file() || fs::metadata(&path)?.len() == 0) {
             return Err(N64Error::BadParams(format!(
                 "N64 save state not found or empty: {}",
                 path.display()
@@ -299,7 +321,8 @@ impl Mupen64PlusHost {
         let frame_before = self.public_frame();
         let poll_before = poll::POLL_COUNT.load(Ordering::Acquire);
         let vi_before = VI_COUNT.load(Ordering::Acquire);
-        let path_c = path_cstring(&path)?;
+        let native_path = snapshot.as_ref().map_or(path.as_path(), |s| s.file.path());
+        let path_c = path_cstring(native_path)?;
         STATE_LOAD_RESULT.store(-1, Ordering::Release);
         check_core("STATE_LOAD", unsafe {
             (self.api.core_do_command)(M64CMD_STATE_LOAD, 0, path_c.as_ptr() as *mut c_void)
@@ -317,7 +340,7 @@ impl Mupen64PlusHost {
             }
             return Err(error);
         }
-        Ok(json!({
+        let mut receipt = json!({
             "status": "completed",
             "path": path.display().to_string(),
             "format": "mupen64plus-native",
@@ -328,7 +351,12 @@ impl Mupen64PlusHost {
             "input_polls_before":poll_before,"input_polls_after":poll::POLL_COUNT.load(Ordering::Acquire),
             "vi_before":vi_before,"vi_after":VI_COUNT.load(Ordering::Acquire),
             "pc": LAST_PC.load(Ordering::Acquire),
-        }))
+        });
+        if let Some(snapshot) = snapshot {
+            receipt["sha256"] = json!(snapshot.sha256);
+            receipt["bytes"] = json!(snapshot.bytes);
+        }
+        Ok(receipt)
     }
 
     pub(super) fn reapply_held_buttons_after_reset(&mut self) -> N64Result<()> {
@@ -541,21 +569,59 @@ fn absolute_requested_path(params: &Value, key: &str) -> N64Result<PathBuf> {
     }
 }
 
-pub(super) fn state_partial_sibling(path: &Path) -> N64Result<PathBuf> {
+pub(super) fn state_staging_directory(path: &Path) -> N64Result<tempfile::TempDir> {
     let parent = path.parent().ok_or_else(|| {
         N64Error::BadParams(format!(
             "save path has no parent directory: {}",
             path.display()
         ))
     })?;
-    let name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("state");
-    Ok(parent.join(format!(
-        ".{name}.partial.{}",
-        ulid::Ulid::generate().to_string().to_ascii_lowercase()
-    )))
+    Ok(tempfile::Builder::new()
+        .prefix(".emucap-n64-state-")
+        .tempdir_in(parent)?)
+}
+
+pub(super) struct VerifiedNativeState {
+    pub(super) file: tempfile::NamedTempFile,
+    pub(super) bytes: usize,
+    pub(super) sha256: String,
+}
+pub(super) fn verified_native_state(
+    source: &Path,
+    expected: &str,
+    home: &Path,
+) -> N64Result<VerifiedNativeState> {
+    use std::io::Write;
+    let mut expected_hash = [0u8; 32];
+    hex::decode_to_slice(expected, &mut expected_hash)
+        .map_err(|_| N64Error::BadParams("invalid expected_sha256".into()))?;
+    let bytes = crate::path_safety::read_bounded_regular_file_no_follow(
+        source,
+        crate::bundle::r4300_save_boundary::MAX_NATIVE_STATE_BYTES,
+    )?;
+    let digest = Sha256::digest(&bytes);
+    if digest[..] != expected_hash {
+        return Err(N64Error::BadParams(
+            "native save-state SHA-256 mismatch".into(),
+        ));
+    }
+    // The native 0007 synchronous prepare path recognizes gzip. PJ64 imports
+    // defer file reads until resume and are available through ordinary load only.
+    if !bytes.starts_with(&[0x1f, 0x8b]) {
+        return Err(N64Error::BadParams(
+            "expected a gzip Mupen64Plus native state".into(),
+        ));
+    }
+    let staging = home.join("verified-state-input");
+    crate::private_fs::ensure_private_dir(&staging)?;
+    let mut file = tempfile::NamedTempFile::new_in(staging)?;
+    file.write_all(&bytes)?;
+    file.flush()?;
+    Ok(VerifiedNativeState {
+        file,
+        bytes: bytes.len(),
+        sha256: hex::encode(digest),
+    })
 }
 
 fn sha256_regular_file(path: &Path) -> N64Result<(u64, String)> {

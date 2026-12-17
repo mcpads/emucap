@@ -103,7 +103,11 @@ def main() -> None:
         protected = output / "protected.mss"
         protected.write_bytes(b"existing destination must survive unsafe save")
         protected_bytes = protected.read_bytes()
-        call("save_state", {"path": str(protected), "snapshot_key": "unsafe-save"}, error="unsafe_halt")
+        call("save_state", {"path": str(protected), "snapshot_key": "occupied"},
+             error="output destination already exists")
+        unsafe = output / "unsafe.mss"
+        call("save_state", {"path": str(unsafe), "snapshot_key": "unsafe-save"}, error="unsafe_halt")
+        assert not unsafe.exists()
         assert protected.read_bytes() == protected_bytes
         call("load_state", {"path": str(checkpoint)}, error="unsafe_halt")
         assert cpu() == before, "rejected frame-halt state I/O changed the CPU"
@@ -128,11 +132,30 @@ def main() -> None:
         step(1)
         assert cpu() == expected_first, "newly saved state did not resume equivalently"
 
+        # File admission fails before the native loader can mutate the guest.
+        empty = output / "empty.mss"
+        empty.write_bytes(b"")
+        call("load_state", {"path": str(empty)}, error="io_error")
+        assert cpu() == expected_first
+
+        # A native deserialize failure can leave partially applied device state.
         invalid = output / "invalid.mss"
         invalid.write_bytes(b"not a Mesen state")
         call("load_state", {"path": str(invalid)}, error="io_error")
+        call("status", error="temporal_unverified")
+        failed_launch = launch_id
+        stopped = call("stop", {"launch_id": failed_launch})
+        launch_id = None
+        assert stopped["stopped"], stopped
+        recovered = call("launch", {
+            **plan["preferred_launcher"]["args"],
+            "name": "savestate-recovery", "start_frozen": True, "display": False,
+        })
+        launch_id = recovered["launch_id"]
+        assert launch_id != failed_launch
         status = call("status")
         assert status["connected"] and status["state"] == "frozen", status
+        assert status["runtime_instance"]["launch_id"] == launch_id
         load()
         step(1)
         assert cpu() == expected_first, "failed-load recovery changed subsequent execution"

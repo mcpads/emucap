@@ -27,6 +27,11 @@ fn runtime(launch_id: &str) -> RuntimeIdentity {
         emulator_build: "binary".into(),
         emulator_upstream_revision: "upstream".into(),
         emulator_patchset_sha256: "patchset".into(),
+        firmware_manifest_sha256: None,
+        loaded_rom_regions_sha256: None,
+        runtime_components_sha256: None,
+        execution_profile: None,
+        battery_sha256: None,
         launch_id: launch_id.into(),
         capability_revision: "capability".into(),
         content: ContentIdentity {
@@ -198,4 +203,23 @@ fn instruction_boundary_receipts_are_preserved_but_not_admitted_as_frame_windows
         ),
         Err(RecordingStateError::UnsafeBoundary)
     ));
+}
+
+#[test]
+fn state_receipts_keep_the_same_launch_and_its_recorded_profile() {
+    let prior = runtime("launch-profile");
+    let mut live = prior.clone();
+    live.execution_profile = Some(super::runtime::ExecutionProfileIdentity {
+        id: "mesen_snes_repeatable".into(),
+        conditions_sha256: "ab".repeat(32),
+    });
+    assert!(prior.can_restore_into(&live));
+    let source = live.clone();
+    assert!(source.can_restore_into(&live));
+    live.execution_profile.as_mut().unwrap().conditions_sha256 = "cd".repeat(32);
+    assert!(!source.can_restore_into(&live));
+    live.execution_profile = None;
+    assert!(!source.can_restore_into(&live));
+    live.launch_id = "launch-other".into();
+    assert!(!prior.can_restore_into(&live));
 }

@@ -44,7 +44,8 @@ fn managed_working_copy_is_byte_identical_and_source_bound() {
     let runtime = dir.path().join("runtime");
     let (copy, digest) = prepare_working_copy(&source, &runtime).unwrap();
     assert_eq!(std::fs::read(&copy).unwrap(), b"immutable source bytes");
-    assert_eq!(digest, sha256_file(&source).unwrap());
+    assert_eq!(digest.sha256, Some(sha256_file(&source).unwrap()));
+    assert_eq!(digest.bytes, b"immutable source bytes".len() as u64);
     assert_ne!(copy, source);
 }
 
@@ -131,4 +132,20 @@ fn build_identity_rejects_incomplete_profile_attestations() {
     identity.excluded_components.push("trident-tgui".into());
     identity.license_manifest_sha256 = "not-a-digest".into();
     assert!(validate_build_identity(&identity).is_err());
+}
+
+#[test]
+fn repeatable_conditions_identify_the_pinned_calendar_and_entry_boundary() {
+    let bytes = include_bytes!("../../adapters/np2kai/repeatable-profile.json");
+    assert_eq!(
+        hex::encode(Sha256::digest(bytes)),
+        REPEATABLE_CONDITIONS_SHA256
+    );
+    let conditions: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    assert_eq!(conditions["profile"], REPEATABLE_PROFILE_ID);
+    assert_eq!(
+        conditions["rtc"]["cold_boot_and_reset"],
+        "2000-01-01T00:00:00"
+    );
+    assert_eq!(conditions["entry_boundary"], "pre_first_instruction_frozen");
 }

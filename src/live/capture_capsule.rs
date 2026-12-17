@@ -398,21 +398,33 @@ impl CaptureCapsuleRepository {
         capture_id: &str,
         progress: CaptureProgress,
     ) -> Result<CaptureCapsule, CaptureCapsuleError> {
+        self.update_progress_on_basis(capture_id, progress, None, None)
+    }
+
+    pub(super) fn update_progress_on_basis(
+        &self,
+        capture_id: &str,
+        progress: CaptureProgress,
+        saved_frame: Option<u64>,
+        phase: Option<CaptureState>,
+    ) -> Result<CaptureCapsule, CaptureCapsuleError> {
         let observed = self
             .read()?
             .ok_or_else(|| CaptureCapsuleError::Invalid("capture capsule is missing".into()))?;
         if observed.capture_id != capture_id
-            || !matches!(
-                observed.state,
-                CaptureState::Armed | CaptureState::Recording
-            )
+            || observed.launch_id != self.launch_id
+            || observed.terminal.is_some()
         {
             return Err(CaptureCapsuleError::Invalid(
                 "capture is not the exact active recording".into(),
             ));
         }
+        let next = observed
+            .state_after_progress(progress.sequence, phase)
+            .ok_or_else(|| {
+                CaptureCapsuleError::Invalid("unexpected recording phase or sequence".into())
+            })?;
         self.verify_generation_and_lease(&observed.lease, false)?;
-        let capture_id = capture_id.to_string();
         let updated = self.store.update_capture_json(
             self.port,
             &self.launch_id,
@@ -420,17 +432,23 @@ impl CaptureCapsuleRepository {
                 let mut current = current.ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "capture capsule is missing")
                 })?;
-                if current.capture_id != capture_id
-                    || !matches!(current.state, CaptureState::Armed | CaptureState::Recording)
-                {
+                if current != observed {
                     return Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
-                        "capture is not the active recording",
+                        "capture changed during progress update",
                     ));
                 }
                 if current.progress.as_ref().is_some_and(|previous| {
+                    let restored = saved_frame
+                        .zip(progress.frames)
+                        .and_then(|(base, completed)| base.checked_add(completed))
+                        == Some(progress.frame)
+                        && next == CaptureState::Recording
+                        && previous.frames == Some(0)
+                        && previous.events == 0
+                        && previous.bytes == 0;
                     progress.sequence <= previous.sequence
-                        || progress.frame < previous.frame
+                        || (progress.frame < previous.frame && !restored)
                         || matches!(
                             (previous.frames, progress.frames),
                             (Some(previous), Some(current)) if current < previous
@@ -444,6 +462,7 @@ impl CaptureCapsuleRepository {
                         "capture progress regressed",
                     ));
                 }
+                current.state = next;
                 current.progress = Some(progress);
                 current.updated_at_unix_ms = super::runtime::now_unix_ms();
                 current.validate_size().map_err(to_io)?;
@@ -612,6 +631,26 @@ impl CaptureCapsuleRepository {
 }
 
 impl CaptureCapsule {
+    fn state_after_progress(
+        &self,
+        sequence: u64,
+        phase: Option<CaptureState>,
+    ) -> Option<CaptureState> {
+        use CaptureState::{Armed, Arming, Recording};
+        match (self.state, phase) {
+            // A plain update cannot arm a capture or advance its phase.
+            (Armed | Recording, None) => Some(self.state),
+            // The first validated message can both arm and start recording.
+            (Arming, Some(Armed | Recording)) if sequence == 0 && self.progress.is_none() => phase,
+            (Armed, Some(Armed | Recording)) | (Recording, Some(Recording))
+                if self.progress.as_ref()?.sequence.checked_add(1) == Some(sequence) =>
+            {
+                phase
+            }
+            _ => None,
+        }
+    }
+
     /// A terminal publication result does not by itself make the emulator safe to mutate again.
     /// Pre-arm failures with no acquired resources are safe; every post-arm terminal must prove
     /// hook/input/sink cleanup and a frozen or terminated execution state.

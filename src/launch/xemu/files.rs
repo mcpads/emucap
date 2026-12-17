@@ -16,6 +16,7 @@ pub struct FirmwareInventory {
     pub mcpx: PathBuf,
     pub flash: PathBuf,
     pub hdd_template: PathBuf,
+    pub snapshot_selected: bool,
     pub eeprom_template: Option<PathBuf>,
     pub mcpx_identity: FileIdentity,
     pub flash_identity: FileIdentity,
@@ -28,6 +29,19 @@ fn managed_firmware_root() -> io::Result<PathBuf> {
 }
 
 pub fn resolve_firmware() -> io::Result<FirmwareInventory> {
+    resolve_firmware_with_snapshot(None)
+}
+
+pub fn resolve_firmware_with_snapshot(disk: Option<&Path>) -> io::Result<FirmwareInventory> {
+    if let Some(image) = disk {
+        if !image.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Xbox snapshot HDD path must be absolute",
+            ));
+        }
+        verify_standalone_hdd(image)?;
+    }
     if let Some(explicit) = std::env::var_os("EMUCAP_XEMU_FIRMWARE") {
         let root = PathBuf::from(explicit);
         if !root.is_absolute() {
@@ -36,15 +50,16 @@ pub fn resolve_firmware() -> io::Result<FirmwareInventory> {
                 "EMUCAP_XEMU_FIRMWARE must be an absolute directory",
             ));
         }
-        return validate_firmware_root(&root);
+        return validate_firmware_with_disk(&root, disk);
     }
     let root = managed_firmware_root()?;
     if root.is_dir()
-        && ["mcpx_1.0.bin", "Complex_4627.bin", "xbox_hdd.qcow2"]
+        && (disk.is_some() || root.join("xbox_hdd.qcow2").is_file())
+        && ["mcpx_1.0.bin", "Complex_4627.bin"]
             .iter()
             .all(|name| root.join(name).exists())
     {
-        return validate_firmware_root(&root);
+        return validate_firmware_with_disk(&root, disk);
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
@@ -53,6 +68,10 @@ pub fn resolve_firmware() -> io::Result<FirmwareInventory> {
 }
 
 pub fn validate_firmware_root(root: &Path) -> io::Result<FirmwareInventory> {
+    validate_firmware_with_disk(root, None)
+}
+
+fn validate_firmware_with_disk(root: &Path, disk: Option<&Path>) -> io::Result<FirmwareInventory> {
     let metadata = fs::symlink_metadata(root)?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
         return Err(io::Error::new(
@@ -65,7 +84,9 @@ pub fn validate_firmware_root(root: &Path) -> io::Result<FirmwareInventory> {
     }
     let mcpx = root.join("mcpx_1.0.bin");
     let flash = root.join("Complex_4627.bin");
-    let hdd_template = root.join("xbox_hdd.qcow2");
+    let hdd_template = disk
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| root.join("xbox_hdd.qcow2"));
     let eeprom_candidate = root.join("xemu_eeprom.bin");
     let mcpx_identity = identity_for_regular_file(&mcpx)?;
     if mcpx_identity.size != 512 {
@@ -117,6 +138,7 @@ pub fn validate_firmware_root(root: &Path) -> io::Result<FirmwareInventory> {
     };
     Ok(FirmwareInventory {
         root: root.to_path_buf(),
+        snapshot_selected: disk.is_some(),
         mcpx,
         flash,
         hdd_template,
@@ -126,6 +148,42 @@ pub fn validate_firmware_root(root: &Path) -> io::Result<FirmwareInventory> {
         hdd_template_identity,
         eeprom_template_identity,
     })
+}
+
+/// The recording manifest hashes this generation's QCOW2 file. Reject disk
+/// layouts whose guest sectors would also come from a second host file.
+pub(crate) fn verify_standalone_hdd(path: &Path) -> io::Result<()> {
+    let (mut file, _) = open_regular_no_follow(path)?;
+    verify_standalone_hdd_header(&mut file)
+}
+
+pub(crate) fn verify_standalone_hdd_header(mut file: impl Read) -> io::Result<()> {
+    let mut header = [0u8; 72]; // QCOW2 v2 header, big endian
+    file.read_exact(&mut header)?;
+    let version = u32::from_be_bytes(header[4..8].try_into().unwrap());
+    if &header[..4] != b"QFI\xfb" || !matches!(version, 2 | 3) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Xbox recording requires a QCOW2 v2 or v3 HDD",
+        ));
+    }
+    if header[8..20].iter().any(|b| *b != 0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Xbox recording requires an HDD without a backing file",
+        ));
+    }
+    if version == 3 {
+        let mut features = [0u8; 8];
+        file.read_exact(&mut features)?;
+        if u64::from_be_bytes(features) & (1 << 2) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Xbox recording requires an HDD without an external data file",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn open_regular_no_follow(path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
@@ -164,7 +222,7 @@ fn open_regular_no_follow(path: &Path) -> io::Result<(fs::File, fs::Metadata)> {
     Ok((file, opened))
 }
 
-fn hash_reader(mut reader: impl Read) -> io::Result<(u64, String)> {
+pub(crate) fn hash_reader(mut reader: impl Read) -> io::Result<(u64, String)> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0_u8; 1024 * 1024];
     let mut size = 0_u64;

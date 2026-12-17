@@ -8,18 +8,25 @@ use super::link::{EmulatorLink, LinkError};
 use super::temporal::finish_with_cleanup;
 #[cfg(test)]
 pub(crate) use super::tools_state::save_state_in_store;
-pub use super::tools_state::{save_state, save_state_for_recording, save_state_with_key};
+pub use super::tools_state::{
+    save_marked_origin, save_state, save_state_for_recording,
+    save_state_for_recording_fresh_outputs, save_state_with_key, save_state_with_key_fresh_outputs,
+};
 
 mod cancellable;
 mod controller;
 pub use cancellable::{
-    step_with_cancellation, tap_axes_in_unit_with_cancellation, tap_axes_with_cancellation,
-    tap_with_cancellation,
+    observe_breakpoint_with_cancellation, record_audio_with_cancellation, step_with_cancellation,
+    tap_axes_in_unit_with_cancellation, tap_axes_with_cancellation, tap_with_cancellation,
+    BreakpointObservationRequest,
 };
 pub use controller::{tap_axes, tap_axes_in_unit};
 
 mod dump;
 pub use dump::dump_memory;
+
+mod battery;
+pub use battery::save_battery;
 
 mod screenshot;
 pub use screenshot::screenshot;
@@ -48,6 +55,7 @@ pub enum StepUnit {
     Frames,
     Instructions,
     InputPolls,
+    VerticalInterrupts,
 }
 
 impl StepUnit {
@@ -56,6 +64,7 @@ impl StepUnit {
             Self::Frames => "frames",
             Self::Instructions => "instructions",
             Self::InputPolls => "input_polls",
+            Self::VerticalInterrupts => "vertical_interrupts",
         }
     }
 
@@ -64,6 +73,7 @@ impl StepUnit {
             Self::Frames => "step",
             Self::Instructions => "step_instructions",
             Self::InputPolls => "step_input_polls",
+            Self::VerticalInterrupts => "step_vertical_interrupts",
         }
     }
 }
@@ -639,8 +649,6 @@ pub fn hold_until(
     })();
     let (changed, frames, before, after) =
         finish_transient_input(link, port, launch_id.as_deref(), outcome)?;
-    let release_edge = link.call("step", json!({ "frames": 1 })).map(|_| ());
-    finish_frozen(link, launch_id.as_deref(), release_edge)?;
     Ok(ToolOutput::Json(json!({
         "changed": changed, "frames": frames, "before": before, "after": after, "state": "frozen"
     })))
@@ -650,6 +658,49 @@ pub fn load_state(link: &mut dyn EmulatorLink, path: &str) -> Result<ToolOutput,
     Ok(ToolOutput::Json(
         link.call("load_state", json!({ "path": path }))?,
     ))
+}
+
+pub fn load_state_with_digest(
+    link: &mut dyn EmulatorLink,
+    path: &str,
+    expected: Option<&str>,
+) -> Result<ToolOutput, LinkError> {
+    let Some(digest) = expected else {
+        return load_state(link, path);
+    };
+    if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(LinkError::Emulator {
+            kind: "bad_params".into(),
+            message: "expected_sha256 must be a 64-character hexadecimal SHA-256".into(),
+        });
+    }
+    if link.capabilities().protocol_version == 0 && link.capabilities().methods.is_empty() {
+        link.call("status", json!({}))?;
+    }
+    if !link
+        .capabilities()
+        .methods
+        .iter()
+        .any(|m| m == "load_state_verified")
+    {
+        return Err(LinkError::Emulator {
+            kind: "unsupported".into(),
+            message: "adapter does not advertise load_state_verified".into(),
+        });
+    }
+    let digest = digest.to_ascii_lowercase();
+    let receipt = link.call(
+        "load_state_verified",
+        json!({"path": path, "expected_sha256": digest}),
+    )?;
+    if receipt["sha256"].as_str() != Some(&digest)
+        || receipt["bytes"].as_u64().is_none_or(|n| n == 0)
+    {
+        return Err(LinkError::Protocol(
+            "producer did not confirm the verified state bytes".into(),
+        ));
+    }
+    Ok(ToolOutput::Json(receipt))
 }
 
 /// n프레임을 실시간 진행한다. frozen이면 어댑터 run_frames 핸들러가 원자적으로 resume+advance하므로,
@@ -694,7 +745,7 @@ pub fn step(
     let (method, mut params) = match unit {
         StepUnit::Frames => ("step", json!({ "frames": count })),
         StepUnit::Instructions => ("step_instructions", json!({ "count": count })),
-        StepUnit::InputPolls => ("step_input_polls", json!({"count":count})),
+        StepUnit::InputPolls | StepUnit::VerticalInterrupts => (required, json!({"count": count})),
     };
     with_cpu(link, &mut params, cpu)?;
     Ok(ToolOutput::Json(link.call(method, params)?))

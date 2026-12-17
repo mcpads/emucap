@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 import threading
 import time
@@ -76,10 +77,8 @@ def main():
         timer = threading.Timer(15, owned_exit); timer.daemon = True; timer.start()
         started = time.monotonic()
         if args.controller_loss:
-            (out / 'before-loss-requests.json').write_text(json.dumps(w.rows, indent=2))
-            proc.process.kill(); proc.process.wait(timeout=5); proc.reader.join(timeout=2)
-            for stream in (proc.process.stdin, proc.process.stdout, proc.process.stderr):
-                stream.close()
+            shutil.copyfile(w.log_path, out / 'before-loss-requests.jsonl')
+            proc.close(abrupt=True)
             w = Witness(out, env); session.w = w; w.process.initialize()
         else:
             send(dict(jsonrpc='2.0', method='notifications/cancelled', params=dict(requestId=request_id)))

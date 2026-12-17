@@ -104,6 +104,12 @@ PATCHES=(
   "$HERE/patches/0022-nonunwinding-windows-tcg-exit.patch"
   "$HERE/patches/0023-publish-complete-generated-eeprom.patch"
   "$HERE/patches/0024-authenticate-native-control.patch"
+  "$HERE/patches/0025-record-x86-dispatch.patch"
+  "$HERE/patches/0026-preserve-pm-field-pin.patch"
+  "$HERE/patches/0027-observe-pgraph-notification.patch"
+  "$HERE/patches/0028-record-xid-port-zero-reports.patch"
+  "$HERE/patches/0029-retain-controlled-cold-dispatch.patch"
+  "$HERE/patches/0030-observe-pic3-delivery.patch"
 )
 ACTUAL_PATCHSET_SHA256="$(for source_patch in "${PATCHES[@]}"; do cat "$source_patch"; done |
   if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi |
@@ -119,6 +125,10 @@ for source_patch in "${PATCHES[@]}"; do
   git -C "$SRC" apply --check "$source_patch"
   git -C "$SRC" apply "$source_patch"
 done
+
+header="$HERE/../_common/emucap_instruction_block.h"
+[ "$(sha256_file "$header")" = "$XEMU_DISPATCH_HEADER_SHA256" ] || { echo "xemu instruction block header mismatch" >&2; exit 1; }
+cp "$header" "$SRC/ui/emucap_instruction_block.h"
 
 choose_python() {
   local candidate version major minor

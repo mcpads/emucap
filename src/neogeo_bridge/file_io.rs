@@ -19,23 +19,6 @@ pub(super) fn absolute_path(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-pub(super) fn state_partial_sibling(path: &Path) -> io::Result<PathBuf> {
-    let parent = path.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("save path has no parent directory: {}", path.display()),
-        )
-    })?;
-    let name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or("state");
-    Ok(parent.join(format!(
-        ".{name}.partial.{}",
-        ulid::Ulid::generate().to_string().to_ascii_lowercase()
-    )))
-}
-
 pub(super) fn sha256_regular_file(path: &Path) -> io::Result<(u64, String)> {
     let mut file = crate::path_safety::open_regular_file_no_follow(path)?;
     let mut hasher = Sha256::new();

@@ -83,6 +83,15 @@ PATCHES=(
   "$HERE/patches/0013-controller-poll-boundary.patch"
   "$HERE/patches/0014-hidden-renderer.patch"
   "$HERE/patches/0015-state-job-boundary.patch"
+  "$HERE/patches/0016-sample-pure-interpreter-dispatch.patch"
+  "$HERE/patches/0017-replay-port-zero-controller-read.patch"
+  "$HERE/patches/0018-record-pure-r4300-dispatch.patch"
+  "$HERE/patches/0019-arm-trace-at-native-state-restore.patch"
+  "$HERE/patches/0020-observe-completed-pi-rom-copies.patch"
+  "$HERE/patches/0021-arm-at-cold-pif-hle-entry.patch"
+  "$HERE/patches/0022-encode-bounded-r4300-instruction-blocks.patch"
+  "$HERE/patches/0023-sample-r4300-while-rsp-task-is-serviced.patch"
+  "$HERE/patches/0024-seal-dispatch-at-selected-vertical-interrupt.patch"
 )
 if command -v shasum >/dev/null 2>&1; then
   ACTUAL_PATCHSET_SHA256="$(for source_patch in "${PATCHES[@]}"; do cat "$source_patch"; done | shasum -a 256 | awk '{print $1}')"
@@ -99,8 +108,10 @@ fi
 # Restore every locally patched source from the verified archive before applying the patch stack.
 # This prevents an ignored generated tree from silently contributing hand edits to a signed build.
 PATCHED_MEMBERS=(
+  "mupen64plus-bundle-src-$M64P_VERSION/source/mupen64plus-core/src/device/rcp/rsp/rsp_core.c"
   "mupen64plus-bundle-src-$M64P_VERSION/source/mupen64plus-core/src/api/vidext_sdl2_compat.h"
   "mupen64plus-bundle-src-$M64P_VERSION/source/mupen64plus-core/src/backends/plugins_compat/plugins_compat.h"
+  "mupen64plus-bundle-src-$M64P_VERSION/source/mupen64plus-core/src/device/cart/cart_rom.c"
   "mupen64plus-bundle-src-$M64P_VERSION/source/mupen64plus-core/src/device/controllers/game_controller.c"
   "mupen64plus-bundle-src-$M64P_VERSION/source/mupen64plus-core/src/backends/plugins_compat/input_plugin_compat.c"
   "mupen64plus-bundle-src-$M64P_VERSION/source/mupen64plus-core/projects/unix/Makefile"
@@ -108,6 +119,9 @@ PATCHED_MEMBERS=(
   "mupen64plus-bundle-src-$M64P_VERSION/source/mupen64plus-core/src/device/r4300/r4300_core.h"
   "mupen64plus-bundle-src-$M64P_VERSION/source/mupen64plus-core/src/device/r4300/r4300_core.c"
   "mupen64plus-bundle-src-$M64P_VERSION/source/mupen64plus-core/src/device/r4300/interrupt.c"
+  "mupen64plus-bundle-src-$M64P_VERSION/source/mupen64plus-core/src/device/r4300/pure_interp.c"
+  "mupen64plus-bundle-src-$M64P_VERSION/source/mupen64plus-core/src/device/r4300/cp0.h"
+  "mupen64plus-bundle-src-$M64P_VERSION/source/mupen64plus-core/src/device/r4300/cp0.c"
   "mupen64plus-bundle-src-$M64P_VERSION/source/mupen64plus-core/src/api/frontend.c"
   "mupen64plus-bundle-src-$M64P_VERSION/source/mupen64plus-core/src/api/api_export.ver"
   "mupen64plus-bundle-src-$M64P_VERSION/source/mupen64plus-core/src/api/debugger.c"
@@ -123,8 +137,13 @@ PATCHED_MEMBERS=(
 # Added headers are not archive members; recreate them from the maintained patches.
 rm -f "$SRC/source/mupen64plus-core/src/device/r4300/interrupt_jitter.h"
 rm -f "$SRC/source/mupen64plus-core/src/api/m64p_emucap_pacing.h"
+rm -f "$SRC/source/mupen64plus-core/src/api/emucap_dispatch.h" "$SRC/source/mupen64plus-core/src/api/emucap_dispatch.inc"
+rm -f "$SRC/source/mupen64plus-core/src/api/emucap_trace_blocks.cpp"
 tar -xzf "$ARCHIVE" -C "$WORK" "${PATCHED_MEMBERS[@]}"
 CORE_SRC="$SRC/source/mupen64plus-core"
+EIB_HEADER="$HERE/../_common/emucap_instruction_block.h"
+[ "$(sha256_path "$EIB_HEADER")" = "$M64P_EIB_HEADER_SHA256" ] || { echo "incorrect EIB1 header digest" >&2; exit 1; }
+cp "$EIB_HEADER" "$CORE_SRC/src/api/emucap_instruction_block.h"
 for source_patch in "${PATCHES[@]}"; do
   echo "applying $(basename "$source_patch")"
   patch -d "$CORE_SRC" -p1 --forward <"$source_patch"
@@ -225,6 +244,16 @@ printf '%s\n' "$CORE_SYMBOLS" | grep '[ _]CoreEmucapSetPollCallback$' >/dev/null
 printf '%s\n' "$CORE_SYMBOLS" | grep '[ _]CoreEmucapSetStateBoundaryCallback$' >/dev/null
 printf '%s\n' "$CORE_SYMBOLS" | grep '[ _]DebugMemReadRdram$' >/dev/null
 
+for export in Version Position Start Finish Part Clear Restored RestoredRow; do
+  printf '%s\n' "$CORE_SYMBOLS" | grep "[ _]DebugEmucapTrace${export}$" >/dev/null
+done
+
+printf '%s\n' "$CORE_SYMBOLS" | grep '[ _]DebugEmucapRspTaskContext$' >/dev/null
+
+for export in Enable Position Read; do
+  printf '%s\n' "$CORE_SYMBOLS" | grep "[ _]DebugEmucapPiDma${export}$" >/dev/null
+done
+
 ROM="$SRC/test/m64p_test_rom.v64"
 ROM_SHA="$(sha256_path "$ROM")"
 [ "$ROM_SHA" = "$M64P_TEST_ROM_SHA256" ] || {
@@ -232,18 +261,30 @@ ROM_SHA="$(sha256_path "$ROM")"
   exit 1
 }
 
-{
-  printf '{\n'
-  printf '  "upstream": "%s",\n' "$M64P_BUNDLE_URL"
-  printf '  "version": "%s",\n' "$M64P_VERSION"
-  printf '  "core_commit": "%s",\n' "$M64P_CORE_COMMIT"
-  printf '  "host_api": %s,\n' "$M64P_HOST_API"
-  printf '  "bundle_sha256": "%s",\n' "$M64P_BUNDLE_SHA256"
-  printf '  "patchset_sha256": "%s",\n' "$M64P_PATCHSET_SHA256"
-  printf '  "test_rom_sha256": "%s",\n' "$ROM_SHA"
-  printf '  "debugger": true\n'
-  printf '}\n'
-} >"$SRC/test/emucap-mupen64plus-build.json"
+python3 - "$CORE" "$SRC/test" "$M64P_BUNDLE_URL" "$M64P_VERSION" "$M64P_CORE_COMMIT" "$M64P_HOST_API" \
+  "$M64P_BUNDLE_SHA256" "$M64P_PATCHSET_SHA256" "$ROM_SHA" <<'PYMETA'
+import hashlib, json, os, pathlib, sys, tempfile
+core, directory, upstream, version, commit, api, bundle, patchset, test_rom = sys.argv[1:]
+core = pathlib.Path(core)
+directory = pathlib.Path(directory)
+extension = ".dylib" if core.suffix == ".dylib" else ".dll" if core.suffix == ".dll" else ".so"
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as stream:
+        for data in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(data)
+    return h.hexdigest()
+plugins = ("mupen64plus-video-rice", "mupen64plus-input-sdl", "mupen64plus-rsp-hle")
+assets = ("mupen64plus.ini", "InputAutoCfg.ini", "RiceVideoLinux.ini", "font.ttf", "mupencheat.txt")
+metadata = dict(upstream=upstream, version=version, core_commit=commit, host_api=int(api),
+                bundle_sha256=bundle, patchset_sha256=patchset, test_rom_sha256=test_rom,
+                core_sha256=digest(core), plugin_sha256={k:digest(directory / (k + extension)) for k in plugins},
+                data_sha256={k:digest(directory / k) for k in assets}, debugger=True)
+with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=directory, delete=False) as dest:
+    json.dump(metadata, dest, indent=2)
+    dest.write("\n")
+os.replace(dest.name, directory / "emucap-mupen64plus-build.json")
+PYMETA
 
 echo "built: $SRC/test/mupen64plus"
 echo "core: $CORE"

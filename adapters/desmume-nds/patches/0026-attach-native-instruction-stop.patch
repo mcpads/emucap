@@ -1,0 +1,239 @@
+--- a/desmume/src/NDSSystem.cpp
++++ b/desmume/src/NDSSystem.cpp
+@@ -71,6 +71,7 @@
+ // after this file completes one VBlank-start event.
+ void emucap_gdbstub_vblank_start_complete();
+ void emucap_gdbstub_scheduler_parked(bool parked);
++u64 emucap_dispatch_start_tick[2];
+ #define GDBSTUB_MUTEX_LOCK() gdbstub_mutex_lock()
+ #define GDBSTUB_MUTEX_UNLOCK() gdbstub_mutex_unlock()
+ #else
+@@ -2004,6 +2005,9 @@
+ 			{
+ 				arm9log();
+ 				debug();
++#ifdef GDB_STUB
++				emucap_dispatch_start_tick[0] = nds_timer_base + arm9;
++#endif
+ #ifdef HAVE_JIT
+ 				arm9 += armcpu_exec<ARMCPU_ARM9,jit>();
+ #else
+@@ -2045,6 +2049,9 @@
+ 			if(!cpufreeze && !nds.freezeBus)
+ 			{
+ 				arm7log();
++#ifdef GDB_STUB
++				emucap_dispatch_start_tick[1] = nds_timer_base + arm7;
++#endif
+ #ifdef HAVE_JIT
+ 				arm7 += (armcpu_exec<ARMCPU_ARM7,jit>()<<1);
+ #else
+--- a/desmume/src/armcpu.cpp
++++ b/desmume/src/armcpu.cpp
+@@ -16,6 +16,10 @@
+ 	along with the this software.  If not, see <http://www.gnu.org/licenses/>.
+ */
+ 
++#ifdef GDB_STUB
++void emucap_gdbstub_decoder_input(unsigned cpu);
++void emucap_gdbstub_opcode_fetched(unsigned cpu, unsigned pc, unsigned width);
++#endif
+ #include <stdlib.h>
+ #include <stdio.h>
+ #include <assert.h>
+@@ -669,6 +673,9 @@
+ 	//cFetch = armcpu_prefetch(&ARMPROC);
+ 
+ 	//printf("%d: %08X\n",PROCNUM,ARMPROC.instruct_adr);
++#ifdef GDB_STUB
++	emucap_gdbstub_decoder_input(PROCNUM);
++#endif
+ 
+ 	if(ARMPROC.CPSR.bits.T == 0)
+ 	{
+@@ -695,9 +702,12 @@
+ 			/* call the external post execute function */
+ 			ARMPROC.post_ex_fn(ARMPROC.post_ex_fn_data, ARMPROC.instruct_adr, 0);
+ 		}
+-		ARMPROC.mem_if->prefetch32( ARMPROC.mem_if->data, ARMPROC.next_instruction);
+ #endif
+ 		cFetch = armcpu_prefetch<PROCNUM>();
++#ifdef GDB_STUB
++		// The debugger observes the actual aligned code read, including ARM/Thumb exchanges.
++		emucap_gdbstub_opcode_fetched(PROCNUM, ARMPROC.instruct_adr, ARMPROC.CPSR.bits.T ? 2U : 4U);
++#endif
+ 		return MMU_fetchExecuteCycles<PROCNUM>(cExecute, cFetch);
+ 	}
+ 
+@@ -717,9 +727,12 @@
+ 		/* call the external post execute function */
+ 		ARMPROC.post_ex_fn( ARMPROC.post_ex_fn_data, ARMPROC.instruct_adr, 1);
+ 	}
+-	ARMPROC.mem_if->prefetch32( ARMPROC.mem_if->data, ARMPROC.next_instruction);
+ #endif
+ 	cFetch = armcpu_prefetch<PROCNUM>();
++#ifdef GDB_STUB
++	// The debugger observes the actual aligned code read, including ARM/Thumb exchanges.
++	emucap_gdbstub_opcode_fetched(PROCNUM, ARMPROC.instruct_adr, ARMPROC.CPSR.bits.T ? 2U : 4U);
++#endif
+ 	return MMU_fetchExecuteCycles<PROCNUM>(cExecute, cFetch);
+ }
+ 
+--- a/desmume/src/gdbstub/gdbstub.cpp
++++ b/desmume/src/gdbstub/gdbstub.cpp
+@@ -73,6 +73,54 @@
+ // one GDB stub per CPU. Keep both states synchronized when that scheduler starts,
+ // stops, or resets.
+ static struct gdb_stub_state *emucap_gdb_stubs[2] = { NULL, NULL };
++extern u64 emucap_scheduler_epoch, emucap_dispatch_start_tick[2];
++struct EmucapDecoderInput {
++  u64 tick, epoch;
++  u32 pc, opcode, width;
++};
++static EmucapDecoderInput emucap_decoder_input[2];
++static char emucap_instruction_stop[2][256];
++
++static bool emucap_interpreter_active() {
++#ifdef HAVE_JIT
++  return !CommonSettings.use_jit;
++#else
++  return true;
++#endif
++}
++
++void emucap_gdbstub_decoder_input(unsigned cpu) {
++  if (!emucap_gdb_stubs[cpu] || !emucap_gdb_stubs[cpu]->active) return;
++  const armcpu_t &core = cpu == 0 ? NDS_ARM9 : NDS_ARM7;
++  emucap_decoder_input[cpu] = {emucap_dispatch_start_tick[cpu], emucap_scheduler_epoch, core.instruct_adr, core.instruction, core.CPSR.bits.T ? 2U : 4U};
++}
++
++// The emulation thread freezes the evidence before notifying the socket thread.
++// For fetch the tick belongs to the dispatch that triggered prefetch, not the next dispatch.
++static void emucap_capture_instruction_stop(gdb_stub_state *stub, bool fetch, u32 pc, unsigned observed_width) {
++  const unsigned index = stub == emucap_gdb_stubs[0] ? 0 : 1;
++  const armcpu_t &cpu = index == 0 ? NDS_ARM9 : NDS_ARM7;
++  const EmucapDecoderInput &input = emucap_decoder_input[index];
++  char *out = emucap_instruction_stop[index];
++  const unsigned width = fetch ? (cpu.CPSR.bits.T ? 2 : 4) : input.width;
++  out[0] = 0;
++  if (!emucap_interpreter_active() || input.width == 0 || input.epoch != emucap_scheduler_epoch ||
++      pc != (fetch ? cpu.instruct_adr : input.pc) || width != observed_width) return;
++  int len = snprintf(out, 256, "T05emucap:%s,%u,%llx,%llx,%x,%x,%x,",
++      fetch ? "fetch" : "dispatch", index, (unsigned long long)emucap_scheduler_epoch,
++      (unsigned long long)input.tick, fetch ? cpu.instruct_adr : input.pc, width,
++      fetch ? cpu.instruction : input.opcode);
++  // Only fetch stops own a pre-execution register snapshot at their reported PC.
++  if (fetch) {
++    for (int reg = 0; reg < 17; ++reg) {
++      u32 value = stub->cpu_ctrl->read_reg(stub->cpu_ctrl->data, reg);
++      for (int byte = 0; byte < 4; ++byte, value >>= 8)
++        len += snprintf(out + len, 256 - len, "%02x", value & 0xff);
++    }
++  }
++  out[len++] = ';';
++  out[len] = 0;
++}
+ 
+ enum emucap_frame_step_terminal {
+   EMUCAP_FRAME_STEP_IDLE,
+@@ -155,6 +203,7 @@
+ // Requests the stub answers while the guest runs: they read or set pacing and override counters
+ // only, so they neither touch guest state nor need a stopped CPU.
+ static bool emucap_running_safe_packet(const uint8_t *packet) {
++  if (strcmp((const char *)packet, "qEmucap,decodeVersion") == 0) return true;
+   if (strcmp((const char *)packet, "qEmucap,clockVersion") == 0) return true;
+   if (strcmp((const char *)packet, "qEmucap,haltstate") == 0) return true;
+   static const char *const prefixes[] = {
+@@ -518,6 +567,7 @@
+   NDS_debug_break();
+   owner->cpu_ctrl->remove_post_ex_fn(owner->cpu_ctrl->data);
+   emucap_stop_sibling_gdb_stubs(owner);
++  emucap_instruction_stop[owner == emucap_gdb_stubs[0] ? 0 : 1][0] = 0;
+   owner->stop_type = STOP_STEP_BREAK;
+   owner->stop_address = 0;
+   indicateCPUStop_gdb(owner);
+@@ -599,7 +649,7 @@
+ 
+ 
+ static void
+-step_instruction_watch( void *data, uint32_t addr, UNUSED_PARM(int thunmb)) {
++step_instruction_watch( void *data, uint32_t addr, int thumb) {
+   struct gdb_stub_state *stub = (struct gdb_stub_state *)data;
+ 
+   DEBUG_LOG("Step watch: waiting for %08x at %08x\n", stub->step_instr_address,
+@@ -616,6 +666,7 @@
+     emucap_stop_sibling_gdb_stubs(stub);
+ 
+     /* indicate the halt */
++    emucap_capture_instruction_stop(stub, false, addr, thumb ? 2U : 4U);
+     stub->stop_type = STOP_STEP_BREAK;
+     indicateCPUStop_gdb( stub);
+ 
+@@ -1381,6 +1432,10 @@
+       send_size = snprintf((char *)out_ptr, BUFMAX - 1, "HALT|1|%s|%llx",
+           emucap_shared_halt_verified() ? "parked" : "running",
+           (unsigned long long)emucap_vblank_clock.load());
++    }
++    else if (strcmp((const char *)packet, "qEmucap,decodeVersion") == 0) {
++      memcpy(out_ptr, emucap_interpreter_active() ? "DEC1" : "NONE", 4);
++      send_size = 4;
+     }
+     else if (strcmp((const char *)packet, "qEmucap,clockVersion") == 0) {
+       memcpy(out_ptr, "CLK1", 4);
+@@ -2013,10 +2068,11 @@
+                   struct breakpoint_gdb *bpoint_list,
+                   uint32_t addr,
+                   UNUSED_PARM(uint32_t size),
+-                  enum stop_type stop_type) {
++                  enum stop_type stop_type, bool opcode_fetched = false) {
+   int found_break = 0;
+ 
+-  if ( gdb_state->active) {
++  // A step already stopped this CPU. Its following prefetch must not overwrite that stop.
++  if (gdb_state->active && (stop_type != STOP_BREAKPOINT || gdb_state->emu_stub_state == gdb_stub_state::RUNNING_EMU_GDB_STATE)) {
+     struct breakpoint_gdb *bpoint = bpoint_list;
+ 
+     while ( bpoint != NULL && !found_break) {
+@@ -2030,6 +2086,10 @@
+ 
+ 
+         /* indicate the break to the GDB stub thread */
++        if (stop_type == STOP_BREAKPOINT) {
++          if (opcode_fetched) emucap_capture_instruction_stop(gdb_state, true, addr, size);
++          else emucap_instruction_stop[gdb_state == emucap_gdb_stubs[0] ? 0 : 1][0] = 0;
++        }
+         gdb_state->stop_type = stop_type;
+         gdb_state->stop_address = addr;
+         indicateCPUStop_gdb( gdb_state);
+@@ -2039,6 +2099,16 @@
+   }
+ 
+   return found_break;
++}
++
++// This hook follows the single actual code MMU read in the interpreter.
++// It only checks breakpoint metadata. Reset, debug, and JIT prefetch do not invoke it.
++void emucap_gdbstub_opcode_fetched(unsigned cpu, unsigned pc, unsigned width) {
++  gdb_stub_state *stub = emucap_gdb_stubs[cpu];
++  if (stub && stub->active && stub->instr_breakpoints &&
++      stub->emu_stub_state == gdb_stub_state::RUNNING_EMU_GDB_STATE) {
++    check_breaks_gdb(stub, stub->instr_breakpoints, pc, width, STOP_BREAKPOINT, true);
++  }
+ }
+ 
+ static void
+@@ -2099,7 +2169,13 @@
+ 			state->ctl_stub_state = gdb_stub_state::STOPPED_GDB_STATE;
+ 	    state->main_stop_flag = 1;
+ 
+-            send_size = make_stop_packet( ptr, state->stop_type, state->stop_address);
++            const char *instruction = emucap_instruction_stop[state == emucap_gdb_stubs[0] ? 0 : 1];
++            if ((state->stop_type == STOP_BREAKPOINT || state->stop_type == STOP_STEP_BREAK) && instruction[0]) {
++              send_size = (uint32_t)strlen(instruction);
++              memcpy(ptr, instruction, send_size);
++            } else {
++              send_size = make_stop_packet(ptr, state->stop_type, state->stop_address);
++            }
+ 
+ 	    /*ptr[0] = 'S';
+ 	    ptr[1] = hexchars[state->stop_reason >> 4];

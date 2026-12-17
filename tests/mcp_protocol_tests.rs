@@ -592,7 +592,14 @@ fn assert_legacy_server(binary: &str, envs: &[(&str, String)]) {
 #[test]
 fn control_analysis_dispatcher_loads_schemas_and_executes_in_the_same_session() {
     let port = free_port();
-    let envs = [("EMUCAP_PORT", port.to_string())];
+    let (temporary, case_dir) = make_analysis_case();
+    let envs = [
+        ("EMUCAP_PORT", port.to_string()),
+        (
+            "EMUCAP_MEMORY_IMPORT_ROOT",
+            temporary.path().to_str().unwrap().to_owned(),
+        ),
+    ];
     let binary = control_binary();
     let mut server = McpProcess::spawn(&binary, &envs);
 
@@ -693,7 +700,6 @@ fn control_analysis_dispatcher_loads_schemas_and_executes_in_the_same_session() 
         .as_str()
         .is_some_and(|text| text.contains("invalid verify_determinism arguments")));
 
-    let (_temporary, case_dir) = make_analysis_case();
     let listening = server.request(modern_request(
         40,
         "tools/call",
@@ -897,7 +903,24 @@ fn control_mcp_supports_modern_and_legacy_lifecycles() {
 #[test]
 fn bootstrap_redacts_terminal_content_until_status_is_requested() {
     let root = tempfile::tempdir().expect("temporary emulator home");
-    let port = free_port();
+    let envs = [
+        ("EMUCAP_PORT", free_port().to_string()),
+        (
+            "EMUCAP_EMU_HOME",
+            root.path().to_string_lossy().into_owned(),
+        ),
+    ];
+    let mut server = McpProcess::spawn(env!("CARGO_BIN_EXE_emucap-mcp"), &envs);
+    // The control server can move off the requested port during its first lazy bind.
+    let bound = server.request(modern_request(
+        0,
+        "tools/call",
+        json!({"name": "bootstrap", "arguments": {}}),
+    ));
+    let port = bound["result"]["structuredContent"]["listener"]["port"]
+        .as_u64()
+        .and_then(|port| u16::try_from(port).ok())
+        .expect("assigned listener port");
     let store = RuntimeStore::new(root.path().join("sessions"));
     let prepared = store.prepare(port).expect("prepare terminal generation");
     let secret_content = root.path().join("private/previous-game.sfc");
@@ -921,14 +944,6 @@ fn bootstrap_redacts_terminal_content_until_status_is_requested() {
         .commit(&manifest)
         .expect("commit terminal generation");
 
-    let envs = [
-        ("EMUCAP_PORT", port.to_string()),
-        (
-            "EMUCAP_EMU_HOME",
-            root.path().to_string_lossy().into_owned(),
-        ),
-    ];
-    let mut server = McpProcess::spawn(env!("CARGO_BIN_EXE_emucap-mcp"), &envs);
     let bootstrap = server.request(modern_request(
         1,
         "tools/call",

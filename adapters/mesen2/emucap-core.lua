@@ -18,6 +18,9 @@ local HAS_AGENT_PACING = type(emu.getPacing) == "function" and type(emu.setPacin
 local HAS_SNES_PPU_OBJ_EVENTS = SYS.system == "snes"
   and emu.eventType.snesPpuObjEvaluationStart ~= nil
   and emu.eventType.snesPpuObjScanlineHandoff ~= nil
+SYS.wram_transfer_supported = SYS.system == "snes"
+  and emu.eventType.snesWramTransferWrite ~= nil
+  and type(emu.getSnesObservationEvent) == "function"
 local HAS_SNES_DEEP_EVENTS = SYS.system == "snes"
   and type(emu.getSnesObservationEvent) == "function"
   and emu.eventType.snesInstructionExecution ~= nil
@@ -74,6 +77,25 @@ local MESEN_HOST_API = HAS_AGENT_PACING and 5
 local MESEN_UPSTREAM_COMMIT = os.getenv("EMUCAP_MESEN_UPSTREAM_COMMIT")
 local MESEN_PATCHSET_SHA256 = os.getenv("EMUCAP_MESEN_PATCHSET_SHA256")
 local MESEN_BINARY_SHA256 = os.getenv("EMUCAP_MESEN_BINARY_SHA256")
+local function verified_components()
+  local check = os.getenv("EMUCAP_MESEN_EXTRACTION_CHECK")
+  if not check or check == "" then return nil end
+  local signal = assert(io.open(check .. "/extracted", "wb"))
+  assert(signal:close())
+  local deadline = socket.gettime() + 10
+  repeat
+    local approved = io.open(check .. "/approved", "rb")
+    if approved then
+      local digest = approved:read(65)
+      approved:close()
+      assert(digest and #digest == 64 and not digest:find("[^0-9a-f]"), "invalid runtime component approval")
+      return digest
+    end
+    socket.select(nil, nil, 0.01)
+  until socket.gettime() >= deadline
+  error("Mesen runtime component approval timed out")
+end
+local MESEN_COMPONENTS_SHA256 = verified_components()
 local function exact_hex(value, length)
   return type(value) == "string" and #value == length and not value:find("[^0-9a-fA-F]")
 end
@@ -81,15 +103,37 @@ local START_FROZEN = os.getenv("EMUCAP_START_FROZEN") == "1"
 local REPEATABLE_CONDITIONS_SHA256 = os.getenv("EMUCAP_REPEATABLE_CONDITIONS_SHA256")
 local KNOWN_REPEATABLE_CONDITIONS_SHA256 =
   "b9f4760915a13576fe4fa5c55a75dffd0e79987ac6259cea1bff5a1701826d6b"
-local REPEATABLE_PROFILE = SYS.system == "snes"
+local SNES_REPEATABLE = SYS.system == "snes"
   and START_FROZEN
   and os.getenv("EMUCAP_EXECUTION_PROFILE") == "repeatable"
   and os.getenv("EMUCAP_REPEATABLE_SEED") == "1162696003"
   and os.getenv("EMUCAP_FIXED_UNIX_TIME") == "788918400"
   and REPEATABLE_CONDITIONS_SHA256 == KNOWN_REPEATABLE_CONDITIONS_SHA256
+function SYS.repeatable_profile()
+  if SNES_REPEATABLE then return true end
+  if SYS.system == "gb" and START_FROZEN and MESEN_COMPONENTS_SHA256
+      and os.getenv("EMUCAP_EXECUTION_PROFILE") == "mesen_gb_repeatable"
+      and REPEATABLE_CONDITIONS_SHA256 == "3d53035563013949e349bf94ba0895afaa155130aa9c163aa1b111995bf37d1a"
+      and type(emu.getControlState) == "function" then
+    local ok, state = pcall(emu.getControlState, emu.cpuType.gameboy)
+    return ok and state.gbRepeatableStart == true
+  end
+  if SYS.system=="nes" and START_FROZEN and MESEN_COMPONENTS_SHA256
+      and os.getenv("EMUCAP_EXECUTION_PROFILE")=="mesen_nes_repeatable"
+      and REPEATABLE_CONDITIONS_SHA256=="afbba019f35ae4fc17ffd97a9bd38aa84880ce4f405583b4a08dfa6f8ed29e6d" then
+    return emu.getControlState(emu.cpuType.nes).nesRepeatableStart==true
+  end
+  if SYS.system ~= "gamegear" or not START_FROZEN or not MESEN_COMPONENTS_SHA256
+    or os.getenv("EMUCAP_EXECUTION_PROFILE") ~= "mesen_sms_repeatable"
+    or REPEATABLE_CONDITIONS_SHA256 ~= "90e49cad69125fbf997f6e85fd1ae66c07a29bf1b1d4a3eda97a64b33fd137a1"
+    or type(emu.getControlState) ~= "function" then return false end
+  local ok, state = pcall(emu.getControlState, emu.cpuType.sms)
+  return ok and state.smsRepeatableStart == true
+end
 -- Recording evidence names the exact host revision, patch stack, and produced binary. Legacy or
 -- manually launched hosts retain every pre-existing method but do not advertise this capability.
-local RECORDING_SUPPORTED = SYS.system == "snes"
+local RECORDING_SUPPORTED = (SYS.system == "snes" or
+    (type(emu.getProcessorClockEpoch) == "function" and type(emu.getControlState) == "function"))
   and exact_hex(MESEN_UPSTREAM_COMMIT, 40)
   and exact_hex(MESEN_PATCHSET_SHA256, 64)
   and exact_hex(MESEN_BINARY_SHA256, 64)
@@ -98,10 +142,6 @@ local RECORDING_SUPPORTED = SYS.system == "snes"
 -- hotkey freeze는 값과 무관하게 항상 데드맨 면제.
 local MAX_FREEZE_MS = tonumber(os.getenv("EMUCAP_DEADMAN_MS") or "") or 0
 local HALT_SERVICE_INTERVAL_MS = 10  -- native SleepUntilResume의 idle callback 최소 대기 간격
--- A zero-timeout recording socket turns normal producer/consumer scheduling jitter into a false
--- sink failure. Permit one short bounded drain interval while staying well below Mesen's one-second
--- Lua callback watchdog; an actual stalled sink still fail-stops the capture.
-local RECORDING_SINK_WRITE_TIMEOUT_SECONDS = 0.1
 local function wall_ms()
   if type(emu.getControlState) == "function" then
     return emu.getControlState().monotonicMs
@@ -536,37 +576,69 @@ local DEBUG_CPU_METHODS = {
   disassemble = true, call_stack = true,
 }
 
+local CpuTargets = require("emucap_cpu_targets").new(SYS, emu)
+SYS.execution_mapping = require("emucap_execution_mapping").new(emu)
+SYS.processor_clock = require("emucap_processor_clock").new(emu, SYS, os.getenv("EMUCAP_LAUNCH_ID"), EVENT_CAP, JSON_NULL)
+SYS.controller_polls = require("emucap_controller_polls").new(emu, SYS.system, os.getenv("EMUCAP_LAUNCH_ID"), as_array)
+require("emucap_gba_irq").interval = SYS.system == "gba" and emu.gbaIrqInterval or nil
+require("emucap_nes_irq").interval = SYS.system == "nes" and emu.nesIrqInterval or nil
+require("emucap_nes_irq").apu.interval = SYS.system == "nes" and emu.nesApuIrqInterval or nil
+require("emucap_nes_irq").dmc.interval = SYS.system == "nes" and emu.nesDmcIrqInterval or nil
+require("emucap_gb_irq").interval = SYS.system == "gb" and emu.gbIrqInterval or nil
+require("emucap_gb_irq").source.interval = SYS.system == "gb" and emu.gbIrqSourceInterval or nil
+if SYS.system == "gamegear" and MESEN_COMPONENTS_SHA256 and type(emu.smsCartridgeInterval) == "function" and emu.smsCartridgeInterval(3) then
+  require("emucap_sms_cartridge").interval = emu.smsCartridgeInterval
+  require("emucap_sms_cartridge").program.interval = emu.smsProgramReadInterval
+end
+if SYS.system == "nes" and MESEN_COMPONENTS_SHA256 and type(emu.nesCartridgeInterval) == "function" and emu.nesCartridgeInterval(3) then
+  require("emucap_nes_cartridge").interval = emu.nesCartridgeInterval
+  require("emucap_nes_cartridge").program.interval = emu.nesProgramReadInterval
+end
+if MESEN_COMPONENTS_SHA256 and (SYS.system == "nes" or SYS.system == "gba")
+    and type(emu.ramWriterInterval) == "function" then
+  require("emucap_ram_writer")[SYS.system].native = emu.ramWriterInterval
+end
+if SYS.system == "snes" and type(emu.snesWramInterval) == "function" and emu.snesWramInterval(3) then
+  require("emucap_snes_wram").interval = emu.snesWramInterval
+end
+if SYS.system == "snes" and type(emu.snesPpuLineageInterval) == "function" then
+  require("emucap_snes_wram").lineage.bind(emu.snesPpuLineageInterval)
+end
+require("emucap_snes_joint").interval = SYS.system == "snes" and emu.snesJointInterval or nil
+Recording.gb_fetch_interval = SYS.system == "gb" and emu.gbCartridgeFetchInterval or nil
+if SYS.system == "gba" and MESEN_COMPONENTS_SHA256 and type(emu.gbaIrqInterval) == "function"
+    and type(emu.getGbaRegisters) == "function" then
+  local ok, digest = pcall(require("emucap_gba_save").bios, emu)
+  if ok then Recording.gba_save = digest end
+end
+if SYS.system == "nes" and MESEN_COMPONENTS_SHA256 and SYS.execution_mapping and emu.callbackType.opcodeFetch
+    and emu.nesIrqInterval and emu.getControllerPolls and emu.read32 then
+  local ok, supported = pcall(require("emucap_nes_save").supported, emu)
+  Recording.nes_save = ok and supported
+end
+Recording.gb_fetch_supported = SYS.system == "gb" and SYS.execution_mapping and emu.callbackType.opcodeFetch and emu.callbackType.operandFetch and type(emu.read32) == "function"
+if Recording.gb_fetch_supported and MESEN_COMPONENTS_SHA256 and type(emu.gbIrqSourceInterval)=="function" then
+  local ok,digest=pcall(require("emucap_gb_save").bios,emu)
+  if ok then Recording.gb_save=digest end
+end
+Recording.poll = require("emucap_snes_poll_recording").new(emu, SYS.controller_polls, SYS.system)
+if SYS.controller_polls then
+  if SYS.processor_clock then
+    SYS.controller_polls.capability.cursor_observation = "safe_main_cpu_halt"
+  end
+  handlers.queue_input_poll_replay = function(p)
+    if STATE ~= "frozen" or recording or recording_reset or deferred or input_hold then
+      return false, "bad_state", "replay requires a frozen machine and unclaimed input"
+    end
+    return SYS.controller_polls.queue(p)
+  end
+end
 local function normalize_debug_selection(method, p)
-  local target = SYS.cpu_target
-  if target and DEBUG_CPU_METHODS[method] and p.cpu ~= nil then
-    if type(p.cpu) ~= "string" or p.cpu == "" then
-      return "cpu must be a non-empty string"
-    end
-    local requested = string.lower(p.cpu)
-    local found = string.lower(target.id) == requested
-    for _, alias in ipairs(target.aliases or {}) do
-      if string.lower(alias) == requested then found = true end
-    end
-    if not found then
-      return "unknown cpu target '" .. p.cpu .. "'; available: " .. target.id
-    end
-    p.cpu = target.id
+  if SYS.controller_polls and SYS.controller_polls.conflicts(method)
+      and not (method == "record_window" and Recording.poll and Recording.poll.selected(p)) then
+    return "cancel or finish the queued controller replay before changing input or timeline"
   end
-  if method == "disassemble" and p.mode ~= nil then
-    if type(p.mode) ~= "string" or p.mode == "" then
-      return "mode must be a non-empty string"
-    end
-    local requested, resolved = string.lower(p.mode), nil
-    for _, mode in ipairs((target and target.disassembly_modes) or {}) do
-      if string.lower(mode) == requested then resolved = mode end
-    end
-    if not resolved then
-      return "unknown disassembly mode '" .. p.mode .. "'; available: " ..
-        table.concat((target and target.disassembly_modes) or {}, ", ")
-    end
-    p.mode = resolved
-  end
-  return nil
+  if DEBUG_CPU_METHODS[method] then return CpuTargets:validate(method, p) end
 end
 
 -- Mesen's debug memory-type variant (0x100) reads without I/O side effects.
@@ -696,7 +768,16 @@ function handlers.hello()
     method_list[#method_list + 1] = "capture_snapshot"
     method_list[#method_list + 1] = "observe_snapshot_halt"
   end
+  if handlers.nes_wram_writer then method_list[#method_list+1]="nes_wram_writer" end
+  if handlers.gba_ewram_writer then method_list[#method_list+1]="gba_ewram_writer" end
+  if handlers.gb_wram_writer then method_list[#method_list + 1] = "gb_wram_writer" end
+  if handlers.read_irq_transitions then method_list[#method_list + 1] = "read_irq_transitions" end
+  if SYS.controller_polls and SYS.controller_polls.supported() then
+    method_list[#method_list + 1] = "read_input_polls"
+    method_list[#method_list + 1] = "queue_input_poll_replay"
+  end
   if HAS_POWER_CYCLE then method_list[#method_list + 1] = "power_cycle" end
+  if handlers.save_battery then method_list[#method_list + 1] = "save_battery" end
   local batch_regions = memory_regions ~= nil and #memory_regions > 0
   if batch_regions then method_list[#method_list + 1] = "read_memory_batch" end
   if HAS_AGENT_PACING then method_list[#method_list + 1] = "execution_speed" end
@@ -716,8 +797,10 @@ function handlers.hello()
   if SYS.system == "snes" then host_features[#host_features + 1] = "instruction_snapshot_capture" end
   if HAS_POWER_CYCLE then host_features[#host_features + 1] = "native_power_cycle" end
   if HAS_HOST_NATIVE_CALLSTACK then host_features[#host_features + 1] = "native_call_stack" end
-  local repeatable_recording = REPEATABLE_PROFILE and RECORDING_SUPPORTED
-    and HAS_SNES_DEEP_EVENTS and memory_regions ~= nil and #memory_regions > 0
+  local repeatable_recording = SYS.repeatable_profile() and RECORDING_SUPPORTED
+    and (((SYS.system == "gamegear" or SYS.system == "nes" or SYS.system == "gb")
+        and Recording.poll and Recording.poll.profile and Recording.poll.supported())
+      or (SYS.system == "snes" and HAS_SNES_DEEP_EVENTS and memory_regions ~= nil and #memory_regions > 0))
   if repeatable_recording then host_features[#host_features + 1] = "repeatable_recording" end
   if HAS_SNES_PPU_OBJ_EVENTS then host_features[#host_features + 1] = "snes_ppu_obj_events" end
   if HAS_SNES_DEEP_EVENTS then host_features[#host_features + 1] = "snes_deep_observation_events" end
@@ -728,6 +811,14 @@ function handlers.hello()
     { kind = "nmi", range_unit = "none", range_mode = "none", memory_type_used = false, snapshot = false },
     { kind = "irq", range_unit = "none", range_mode = "none", memory_type_used = false, snapshot = false },
   }
+  if SYS.processor_clock and SYS.execution_mapping and emu.callbackType.opcodeFetch then
+    for _, kind in ipairs(SYS.cpu_type == "gba" and {"opcode_fetch"} or {"opcode_fetch", "operand_fetch"}) do
+      breakpoint_kinds[#breakpoint_kinds + 1] = {
+        kind = kind, range_unit = "address", range_mode = "inclusive", memory_type_used = true,
+        snapshot = true, value = "native_bus_read", description = "Fetch start address on the selected CPU bus.",
+      }
+    end
+  end
   if SYS.dma_supported then
     breakpoint_kinds[#breakpoint_kinds + 1] =
       { kind = "dma", range_unit = "register_address", range_mode = "exact", memory_type_used = false, snapshot = false }
@@ -738,6 +829,13 @@ function handlers.hello()
     breakpoint_kinds[#breakpoint_kinds + 1] =
       { kind = "snes_obj_handoff", range_unit = "ppu_scanline", range_mode = "inclusive", memory_type_used = false, snapshot = true }
   end
+  if SYS.wram_transfer_supported then
+    breakpoint_kinds[#breakpoint_kinds + 1] = {
+      kind = "snes_wram_transfer_write", range_unit = "address", range_mode = "inclusive",
+      memory_type_used = true, snapshot = true, value = "authoritative", value_filter = true,
+      description = "Committed DMA/HDMA WRAM bytes; start/end are snesWorkRam offsets.",
+    }
+  end
   local result = {
     protocol_version = PROTOCOL_VERSION,
     system = SYS.system,
@@ -747,24 +845,34 @@ function handlers.hello()
     host_features = host_features,
     methods = method_list,
     state_groups = as_array(current_state_group_names()),
-    cpu_targets = as_array({ {
-      id = SYS.cpu_target.id,
-      aliases = as_array(SYS.cpu_target.aliases),
-      default = true,
-      disassembly_modes = as_array(SYS.cpu_target.disassembly_modes),
-    } }),
+    cpu_targets = CpuTargets:catalog(as_array),
     breakpoint_kinds = breakpoint_kinds,
     execution_limits = { max_sync_advance_count = MAX_SYNC_ADVANCE },
   }
+  if SYS.execution_mapping then result.execution_mapping_capability = SYS.execution_mapping.capability end
+  if SYS.controller_polls and SYS.controller_polls.supported() then result.input_poll_capability = SYS.controller_polls.capability end
+  if SYS.processor_clock then result.processor_clock_capability = SYS.processor_clock.capability end
   if RECORDING_SUPPORTED then
     -- Native frame halts can suspend unfinished CPU instructions. Keep frame-state restoration
     -- unadvertised until the host can serialize those continuations; PPU readout is independent.
+    if SYS.system=="gamegear" then
+      local ok,control=pcall(emu.getControlState,emu.cpuType.sms)
+      Recording.sms_save=repeatable_recording and ok and math.type(control.smsPrimaryOpcodeReads)=="integer"
+        and Recording.poll and Recording.poll.context
+    end
     result.recording = Recording.capability(
-      as_array, HAS_SNES_PPU_OBJ_EVENTS, memory_regions ~= nil and #memory_regions > 0,
+      as_array, HAS_SNES_PPU_OBJ_EVENTS, SYS.system == "snes" and memory_regions ~= nil and #memory_regions > 0,
       HAS_SNES_DEEP_EVENTS, SYS.system == "snes",
-      repeatable_recording and REPEATABLE_CONDITIONS_SHA256 or nil, false)
+      repeatable_recording and REPEATABLE_CONDITIONS_SHA256 or nil, false,
+      type(emu.getProcessorClockEpoch) == "function" and type(emu.getControlState) == "function", SYS.system,
+      type(emu.breakAtFrameBoundary) == "function", type(emu.getSpcRegisters) == "function" and type(emu.getSpcResetCount) == "function" and type(emu.breakAtSpcFrameBoundary) == "function",
+      (SYS.system == "gba" and type(emu.getGbaRegisters) == "function") or
+        (SYS.system ~= "gba" and type(emu.getCpuState) == "function"))
   end
-  local active_exceptions = { "mesen.execution.instruction-step-main-cpu" }
+  local active_exceptions = {}
+  if SYS.system ~= "snes" or type(emu.disassembleSpc) ~= "function" then
+    active_exceptions[#active_exceptions + 1] = "mesen.execution.instruction-step-main-cpu"
+  end
   if HAS_CALLSTACK then
     active_exceptions[#active_exceptions + 1] = "mesen.call-stack.best-effort"
   end
@@ -779,6 +887,8 @@ function handlers.hello()
       upstream_commit = MESEN_UPSTREAM_COMMIT,
       patchset_sha256 = MESEN_PATCHSET_SHA256 or "unknown",
       binary_sha256 = MESEN_BINARY_SHA256,
+      runtime_components_sha256 = MESEN_COMPONENTS_SHA256,
+      firmware_manifest_sha256 = Recording.gba_save or Recording.gb_save,
       host_api = MESEN_HOST_API,
     }
   end
@@ -832,6 +942,8 @@ function handlers.write_memory(p)
   local n = 0
   local region, kind, message = Memory.range(emu, SYS, p.memory_type, p.address, #hex / 2)
   if not region then return false, kind, message end
+  if SYS.invalidate_wram_writer then SYS.invalidate_wram_writer() end
+  if SYS.system == "snes" then require("emucap_snes_wram").before_host_write() end
   for i = 1, #hex, 2 do
     local byte = tonumber(hex:sub(i, i + 1), 16)
     if not byte then return false, "bad_params", "hex decode failed" end
@@ -873,13 +985,168 @@ local function frozen_state()
   return emu.getState()
 end
 
+if SYS.system == "gb" and MESEN_COMPONENTS_SHA256 and emu.gbWramInterval and emu.gbWramInterval(3) then
+  local ledger = require("emucap_gb_wram")
+  local opening
+  local host_writes=0
+  local probe_ok,sealed=pcall(emu.gbWramInterval,4)
+  if probe_ok and sealed then
+    function ledger.interval(action,limit)
+      if opening then error("a live GB WRAM interval is already armed") end
+      local pos=emu.gbWramInterval(action,limit)
+      if pos then
+        assert(type(pos.native_sha256)=="string","missing native GB WRAM digest")
+        pos.host_write_generation=host_writes
+      end
+      return pos
+    end
+  end
+  local function clear_writer()
+    if opening then emu.gbWramInterval(2); opening=nil end
+  end
+  function SYS.invalidate_wram_writer()
+    host_writes=host_writes+1
+    clear_writer()
+  end
+  function handlers.gb_wram_writer(p)
+    if STATE ~= "frozen" then return false,"bad_state","GB WRAM writer lookup requires a frozen CPU" end
+    if p.action=="cancel" then clear_writer(); return true,{cancelled=true} end
+    if p.action=="start" then
+      if opening then return false,"bad_state","GB WRAM interval already active" end
+      if math.type(p.capacity)~="integer" or p.capacity<1 or p.capacity>16000 then
+        return false,"bad_params","GB WRAM interval capacity must be 1..16000"
+      end
+      opening=ledger.open(emu.gbWramInterval,p.capacity)
+      return true,{epoch=opening.epoch,master=opening.master,cpu=opening.cpu,writes=opening.writes}
+    end
+    if p.action~="lookup" or math.type(p.address)~="integer" or p.address<0xc000 or p.address>=0xfe00 then
+      return false,"bad_params","lookup requires a WRAM execution address"
+    end
+    if not opening then return false,"bad_state","no active GB WRAM interval" end
+    local start=opening
+    opening=nil
+    local close=emu.gbWramInterval(1)
+    local ok,result=pcall(ledger.lookup,start,close,p.address)
+    if not ok then return false,"bad_state",tostring(result) end
+    result.matches=as_array(result.matches)
+    result.launch_id=os.getenv("EMUCAP_LAUNCH_ID")
+    return true,result
+  end
+end
+
+if SYS.system=="nes" and MESEN_COMPONENTS_SHA256 and emu.nesWramInterval and emu.nesWramInterval(3) then
+  local opening
+  local ledger=require("emucap_nes_wram")
+  function SYS.invalidate_wram_writer()
+    if opening then emu.nesWramInterval(2); opening=nil end
+  end
+  function handlers.nes_wram_writer(p)
+    if STATE~="frozen" then return false,"bad_state","frozen NES CPU required" end
+    if p.action=="cancel" then SYS.invalidate_wram_writer(); return true,{cancelled=true} end
+    if p.action=="start" then
+      if opening then return false,"bad_state","active NES WRAM interval" end
+      if math.type(p.address)~="integer" or p.address<0 or p.address>=0x2000
+          or math.type(p.capacity)~="integer" or p.capacity<1 or p.capacity>4096 then
+        return false,"bad_params","internal RAM bus address and capacity 1..4096 required"
+      end
+      opening=emu.nesWramInterval(0,p.address,p.capacity)
+      return true,opening
+    end
+    if p.action~="finish" then return false,"bad_params","unknown WRAM action" end
+    if not opening then return false,"bad_state","no active NES WRAM interval" end
+    local start=opening
+    opening=nil
+    local ok,result=pcall(function() return ledger.resolve(start,emu.nesWramInterval(1),as_array) end)
+    if not ok then return false,"bad_state",tostring(result) end
+    return true,result
+  end
+end
+
+if SYS.system=="gba" and MESEN_COMPONENTS_SHA256 and emu.gbaEwramInterval then
+  local opening
+  local ledger=require("emucap_gba_ewram")
+  function SYS.invalidate_wram_writer()
+    if opening then emu.gbaEwramInterval(2); opening=nil end
+  end
+  function handlers.gba_ewram_writer(p)
+    if STATE~="frozen" then return false,"bad_state","frozen GBA CPU required" end
+    if p.action=="cancel" then SYS.invalidate_wram_writer(); return true,{cancelled=true} end
+    if p.action=="start" then
+      if opening then return false,"bad_state","active GBA EWRAM interval" end
+      if math.type(p.address)~="integer" or p.address>>24~=2 or (p.address&3)~=0
+          or math.type(p.capacity)~="integer" or p.capacity<1 or p.capacity>4096 then
+        return false,"bad_params","aligned EWRAM word and capacity 1..4096 required"
+      end
+      opening=emu.gbaEwramInterval(0,p.address,p.capacity)
+      return true,opening
+    end
+    if p.action~="finish" then return false,"bad_params","unknown EWRAM action" end
+    if not opening then return false,"bad_state","no active GBA EWRAM interval" end
+    local start=opening
+    opening=nil
+    local ok,result=pcall(function() return ledger.resolve(start,emu.gbaEwramInterval(1),as_array) end)
+    if not ok then return false,"bad_state",tostring(result) end
+    return true,result
+  end
+end
+
+if SYS.system == "gba" and emu.getGbaIrqTransitions and os.getenv("EMUCAP_LAUNCH_ID") then
+  function handlers.read_irq_transitions(p)
+    if STATE ~= "frozen" then return false, "bad_state", "IRQ history requires a frozen CPU" end
+    local launch = os.getenv("EMUCAP_LAUNCH_ID")
+    local limit = p.limit
+    if limit == nil or limit == JSON_NULL then limit = 32 end
+    if math.type(limit) ~= "integer" or limit < 1 or limit > 32 then
+      return false, "bad_params", "IRQ page limit must be 1..32"
+    end
+    local start, cursor = -1, p.cursor
+    if cursor ~= nil and cursor ~= JSON_NULL then
+      if type(cursor) ~= "table" or math.type(cursor.next_sequence) ~= "integer" or cursor.next_sequence < 0 then
+        return false, "bad_params", "invalid IRQ cursor"
+      end
+      if cursor.generation ~= launch or cursor.clock_epoch ~= emu.getProcessorClockEpoch() then
+        return false, "bad_state", "IRQ cursor expired after launch or clock epoch change"
+      end
+      start = cursor.next_sequence
+    end
+    local ok, page = pcall(emu.getGbaIrqTransitions, start, limit)
+    if not ok then return false, "bad_state", tostring(page) end
+    page.entries = as_array(page.entries)
+    for _, row in ipairs(page.entries) do
+      local accepted = row.kind == "irq_accepted"
+      row.cpu, row.exception = "arm7tdmi", "hardware_irq"
+      row.clock = {domain="mesen_master_clock", tick=row.tick,
+        boundary=accepted and "irq_service_start" or "return_instruction_dispatch_start"}
+      row.tick = nil
+    end
+    page.generation = launch
+    page.next_cursor = {generation=launch, clock_epoch=page.clock_epoch,
+      next_sequence=(start < 0 and page.first_retained or start) + #page.entries}
+    return true, page
+  end
+end
+
+if SYS.controller_polls then
+  function handlers.read_input_polls(p)
+    local ok, history, detail = SYS.controller_polls.read(p)
+    if not ok then return false, history, detail end
+    if SYS.processor_clock and halt_savestate_safe and STATE == "frozen" then
+      -- This observation bounds the native head even when a page ends earlier.
+      history.cursor_observation = SYS.processor_clock.at_safe_halt(frozen_state())
+    end
+    return true, history
+  end
+end
+
 -- get_state는 전 상태(레지스터·DMA·PPU·SPC 등 수백 필드)를 돌려준다. groups를 주면 키의
 -- 그룹 prefix(첫 "." 앞)로 걸러 토큰 비용을 줄인다. 예: groups=["cpu","ppu"]. frozen이면 freeze 시점
 -- 스냅샷을 서빙한다. native halt 중에는 요청 사이 instruction/frame drift가 없다.
 function handlers.get_state(p)
   local st = frozen_state()
+  local observation = SYS.processor_clock and halt_savestate_safe and STATE == "frozen"
+    and SYS.processor_clock.at_safe_halt(st) or nil
   if not (p.groups and #p.groups > 0) then
-    return true, { state = st }
+    return true, { state = st, processor_observation = observation }
   end
   if type(p.groups) ~= "table" then
     return false, "bad_params", "groups must be a list of non-empty strings"
@@ -905,7 +1172,7 @@ function handlers.get_state(p)
     local grp = k:match("^([^.%[]+)")   -- 첫 "." 또는 "[" 앞
     if grp and want[grp] then out[k] = v end
   end
-  return true, { state = out, groups_applied = as_array(applied) }
+  return true, { state = out, groups_applied = as_array(applied), processor_observation = observation }
 end
 
 function handlers.observe_snapshot_halt()
@@ -928,17 +1195,18 @@ function handlers.status()
     frame = frame,
     state = STATE,
     state_groups = as_array(current_state_group_names()),
-    cpu_targets = as_array({ {
-      id = SYS.cpu_target.id,
-      aliases = as_array(SYS.cpu_target.aliases),
-      default = true,
-      disassembly_modes = as_array(SYS.cpu_target.disassembly_modes),
-    } }),
+    cpu_targets = CpuTargets:catalog(as_array),
     execution_limits = { max_sync_advance_count = MAX_SYNC_ADVANCE },
   }
   if HAS_AGENT_PACING then
     local _, policy = observed_pacing()
     r.execution_speed = policy
+  end
+  if SYS.controller_polls and SYS.controller_polls.supported() then r.input_poll_capability = SYS.controller_polls.capability end
+  if SYS.execution_mapping then r.execution_mapping_capability = SYS.execution_mapping.capability end
+  if SYS.processor_clock then
+    r.processor_clock_capability = SYS.processor_clock.capability
+    if halt_savestate_safe and STATE == "frozen" then r.processor_observation = SYS.processor_clock.at_safe_halt(frozen_state()) end
   end
   if STATE == "frozen" then r.reason = freeze_state.reason end
   -- Dynamic: true only while serving a savestate-safe halt. Kept out of the static freeze_policy so
@@ -974,9 +1242,12 @@ function handlers.status()
     requested_frozen = START_FROZEN,
     controlled = START_FROZEN,
     boundary = START_FROZEN and "pre_first_instruction" or nil,
-    execution_profile = REPEATABLE_PROFILE and "repeatable" or nil,
-    conditions_sha256 = REPEATABLE_PROFILE and REPEATABLE_CONDITIONS_SHA256 or nil,
+    execution_profile = SYS.repeatable_profile() and "repeatable" or nil,
+    conditions_sha256 = SYS.repeatable_profile() and REPEATABLE_CONDITIONS_SHA256 or nil,
   }
+  if type(emu.getControlState) == "function" then
+    r.launch_start.headless = emu.getControlState().headless
+  end
   if MESEN_UPSTREAM_COMMIT and MESEN_BINARY_SHA256 then
     r.host_build = {
       upstream = "https://github.com/nesdev-org/MesenCE.git",
@@ -984,6 +1255,8 @@ function handlers.status()
       upstream_commit = MESEN_UPSTREAM_COMMIT,
       patchset_sha256 = MESEN_PATCHSET_SHA256 or "unknown",
       binary_sha256 = MESEN_BINARY_SHA256,
+      runtime_components_sha256 = MESEN_COMPONENTS_SHA256,
+      firmware_manifest_sha256 = Recording.gba_save or Recording.gb_save,
       host_api = MESEN_HOST_API,
     }
   end
@@ -1038,6 +1311,22 @@ function handlers.power_cycle()
   boundary_seq = boundary_seq + 1
   restart_after_reply = "power_cycle"
   return true, { power_cycle = true, reconnect = true }
+end
+
+-- Has the host write the cartridge battery file as a power-off does, and names that file.
+if type(emu.saveBattery) == "function" and SYS.system == "snes" then
+  function handlers.save_battery()
+    if STATE ~= "frozen" or recording or deferred then
+      return false, "bad_state", "save_battery requires a frozen guest with no operation in progress"
+    end
+    local path = emu.saveBattery() .. ".srm"
+    local file = io.open(path, "rb")
+    if not file then
+      return false, "unsupported", "the loaded cartridge wrote no battery file"
+    end
+    file:close()
+    return true, { path = path }
+  end
 end
 
 function handlers.abort_recording(p)
@@ -1129,8 +1418,8 @@ end
 -- A configured debugger stop preempts every request-owned guest advance. STATE remains "frozen"
 -- while exact step chunks run, so active operation ownership—not the display state—decides whether
 -- breakExecution must abort the current chunk.
-local function halt_for_debug_stop(reason, bp_id)
-  if control and control:interrupt(reason, bp_id) then return true end
+local function halt_for_debug_stop(reason, bp_id, cpu)
+  if control and control:interrupt(reason, bp_id, cpu) then return true end
   local step_active = Step.active(step_operation)
   local deferred_active = deferred ~= nil
   if STATE == "frozen" and not step_active and not deferred_active then return false end
@@ -1142,7 +1431,7 @@ local function halt_for_debug_stop(reason, bp_id)
   STATE = "frozen"
   freeze_state = FreezeState.halt(reason, false)
   freeze_snapshot = nil
-  emu.breakExecution()
+  if cpu ~= nil then emu.step(1, emu.stepType.step, cpu) else emu.breakExecution() end
   return true
 end
 
@@ -1167,8 +1456,8 @@ function StateIo.restore_guard.quarantine()
   pcall(emu.breakExecution)
 end
 
-function StateIo.restore_guard.load(path)
-  return StateIo.load(emu, path, StateIo.restore_guard.quarantine)
+function StateIo.restore_guard.load(path, verify_before_load)
+  return StateIo.load(emu, path, StateIo.restore_guard.quarantine, verify_before_load)
 end
 local function on_io_exec()
   if not pending_io then return end
@@ -1193,7 +1482,7 @@ local function on_io_exec()
   end
   local ok, err = pcall(function()
     if op.kind == "save" then
-      StateIo.save(emu, op.path, op.id)
+      StateIo.save(emu, op.path, op.id, op.require_fresh_outputs)
     else
       StateIo.restore_guard.load(op.path)
     end
@@ -1202,9 +1491,12 @@ local function on_io_exec()
   else reply_err(op.id, "io_error", err) end
 end
 
-local function arm_io(kind, id, path)
+local function arm_io(kind, id, path, require_fresh_outputs)
   if not path then reply_err(id, "bad_params", "path is required"); return end
-  pending_io = { kind = kind, id = id, path = path }
+  pending_io = {
+    kind = kind, id = id, path = path,
+    require_fresh_outputs = require_fresh_outputs == true,
+  }
   boundary_seq = boundary_seq + 1
   pending_io.ref = emu.addMemoryCallback(on_io_exec, emu.callbackType.exec, IO_LO, IO_HI, CPU)
 end
@@ -1268,7 +1560,7 @@ local function frozen_state_io(method, id, p)
   end
   local ok, bytes_or_err = pcall(function()
     if method == "save_state" then
-      return StateIo.save(emu, path, id)
+      return StateIo.save(emu, path, id, p.require_fresh_outputs == true)
     end
     return StateIo.restore_guard.load(path)
   end)
@@ -1308,37 +1600,39 @@ end
 -- Recording event bytes use a dedicated authenticated loopback socket, so neither poll_events nor
 -- the control response queue becomes archival storage. Core owns the listener, physical byte
 -- ceiling, validation, and publication; the adapter never receives an output path.
-local function open_recording_sink(p)
-  local sink_params = type(p.sink) == "table" and p.sink or {}
+local function open_recording_sink(p, key, deadline)
+  local sink_params = type(p[key]) == "table" and p[key] or {}
   local endpoint = sink_params.endpoint
   local token = sink_params.token
   local port = type(endpoint) == "string" and endpoint:match("^127%.0%.0%.1:(%d+)$") or nil
   port = tonumber(port)
   if not port or port < 1 or port > 65535 then
-    return nil, "sink.endpoint must be an authenticated 127.0.0.1 TCP endpoint"
+    return nil, key .. ".endpoint must be an authenticated 127.0.0.1 TCP endpoint"
   end
   if type(token) ~= "string" or #token < 16 or #token > 128 or token:find("[^%w%._~%-]") then
-    return nil, "sink.token must contain 16..128 URL-safe characters"
+    return nil, key .. ".token must contain 16..128 URL-safe characters"
   end
 
+  local remaining = deadline - wall_ms()
+  if remaining <= 0 then return nil, key .. " connect deadline exceeded" end
   local sock = socket.tcp()
-  sock:settimeout(0.1)
+  sock:settimeout(math.min(0.1, remaining / 1000))
   local connected, connect_err = sock:connect(HOST, port)
   if not connected then
     pcall(function() sock:close() end)
-    return nil, "sink connect failed: " .. tostring(connect_err)
+    return nil, key .. " connect failed: " .. tostring(connect_err)
   end
+  -- Keep the per-block wait short; the writer bounds the total time across retries.
+  local write = Recording.sink_writer(sock, deadline, wall_ms)
   local auth = jvalue({ token = token, capture_id = p.capture_id }) .. "\n"
-  local last, send_err, partial = sock:send(auth)
+  local last, send_err = write(auth)
   if last ~= #auth then
     pcall(function() sock:close() end)
-    return nil, "sink authentication write failed: " .. tostring(send_err or partial or "partial write")
+    return nil, key .. " authentication write failed: " .. tostring(send_err)
   end
-  sock:settimeout(RECORDING_SINK_WRITE_TIMEOUT_SECONDS)
-
   local closed = false
   return {
-    write = function(line) return sock:send(line) end,
+    write = write,
     close = function()
       if closed then return true end
       closed = true
@@ -1349,61 +1643,7 @@ local function open_recording_sink(p)
   }
 end
 
-local function open_recording_member_sink(p)
-  if type(p.initial_snapshots) ~= "table" or #p.initial_snapshots == 0 then return nil end
-  local sink_params = type(p.member_sink) == "table" and p.member_sink or {}
-  local endpoint = sink_params.endpoint
-  local token = sink_params.token
-  local port = type(endpoint) == "string" and endpoint:match("^127%.0%.0%.1:(%d+)$") or nil
-  port = tonumber(port)
-  if not port or port < 1 or port > 65535 then
-    return nil, "member_sink.endpoint must be an authenticated 127.0.0.1 TCP endpoint"
-  end
-  if type(token) ~= "string" or #token < 16 or #token > 128 or token:find("[^%w%._~%-]") then
-    return nil, "member_sink.token must contain 16..128 URL-safe characters"
-  end
-  local sock = socket.tcp()
-  sock:settimeout(0.1)
-  local connected, connect_err = sock:connect(HOST, port)
-  if not connected then
-    pcall(function() sock:close() end)
-    return nil, "member sink connect failed: " .. tostring(connect_err)
-  end
-  local auth = jvalue({ token = token, capture_id = p.capture_id }) .. "\n"
-  local last, send_err, partial = sock:send(auth)
-  if last ~= #auth then
-    pcall(function() sock:close() end)
-    return nil, "member sink authentication write failed: "
-      .. tostring(send_err or partial or "partial write")
-  end
-  sock:settimeout(RECORDING_SINK_WRITE_TIMEOUT_SECONDS)
-  local closed = false
-  return {
-    write = function(bytes)
-      local offset = 1
-      while offset <= #bytes do
-        local sent, err, partial_sent = sock:send(bytes, offset)
-        if sent then
-          offset = sent + 1
-        elseif partial_sent and partial_sent >= offset then
-          offset = partial_sent + 1
-        else
-          return nil, err or "partial write", partial_sent
-        end
-      end
-      return #bytes
-    end,
-    close = function()
-      if closed then return true end
-      closed = true
-      local ok, err = sock:close()
-      if ok == nil or ok == false then return nil, err end
-      return true
-    end,
-  }
-end
-
-local function capture_initial_snapshots(state)
+local function capture_initial_snapshots(state, deadline)
   local sink = state and state.member_sink
   if not sink then return nil, "member sink is unavailable" end
   for _, request in ipairs(state.initial_snapshots or {}) do
@@ -1411,7 +1651,7 @@ local function capture_initial_snapshots(state)
       emu, SYS, request.memory_type, request.address, request.length)
     if not region then return nil, range_error end
     local header = jvalue({ label = request.label, bytes = request.length }) .. "\n"
-    local sent, write_error = sink.write(header)
+    local sent, write_error = sink.write(header, deadline)
     if sent ~= #header then return nil, write_error or "member header write failed" end
     local chunk_size = 4096
     for base = 0, request.length - 1, chunk_size do
@@ -1422,7 +1662,7 @@ local function capture_initial_snapshots(state)
           request.address + base + offset, region.memory_type, false))
       end
       local chunk = table.concat(bytes)
-      sent, write_error = sink.write(chunk)
+      sent, write_error = sink.write(chunk, deadline)
       if sent ~= #chunk then return nil, write_error or "member body write failed" end
     end
   end
@@ -1465,7 +1705,11 @@ end
 local function apply_recording_effect(effect, frame_boundary_proven)
   if not (recording and effect) then return nil end
   if effect.kind == "working" then
-    if not Tx.pending(tx) then reply_ok(recording.request_id, Recording.progress(recording)) end
+    flush_tx()
+    if not Tx.pending(tx) then
+      reply_ok(recording.request_id, Recording.progress(recording))
+      flush_tx()
+    end
     return nil
   end
   if effect.kind ~= "terminal" then return nil end
@@ -1488,7 +1732,9 @@ end
 local function release_recording_hooks()
   local ok, errors, retained = true, {}, {}
   for _, hook in ipairs(recording_hook_refs) do
-    local removed, err = pcall(emu.removeEventCallback, hook.ref, hook.event_type)
+    local removed, err
+    if hook.remove then removed, err = pcall(hook.remove)
+    else removed, err = pcall(emu.removeEventCallback, hook.ref, hook.event_type) end
     if not removed then
       ok = false
       errors[#errors + 1] = tostring(err)
@@ -1517,8 +1763,22 @@ local function semantic_obj_payload()
   }
 end
 
+function Recording.read_dispatch_boundary(dispatch_class, origin, closing)
+  if dispatch_class == "snes_spc_dispatch" then
+    local cpu = emu.cpuType.spc
+    local count, epoch = emu.getControlState(cpu).instructionBoundaries, emu.getProcessorClockEpoch()
+    if origin == "reset_release" and not closing then
+      local reset_count, reset_epoch = emu.getSpcResetCount()
+      assert(count == reset_count and epoch == reset_epoch, "SPC dispatch progressed across reset before the opening fence")
+    end
+    return count, epoch, emu.getCpuCycleCount(cpu)
+  end
+  local tick = SYS.system == "snes" and emu.getMasterClock() or emu.getCpuCycleCount(SYS.cpu_target.native)
+  return emu.getControlState(SYS.cpu_target.native).instructionBoundaries, emu.getProcessorClockEpoch(), tick
+end
+
 local function deep_payload(event_id, event)
-  if event_id == "snes_cpu_instruction" then
+  if event_id == "snes_cpu_instruction" or event_id == "snes_cpu_dispatch" then
     return { pc = event.pc, opcode = event.opcode, a = event.a, x = event.x, y = event.y,
       sp = event.sp, d = event.d, dbr = event.dbr, k = event.k, ps = event.ps,
       emulation = event.emulation, cpu_cycle = event.cpuCycle }
@@ -1559,11 +1819,80 @@ local function deep_payload(event_id, event)
 end
 
 local function install_recording_semantic_hooks(state)
+  if state.fence_class == "sms_save_instruction_fence" then
+    local sms = require("emucap_sms_save")
+    local kind,cpu,mem=emu.callbackType.opcodeFetch,emu.cpuType.sms,emu.memType.smsMemory
+    local ref
+    local function release()
+      if ref then emu.removeMemoryCallback(ref,kind,0,0xffff,cpu,mem);ref=nil end
+    end
+    ref=assert(emu.addMemoryCallback(function(addr,byte,width)
+      if recording~=state or not state.active or state.sms_fetch_tick then return end
+      local ok,reason=pcall(sms.verify_fetch,emu,state,addr,byte,width)
+      if ok then release();return end
+      local effect
+      recording,effect=Recording.cancel(state,frame,tostring(reason))
+      if apply_recording_effect(effect,false)=="freeze" then emu.breakExecution() end
+    end,kind,0,0xffff,cpu,mem))
+    recording_hook_refs[#recording_hook_refs+1]={remove=release}
+  end
+  if state.fence_class == "nes_save_instruction_fence" then
+    local nes = require("emucap_nes_save")
+    local kind, cpu, mem = emu.callbackType.opcodeFetch, emu.cpuType.nes, emu.memType.nesMemory
+    local ref
+    local function release()
+      if ref then emu.removeMemoryCallback(ref,kind,0,0xffff,cpu,mem); ref=nil end
+    end
+    local function fetch(addr, byte, width)
+      if recording ~= state or not state.active then return end
+      local ok = state.nes_pending_read and addr == state.nes_last_pc and width == 1
+      local reason = "NES opcode bus read differs from the pending dispatch"
+      if ok then
+        state.nes_observed_bus = (state.nes_observed_bus or 0)+1
+        state.nes_pending_read = false
+        if not state.nes_first_fetch then ok,reason=pcall(nes.verify_fetch,emu,state,addr,byte,width) end
+      end
+      if not ok then
+        local effect
+        recording, effect = Recording.cancel(state, frame, tostring(reason))
+        if apply_recording_effect(effect, false) == "freeze" then emu.breakExecution() end
+      end
+    end
+    ref=assert(emu.addMemoryCallback(fetch,kind,0,0xffff,cpu,mem))
+    recording_hook_refs[#recording_hook_refs+1]={remove=release}
+  end
+  if state.gb_image then
+    local gb = require("emucap_gb_fetch")
+    local ok, release = pcall(gb.install, emu, SYS.cpu_target, state.gb_image, function(tick, payload)
+      if recording ~= state or not state.active then return end
+      local effect
+      recording, effect = Recording.semantic_event(state, gb.class, frame, tick, payload)
+      if effect and apply_recording_effect(effect, false) == "freeze" then emu.breakExecution() end
+    end, function(reason)
+      if recording ~= state or not state.active then return end
+      local effect
+      recording, effect = Recording.cancel(state, frame, reason)
+      if effect and apply_recording_effect(effect, false) == "freeze" then emu.breakExecution() end
+    end)
+    if not ok then return nil, tostring(release) end
+    recording_hook_refs[#recording_hook_refs+1] = {remove=release}
+  end
+  if SYS.system ~= "snes" and state.dispatch_class and state.selected[state.dispatch_class] then
+    local ok, release = pcall(require("emucap_dispatch").install, emu, SYS, state, function(class, tick, payload)
+      local effect
+      recording, effect = Recording.semantic_event(state, class, frame, tick, payload)
+      if effect and apply_recording_effect(effect, false) == "freeze" then emu.breakExecution() end
+    end)
+    if not ok then release_recording_hooks(); return nil, tostring(release) end
+    recording_hook_refs[#recording_hook_refs + 1] = {remove=release}
+    return Recording.attach_hooks(state, true)
+  end
   local candidates = {
     { id = "snes_ppu_obj_evaluation_start", event_type = emu.eventType.snesPpuObjEvaluationStart,
       payload = semantic_obj_payload },
     { id = "snes_ppu_obj_handoff", event_type = emu.eventType.snesPpuObjScanlineHandoff,
       payload = semantic_obj_payload },
+    { id = "snes_cpu_dispatch", event_type = emu.eventType.snesInstructionExecution, deep = true },
     { id = "snes_cpu_instruction", event_type = emu.eventType.snesInstructionExecution, deep = true },
     { id = "snes_content_read", event_type = emu.eventType.snesContentRead, deep = true },
     { id = "snes_transfer_enable", event_type = emu.eventType.snesTransferEnable, deep = true },
@@ -1575,7 +1904,28 @@ local function install_recording_semantic_hooks(state)
     { id = "snes_ppu_cgram_lookup", event_type = emu.eventType.snesPpuCgramLookup, deep = true },
     { id = "snes_ppu_bg_chr_fetch", event_type = emu.eventType.snesPpuBgChrFetch, deep = true },
   }
-  local requested = false
+  local requested = state.selected.snes_spc_dispatch == true
+  if requested then
+    local kind, cpu, view = emu.callbackType.exec, emu.cpuType.spc, emu.memType.spcMemory
+    local ok, ref = pcall(emu.addMemoryCallback, function(pc, opcode)
+      if recording ~= state or not state.active then return end
+      local registers = emu.getSpcRegisters()
+      local tick = registers.cycle
+      registers.cycle = nil
+      registers.opcode = opcode
+      registers.ordinal = emu.getControlState(cpu).instructionBoundaries - state.dispatch_base - 1
+      registers.epoch = emu.getProcessorClockEpoch()
+      local effect
+      -- Mismatched callback and register PCs invalidate this dispatch record.
+      recording, effect = Recording.semantic_event(state, "snes_spc_dispatch", frame, tick,
+        registers.pc == pc and registers or nil)
+      if effect and apply_recording_effect(effect, false) == "freeze" then emu.breakExecution() end
+    end, kind, 0, 65535, cpu, view)
+    if not ok or ref == nil then return nil, "SPC dispatch hook installation failed: " .. tostring(ref) end
+    recording_hook_refs[#recording_hook_refs + 1] = {remove = function()
+      emu.removeMemoryCallback(ref, kind, 0, 65535, cpu, view)
+    end}
+  end
   for _, candidate in ipairs(candidates) do
     if state.selected[candidate.id] then
       local event_id = candidate.id
@@ -1599,6 +1949,11 @@ local function install_recording_semantic_hooks(state)
         local event_frame = frame
         local tick = event and event.masterClock or emu.getMasterClock()
         local payload = payload_factory and payload_factory() or deep_payload(event_id, event)
+        if event_id == "snes_cpu_dispatch" then
+          local count = emu.getControlState().instructionBoundaries
+          payload.ordinal = count - state.dispatch_base - 1
+          payload.epoch = emu.getProcessorClockEpoch()
+        end
         state, effect = Recording.semantic_event(state, event_id, event_frame, tick, payload)
         recording = state
         if effect and apply_recording_effect(effect, false) == "freeze" then emu.breakExecution() end
@@ -1626,8 +1981,221 @@ local function resolve_recording_effect(effect, frame_boundary_proven)
   return apply_recording_effect(effect, frame_boundary_proven)
 end
 
+-- The save is hashed in the same buffer passed to the native loader. The single PPU step
+-- precedes capture; its first subsequent instruction is the only admissible alignment point.
+function Recording.cancel_save_alignment(reason)
+  local pending = Recording.save_pending
+  if not pending then return end
+  Recording.save_pending = nil
+  if pending.remove then
+    local ok = pcall(pending.remove)
+    if not ok then recording_hook_refs[#recording_hook_refs+1]={remove=pending.remove} end
+  elseif pending.ref then
+    local removed, released = pcall(emu.removeEventCallback, pending.ref, emu.eventType.snesInstructionExecution)
+    if not removed or released == false then
+      recording_hook_refs[#recording_hook_refs+1] = {ref=pending.ref, event_type=emu.eventType.snesInstructionExecution}
+    end
+  end
+  release_recording_input()
+  pcall(pending.sink.close)
+  if pending.member_sink then pcall(pending.member_sink.close) end
+  freeze_snapshot = nil
+  STATE = "frozen"
+  freeze_state = FreezeState.halt("save_alignment_failed", false)
+  if reason then reply_err(pending.id, "alignment_failed", reason) end
+  emu.breakExecution()
+end
+
+function Recording.begin_aligned(pending,first,tick,class)
+  release_recording_input()
+  local state, effect, kind, message = Recording.start(
+    pending.params, pending.id, pending.launch, frame, pending.started, pending.sink,
+    buttons_to_table, install_recording_input, release_recording_input, pending.prepared,
+    release_recording_hooks, pending.member_sink, capture_initial_snapshots, wall_ms,
+    Recording.read_dispatch_boundary)
+  if not state then Recording.cancel_save_alignment(message or kind); return end
+  Recording.save_pending = nil
+  recording = state
+  if resolve_recording_effect(effect, false) == "freeze" then emu.breakExecution(); return end
+  -- A callback added by install_recording_semantic_hooks starts on the next instruction.
+  first.ordinal = emu.getControlState(SYS.cpu_target.native).instructionBoundaries - state.dispatch_base - 1
+  recording, effect = Recording.semantic_event(state,class,frame,tick,first)
+  if apply_recording_effect(effect,false) == "freeze" then emu.breakExecution() end
+end
+
+function Recording.arm_gb_save(pending)
+  local gb,save=require("emucap_gb_save"),pending.params.save_start
+  local a=save.alignment
+  local before=gb.position(emu)
+  StateIo.restore_guard.load(save.path, function(bytes)
+    assert(#bytes==save.bytes and FrontAuth.sha256_hex(bytes)==save.sha256,"external save byte identity differs")
+    assert(bytes:sub(1,3)=="MSS" and #bytes>=15 and string.unpack("<I4",bytes,8)==4 and
+      string.unpack("<I4",bytes,12)==1,"GB external save requires native Mesen MSS v4")
+  end)
+  freeze_snapshot=nil
+  local restored=gb.position(emu)
+  assert(restored.epoch==before.epoch+1 and restored.fetches==before.fetches and restored.frame==a.native_frame
+    and restored.tick==a.clock_tick,"SM83 restore did not preserve the declared CPU boundary")
+  local kind,cpu,mem=emu.callbackType.opcodeFetch,emu.cpuType.gameboy,emu.memType.gameboyMemory
+  pending.phase="first_instruction"
+  pending.ref=assert(emu.addMemoryCallback(function(addr,byte,width)
+    if Recording.save_pending~=pending then return end
+    local ok,first,pos=pcall(gb.first,emu,save,pending.prepared.validated.gb_save_image,restored,addr,byte,width)
+    if not ok then Recording.cancel_save_alignment(tostring(first));return end
+    pending.remove();pending.remove=nil;pending.ref=nil
+    frame=pos.frame
+    Recording.begin_aligned(pending,first,pos.tick,"gb_sm83_dispatch")
+  end,kind,0,0xffff,cpu,mem))
+  pending.remove=function() emu.removeMemoryCallback(pending.ref,kind,0,0xffff,cpu,mem) end
+  resume_from_freeze()
+end
+
+function Recording.arm_sms_save(pending)
+  local sms,save=require("emucap_sms_save"),pending.params.save_start
+  local a=save.alignment.saved_z80
+  local before=sms.position(emu)
+  StateIo.restore_guard.load(save.path, function(bytes)
+    assert(#bytes==save.bytes and FrontAuth.sha256_hex(bytes)==save.sha256,"external save bytes differ")
+    assert(bytes:sub(1,3)=="MSS" and #bytes>=15 and string.unpack("<I4",bytes,8)==4
+      and string.unpack("<I4",bytes,12)==4,"expected Z80 MSS v4")
+  end)
+  freeze_snapshot=nil
+  local restored=sms.position(emu)
+  assert(restored.epoch==before.epoch+1 and restored.reads==before.reads and restored.frame==a.native_frame
+    and restored.tick==a.clock_tick and restored.pre,"restored Z80 clock or phase differs")
+  local kind,cpu,mem=emu.callbackType.exec,emu.cpuType.sms,emu.memType.smsMemory
+  pending.phase="first_instruction"
+  pending.ref=assert(emu.addMemoryCallback(function()
+    if Recording.save_pending~=pending then return end
+    local ok,first,n=pcall(sms.first,emu,a,restored)
+    if not ok then Recording.cancel_save_alignment(tostring(first));return end
+    pending.remove();pending.remove=nil;pending.ref=nil
+    frame=n.frame
+    Recording.begin_aligned(pending,first,n.tick,"sms_z80_dispatch")
+  end,kind,0,0xffff,cpu,mem))
+  pending.remove=function() emu.removeMemoryCallback(pending.ref,kind,0,0xffff,cpu,mem) end
+  resume_from_freeze()
+end
+
+function Recording.arm_nes_save(pending)
+  local save, nes = pending.params.save_start, require("emucap_nes_save")
+  local cpu, kind, mem = SYS.cpu_target.native, emu.callbackType.exec, emu.memType.nesMemory
+  local lo,hi=0,0xffff
+  local before=nes.position(emu)
+  StateIo.restore_guard.load(save.path, function(bytes)
+    assert(#bytes==save.bytes and FrontAuth.sha256_hex(bytes)==save.sha256,"external save byte identity differs")
+    assert(bytes:sub(1,3)=="MSS" and #bytes>=15 and string.unpack("<I4",bytes,8)==4 and
+      string.unpack("<I4",bytes,12)==2,"NES external save requires native Mesen MSS v4")
+  end)
+  freeze_snapshot=nil
+  local n=nes.position(emu)
+  assert(n.epoch==before.epoch+1 and n.fetches==before.fetches and n.tick==save.alignment.clock_tick
+    and n.master==save.alignment.master_tick and n.frame==save.alignment.native_frame,"NES restored clock, epoch, frame or dispatch origin differs")
+  pending.phase="first_instruction"
+  pending.ref=assert(emu.addMemoryCallback(function()
+    if Recording.save_pending~=pending then return end
+    local ok,first,pos=pcall(nes.first,emu,save.alignment,pending.prepared.validated.nes_image,n)
+    if not ok then Recording.cancel_save_alignment(tostring(first));return end
+    pending.remove();pending.remove=nil;pending.ref=nil
+    frame=pos.frame
+    Recording.begin_aligned(pending,first,pos.tick,"nes_rp2a03_dispatch")
+  end,kind,lo,hi,cpu,mem))
+  pending.remove=function() emu.removeMemoryCallback(pending.ref,kind,lo,hi,cpu,mem) end
+  resume_from_freeze()
+end
+
+function Recording.arm_gba_save(pending)
+  local save, gba = pending.params.save_start, require("emucap_gba_save")
+  local cpu, kind, mem = SYS.cpu_target.native, emu.callbackType.exec, emu.memType.gbaMemory
+  local lo,hi=0,SYS.exec_range_max
+  local old_epoch=emu.getProcessorClockEpoch()
+  StateIo.restore_guard.load(save.path, function(bytes)
+    assert(#bytes==save.bytes and FrontAuth.sha256_hex(bytes)==save.sha256,"external save byte identity differs")
+    assert(bytes:sub(1,3)=="MSS" and #bytes>=15 and string.unpack("<I4",bytes,8)==4 and
+      string.unpack("<I4",bytes,12)==5,"GBA external save requires native Mesen MSS v4")
+  end)
+  freeze_snapshot=nil
+  local n=gba.position(emu)
+  assert(n.epoch==old_epoch+1 and n.fetches==0 and n.tick==save.alignment.clock_tick
+    and n.native_frame==save.alignment.native_frame,"GBA restored clock, epoch, frame or dispatch origin differs")
+  pending.phase="first_instruction"
+  pending.ref=assert(emu.addMemoryCallback(function(_,prefix)
+    if Recording.save_pending~=pending then return end
+    local ok,first,pos=pcall(gba.first,emu,save,n.epoch,prefix)
+    if not ok then Recording.cancel_save_alignment(tostring(first));return end
+    pending.remove();pending.remove=nil;pending.ref=nil
+    frame=pos.native_frame
+    Recording.begin_aligned(pending,first,pos.tick,"gba_arm7tdmi_dispatch")
+  end,kind,lo,hi,cpu,mem))
+  pending.remove=function() emu.removeMemoryCallback(pending.ref,kind,lo,hi,cpu,mem) end
+  resume_from_freeze()
+end
+
+function Recording.arm_save_alignment(pending)
+  local save = pending.params.save_start
+  Recording.save_pending = pending
+  pending.phase = "stepping"
+  local ok, err = pcall(function()
+    if SYS.system=="gamegear" then Recording.arm_sms_save(pending); return end
+    if SYS.system=="nes" then Recording.arm_nes_save(pending); return end
+    if SYS.system=="gb" then Recording.arm_gb_save(pending); return end
+    if SYS.system=="gba" then Recording.arm_gba_save(pending); return end
+    StateIo.restore_guard.load(save.path, function(bytes)
+      assert(#bytes == save.bytes and FrontAuth.sha256_hex(bytes) == save.sha256,
+        "external save bytes differ from declared digest or length")
+    end)
+    if pending.params.poll_replay then
+      local cursor = emu.getControllerPolls(0, 0)
+      assert(cursor.clock_epoch == pending.prepared.prior_poll_epoch + 1 and cursor.replay_remaining == 0,
+        "external state load did not establish an unclaimed controller epoch")
+    end
+    freeze_snapshot = nil
+    assert(install_recording_input({}, 0))
+    assert(apply_input())
+    pending.ref = assert(emu.addEventCallback(function()
+      if Recording.save_pending ~= pending or pending.phase ~= "first_instruction" then return end
+      if pending.params.poll_replay and emu.getControlState().instructionBoundaries ~= pending.halt_instruction_count + 1 then
+        Recording.cancel_save_alignment("CPU progressed beyond the first aligned dispatch")
+        return
+      end
+      local ev = emu.getSnesObservationEvent()
+      local b, a = deep_payload("snes_cpu_dispatch", ev), save.alignment
+      if ev.masterClock ~= a.master_clock or b.cpu_cycle ~= a.cpu_cycle or b.pc ~= a.pc
+          or b.a ~= a.a or b.x ~= a.x or b.y ~= a.y or b.d ~= a.d or b.dbr ~= a.db
+          or b.sp ~= a.sp or b.ps ~= a.p or b.emulation ~= a.emulation then
+        Recording.cancel_save_alignment("first instruction after neutral PPU step differs from declaration")
+        return
+      end
+      emu.removeEventCallback(pending.ref, emu.eventType.snesInstructionExecution)
+      pending.ref = nil
+      b.ordinal, b.epoch = 0, emu.getProcessorClockEpoch()
+      Recording.begin_aligned(pending,b,ev.masterClock,"snes_cpu_dispatch")
+    end, emu.eventType.snesInstructionExecution))
+    emu.step(1, emu.stepType.ppuFrame)
+    local step = emu.getControlState()
+    assert(step.ppuRemaining > 0, "native PPU frame step did not arm")
+    pending.end_ppu = step.ppuCycles + step.ppuRemaining
+    pending.generation = step.generation
+  end)
+  if not ok then Recording.cancel_save_alignment(tostring(err)) end
+end
+
+function Recording.alignment_halt()
+  local p = Recording.save_pending
+  if not p or p.phase ~= "stepping" then return false end
+  local c = emu.getControlState()
+  if c.ppuRemaining ~= 0 or c.ppuCycles ~= p.end_ppu or c.generation ~= p.generation then
+    Recording.cancel_save_alignment("native PPU frame step interrupted")
+    return true
+  end
+  p.halt_instruction_count = c.instructionBoundaries
+  p.phase = "first_instruction"
+  resume_from_freeze()
+  return true
+end
+
 local function recording_conflict()
-  if recording or recording_reset or deferred or Step.active(step_operation) or pending_io or input_hold then
+  if recording or recording_reset or Recording.save_pending or deferred or Step.active(step_operation) or pending_io or input_hold then
     return "a conflicting temporal operation or input override is active"
   end
   if #recording_hook_refs > 0 then
@@ -1644,9 +2212,14 @@ local function start_recording(id, p)
     reply_err(id, "unsupported", "record_window is not supported for " .. SYS.system)
     return nil
   end
-  if p.origin == "state_load" and (STATE ~= "frozen" or not halt_savestate_safe) then
+  if (p.origin == "state_load" or p.origin == "external_save_alignment") and (STATE ~= "frozen" or not halt_savestate_safe) then
     reply_err(id, "unsafe_halt",
       "state_load recording requires a savestate-safe frozen main-CPU instruction boundary")
+    return nil
+  end
+  if p.origin == "launch_first_instruction" and not require("emucap_dispatch").first_launch_halt(
+      emu, SYS.cpu_target, START_FROZEN, halt_savestate_safe, freeze_state.reason, boundary_seq) then
+    reply_err(id, "unsafe_halt", "launch_first_instruction requires the untouched initial main-CPU halt")
     return nil
   end
   local conflict = recording_conflict()
@@ -1656,6 +2229,43 @@ local function start_recording(id, p)
   local launch_id = os.getenv("EMUCAP_LAUNCH_ID")
   local validated, kind, message = Recording.validate(p, launch_id, frame, callback_start)
   if not validated then reply_err(id, kind, message); return nil end
+  if SYS.system=="gamegear" and p.origin=="external_save_alignment" then
+    local ok,reason=pcall(require("emucap_sms_save").bind,emu,p.content_identity,p.save_start)
+    if not ok then reply_err(id,"bad_state",tostring(reason));return nil end
+  end
+  if SYS.system=="nes" and p.origin=="external_save_alignment" then
+    local ok,image=pcall(require("emucap_nes_save").bind,emu,p.content_identity,p.save_start,MESEN_COMPONENTS_SHA256)
+    if not ok then reply_err(id,"bad_state",tostring(image));return nil end
+    validated.nes_image=image
+  elseif SYS.system=="gb" and p.origin=="external_save_alignment" then
+    local ok,image=pcall(require("emucap_gb_save").bind,emu,p.content_identity,p.save_start,MESEN_COMPONENTS_SHA256,Recording.gb_save)
+    if not ok then reply_err(id,"bad_state",tostring(image));return nil end
+    validated.gb_save_image=image
+  elseif SYS.system=="gba" and p.origin=="external_save_alignment" then
+    local ok,reason=pcall(require("emucap_gba_save").bind,emu,p.content_identity,p.save_start,MESEN_COMPONENTS_SHA256)
+    if not ok then reply_err(id,"bad_state",tostring(reason));return nil end
+  end
+  if validated.selected.gb_cartridge_fetch then
+    local ok, image = pcall(require("emucap_gb_fetch").bind, emu, p.content_identity, FrontAuth.sha256_hex)
+    if not ok then reply_err(id, "bad_state", tostring(image)); return nil end
+    validated.gb_image = image
+  end
+  if (Recording.poll and validated.selected[Recording.poll.fence]) and STATE ~= "frozen" then
+    reply_err(id, "unsafe_halt", "controller capture requires a native parked frame boundary")
+    return nil
+  end
+  if p.origin == "next_frame_boundary" and STATE == "frozen" and validated.selected.snes_joint_bus_fence
+      and not freeze_state.spc_frame_clock_preserved then
+    reply_err(id, "unsafe_halt", "joint recording requires a native frame halt that preserved the SPC clock")
+    return nil
+  end
+  if p.origin == "next_frame_boundary" and STATE == "frozen"
+      and (validated.selected.snes_instruction_counter_fence or validated.selected.mesen_instruction_counter_fence
+        or validated.selected.nes_dmc_irq_fence or validated.selected.nes_apu_frame_irq_fence or validated.selected.nes_rp2a03_irq_fence or validated.selected.gb_sm83_irq_source_fence or validated.selected.gb_sm83_irq_fence or validated.selected.snes_spc_instruction_counter_fence or validated.selected.sms_program_read_fence or validated.selected.sms_cartridge_fetch_fence or validated.selected.nes_cartridge_fetch_fence or validated.selected.nes_program_read_fence or Recording.ram_writer_profile(validated.selected) or validated.selected.gb_wram_writer_fence or validated.selected.snes_ppu_lineage_fence or validated.selected.snes_ppu_lineage_sram_fence or validated.selected.snes_ppu_lineage_alu_fence or validated.selected.snes_ppu_lineage_power_fence or validated.selected.snes_ppu_lineage_pixel_fence or validated.selected.snes_ppu_lineage_display_fence or validated.selected.snes_ppu_lineage_field_fence or validated.selected.snes_wram_writer_fence or validated.selected.snes_wram_bus_fence or validated.selected.snes_joint_bus_fence or validated.selected.snes_controller_poll_fence)
+      and not freeze_state.exact_dispatch_boundary then
+    reply_err(id, "unsafe_halt", "fenced continuation requires a halt at the native frame callback")
+    return nil
+  end
   local prepared
   prepared, kind, message = Recording.prepare(
     p, launch_id, frame, callback_start, buttons_to_table, validated)
@@ -1679,15 +2289,35 @@ local function start_recording(id, p)
     freeze_state = FreezeState.halt("state_loaded", true)
   end
 
-  local sink, sink_err = open_recording_sink(p)
+  local sink_deadline = callback_start + validated.limits.max_host_ms
+  local sink, sink_err = open_recording_sink(p, "sink", sink_deadline)
   if not sink then reply_err(id, "sink_unavailable", sink_err); return nil end
-  local member_sink, member_sink_err = open_recording_member_sink(p)
-  if member_sink_err then
-    pcall(sink.close)
-    reply_err(id, "sink_unavailable", member_sink_err)
-    return nil
+  local member_sink, member_sink_err
+  if type(p.initial_snapshots) == "table" and #p.initial_snapshots > 0 then
+    member_sink, member_sink_err = open_recording_sink(p, "member_sink", sink_deadline)
+    if member_sink_err then
+      pcall(sink.close)
+      reply_err(id, "sink_unavailable", member_sink_err)
+      return nil
+    end
   end
 
+  if p.poll_replay then
+    local cursor = emu.getControllerPolls(0, 0)
+    if cursor.replay_remaining ~= 0 then
+      pcall(sink.close)
+      if member_sink then pcall(member_sink.close) end
+      reply_err(id, "busy", "cancel the pre-existing controller replay before declaring a plan")
+      return nil
+    end
+    prepared.prior_poll_epoch = cursor.clock_epoch
+    prepared.prior_poll_sequence = cursor.last_sequence
+  end
+  if p.origin == "external_save_alignment" then
+    Recording.arm_save_alignment({params=p, id=id, launch=launch_id, started=callback_start,
+      sink=sink, member_sink=member_sink, prepared=prepared})
+    return nil
+  end
   if p.origin == "reset_release" then
     recording_reset = {
       params = p,
@@ -1716,7 +2346,7 @@ local function start_recording(id, p)
   state, effect, kind, message = Recording.start(
     p, id, launch_id, frame, callback_start, sink, buttons_to_table,
     install_recording_input, release_recording_input, prepared, release_recording_hooks,
-    member_sink, capture_initial_snapshots, wall_ms)
+    member_sink, capture_initial_snapshots, wall_ms, Recording.read_dispatch_boundary)
   if not state then
     pcall(sink.close)
     if member_sink then pcall(member_sink.close) end
@@ -1754,6 +2384,8 @@ end
 -- replacement MCP from ever completing its handshake. Preserve emulator/freeze state, but cancel
 -- only request-scoped work and release a transient press hold.
 abort_inflight = function()
+  if SYS.controller_polls then SYS.controller_polls.cancel() end
+  if Recording.save_pending then Recording.cancel_save_alignment(nil) end
   local cancelled = deferred ~= nil or Step.active(step_operation) or pending_io ~= nil
     or recording ~= nil or recording_reset ~= nil
   local deferred_effect
@@ -1849,34 +2481,43 @@ end
 -- ROM 뱅크 태깅: pc가 페이징된 ROM 뱅크(GG/GB). SYS.bank_of 있는 시스템만, 없으면 nil(SNES는 뱅크가 pc
 -- 안, NES 등 미해당). pc는 16비트 실행주소(full_pc가 GG/GB에선 cpu.pc로 축약이라 st["cpu.pc"] 사용).
 -- 모든 breakpoint_hit 생성 사이트(record_hit + 인라인 nmi/irq/dma)가 공유해 동일 이벤트타입 내 균일 보장.
-local function bank_for_pc(st)
+local function bank_for_pc(st, pc)
+  pc = pc or st["cpu.pc"]
+  if SYS.rom_bank_at then return SYS.rom_bank_at(pc) end
   if not SYS.read_banks then return nil end
-  return SYS.bank_of(st["cpu.pc"], SYS.read_banks(st))
+  return SYS.bank_of(pc, SYS.read_banks(st))
 end
 
-local function record_hit(bp, addr, value)
+local function record_hit(bp, addr, value, bus_addr, fetch_width)
+  local selected = control and control:selects(bp)
   -- 핫 BP 플러드 가드: pause_on_hit=false BP가 이벤트 버퍼(EVENT_CAP)를 채운 뒤엔 매 히트마다 비싼
   -- emu.getState()를 부르지 않고 즉시 드롭한다. 프레임당 수천 번 실행되는 핫 주소에 exec/write BP를
   -- 걸면 getState 플러드가 emu 스레드를 stall시켜 소켓을 굶기고 연결이 끊기던 문제를 막는다. freeze BP는
   -- 첫 히트에서 STATE=frozen이 되어 스스로 멈추므로(더는 실행 안 함) 이 가드에서 제외한다.
-  if #events >= EVENT_CAP and not bp.pause_on_hit then
+  if not selected and #events >= EVENT_CAP and not bp.pause_on_hit then
     dropped = dropped + 1
     return
   end
   local st = emu.getState()
+  local prefix = bp.target and bp.target.state_prefix
+  local control_state = (prefix or fetch_width) and emu.getControlState(bp.target.native)
+  local hit_pc = control_state and control_state.instructionPc or full_pc(st)
+  -- ARM r15 leads the executing pipeline stage. The exec callback supplies the instruction address.
+  if bp.kind == "exec" and bus_addr ~= nil then hit_pc = bus_addr end
   if bp.pc_min then                       -- pc 조건: 지정 pc 범위에서 일어난 접근만(노이즈 제거)
-    local pc = full_pc(st)
+    local pc = hit_pc
     if pc < bp.pc_min or pc > bp.pc_max then return end
   end
   local ev = {
     type = "breakpoint_hit", breakpoint_id = bp.id, kind = bp.kind,
-    address = addr, value = value or 0, pc = full_pc(st), frame = frame,
+    address = addr, value = value or 0, pc = hit_pc, frame = frame,
+    memory_type = bp.memory_type, cpu = bp.target and bp.target.id or "main",
   }
   -- write BP가 시스템 데이터 포트에 걸렸으면 목적지 주소를 이벤트에 라벨링(런타임 타일맵 추적: CPU의
   -- 소량 직접 포트 쓰기가 "어느 워드주소로 갔나"를 PC·값과 함께 답하게). 포트 의미는 ISA별이라
   -- SYS.port_semantics로 위임 — SNES만 $2118/$2122/$2104를 라벨하고, 없는 시스템(GG 등)은 평범한 메모리
   -- 접근이라 아무 것도 안 붙인다(SNES 하드코딩 누수 제거).
-  if bp.kind == "write" and SYS.port_semantics then
+  if bp.kind == "write" and bp.memory_type == SYS.default_memtype and SYS.port_semantics then
     SYS.port_semantics(ev, addr, st)
   end
   -- 히트 순간 atomic 스냅샷: freeze 후 read 사이 워치독-회피 step(1) 드리프트(+데드맨)로 ZP 등
@@ -1884,12 +2525,35 @@ local function record_hit(bp, addr, value)
   -- set_breakpoint의 snapshot 스펙(mt:addr:len) 메모리를 여기서 잡아 이벤트에 실어 보존 → 이후 드리프트 무관.
   -- 레지스터 세트는 ISA별이라 SYS.snapshot_regs로 위임(SNES=65816, GG=Z80). pc는 두 ISA 공통(full_pc가
   -- 뱅크 없는 Z80에선 cpu.pc로 축약).
-  ev.regs = SYS.snapshot_regs(st)
-  ev.regs.pc = full_pc(st)
-  ev.bank = bank_for_pc(st)              -- pc의 ROM 뱅크(GG/GB), 아니면 nil. addr 아닌 pc 기준
+  if prefix then
+    ev.regs = {}
+    for _, name in ipairs({"a", "x", "y", "sp", "ps", "pc", "cycle"}) do
+      ev.regs[name] = st[prefix .. name]
+    end
+  else
+    ev.regs = SYS.snapshot_regs(st)
+    ev.bank = bank_for_pc(st, hit_pc)
+  end
+  ev.regs.pc = hit_pc
+  if SYS.processor_clock and (bp.kind == "exec" or selected) then
+    ev.processor_observation = SYS.processor_clock.observe(hit_pc, "cpu_callback", bp.target, control_state)
+  end
+  if SYS.execution_mapping and bp.kind == "exec" and bus_addr ~= nil then
+    ev.execution_mapping = SYS.execution_mapping.resolve(bp.target, bus_addr)
+  end
+  if fetch_width then
+    ev.fetch = {
+      kind = SYS.cpu_type == "gba" and "pipeline_prefetch" or bp.kind,
+      width_bytes = fetch_width, value = value, address = bus_addr,
+      mapping = SYS.execution_mapping.resolve(bp.target, bus_addr),
+      mapping_boundary = "debug_translation_after_read", pc_source = "latest_debugger_instruction",
+    }
+    ev.processor_observation = SYS.processor_clock.observe(hit_pc, "fetch_read", bp.target, control_state)
+  end
   if bp.snapshot_specs then ev.snapshot = capture_snapshot_specs(bp.snapshot_specs) end
+  if selected and control:collect(bp, ev) then return end
   queue_event(ev, bp.pause_on_hit)
-  if bp.pause_on_hit then halt_for_debug_stop("breakpoint", bp.id) end
+  if bp.pause_on_hit then halt_for_debug_stop("breakpoint", bp.id, bp.target and bp.target.native) end
 end
 
 -- 레지스터 범위 break: 매 명령 exec 콜백에서 호출. 레지스터가 [lo,hi] 벗어나면 그 명령에서 freeze.
@@ -1904,9 +2568,9 @@ end
 -- Persistent registrations own every native ref, including partial installations.
 do
 local pending_breakpoint_refs = nil
-local function add_breakpoint_memory_callback(callback, kind, lo, hi, cpu)
-  local ref = emu.addMemoryCallback(callback, kind, lo, hi, cpu)
-  pending_breakpoint_refs[#pending_breakpoint_refs + 1] = { ref = ref, kind = kind, lo = lo, hi = hi, cpu = cpu }
+local function add_breakpoint_memory_callback(callback, kind, lo, hi, cpu, memory_type)
+  local ref = emu.addMemoryCallback(callback, kind, lo, hi, cpu, memory_type)
+  pending_breakpoint_refs[#pending_breakpoint_refs + 1] = { ref = ref, kind = kind, lo = lo, hi = hi, cpu = cpu, memory_type = memory_type }
   return ref
 end
 local function add_breakpoint_event_callback(callback, kind)
@@ -1919,7 +2583,7 @@ local function release_breakpoint_refs(bp)
   for _, item in ipairs(bp.owned_refs) do
     local ok, err
     if item.event then ok, err = pcall(emu.removeEventCallback, item.ref, item.kind)
-    else ok, err = pcall(emu.removeMemoryCallback, item.ref, item.kind, item.lo, item.hi, item.cpu) end
+    else ok, err = pcall(emu.removeMemoryCallback, item.ref, item.kind, item.lo, item.hi, item.cpu, item.memory_type) end
     if not ok then
       remaining[#remaining + 1] = item
       first_error = first_error or tostring(err)
@@ -2128,6 +2792,39 @@ local function install_breakpoint(p, id)
       "auto_savestate is unavailable on breakpoint hits because createSavestate is valid only in an exec callback. "
       .. "Use snapshot specs for atomic hit-time capture; save_state while running is not atomic with the hit."
   end
+  if p.kind == "snes_wram_transfer_write" then
+    if not SYS.wram_transfer_supported then return false, "unsupported", "WRAM transfer observation requires the updated native host" end
+    if p.memory_type ~= "snesWorkRam" then return false, "bad_params", "WRAM transfer breakpoints use snesWorkRam offsets" end
+    local lo, hi = p.start or 0, p["end"] or p.start or 0
+    local region, kind, message = Memory.range(emu, SYS, p.memory_type, lo, hi - lo + 1)
+    if not region then return false, kind, message end
+    if hi < lo then return false, "bad_params", "breakpoint end must be greater than or equal to start" end
+    if p.value_len ~= nil and p.value_len ~= 1 then
+      return false, "unsupported", "WRAM transfer events observe one committed byte"
+    end
+    local specs, err = parse_snapshot_specs(p.snapshot)
+    if err then return false, "bad_params", err end
+    local bp = {id=id, kind=p.kind, memory_type=p.memory_type, start=lo, end_=hi,
+      pause_on_hit=p.pause_on_hit, snapshot_specs=specs}
+    add_breakpoint_event_callback(function()
+      local native = emu.getSnesObservationEvent()
+      if native.destination < lo or native.destination > hi then return end
+      if p.value ~= nil and band(native.value, p.value_mask or 0xff) ~= band(p.value, p.value_mask or 0xff) then return end
+      if p.pc_min and (native.pc < p.pc_min or native.pc > p.pc_max) then return end
+      if #events >= EVENT_CAP and not bp.pause_on_hit then dropped=dropped+1; return end
+      local event = {type="device_event", kind=bp.kind, breakpoint_id=id,
+        memory_type=bp.memory_type, address=native.destination, value=native.value,
+        bus_address=native.address, channel=native.channel, hdma=native.hdma,
+        direction_to_bus_a=native.address ~= 0x2180,
+        phase="after_write", clock={domain="snes_master",value=native.masterClock},
+        frame=native.frame, pc=native.pc}
+      if specs then event.snapshot=capture_snapshot_specs(specs) end
+      queue_event(event, bp.pause_on_hit)
+      if bp.pause_on_hit then halt_for_debug_stop(bp.kind,id) end
+    end, emu.eventType.snesWramTransferWrite)
+    breakpoints[id]=bp
+    return true, {id=id}
+  end
   if p.kind == "snes_obj_eval_start" or p.kind == "snes_obj_handoff" then
     if not HAS_SNES_PPU_OBJ_EVENTS then
       return false, "unsupported", "SNES OBJ boundary events require host feature snes_ppu_obj_events"
@@ -2250,7 +2947,23 @@ local function install_breakpoint(p, id)
     breakpoints[id] = bp
     return true, { id = id }
   end
+  if p.kind == "opcodeFetch" or p.kind == "operandFetch" then
+    return false, "bad_params", "use an advertised breakpoint kind"
+  end
+  local fetch_kind = p.kind == "opcode_fetch" or p.kind == "operand_fetch"
   local cbtype = emu.callbackType[p.kind]
+  if fetch_kind then
+    if not SYS.processor_clock or not SYS.execution_mapping or not emu.callbackType.opcodeFetch then
+      return false, "unsupported", "native fetch observation requires the updated Mesen host"
+    end
+    if p.kind == "operand_fetch" and SYS.cpu_type == "gba" then
+      return false, "unsupported", "GBA fetches whole ARM/Thumb pipeline words"
+    end
+    if p.value ~= nil or p.value_mask ~= nil or p.value_len ~= nil then
+      return false, "bad_params", "fetch breakpoints use native transfer widths and address selection"
+    end
+    cbtype = p.kind == "opcode_fetch" and emu.callbackType.opcodeFetch or emu.callbackType.operandFetch
+  end
   if not cbtype then
     return false, "bad_params", "unsupported breakpoint kind: " .. tostring(p.kind)
   end
@@ -2264,6 +2977,8 @@ local function install_breakpoint(p, id)
   local bp_region, range_kind, range_message = Memory.range(
     emu, SYS, p.memory_type, bp_start, bp_end - bp_start + 1 + value_tail)
   if not bp_region then return false, range_kind, range_message end
+  local unavailable = SYS.bp_unavailable_regions and SYS.bp_unavailable_regions[p.memory_type]
+  if unavailable then return false, "unsupported", unavailable end
   -- 값-조건: read/write BP에서 접근 값이 (value & value_mask)와 같을 때만 발화.
   -- exec BP엔 접근 값 개념이 없어 무시. value 미지정이면 종전대로 모든 접근에 발화.
   local bp = {
@@ -2274,11 +2989,27 @@ local function install_breakpoint(p, id)
     has_value = has_value, value = p.value or 0,
     value_mask = p.value_mask or 0xFFFFFFFF, value_len = value_len,
   }
-  -- 잘못된 BP 주소 등록 방지: read/write BP는 CPU-버스 주소로 콜백을 단다 — addMemoryCallback은 memory_type을
-  -- 콜백 등록에 쓰지 않는다. 그래서 RAM memory_type의 상대 offset을 주면(예 GG smsWorkRam:0x0B) 버스 0x000B(ROM)에
-  -- 등록돼 영원히 미발동한다(read_memory는 같은 인자로 WRAM offset을 읽어 조용한 불일치). SYS.bp_bus_base에
-  -- 등록된 memory_type만 버스 base를 더해 실제 버스주소로 변환(smsWorkRam:0x0B → 0xC00B)해 발화하게 한다.
-  -- 이미 버스인 memory_type(smsMemory:0xC00B)·SNES(맵이 비어 identity)는 그대로.
+  local target, target_error = CpuTargets:memory(bp.memory_type)
+  if not target then return false, "unsupported", target_error end
+  bp.target = target
+  if fetch_kind and bp.memory_type ~= target.memory_type then
+    return false, "bad_params", "fetch observation requires a CPU bus memory view"
+  end
+  if not target.default then bp.callback_memory_type = bp_region.memory_type end
+  -- A region other than the CPU bus view is matched by its own offset at every bus address
+  -- that reaches it, unless a bus-window or reconstruction route below owns that region.
+  -- Mesen still supplies a bus address to the callback; on_access converts it.
+  local access_kind = p.kind == "read" or p.kind == "write"
+  local routed = access_kind and ((SYS.bp_bus_base and SYS.bp_bus_base[bp.memory_type])
+    or (SYS.non_bus_write_memtypes and SYS.non_bus_write_memtypes[bp.memory_type]))
+  if not routed and bp_region.memory_type ~= emu.memType[target.memory_type] then
+    if type(emu.convertAddress) ~= "function" then
+      return false, "unsupported", "physical memory breakpoints require native address conversion"
+    end
+    bp.callback_memory_type = bp_region.memory_type
+    bp.physical = true
+  end
+  -- Legacy bus-window routes remain for systems using reconstructed observations.
   if (p.kind == "read" or p.kind == "write") and SYS.bp_bus_base then
     local base = SYS.bp_bus_base[bp.memory_type]
     -- 변환하면 콜백 addr이 버스주소가 된다. value_len>1의 상위바이트를 읽을 때 RAM-상대 memory_type이
@@ -2321,7 +3052,17 @@ local function install_breakpoint(p, id)
         .. " is not on the CPU bus and cannot be observed by a memory " .. p.kind .. " breakpoint; reconstruction is unavailable"
     end
   end
-  local function on_access(addr, value)
+  local function on_access(addr, value, width)
+    local bus_addr = addr
+    if fetch_kind then record_hit(bp, addr, value, bus_addr, width); return end
+    -- DSP sample/echo traffic shares Mesen's SPC callback dispatcher. A CPU
+    -- breakpoint reports CPU accesses; DSP transfer observation is a separate domain.
+    if bp.target.state_prefix and emu.getControlState(bp.target.native).dspAccess then return end
+    if bp.physical then
+      local physical = emu.convertAddress(addr, emu.memType[bp.target.memory_type], bp.target.native)
+      if not physical or physical.memType ~= bp.callback_memory_type then return end
+      addr = physical.address
+    end
     if bp.has_value then
       local v = access_value(bp, addr, value)
       if v == nil then return end                                                -- 폭>1 write burst 미완결 → 판정 보류
@@ -2332,7 +3073,7 @@ local function install_breakpoint(p, id)
         record_hit(bp, (bp.kind == "write") and bp.start or addr, v); return
       end
     end
-    record_hit(bp, addr, value)
+    record_hit(bp, addr, value, bus_addr)
   end
   -- 뱅크 미러 자동등록: snesMemory의 system 레지스터/IO 영역($2000-$7FFF: PPU/CPU 레지스터)을 뱅크 없이
   -- ($2117 등) 준 단일 주소면, 게임이 어느 뱅크($00 슬로우/$80 패스트)에서 접근하든 잡게 $00·$80 미러를
@@ -2355,7 +3096,7 @@ local function install_breakpoint(p, id)
   bp.mirror_refs = {}
   for _, m in ipairs(mirrors) do
     bp.mirror_refs[#bp.mirror_refs + 1] =
-      { ref = add_breakpoint_memory_callback(on_access, cbtype, m[1], m[2], CPU), lo = m[1], hi = m[2] }
+      { ref = add_breakpoint_memory_callback(on_access, cbtype, m[1], m[2], bp.target.native, bp.callback_memory_type), lo = m[1], hi = m[2] }
   end
   breakpoints[id] = bp
   return true, { id = id }
@@ -2448,8 +3189,10 @@ local function trace_cb(addr, value)
   -- 뱅크 섀도 refresh: dirty일 때만(매퍼 write 후 다음 명령 = write 반영 후). 링 엔트리 태그보다 먼저여야
   -- 스위치 직후 첫 명령이 옛 뱅크로 안 틀린다. cur_banks nil(비-뱅크 시스템)이면 bank=nil, getState 없음.
   if banks_dirty then banks_dirty = false; cur_banks = SYS.read_banks(emu.getState()) end
-  trace_ring[(trace_idx % TRACE_CAP) + 1] =
-    { pc = addr, op = op, bank = cur_banks and SYS.bank_of(addr, cur_banks) or nil }
+  local bank
+  if SYS.rom_bank_at then bank = SYS.rom_bank_at(addr)
+  elseif cur_banks then bank = SYS.bank_of(addr, cur_banks) end
+  trace_ring[(trace_idx % TRACE_CAP) + 1] = { pc = addr, op = op, bank = bank }
   trace_idx = trace_idx + 1
   -- 콜스택 shadow-track은 op_is_call/op_is_return이 있는 ISA만 갱신한다(GBA엔 없어 트레이스 링만 채운다).
   if not HAS_SHADOW_CALLSTACK then return end
@@ -2464,7 +3207,7 @@ local function trace_cb(addr, value)
     local st = emu.getState()                            -- SP + 뱅크를 한 번에(추가 getState 없음)
     local sp = st["cpu.sp"]
     reconcile_callstack(sp)                             -- 이미 리턴한 프레임(JMP-리턴 포함) 정리
-    local bank = SYS.read_banks and SYS.bank_of(addr, SYS.read_banks(st)) or nil  -- addr = 호출지 pc
+    if not SYS.rom_bank_at then bank = bank_for_pc(st, addr) end
     callstack[#callstack + 1] = { pc = addr, sp = sp, bank = bank }
   elseif SYS.op_is_return(op) or op == 0xED then        -- return류(RET/조건부 RET) 또는 ED 프리픽스(RETI/RETN)
     pending_ret_check = true                             -- opcode로 pop하지 않고 다음 명령에서 SP로 실제 리턴 여부 확인
@@ -2478,7 +3221,7 @@ function handlers.set_trace(p)
     trace_ring = {}; trace_idx = 0; callstack = {}; pending_ret_check = false
     trace_ref = emu.addMemoryCallback(trace_cb, emu.callbackType.exec, 0, EXEC_MAX, CPU)
     -- 뱅크 섀도(GG/GB): 초기 뱅크를 읽고, 매퍼 write 범위에 write 콜백을 걸어 banks_dirty를 세운다.
-    if SYS.bank_write_ranges and SYS.read_banks then
+    if not SYS.rom_bank_at and SYS.bank_write_ranges and SYS.read_banks then
       cur_banks = SYS.read_banks(emu.getState()); banks_dirty = false
       for _, r in ipairs(SYS.bank_write_ranges) do
         local lo, hi = r[1], r[2]
@@ -2517,7 +3260,15 @@ end
 -- 페이징된 ROM 뱅크(GG/GB), 아니면 nil(SNES는 뱅크가 pc 안). 모든 Mesen 시스템이 균일하게 { pc, bank } 객체.
 -- 조회 시 SP와 한 번 더 맞춘다(마지막 호출 이후 리턴한 프레임 정리). frozen이면 freeze 시점 스냅샷 SP를 쓴다
 -- (live getState를 다시 호출하지 않아도 freeze 진입 시점과 같은 SP를 쓰도록 get_state와 frozen_state를 공유).
-function handlers.call_stack()
+function handlers.call_stack(p)
+  local target = CpuTargets:resolve(p and p.cpu)
+  if target and not target.default then
+    if STATE ~= "frozen" then return false, "bad_state", "call_stack requires frozen execution" end
+    local result = NativeCallstack.capture(frozen_state()[target.state_prefix .. "pc"], false,
+      emu.getCallstack(target.native))
+    result.cpu = target.id
+    return true, result
+  end
   if not HAS_CALLSTACK then
     return false, "unsupported", "call_stack not supported for " .. SYS.system
   end
@@ -2616,6 +3367,18 @@ end
 -- disassemble(address, count): 실행주소에서 count개 명령. 반환 [{addr,text,bytes}] — Mednafen과 같은 형태.
 -- read_byte(addr)=emu.read(addr, mt, false)(mt는 p.memory_type 또는 SYS.default_memtype).
 function handlers.disassemble(p)
+  local target = CpuTargets:resolve(p.cpu)
+  if target and not target.default then
+    local view = p.memory_type or target.memory_type
+    local rows = emu.disassembleSpc(p.address or 0, p.count or 8, emu.memType[view])
+    for _, row in ipairs(rows) do
+      local bytes = {}
+      for _, value in ipairs(row.bytes) do bytes[#bytes+1] = string.format("%02X", value) end
+      row.bytes = table.concat(bytes, " ")
+      row.addr = string.format("0x%04X", row.addr)
+    end
+    return true, as_array(rows)
+  end
   if not HAS_DISASM then
     return false, "unsupported", "disassemble not supported for " .. SYS.system .. " (no Lua ISA decoder for this system)"
   end
@@ -2632,8 +3395,12 @@ do
   if runtime and #runtime > 0 and #runtime <= 256 and HAS_AGENT_PACING
     and type(emu.getControlState) == "function" and emu.eventType.controlIdle ~= nil then
     control = Control.new(runtime, emu, {
+      breakpoints = SYS.processor_clock and breakpoints,
+      dropped = function() return dropped end,
+      audio_supported = SYS.system == "snes",
       array = as_array, reply = reply_ok, error = reply_err, disconnect = disconnect,
       validate = normalize_debug_selection,
+      detached = SYS.controller_polls and SYS.controller_polls.cancel,
       healthy = function() return not pacing_control_unverified and not StateIo.restore_guard.unverified end,
       frame = function() return frame end,
       legacy_busy = function()
@@ -2701,7 +3468,8 @@ local function dispatch(line)
   if method == "pause" then
     STATE = "frozen"; freeze_state = FreezeState.halt("paused", false)
     reply_ok(id, { state = "frozen" })
-    emu.breakExecution()   -- 실제 freeze는 codeBreak에서
+    if p._cpu_type ~= nil then emu.step(1, emu.stepType.step, p._cpu_type)
+    else emu.breakExecution() end
     return
   end
   if method == "step" or method == "step_instructions" or method == "resume" then
@@ -2724,7 +3492,10 @@ local function dispatch(line)
     deferred = start_deferred(session_epoch, id, "press", frames)
     return
   end
-  if method == "save_state" then arm_io("save", id, p.path); return end
+  if method == "save_state" then
+    arm_io("save", id, p.path, p.require_fresh_outputs)
+    return
+  end
   if method == "load_state" then arm_io("load", id, p.path); return end
   if method == "probe" then arm_probe(id, p); return end
   local h = handlers[method]
@@ -2773,6 +3544,7 @@ local function handle_in_freeze(line)
     local unit, count, err = Step.parse_wire_step(method, p, MAX_SYNC_ADVANCE)
     if not unit then reply_err(id, "bad_params", err); return nil end
     step_operation = start_step(session_epoch, id, unit, count)
+    step_operation.cpu_type = p._cpu_type
     freeze_state = FreezeState.halt("step", false)
     return "step"
   elseif method == "pause" then
@@ -2817,7 +3589,7 @@ local function do_step_chunk()
   local chunk
   step_operation, chunk = Step.take_chunk(step_operation, frame_chunk_limit(), INSTR_CHUNK)
   if unit == "instructions" then
-    emu.step(chunk, emu.stepType.step)   -- CPU 명령 단위
+    emu.step(chunk, emu.stepType.step, step_operation.cpu_type)
   else
     emu.step(chunk, emu.stepType.ppuFrame)
   end
@@ -2855,7 +3627,7 @@ end
 -- 각각 최대 한 번만 처리하고 즉시 반환한다. 다음 기회는 Mesen의 SleepUntilResume가 guest 실행 없이
 -- codeBreakIdle을 다시 발생시킨다.
 local function service_frozen_once()
-  if STATE ~= "frozen" then return end
+  if Recording.alignment_halt() or STATE ~= "frozen" then return end
 
   local now = wall_ms()
   if not freeze_start_ms then freeze_start_ms = now end
@@ -2931,10 +3703,8 @@ local function service_frozen_once()
       resume_from_freeze()
       return
     end
-    if auth_pending then
-      connect()
-    elseif now - last_reconnect_ms >= 500 then
-      last_reconnect_ms = now
+    if auth_pending or now - last_reconnect_ms >= 500 then
+      if not auth_pending then last_reconnect_ms = now end
       connect()
     end
   elseif freeze_state.reason ~= "hotkey" and MAX_FREEZE_MS > 0
@@ -2982,7 +3752,7 @@ emu.addEventCallback(function()
     pending.params, pending.request_id, pending.launch_id, frame, pending.started_ms,
     pending.sink, buttons_to_table, install_recording_input, release_recording_input,
     pending.prepared, release_recording_hooks, pending.member_sink,
-    capture_initial_snapshots, wall_ms)
+    capture_initial_snapshots, wall_ms, Recording.read_dispatch_boundary)
   if not state then
     pcall(pending.sink.close)
     if pending.member_sink then pcall(pending.member_sink.close) end
@@ -3019,6 +3789,12 @@ emu.addEventCallback(function()
   end
   halt_savestate_safe = false
   frame = frame + 1
+  if Recording.save_pending then
+    if Recording.save_pending.phase == "first_instruction" then
+      Recording.cancel_save_alignment("no instruction in aligned recording frame")
+    end
+    return
+  end
   if control and (control:busy() or control:owns_parent()) then return end
   if not conn then connect(); return end
   if Tx.pending(tx) and flush_tx() == "restarting" then return end
@@ -3042,9 +3818,17 @@ emu.addEventCallback(function()
   -- Control traffic is limited to an identity-bound abort until the original request terminates.
   if recording then
     local effect
+    local spc_park = recording.selected.snes_spc_instruction_counter_fence or recording.selected.snes_joint_bus_fence
+    local exact_park = recording.selected.snes_instruction_counter_fence or recording.selected.mesen_instruction_counter_fence or recording.selected.gba_save_instruction_fence or recording.selected.gb_save_instruction_fence or recording.selected.nes_save_instruction_fence or recording.selected.sms_save_instruction_fence or recording.selected.sms_program_read_fence or recording.selected.sms_cartridge_fetch_fence or recording.selected.nes_cartridge_fetch_fence or recording.selected.nes_program_read_fence or Recording.ram_writer_profile(recording.selected) or recording.selected.gb_wram_writer_fence or recording.selected.snes_ppu_lineage_fence or recording.selected.snes_ppu_lineage_sram_fence or recording.selected.snes_ppu_lineage_alu_fence or recording.selected.snes_ppu_lineage_power_fence or recording.selected.snes_ppu_lineage_pixel_fence or recording.selected.snes_ppu_lineage_display_fence or recording.selected.snes_ppu_lineage_field_fence or recording.selected.snes_wram_writer_fence or recording.selected.snes_wram_bus_fence or spc_park or recording.selected.nes_dmc_irq_fence or recording.selected.nes_apu_frame_irq_fence or recording.selected.nes_rp2a03_irq_fence or recording.selected.gb_sm83_irq_source_fence or recording.selected.gb_sm83_irq_fence or recording.selected.snes_controller_poll_fence
     recording, effect = Recording.tick(recording, frame, wall_ms())
     if resolve_recording_effect(effect, true) == "freeze" then
-      emu.breakExecution()
+      if exact_park then
+        if spc_park then emu.breakAtSpcFrameBoundary() else emu.breakAtFrameBoundary() end
+        freeze_state.exact_dispatch_boundary = true
+        freeze_state.spc_frame_clock_preserved = spc_park == true
+      else
+        emu.breakExecution()
+      end
       return
     end
     local control = poll_line()

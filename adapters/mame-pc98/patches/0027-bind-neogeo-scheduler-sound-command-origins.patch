@@ -1,0 +1,209 @@
+--- a/src/devices/machine/gen_latch.cpp
++++ b/src/devices/machine/gen_latch.cpp
+@@ -118,7 +118,7 @@
+ 
+ u8 generic_latch_8_device::read()
+ {
+-	if (emucap_observe && !machine().side_effects_disabled()) emucap_observe(2,m_latched_value);
++	if (emucap_observe && !machine().side_effects_disabled()) emucap_observe(2,m_latched_value,0);
+ 	if (!has_separate_acknowledge() && !machine().side_effects_disabled())
+ 		set_latch_written(false);
+ 	return m_latched_value;
+@@ -126,31 +126,31 @@
+ 
+ void generic_latch_8_device::write(u8 data)
+ {
+-	if (emucap_observe && !machine().side_effects_disabled()) emucap_observe(0,data);
+-	machine().scheduler().synchronize(timer_expired_delegate(FUNC(generic_latch_8_device::sync_callback), this), data);
++	const u32 token = emucap_observe && !machine().side_effects_disabled() ? emucap_observe(0,data,0) : 0;
++	machine().scheduler().synchronize(timer_expired_delegate(FUNC(generic_latch_8_device::sync_callback), this), s32((token << 8) | data));
+ }
+ 
+ void generic_latch_8_device::preset_w(u8 data)
+ {
+-	if (emucap_observe && !machine().side_effects_disabled()) emucap_observe(4,data);
++	if (emucap_observe) emucap_observe(machine().side_effects_disabled() ? 5 : 4,data,0);
+ 	m_latched_value = data;
+ }
+ 
+ void generic_latch_8_device::clear_w(u8 data)
+ {
+-	if (emucap_observe && !machine().side_effects_disabled()) emucap_observe(3,0);
++	if (emucap_observe) emucap_observe(machine().side_effects_disabled() ? 5 : 3,0,0);
+ 	m_latched_value = 0x00;
+ }
+ 
+ void generic_latch_8_device::preset(int state)
+ {
+-	if (emucap_observe && !machine().side_effects_disabled()) emucap_observe(4,0xff);
++	if (emucap_observe) emucap_observe(machine().side_effects_disabled() ? 5 : 4,0xff,0);
+ 	m_latched_value = 0xff;
+ }
+ 
+ void generic_latch_8_device::clear(int state)
+ {
+-	if (emucap_observe && !machine().side_effects_disabled()) emucap_observe(3,0);
++	if (emucap_observe) emucap_observe(machine().side_effects_disabled() ? 5 : 3,0,0);
+ 	m_latched_value = 0x00;
+ }
+ 
+@@ -169,7 +169,7 @@
+ 
+ 	// store the new value and mark it not read
+ 	m_latched_value = value;
+-	if (emucap_observe) emucap_observe(1,value);
++	if (emucap_observe) emucap_observe(1,value,u32(param) >> 8);
+ 	set_latch_written(true);
+ }
+ 
+--- a/src/devices/machine/gen_latch.h
++++ b/src/devices/machine/gen_latch.h
+@@ -67,7 +67,8 @@
+ 	// construction/destruction
+ 	generic_latch_8_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock = 0);
+ 
+-	std::function<void(u8,u8)> emucap_observe;
++	// The optional observer returns a scheduler token only for a submitted byte.
++	std::function<u32(u8,u8,u32)> emucap_observe;
+ 	u8 read();
+ 	void write(u8 data);
+ 
+--- a/src/emu/emucap_neogeo_joint.h
++++ b/src/emu/emucap_neogeo_joint.h
+@@ -10,12 +10,20 @@
+ public:
+  emucap_cpu_trace<105,262144> instructions;
+  emucap_cpu_trace<19,131072> latches;
+- void new_epoch() { instructions.new_epoch(); latches.new_epoch(); }
++ emucap_cpu_trace<43,131072> transfers;
++ static constexpr uint64_t unknown = std::numeric_limits<uint64_t>::max();
++ void reset_lane(unsigned lane) { m_dispatch[lane] = unknown; }
++ void new_epoch()
++ {
++  instructions.new_epoch(); latches.new_epoch(); transfers.new_epoch();
++  m_pending.clear(); m_applied = {}; m_dispatch = {unknown,unknown};
++ }
+  template <size_t N>
+  void dispatch(uint8_t cpu, const std::array<uint8_t,N> *state)
+  {
+   uint64_t seq;
+   auto *row = instructions.append(seq);
++  m_dispatch[cpu] = seq;
+   if (!row) return;
+   if (!state) { instructions.fail(); return; }
+   static_assert(N <= 96);
+@@ -23,15 +31,62 @@
+   (*row)[8] = cpu;
+   std::copy(state->begin(), state->end(), row->begin()+9);
+  }
+- void latch(uint8_t channel, uint8_t operation, uint8_t value)
++ uint32_t latch(uint8_t tag, uint8_t operation, uint8_t value, uint32_t token)
+  {
+-  uint64_t seq;
++  const unsigned channel = tag & 1;
++  if (operation == 5) { m_applied[channel] = {}; return 0; } // unobserved debugger mutation
++  uint64_t seq, link_seq;
+   auto *row = latches.append(seq);
+-  if (!row) return;
+-  put(*row,0,seq); put(*row,8,instructions.next_ordinal());
+-  (*row)[16]=channel; (*row)[17]=operation; (*row)[18]=value;
++  auto *transfer = transfers.append(link_seq);
++  const uint64_t next = instructions.next_ordinal();
++  if (row) {
++   put(*row,0,seq); put(*row,8,next);
++   (*row)[16]=tag; (*row)[17]=operation; (*row)[18]=value;
++  }
++  provenance source;
++  uint32_t issued = 0;
++  if (operation == 0 && transfer) {
++   // MAME carries the low byte as before. The upper 23 bits identify this exact
++   // synchronized timer, including when several submissions have identical data.
++   m_token = m_token % 0x7fffff + 1;
++   if (m_pending.size() >= 131072 || !m_pending.emplace(m_token,pending{seq,channel,value}).second) {
++    transfers.fail();
++   } else {
++    source.issue = seq;
++    issued = m_token;
++   }
++  } else if (operation == 1) {
++   auto it = m_pending.find(token);
++   if (token && it != m_pending.end()) {
++    if (it->second.channel == channel && it->second.value == value) source.issue = it->second.issue;
++    else transfers.fail();
++    m_pending.erase(it);
++   }
++   source.apply = seq;
++   m_applied[channel] = source;
++  } else if (operation == 2) {
++   source = m_applied[channel];
++  } else if (operation == 3 || operation == 4) {
++   source.apply = seq;
++   m_applied[channel] = source;
++  }
++  if (transfer) {
++   const unsigned actor = tag >> 1;
++   if (seq != link_seq) transfers.fail();
++   put(*transfer,0,seq); put(*transfer,8,next);
++   (*transfer)[16]=tag; (*transfer)[17]=operation; (*transfer)[18]=value;
++   put(*transfer,19,source.issue); put(*transfer,27,source.apply);
++   put(*transfer,35,(actor == 1 || actor == 2) ? m_dispatch[actor-1] : unknown);
++  }
++  return issued;
+  }
+ private:
++ struct provenance { uint64_t issue = unknown, apply = unknown; };
++ struct pending { uint64_t issue; unsigned channel; uint8_t value; };
++ std::array<uint64_t,2> m_dispatch{unknown,unknown};
++ std::array<provenance,2> m_applied{};
++ std::map<uint32_t,pending> m_pending;
++ uint32_t m_token = 0; // Stale timer arguments must not alias immediately after a restore.
+  template <size_t N> static void put(std::array<uint8_t,N> &row, size_t at, uint64_t value)
+  {
+   for (unsigned i=0;i<8;++i,value>>=8) row[at+i]=uint8_t(value);
+--- a/src/emu/emucap_neogeo_z80.h
++++ b/src/emu/emucap_neogeo_z80.h
+@@ -20,7 +20,7 @@
+ 	}
+ 	void epoch()
+ 	{
+-		if (enabled) { new_epoch(); refreshes = irq_entries = nmi_entries = resets = 0; }
++		if (enabled) { if (joint) joint->reset_lane(1); new_epoch(); refreshes = irq_entries = nmi_entries = resets = 0; }
+ 	}
+ 	bool source(u16 pc, u8 &kind, u32 &offset) const
+ 	{
+--- a/src/frontend/mame/luaengine_debug.cpp
++++ b/src/frontend/mame/luaengine_debug.cpp
+@@ -439,6 +439,13 @@
+ 			std::to_string(exec.suspended(SUSPEND_REASON_HALT)) + " " + std::to_string(exec.suspended(SUSPEND_REASON_RESET)) + " " + std::to_string(*trace.halted != 0);
+ 		return trace.command(cmd, arg, count, exec.total_cycles());
+ 	});
++	device_debug_type.set_function("emucap_neo_transfer_trace", [] (device_debug &debug, std::string cmd, u64 arg, u64 count) -> std::string {
++  auto *main = static_cast<emucap_m68k_trace *>(emucap_m68k_trace::find(&debug.device()));
++  if (!main || !main->joint) return "UNAVAILABLE";
++  if (cmd == "available") return "OK";
++  auto &joint=*main->joint;
++  return joint.transfers.command(cmd,arg,count,joint.transfers.next_ordinal());
++	});
+ 	device_debug_type.set_function("emucap_m68k_trace", [] (device_debug &debug, std::string cmd, u64 arg, u64 count) -> std::string {
+ 		auto *trace = emucap_m68k_trace::find(&debug.device());
+ 		if (!trace) return "UNAVAILABLE";
+--- a/src/mame/snk/neogeo.cpp
++++ b/src/mame/snk/neogeo.cpp
+@@ -1560,13 +1560,13 @@
+  if (!trace) throw emu_fatalerror("Missing Neo Geo main CPU dispatch source");
+  trace->joint = &m_emucap_joint;
+  downcast<z80_device &>(*m_audiocpu).m_emucap_sound.joint = &m_emucap_joint;
+- auto observe_latch = [this](u8 channel,u8 operation,u8 value) {
++ auto observe_latch = [this](u8 channel,u8 operation,u8 value,u32 token) {
+   auto *executing = machine().scheduler().currently_executing();
+   const u8 actor = !executing ? 0 : executing == m_maincpu.target() ? 1 : executing == m_audiocpu.target() ? 2 : 3;
+-  m_emucap_joint.latch(channel | (actor << 1),operation,value);
++  return m_emucap_joint.latch(channel | (actor << 1),operation,value,token);
+  };
+- m_soundlatch->emucap_observe = [observe_latch](u8 op,u8 value) { observe_latch(0,op,value); };
+- m_soundlatch2->emucap_observe = [observe_latch](u8 op,u8 value) { observe_latch(1,op,value); };
++ m_soundlatch->emucap_observe = [observe_latch](u8 op,u8 value,u32 token) { return observe_latch(0,op,value,token); };
++ m_soundlatch2->emucap_observe = [observe_latch](u8 op,u8 value,u32 token) { return observe_latch(1,op,value,token); };
+ 	m_use_cart_vectors = 0;
+ 
+ 	create_interrupt_timers();

@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 
-use super::{power_cycle, reset, watch_register, LinkError, ToolOutput};
+use super::{
+    power_cycle, reset, save_state_with_key_fresh_outputs, watch_register, LinkError, ToolOutput,
+};
 use crate::live::link::{Capabilities, EmulatorLink, FakeLink};
 use serde_json::json;
 
@@ -11,6 +13,16 @@ struct ResetReconnectLink {
     calls: Vec<String>,
     operation: &'static str,
     replacement_launch_id: Option<&'static str>,
+}
+
+#[test]
+fn mcp_save_requests_fresh_companion_outputs_from_the_adapter() {
+    let mut link = FakeLink::ok(json!({"status":"completed"}));
+    save_state_with_key_fresh_outputs(&mut link, "/tmp/state.bin", None).unwrap();
+    assert_eq!(
+        link.last_params,
+        Some(json!({"path":"/tmp/state.bin", "require_fresh_outputs":true}))
+    );
 }
 
 impl EmulatorLink for ResetReconnectLink {

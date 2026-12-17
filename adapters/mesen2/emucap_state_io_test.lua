@@ -36,6 +36,47 @@ local ok = pcall(StateIo.save, {
 assert(not ok, "serializer failure must be reported")
 assert(read(path) == "keep-me", "serializer failure must preserve the previous file")
 
+-- A caller-derived staging entry is never removed or truncated.  Make the otherwise opaque
+-- per-request suffix deterministic so both collision classes are exercised.
+local original_tostring = tostring
+_G.tostring = function(value)
+  if type(value) == "table" then return "table-token" end
+  return original_tostring(value)
+end
+local collision_suffix = "77table-token"
+local temporary_collision = path .. ".emucap.tmp." .. collision_suffix
+local backup_collision = path .. ".emucap.old." .. collision_suffix
+write(path, "collision-destination")
+write(temporary_collision, "caller-temporary")
+ok = pcall(StateIo.save, { createSavestate = function() return "replacement" end }, path, 77)
+assert(not ok, "an existing temporary staging entry must reject save")
+assert(read(path) == "collision-destination")
+assert(read(temporary_collision) == "caller-temporary")
+os.remove(temporary_collision)
+write(backup_collision, "caller-backup")
+ok = pcall(StateIo.save, { createSavestate = function() return "replacement" end }, path, 77)
+assert(not ok, "an existing backup staging entry must reject save")
+assert(read(path) == "collision-destination")
+assert(read(backup_collision) == "caller-backup")
+os.remove(backup_collision)
+_G.tostring = original_tostring
+
+-- MCP fresh-output mode writes only the already-reserved empty leaf.  It does not inspect or
+-- mutate derived sibling names, and a non-empty destination is never treated as a reservation.
+write(path, "")
+write(temporary_collision, "unrelated-temporary")
+write(backup_collision, "unrelated-backup")
+assert(StateIo.save({ createSavestate = function() return "fresh-state" end }, path, 77, true) == 11)
+assert(read(path) == "fresh-state")
+assert(read(temporary_collision) == "unrelated-temporary")
+assert(read(backup_collision) == "unrelated-backup")
+write(path, "caller-data")
+ok = pcall(StateIo.save, { createSavestate = function() return "must-not-write" end }, path, 77, true)
+assert(not ok and read(path) == "caller-data", "fresh mode requires the reserved empty leaf")
+os.remove(temporary_collision)
+os.remove(backup_collision)
+write(path, "keep-me")
+
 local loaded_data
 local loaded_bytes = StateIo.load({
   loadSavestate = function(data)
@@ -44,6 +85,17 @@ local loaded_bytes = StateIo.load({
   end,
 }, path)
 assert(loaded_bytes == 7 and loaded_data == "keep-me", "load must pass exact file bytes to Mesen")
+
+local entered = false
+local FrontAuth = require("emucap_front_auth")
+local approved = FrontAuth.sha256_hex("keep-me")
+assert(StateIo.load({loadSavestate=function(data) entered=true; assert(data == "keep-me") end},
+  path, nil, function(data) assert(FrontAuth.sha256_hex(data) == approved) end) == 7)
+assert(entered)
+entered = false
+assert(not pcall(StateIo.load, {loadSavestate=function() entered=true end}, path, nil,
+  function(data) assert(FrontAuth.sha256_hex(data) == string.rep("0", 64)) end))
+assert(not entered, "a mismatched foreign save must not be passed to the emulator")
 
 ok = pcall(StateIo.load, {
   loadSavestate = function() return false end,

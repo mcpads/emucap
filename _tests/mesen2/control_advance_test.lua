@@ -5,7 +5,7 @@ local function fixture(unit, count)
     instructionBoundaries = 0, haltedCpuSteps = 0, ppuCycles = 0}
   local calls = {steps = 0, breaks = 0, wakes = 0}
   local host = {stepType = {ppuFrame = 1, step = 2}}
-  function host.getControlState() local r = {}; for k,v in pairs(s) do r[k]=v end; return r end
+  function host.getControlState(...) assert(select('#',...)==0); local r = {}; for k,v in pairs(s) do r[k]=v end; return r end
   function host.step(n, kind)
     assert(s.halted); calls.steps = calls.steps + 1; s.halted = false
     s.ppuRemaining = kind == 1 and n * 100 or -1
@@ -90,3 +90,68 @@ do
   assert(c.breaks == 1 and c.wakes == 1)
 end
 print('mesen owned native advance tests passed')
+
+-- Selected CPU clocks are bound to every native observation and admission.
+do
+  local s={generation=1,monotonicMs=1,halted=true,instructionBoundaries=10,
+    haltedCpuSteps=0,ppuCycles=0,cpuType=1}
+  local host={stepType={step=2,ppuFrame=1}}
+  host.getControlState=function(cpu)
+    assert(cpu==1); local copy={}; for k,v in pairs(s) do copy[k]=v end; return copy
+  end
+  host.step=function(count,kind,cpu)
+    assert(count==3 and kind==2 and cpu==1)
+    s.halted=false; s.instructionRemaining=3
+  end
+  local d=Advance.new(host,'instructions',3,1)
+  assert(d:poll()==nil)
+  s.instructionBoundaries=13; s.halted=true
+  assert(d:poll().count==3)
+  s.cpuType=0
+  local wrong=Advance.new(host,'instructions',1,1)
+  local _,err=wrong:poll(); assert(err=='native_cpu_selection_mismatch')
+end
+
+-- Cancellation replaces the selected CPU step without confusing its clock with main.
+do
+  local s={generation=1,monotonicMs=10,halted=true,instructionBoundaries=0,
+    haltedCpuSteps=0,ppuCycles=0,cpuType=1}
+  local calls=0
+  local host={stepType={step=2,ppuFrame=1},endPacingWait=function() end}
+  host.getControlState=function(cpu)
+    assert(cpu==1); local copy={}; for k,v in pairs(s) do copy[k]=v end; return copy
+  end
+  host.step=function(n,kind,cpu)
+    assert(cpu==1 and kind==2); calls=calls+1
+    assert(n==(calls==1 and 100 or 1))
+    s.halted=false; s.instructionRemaining=n
+  end
+  local d=Advance.new(host,'instructions',100,1)
+  d:poll(); s.instructionBoundaries=4
+  assert(d:cancel() and calls==2)
+  s.instructionBoundaries=5; s.halted=true
+  local result=assert(d:poll())
+  assert(result.status=='interrupted' and result.count==5 and result.reason=='cancelled')
+end
+
+-- Large native counters remain exact across the former signed/unsigned 32-bit edges.
+for _,edge in ipairs({0x80000000,0x100000000,0x20000000000000}) do
+  for _,unit in ipairs({'frames','instructions'}) do
+    local d,s=fixture(unit,2)
+    s.generation=edge+7
+    s.monotonicMs=edge-1
+    s.ppuCycles=edge-1
+    s.instructionBoundaries=edge-1
+    s.haltedCpuSteps=edge-1
+    assert(d:poll()==nil)
+    s.monotonicMs=edge+1
+    s.ppuCycles=s.ppuCycles+200
+    s.instructionBoundaries=s.instructionBoundaries+1
+    s.haltedCpuSteps=s.haltedCpuSteps+1
+    s.halted=true
+    local result,err=d:poll()
+    assert(result and not err and result.status=='completed' and result.count==2)
+    assert(result.generation==edge+7 and result.stopped_at_ms==edge+1)
+  end
+end
+print('Large native counter deltas remain exact')

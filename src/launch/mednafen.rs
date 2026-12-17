@@ -3,7 +3,7 @@
 //! the binary so that
 //! rebuilding the shared work tree doesn't disturb a running instance (the copy is a separate inode).
 
-use super::spec::{mednafen_spec, MednafenSpecOpts, SpecOpts};
+use super::spec::{mednafen_spec_with_conditions, MednafenSpecOpts, SpecOpts};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ffi::OsStr;
@@ -17,6 +17,8 @@ pub const PCFX_BIOS_SHA256: &str =
 pub const MD_REPEATABLE_PROFILE_ID: &str = "mednafen_md_repeatable";
 pub const MD_REPEATABLE_CONDITIONS_SHA256: &str =
     "c2e0f5529d92090521831109ff2e757f48140234c2f145651c790f0e41ef6d69";
+pub const MD_SAVE_CONDITIONS_SHA256: &str =
+    "7d84057505f30c968f4db2ab8f23c3a77098dd4c86c9c9f3e5e2eaef7a8d5216";
 const PCFX_BIOS_SIZE: u64 = 1024 * 1024;
 const SHARED_FIRMWARE_NAMES: &[&str] = &[
     "sega_101.bin",
@@ -34,6 +36,14 @@ pub struct BuildMetadata {
     pub upstream_revision: String,
     pub patchset_sha256: String,
     pub binary_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md_repeatable_conditions_sha256: Option<String>,
+}
+
+pub fn md_repeatable_conditions(metadata: Option<&BuildMetadata>) -> &str {
+    metadata
+        .and_then(|m| m.md_repeatable_conditions_sha256.as_deref())
+        .unwrap_or(MD_REPEATABLE_CONDITIONS_SHA256)
 }
 
 fn metadata_path(binary: &Path) -> PathBuf {
@@ -61,6 +71,10 @@ pub fn read_build_metadata(binary: &Path) -> std::io::Result<Option<BuildMetadat
         || metadata.upstream_revision.is_empty()
         || !digest(&metadata.patchset_sha256)
         || !digest(&metadata.binary_sha256)
+        || metadata
+            .md_repeatable_conditions_sha256
+            .as_deref()
+            .is_some_and(|s| s != MD_SAVE_CONDITIONS_SHA256)
     {
         return Err(Error::new(
             ErrorKind::InvalidData,
@@ -319,6 +333,8 @@ pub struct Launch<'a> {
     /// The caller pinned MEDNAFEN_BIN — run it in place instead of copying.
     pub explicit_binary: bool,
     pub content: &'a str,
+    /// The approved graph staged into this launch generation by the managed launcher.
+    pub content_graph: Option<&'a crate::content_identity::ContentIdentity>,
     /// force_module (ss / psx / pce / pcfx / md / wswan / ngp), or None to let Mednafen auto-detect.
     pub module: Option<&'a str>,
     pub log_path: &'a Path,
@@ -333,6 +349,8 @@ pub struct Launch<'a> {
     pub start_frozen: bool,
     /// Select the advertised repeatable Mega Drive execution conditions.
     pub repeatable: bool,
+    /// Declared cartridge battery bytes, placed before the first load.
+    pub battery: Option<&'a [u8]>,
 }
 
 fn copy_run_binary(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -354,6 +372,55 @@ fn copy_run_binary(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn saved_cue_digest<'a>(
+    module: Option<&str>,
+    staged_entry: &Path,
+    approved: Option<&'a crate::content_identity::ContentIdentity>,
+) -> std::io::Result<&'a str> {
+    use crate::content_identity::{identify_composite_content_for_adapter, ContentIdentityScope};
+    let Some(graph) = approved.filter(|graph| {
+        matches!(module, Some("ss" | "pcfx")) && graph.scope == ContentIdentityScope::CueGraph
+    }) else {
+        return Ok("");
+    };
+    if identify_composite_content_for_adapter(staged_entry, Some("mednafen"))?.as_ref()
+        != Some(graph)
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "staged Mednafen CUE graph differs from its approved identity",
+        ));
+    }
+    Ok(&graph.digest)
+}
+
+/// Keep the original ROM basename so Mednafen can enforce its built-in filename and region checks.
+fn stage_saturn_jp_bios(source: &Path, home: &Path) -> std::io::Result<PathBuf> {
+    let Some(name) = source.file_name() else {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "expected a Saturn BIOS filename",
+        ));
+    };
+    if !source.is_absolute() || !source.is_file() || source.metadata()?.len() != 512 * 1024 {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "EMUCAP_SATURN_JP_BIOS requires an absolute 512 KiB ROM file",
+        ));
+    }
+    let folder = home.join("firmware").join("selected-jp");
+    if super::has_symlink_component_under(home, &folder) {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "selected Saturn firmware directory is not private",
+        ));
+    }
+    std::fs::create_dir_all(&folder)?;
+    let dest = folder.join(name);
+    super::copy_file_replace(source, &dest)?;
+    Ok(dest)
+}
+
 /// Launch Mednafen detached for emucap. Every module receives a generation-owned Mednafen home. Known
 /// firmware files are copied from the shared emucap inventory, and PC-FX additionally receives its
 /// explicitly validated BIOS path. The user's Mednafen profile is never read or changed.
@@ -366,6 +433,9 @@ pub fn launch(l: &Launch) -> std::io::Result<u32> {
     }
     let build_metadata = read_build_metadata(l.binary)?;
     let runtime_home = prepare_runtime_home_for(l.port, l.runtime)?;
+    if let Some(bytes) = l.battery {
+        super::battery::place(&runtime_home.join("sav"), l.content, "sav", bytes)?;
+    }
     let run_binary = if l.explicit_binary {
         l.binary.to_path_buf()
     } else {
@@ -386,7 +456,14 @@ pub fn launch(l: &Launch) -> std::io::Result<u32> {
     } else {
         None
     };
-    let mut spec = mednafen_spec(
+    let saturn_jp_bios = if l.module == Some("ss") {
+        std::env::var_os("EMUCAP_SATURN_JP_BIOS")
+            .map(|source| stage_saturn_jp_bios(Path::new(&source), &runtime_home))
+            .transpose()?
+    } else {
+        None
+    };
+    let mut spec = mednafen_spec_with_conditions(
         &run_binary,
         l.log_path,
         &runtime_home,
@@ -394,11 +471,19 @@ pub fn launch(l: &Launch) -> std::io::Result<u32> {
             module: l.module,
             sound: l.sound,
             pcfx_bios: pcfx_bios.as_deref(),
+            saturn_jp_bios: saturn_jp_bios.as_deref(),
             start_frozen: l.start_frozen,
             repeatable: l.repeatable,
         },
         &opts,
+        md_repeatable_conditions(build_metadata.as_ref()),
     );
+    let cue_digest = saved_cue_digest(
+        l.module,
+        Path::new(l.content),
+        l.runtime.and(l.content_graph),
+    )?;
+    spec = spec.env("EMUCAP_MEDNAFEN_CUE_GRAPH_SHA256", cue_digest);
     if let Some(metadata) = build_metadata {
         spec = spec
             .env("EMUCAP_MEDNAFEN_BINARY_SHA256", metadata.binary_sha256)

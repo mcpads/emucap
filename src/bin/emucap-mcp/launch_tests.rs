@@ -1034,6 +1034,11 @@ fn launch_plan_for_gameboy_family_uses_mesen2_and_gb_entry() {
         assert_eq!(plan["ok"], true, ".{ext}");
         assert_eq!(plan["system"], expected, ".{ext}");
         assert_eq!(plan["adapter"], "mesen2", ".{ext}");
+        assert_eq!(
+            plan["start_frozen_contract"]["repeatable_initial_conditions"],
+            ext != "gba",
+            ".{ext}"
+        );
         assert_eq!(plan["force_module"], serde_json::Value::Null, ".{ext}");
         assert_eq!(
             plan["preferred_launcher"]["args"]["system"], expected,
@@ -1044,11 +1049,45 @@ fn launch_plan_for_gameboy_family_uses_mesen2_and_gb_entry() {
             expected_button_system(expected),
             ".{ext}"
         );
-        assert_eq!(
-            plan["environment_defaults"]["EMUCAP_MESEN_LUA"]["default"],
-            serde_json::Value::Null,
-            ".{ext}"
+        assert!(plan["environment_defaults"]
+            .get("EMUCAP_MESEN_LUA")
+            .is_none());
+    }
+}
+
+#[test]
+fn mesen_plans_offer_headless_across_all_entries() {
+    for ext in ["sfc", "nes", "gb", "gbc", "gba", "gg", "sms"] {
+        let plan = make_launch_plan(
+            Some(47804),
+            &LaunchPlanArgs {
+                content_path: Some(format!("/fixtures/game.{ext}")),
+                system: None,
+                pc98_backend: None,
+                indirect_media_approval: None,
+            },
         );
+        assert_eq!(plan["adapter"], "mesen2", ".{ext}");
+        assert_eq!(plan["preferred_launcher"]["args"]["display"], false);
+        assert_eq!(plan["sound_contract"]["independent_of_display"], true);
+        let contract = plan["headless_contract"].as_str().unwrap();
+        assert!(contract.contains("display:false") && contract.contains("display:true"));
+    }
+}
+
+#[test]
+fn mesen_admits_only_the_native_mode_requested_and_defaults_to_visible() {
+    for display in [None, Some(true), Some(false)] {
+        let headless = display == Some(false);
+        let status = |value| serde_json::json!({"launch_start":{"headless":value}});
+        assert_eq!(mesen_display_ready(&status(headless), display), Ok(true));
+        assert!(mesen_display_ready(&status(!headless), display).is_err());
+        assert!(mesen_display_ready(&serde_json::json!({}), display).is_err());
+        assert!(mesen_display_ready(
+            &serde_json::json!({"launch_start":{"headless":"false"}}),
+            display
+        )
+        .is_err());
     }
 }
 
@@ -1500,6 +1539,7 @@ fn pc98_display_selects_visible_mame_launch() {
     let args = LaunchArgs {
         content_path: "/tmp/game.hdi".into(),
         content_path2: None,
+        xbox_snapshot_hdd: None,
         system: Some("pc98".into()),
         pc98_backend: None,
         indirect_media_approval: None,
@@ -1509,6 +1549,7 @@ fn pc98_display_selects_visible_mame_launch() {
         pc98_sound_board: None,
         start_frozen: false,
         execution_profile: None,
+        battery_path: None,
         replace: false,
     };
     assert!(!pc98_headless(&args));
@@ -1518,6 +1559,43 @@ fn pc98_display_selects_visible_mame_launch() {
         ..args
     };
     assert!(pc98_headless(&default_args));
+}
+
+#[test]
+fn declared_battery_requires_and_reads_the_retained_import_root() {
+    let temporary = tempfile::tempdir().unwrap();
+    let imports = temporary.path().join("imports");
+    std::fs::create_dir(&imports).unwrap();
+    let admitted = imports.join("battery.srm");
+    let outside = temporary.path().join("outside.srm");
+    std::fs::write(&admitted, b"battery-bytes").unwrap();
+    std::fs::write(&outside, b"outside-secret").unwrap();
+    let root = emucap::mcp_files::MemoryImportRoot::open(&imports).unwrap();
+    let mut args = LaunchArgs {
+        content_path: "/tmp/game.sfc".into(),
+        content_path2: None,
+        xbox_snapshot_hdd: None,
+        system: Some("snes".into()),
+        pc98_backend: None,
+        indirect_media_approval: None,
+        name: None,
+        display: None,
+        sound: None,
+        pc98_sound_board: None,
+        start_frozen: false,
+        execution_profile: None,
+        battery_path: Some(admitted.display().to_string()),
+        replace: false,
+    };
+
+    assert!(super::battery::declared(&args, None).is_err());
+    let selected = super::battery::declared(&args, Some(&root)).unwrap();
+    assert_eq!(selected.bytes.as_deref(), Some(b"battery-bytes".as_slice()));
+    assert_eq!(selected.identity.as_ref().unwrap().bytes, 13);
+
+    args.battery_path = Some(outside.display().to_string());
+    let outside_error = super::battery::declared(&args, Some(&root)).unwrap_err();
+    assert_eq!(outside_error.kind(), std::io::ErrorKind::PermissionDenied);
 }
 
 #[test]
@@ -1793,6 +1871,7 @@ struct RuntimeLaunchLink {
     lease_state: LeaseState,
     ready_state: &'static str,
     controlled_start: bool,
+    mesen_headless: Option<bool>,
     audio_output: Option<serde_json::Value>,
 }
 
@@ -1809,6 +1888,7 @@ impl RuntimeLaunchLink {
             lease_state: LeaseState::Held,
             ready_state: "running",
             controlled_start: false,
+            mesen_headless: None,
             audio_output: None,
         }
     }
@@ -1850,6 +1930,9 @@ impl EmulatorLink for RuntimeLaunchLink {
                     "controlled": true,
                     "boundary": "pre_first_instruction"
                 });
+            }
+            if let Some(headless) = self.mesen_headless {
+                status["launch_start"]["headless"] = headless.into();
             }
             if let Some(output) = &self.audio_output {
                 status["audio_output"] = output.clone();
@@ -1951,7 +2034,8 @@ impl EmulatorLink for ConnectedRuntimeLaunchLink {
     ) -> Result<serde_json::Value, LinkError> {
         Ok(serde_json::json!({
             "connected": true,
-            "state": "running"
+            "state": "running",
+            "launch_start": { "headless": false }
         }))
     }
 
@@ -2072,6 +2156,7 @@ fn launch_recovers_retired_generation_and_cleans_exact_bridge_orphan() {
         &LaunchArgs {
             content_path: content.display().to_string(),
             content_path2: None,
+            xbox_snapshot_hdd: None,
             system: Some("snes".into()),
             pc98_backend: None,
             indirect_media_approval: None,
@@ -2081,6 +2166,7 @@ fn launch_recovers_retired_generation_and_cleans_exact_bridge_orphan() {
             pc98_sound_board: None,
             start_frozen: false,
             execution_profile: None,
+            battery_path: None,
             replace: false,
         },
     );
@@ -2105,6 +2191,7 @@ fn launch_recovers_retired_generation_and_cleans_exact_bridge_orphan() {
         &LaunchArgs {
             content_path: content.display().to_string(),
             content_path2: None,
+            xbox_snapshot_hdd: None,
             system: Some("snes".into()),
             pc98_backend: None,
             indirect_media_approval: None,
@@ -2114,6 +2201,7 @@ fn launch_recovers_retired_generation_and_cleans_exact_bridge_orphan() {
             pc98_sound_board: None,
             start_frozen: false,
             execution_profile: None,
+            battery_path: None,
             replace: false,
         },
     );
@@ -2125,12 +2213,14 @@ fn launch_recovers_retired_generation_and_cleans_exact_bridge_orphan() {
     );
 
     let mut recovered_link = RuntimeLaunchLink::new(port);
+    recovered_link.mesen_headless = Some(false);
     recovered_link.lease_state = LeaseState::Available;
     let recovered = make_launch(
         &mut recovered_link,
         &LaunchArgs {
             content_path: content.display().to_string(),
             content_path2: None,
+            xbox_snapshot_hdd: None,
             system: Some("snes".into()),
             pc98_backend: None,
             indirect_media_approval: None,
@@ -2140,6 +2230,7 @@ fn launch_recovers_retired_generation_and_cleans_exact_bridge_orphan() {
             pc98_sound_board: None,
             start_frozen: false,
             execution_profile: None,
+            battery_path: None,
             replace: false,
         },
     );
@@ -2181,9 +2272,11 @@ fn successful_launch_publishes_generation_and_refuses_duplicate() {
     let port = probe.local_addr().unwrap().port();
     drop(probe);
     let mut link = RuntimeLaunchLink::new(port);
+    link.mesen_headless = Some(false);
     let mut args = LaunchArgs {
         content_path: content.display().to_string(),
         content_path2: None,
+        xbox_snapshot_hdd: None,
         system: Some("snes".into()),
         pc98_backend: None,
         indirect_media_approval: None,
@@ -2193,6 +2286,7 @@ fn successful_launch_publishes_generation_and_refuses_duplicate() {
         pc98_sound_board: None,
         start_frozen: false,
         execution_profile: None,
+        battery_path: None,
         replace: false,
     };
 
@@ -2323,20 +2417,23 @@ fn controlled_launch_publishes_only_after_a_frozen_ready_boundary() {
     let port = probe.local_addr().unwrap().port();
     drop(probe);
     let mut link = RuntimeLaunchLink::new(port).controlled("controlled_start", "frozen");
+    link.mesen_headless = Some(true);
     let outcome = make_launch(
         &mut link,
         &LaunchArgs {
             content_path: content.display().to_string(),
             content_path2: None,
+            xbox_snapshot_hdd: None,
             system: Some("snes".into()),
             pc98_backend: None,
             indirect_media_approval: None,
             name: Some("controlled-launch-test".into()),
-            display: None,
+            display: Some(false),
             sound: None,
             pc98_sound_board: None,
             start_frozen: true,
             execution_profile: None,
+            battery_path: None,
             replace: false,
         },
     );
@@ -2374,11 +2471,13 @@ fn controlled_launch_fails_closed_and_terminates_a_running_entry() {
     let port = probe.local_addr().unwrap().port();
     drop(probe);
     let mut link = RuntimeLaunchLink::new(port).controlled("controlled_start", "running");
+    link.mesen_headless = Some(false);
     let outcome = make_launch(
         &mut link,
         &LaunchArgs {
             content_path: content.display().to_string(),
             content_path2: None,
+            xbox_snapshot_hdd: None,
             system: Some("snes".into()),
             pc98_backend: None,
             indirect_media_approval: None,
@@ -2388,6 +2487,7 @@ fn controlled_launch_fails_closed_and_terminates_a_running_entry() {
             pc98_sound_board: None,
             start_frozen: true,
             execution_profile: None,
+            battery_path: None,
             replace: false,
         },
     );
@@ -2498,6 +2598,7 @@ fn dolphin_audio_failure_terminates_only_the_owned_launch_and_aborts_admission()
         &LaunchArgs {
             content_path: content.display().to_string(),
             content_path2: None,
+            xbox_snapshot_hdd: None,
             system: Some("gamecube".into()),
             pc98_backend: None,
             indirect_media_approval: None,
@@ -2507,6 +2608,7 @@ fn dolphin_audio_failure_terminates_only_the_owned_launch_and_aborts_admission()
             pc98_sound_board: None,
             start_frozen: false,
             execution_profile: None,
+            battery_path: None,
             replace: false,
         },
     );
@@ -2641,6 +2743,136 @@ fn controlled_launch_contract_distinguishes_time_closure_from_repeatability() {
         None,
         "the controlled contract compares producer-advertised identity instead of a platform constant"
     );
+    let pc98_profile = emucap::live::runtime::ExecutionProfileIdentity {
+        id: emucap::launch::np2kai::REPEATABLE_PROFILE_ID.into(),
+        conditions_sha256: emucap::launch::np2kai::REPEATABLE_CONDITIONS_SHA256.into(),
+    };
+    let repeatability = capabilities
+        .recording
+        .as_mut()
+        .unwrap()
+        .repeatability
+        .as_mut()
+        .unwrap();
+    repeatability.profile.clone_from(&pc98_profile.id);
+    repeatability
+        .conditions_sha256
+        .clone_from(&pc98_profile.conditions_sha256);
+    assert!(controlled_launch_contract_error(
+        true,
+        true,
+        &frozen,
+        Some(&pc98_profile),
+        &capabilities
+    )
+    .is_some());
+    let repeatability = capabilities
+        .recording
+        .as_mut()
+        .unwrap()
+        .repeatability
+        .as_mut()
+        .unwrap();
+    repeatability.origins =
+        vec![emucap::live::recording_capability::RecordingCapabilityOrigin::NextFrameBoundary];
+    repeatability.requires_input_movie = false;
+    assert_eq!(
+        controlled_launch_contract_error(true, true, &frozen, Some(&pc98_profile), &capabilities),
+        None
+    );
+    let psp_profile = emucap::live::runtime::ExecutionProfileIdentity {
+        id: ppsspp_launch::REPEATABLE_PROFILE_ID.into(),
+        conditions_sha256: ppsspp_launch::REPEATABLE_CONDITIONS_SHA256.into(),
+    };
+    assert!(controlled_launch_contract_error(
+        true,
+        true,
+        &frozen,
+        Some(&psp_profile),
+        &capabilities
+    )
+    .is_some());
+    let cap = capabilities
+        .recording
+        .as_mut()
+        .unwrap()
+        .repeatability
+        .as_mut()
+        .unwrap();
+    cap.profile.clone_from(&psp_profile.id);
+    cap.conditions_sha256
+        .clone_from(&psp_profile.conditions_sha256);
+    assert!(controlled_launch_contract_error(
+        true,
+        true,
+        &frozen,
+        Some(&psp_profile),
+        &capabilities
+    )
+    .is_some());
+    capabilities
+        .recording
+        .as_mut()
+        .unwrap()
+        .repeatability
+        .as_mut()
+        .unwrap()
+        .origins
+        .push(
+            emucap::live::recording_capability::RecordingCapabilityOrigin::LaunchFirstInstruction,
+        );
+    assert!(controlled_launch_contract_error(
+        true,
+        true,
+        &frozen,
+        Some(&psp_profile),
+        &capabilities
+    )
+    .is_none());
+
+    let gb_profile = emucap::live::runtime::ExecutionProfileIdentity {
+        id: mesen_launch::GB_REPEATABLE_PROFILE_ID.into(),
+        conditions_sha256: mesen_launch::GB_REPEATABLE_CONDITIONS_SHA256.into(),
+    };
+    let mut gb_start = frozen.clone();
+    gb_start["launch_start"]["execution_profile"] = serde_json::json!("repeatable");
+    gb_start["launch_start"]["conditions_sha256"] = serde_json::json!(gb_profile.conditions_sha256);
+    gb_start["processor_observation"] = serde_json::json!({
+        "pc": 0, "instruction_ordinal": 1, "clock": {"domain":"gb.sm83_cycle", "value":10}
+    });
+    let check_gb = |start: &serde_json::Value, caps: &Capabilities| {
+        controlled_launch_contract_error(true, true, start, Some(&gb_profile), caps).is_none()
+    };
+    let cold = "launch_first_instruction";
+    let frame = "next_frame_boundary";
+    for (origins, accepted) in [
+        (vec![cold], false),
+        (vec![frame], false),
+        (vec![cold, frame, "external_save_alignment"], false),
+        (vec![cold, frame], true),
+    ] {
+        let recording = capabilities.recording.as_mut().unwrap();
+        recording.repeatability = Some(
+            serde_json::from_value(serde_json::json!({
+                "profile": gb_profile.id, "conditions_sha256": gb_profile.conditions_sha256,
+                "origins": origins, "requires_input_movie": false
+            }))
+            .unwrap(),
+        );
+        assert_eq!(check_gb(&gb_start, &capabilities), accepted, "{origins:?}");
+    }
+    for pointer in [
+        "/launch_start/execution_profile",
+        "/launch_start/conditions_sha256",
+        "/processor_observation/pc",
+        "/processor_observation/instruction_ordinal",
+        "/processor_observation/clock/domain",
+        "/processor_observation/clock/value",
+    ] {
+        let mut mismatch = gb_start.clone();
+        *mismatch.pointer_mut(pointer).unwrap() = serde_json::json!(99);
+        assert!(!check_gb(&mismatch, &capabilities), "{pointer}");
+    }
 }
 
 #[test]
@@ -2654,6 +2886,7 @@ fn launch_refuses_missing_content_before_binary_resolution() {
         &LaunchArgs {
             content_path: missing.display().to_string(),
             content_path2: None,
+            xbox_snapshot_hdd: None,
             system: Some("snes".into()),
             pc98_backend: None,
             indirect_media_approval: None,
@@ -2663,6 +2896,7 @@ fn launch_refuses_missing_content_before_binary_resolution() {
             pc98_sound_board: None,
             start_frozen: false,
             execution_profile: None,
+            battery_path: None,
             replace: false,
         },
     );
@@ -2691,6 +2925,7 @@ fn launch_refuses_descriptor_members_without_plan_approval() {
         &LaunchArgs {
             content_path: cue.display().to_string(),
             content_path2: None,
+            xbox_snapshot_hdd: None,
             system: Some("saturn".into()),
             pc98_backend: None,
             indirect_media_approval: None,
@@ -2700,6 +2935,7 @@ fn launch_refuses_descriptor_members_without_plan_approval() {
             pc98_sound_board: None,
             start_frozen: false,
             execution_profile: None,
+            battery_path: None,
             replace: false,
         },
     );
@@ -2715,7 +2951,7 @@ fn launch_refuses_descriptor_members_without_plan_approval() {
 #[test]
 fn launch_rejects_sound_for_unsupported_adapter_before_binary_resolution() {
     let tmp = tempfile::tempdir().unwrap();
-    let content = tmp.path().join("game.sfc");
+    let content = tmp.path().join("game.iso");
     std::fs::write(&content, b"rom").unwrap();
     let mut link = NotConnectedPortLink::new();
 
@@ -2724,7 +2960,8 @@ fn launch_rejects_sound_for_unsupported_adapter_before_binary_resolution() {
         &LaunchArgs {
             content_path: content.display().to_string(),
             content_path2: None,
-            system: Some("snes".into()),
+            xbox_snapshot_hdd: None,
+            system: Some("psp".into()),
             pc98_backend: None,
             indirect_media_approval: None,
             name: None,
@@ -2733,6 +2970,7 @@ fn launch_rejects_sound_for_unsupported_adapter_before_binary_resolution() {
             pc98_sound_board: None,
             start_frozen: false,
             execution_profile: None,
+            battery_path: None,
             replace: false,
         },
     );
@@ -2742,7 +2980,7 @@ fn launch_rejects_sound_for_unsupported_adapter_before_binary_resolution() {
         out["reason"],
         "sound:true is not supported by the selected adapter"
     );
-    assert_eq!(out["adapter"], "mesen2");
+    assert_eq!(out["adapter"], "ppsspp");
     assert_eq!(link.calls, 1);
 }
 
@@ -2758,6 +2996,7 @@ fn launch_rejects_pc98_sound_board_for_other_systems_before_binary_resolution() 
         &LaunchArgs {
             content_path: content.display().to_string(),
             content_path2: None,
+            xbox_snapshot_hdd: None,
             system: Some("snes".into()),
             pc98_backend: None,
             indirect_media_approval: None,
@@ -2767,6 +3006,7 @@ fn launch_rejects_pc98_sound_board_for_other_systems_before_binary_resolution() 
             pc98_sound_board: Some(Pc98SoundBoardArgs::Pc9801_86),
             start_frozen: false,
             execution_profile: None,
+            battery_path: None,
             replace: false,
         },
     );
@@ -2783,13 +3023,13 @@ fn launch_rejects_pc98_sound_board_for_other_systems_before_binary_resolution() 
 #[test]
 fn launch_sound_admission_matches_the_documented_adapters() {
     assert!(adapter_supports_sound("mednafen"));
+    assert!(adapter_supports_sound("mesen2"));
     assert!(adapter_supports_sound("mame_pc98"));
     assert!(adapter_supports_sound("xemu"));
     assert!(adapter_supports_sound("flycast"));
     assert!(adapter_supports_sound("openmsx"));
     assert!(adapter_supports_sound("dolphin"));
     for adapter in [
-        "mesen2",
         "mame_neogeo",
         "mupen64plus",
         "np2kai",
@@ -2802,7 +3042,7 @@ fn launch_sound_admission_matches_the_documented_adapters() {
 }
 
 #[test]
-fn controlled_launch_refuses_an_unsupported_adapter_before_spawn() {
+fn controlled_n64_launch_refuses_a_display_before_spawn() {
     let tmp = tempfile::tempdir().unwrap();
     let content = tmp.path().join("game.v64");
     std::fs::write(&content, b"rom").unwrap();
@@ -2813,15 +3053,17 @@ fn controlled_launch_refuses_an_unsupported_adapter_before_spawn() {
         &LaunchArgs {
             content_path: content.display().to_string(),
             content_path2: None,
+            xbox_snapshot_hdd: None,
             system: Some("n64".into()),
             pc98_backend: None,
             indirect_media_approval: None,
             name: None,
-            display: None,
+            display: Some(true),
             sound: None,
             pc98_sound_board: None,
             start_frozen: true,
             execution_profile: None,
+            battery_path: None,
             replace: false,
         },
     );
@@ -2838,7 +3080,7 @@ fn controlled_launch_refuses_an_unsupported_adapter_before_spawn() {
 #[test]
 fn repeatable_profile_refuses_an_unadvertised_system_before_spawn() {
     let tmp = tempfile::tempdir().unwrap();
-    let content = tmp.path().join("game.nes");
+    let content = tmp.path().join("game.gba");
     std::fs::write(&content, b"rom").unwrap();
     let mut link = NotConnectedPortLink::new();
 
@@ -2847,7 +3089,8 @@ fn repeatable_profile_refuses_an_unadvertised_system_before_spawn() {
         &LaunchArgs {
             content_path: content.display().to_string(),
             content_path2: None,
-            system: Some("nes".into()),
+            xbox_snapshot_hdd: None,
+            system: Some("gba".into()),
             pc98_backend: None,
             indirect_media_approval: None,
             name: None,
@@ -2856,6 +3099,7 @@ fn repeatable_profile_refuses_an_unadvertised_system_before_spawn() {
             pc98_sound_board: None,
             start_frozen: false,
             execution_profile: Some(LaunchExecutionProfileArgs::Repeatable),
+            battery_path: None,
             replace: false,
         },
     );
@@ -2863,7 +3107,7 @@ fn repeatable_profile_refuses_an_unadvertised_system_before_spawn() {
     assert_eq!(out["launched"], false, "{out}");
     assert_eq!(
         out["reason"],
-        "execution_profile=repeatable is currently supported only for SNES and Mega Drive"
+        "execution_profile=repeatable requires NES, SNES, GB/GBC, Game Gear/Master System, Mega Drive, headless PSP, or PC-98 with the NP2kai backend"
     );
     assert_eq!(out["adapter"], "mesen2");
     assert_eq!(link.calls, 1, "only the preflight status call is allowed");
@@ -2900,6 +3144,7 @@ fn launch_refuses_missing_adapter_binary_with_precondition() {
         &LaunchArgs {
             content_path: disc.display().to_string(),
             content_path2: None,
+            xbox_snapshot_hdd: None,
             system: Some("dc".into()),
             pc98_backend: None,
             indirect_media_approval: None,
@@ -2909,6 +3154,7 @@ fn launch_refuses_missing_adapter_binary_with_precondition() {
             pc98_sound_board: None,
             start_frozen: false,
             execution_profile: None,
+            battery_path: None,
             replace: false,
         },
     );
@@ -2977,6 +3223,7 @@ fn launch_refuses_missing_pc98_bridge_with_precondition() {
         &LaunchArgs {
             content_path: disk.display().to_string(),
             content_path2: None,
+            xbox_snapshot_hdd: None,
             system: Some("pc98".into()),
             pc98_backend: None,
             indirect_media_approval: None,
@@ -2986,6 +3233,7 @@ fn launch_refuses_missing_pc98_bridge_with_precondition() {
             pc98_sound_board: None,
             start_frozen: false,
             execution_profile: None,
+            battery_path: None,
             replace: false,
         },
     );
@@ -3030,6 +3278,7 @@ fn launch_refuses_occupied_port_before_spawn() {
         &LaunchArgs {
             content_path: "/tmp/game.md".into(),
             content_path2: None,
+            xbox_snapshot_hdd: None,
             system: Some("md".into()),
             pc98_backend: None,
             indirect_media_approval: None,
@@ -3039,6 +3288,7 @@ fn launch_refuses_occupied_port_before_spawn() {
             pc98_sound_board: None,
             start_frozen: false,
             execution_profile: None,
+            battery_path: None,
             replace: false,
         },
     );
@@ -3107,6 +3357,7 @@ fn launch_refuses_when_this_session_already_connected() {
         &LaunchArgs {
             content_path: "/tmp/second.hdm".into(),
             content_path2: None,
+            xbox_snapshot_hdd: None,
             system: Some("pc98".into()),
             pc98_backend: None,
             indirect_media_approval: None,
@@ -3116,6 +3367,7 @@ fn launch_refuses_when_this_session_already_connected() {
             pc98_sound_board: None,
             start_frozen: false,
             execution_profile: None,
+            battery_path: None,
             replace: false,
         },
     );
@@ -3185,6 +3437,11 @@ fn explicit_np2kai_selection_changes_only_the_pc98_backend() {
             pc98_backend: Some(Pc98BackendArgs::Np2kai),
             indirect_media_approval: None,
         },
+    );
+    assert_eq!(plan["start_frozen_contract"]["supported"], true);
+    assert_eq!(
+        plan["start_frozen_contract"]["repeatable_initial_conditions"],
+        true
     );
     assert_eq!(plan["adapter"], "np2kai");
     assert_eq!(plan["preferred_launcher"]["args"]["pc98_backend"], "np2kai");

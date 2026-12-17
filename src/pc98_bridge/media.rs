@@ -88,6 +88,23 @@ impl<G: GdbTransport> Bridge<G> {
                 )));
             }
             let path = path.canonicalize()?;
+            let path = if let Some(rec) = &self.recording {
+                let drive_dir = rec.drives[0]
+                    .path
+                    .parent()
+                    .and_then(Path::parent)
+                    .ok_or_else(|| BridgeError::BadState("invalid staged drive path".into()))?;
+                let target = drive_dir.join(format!("remount-{}", ulid::Ulid::generate()));
+                std::fs::create_dir(&target)?;
+                let copy = target.join(
+                    path.file_name()
+                        .ok_or_else(|| BridgeError::BadParams("missing disk filename".into()))?,
+                );
+                crate::path_safety::atomic_copy_file(&path, &copy)?;
+                copy
+            } else {
+                path
+            };
             let sha1 = sha1_file(&path)?;
             if let Some(expected) = params.get("expected_sha1").and_then(Value::as_str) {
                 if !expected.eq_ignore_ascii_case(&sha1) {
@@ -134,6 +151,13 @@ impl<G: GdbTransport> Bridge<G> {
             hex::encode(path.as_bytes())
         );
         let raw = self.lua_data_cmd_reply("mediachange", Some(&spec))?;
+        // Even a subsequent remount of the same bytes starts a new medium lifetime.
+        if raw.starts_with("MEDIAOK|") {
+            if let Some(r) = self.recording.as_mut() {
+                r.changed = true;
+            }
+        }
+
         let current = parse_media_change_reply(&raw)?;
         if current.id != device {
             return Err(BridgeError::Emulator(format!(

@@ -31,13 +31,34 @@ track_mcp=$(find_binary emucap-track-mcp)
 if [ "${EMUCAP_REGISTER_DRY_RUN:-0}" = "1" ]; then
   printf 'Dry run: would register Codex MCP servers:\n'
 else
-  "$codex_cli" mcp add emucap --env "EMUCAP_REPO_ROOT=$repo_root" -- "$control_mcp"
-  "$codex_cli" mcp add emucap-track -- "$track_mcp"
+  set -- mcp add emucap --env "EMUCAP_REPO_ROOT=$repo_root"
+  if [ -n "${EMUCAP_EXPORT_ROOT:-}" ]; then
+    set -- "$@" --env "EMUCAP_EXPORT_ROOT=$EMUCAP_EXPORT_ROOT"
+  fi
+  if [ -n "${EMUCAP_MEMORY_IMPORT_ROOT:-}" ]; then
+    set -- "$@" --env "EMUCAP_MEMORY_IMPORT_ROOT=$EMUCAP_MEMORY_IMPORT_ROOT"
+  fi
+  "$codex_cli" "$@" -- "$control_mcp"
+
+  set -- mcp add emucap-track
+  if [ -n "${EMUCAP_EXPORT_ROOT:-}" ]; then
+    set -- "$@" --env "EMUCAP_EXPORT_ROOT=$EMUCAP_EXPORT_ROOT"
+  fi
+  if [ -n "${EMUCAP_MEMORY_IMPORT_ROOT:-}" ]; then
+    set -- "$@" --env "EMUCAP_MEMORY_IMPORT_ROOT=$EMUCAP_MEMORY_IMPORT_ROOT"
+  fi
+  "$codex_cli" "$@" -- "$track_mcp"
   printf 'Registered Codex MCP servers:\n'
 fi
 
 printf '  emucap       -> %s\n' "$control_mcp"
 printf '  emucap-track -> %s\n' "$track_mcp"
+if [ -n "${EMUCAP_EXPORT_ROOT:-}" ]; then
+  printf '  export root  -> %s\n' "$EMUCAP_EXPORT_ROOT"
+fi
+if [ -n "${EMUCAP_MEMORY_IMPORT_ROOT:-}" ]; then
+  printf '  import root  -> %s\n' "$EMUCAP_MEMORY_IMPORT_ROOT"
+fi
 if [ "${EMUCAP_REGISTER_DRY_RUN:-0}" != "1" ]; then
   printf 'Reconnect the agent session so the new MCP tool list is loaded.\n'
 fi

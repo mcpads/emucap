@@ -46,6 +46,7 @@ pub struct PayloadField {
 pub enum PayloadValueType {
     U64,
     Bool,
+    HexBytes,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +221,8 @@ fn validate_payload_contract(contract: &EventContract) -> Result<(), EventContra
         }
         match field.value_type {
             PayloadValueType::U64 if field.min.unwrap_or(0) <= field.max.unwrap_or(u64::MAX) => {}
+            PayloadValueType::HexBytes
+                if field.max.is_some_and(|max| field.min.unwrap_or(0) <= max) => {}
             PayloadValueType::Bool if field.min.is_none() && field.max.is_none() => {}
             _ => {
                 return Err(EventContractError::InvalidPayloadContract {

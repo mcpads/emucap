@@ -92,6 +92,31 @@ pub fn save_with_cancellation(
     runtime: &RuntimeStore,
     cancellation: RequestCancellation,
 ) -> Result<ToolOutput, LinkError> {
+    save_with_cancellation_inner(link, path, key, runtime, cancellation, None)
+}
+
+/// Save or observe an instruction snapshot through the MCP server's explicit export authority.
+/// Existing keys are observation-only and therefore need lexical root membership but no live
+/// destination parent. Fresh keys acquire a create-new export slot before serialization begins.
+pub fn save_with_cancellation_in_export_root(
+    link: &mut dyn EmulatorLink,
+    path: &str,
+    key: &str,
+    runtime: &RuntimeStore,
+    cancellation: RequestCancellation,
+    export_root: &crate::mcp_files::McpExportRoot,
+) -> Result<ToolOutput, LinkError> {
+    save_with_cancellation_inner(link, path, key, runtime, cancellation, Some(export_root))
+}
+
+fn save_with_cancellation_inner(
+    link: &mut dyn EmulatorLink,
+    path: &str,
+    key: &str,
+    runtime: &RuntimeStore,
+    cancellation: RequestCancellation,
+    export_root: Option<&crate::mcp_files::McpExportRoot>,
+) -> Result<ToolOutput, LinkError> {
     let budget = Budget {
         deadline: Instant::now() + Duration::from_millis(MAX_HOST_MS),
         cancellation,
@@ -102,6 +127,10 @@ pub fn save_with_cancellation(
     }
     if !Path::new(path).is_absolute() {
         return Err(error("snapshot destination must be absolute"));
+    }
+    if let Some(root) = export_root {
+        root.authorize_selected_path(Path::new(path))
+            .map_err(error)?;
     }
     let port = link
         .endpoint_port()
@@ -129,14 +158,21 @@ pub fn save_with_cancellation(
                 "snapshot_key conflicts with its reserved launch or destination",
             ));
         }
-        Ok(ToolOutput::Json(observe(store, None, None)?))
+        Ok(ToolOutput::Json(observe(store, None, None, None)?))
     };
     match Store::open(runtime, key, false) {
         Ok((store, _)) => return observe_existing(&store),
         Err(open_error) if open_error.kind() == std::io::ErrorKind::NotFound => {}
         Err(open_error) => return Err(error(open_error)),
     }
-    let export = snapshot_store::Export::prepare(runtime, Path::new(path)).map_err(error)?;
+    let export = match export_root {
+        Some(root) => snapshot_store::Export::from_mcp(
+            runtime,
+            root.admit_new_file(Path::new(path)).map_err(error)?,
+        )
+        .map_err(error)?,
+        None => snapshot_store::Export::prepare(runtime, Path::new(path)).map_err(error)?,
+    };
     let (store, fresh) = Store::open(runtime, key, true).map_err(error)?;
     if !fresh {
         return observe_existing(&store);
@@ -233,6 +269,7 @@ fn capture_and_publish(
 fn observe(
     store: &Store,
     path: Option<&str>,
+    copy_bytes: Option<&[u8]>,
     expected_launch: Option<&str>,
 ) -> Result<Value, LinkError> {
     let request = match store.request() {
@@ -256,7 +293,9 @@ fn observe(
             "snapshot_id":request.snapshot_id, "next_action":"No verified publication exists. This key cannot serialize again."}));
     }
     let (receipt, _) = acquired.map_err(error)?;
-    if let Some(path) = path {
+    if let Some(bytes) = copy_bytes {
+        receipt.verify(bytes).map_err(error)?;
+    } else if let Some(path) = path {
         if !Path::new(path).is_absolute() {
             return Err(error("snapshot verification path must be absolute"));
         }
@@ -273,7 +312,7 @@ fn observe(
     };
     Ok(
         json!({"status":"verified", "receipt_issued":true, "snapshot_receipt":receipt,
-        "expected_launch_checked":expected_launch.is_some(), "copy_checked":path.is_some(),
+        "expected_launch_checked":expected_launch.is_some(), "copy_checked":path.is_some() || copy_bytes.is_some(),
         "save_outcome":outcome, "save_outcome_error":outcome_error,
         "receipt_path":store.directory.join("published/receipt.json"),
         "snapshot_path":store.directory.join("published/state.bin")}),
@@ -291,6 +330,21 @@ pub fn verify(
         expected_launch,
     )
 }
+
+/// Verify a caller copy whose bytes were already admitted and read by the MCP import boundary.
+pub fn verify_with_copy_bytes(
+    key: &str,
+    copy_bytes: Option<&[u8]>,
+    expected_launch: Option<&str>,
+) -> Result<ToolOutput, LinkError> {
+    verify_bytes_in_store(
+        &RuntimeStore::discover().map_err(error)?,
+        key,
+        copy_bytes,
+        expected_launch,
+    )
+}
+
 pub(crate) fn verify_in_store(
     runtime: &RuntimeStore,
     key: &str,
@@ -298,5 +352,25 @@ pub(crate) fn verify_in_store(
     expected_launch: Option<&str>,
 ) -> Result<ToolOutput, LinkError> {
     let (store, _) = Store::open(runtime, key, false).map_err(error)?;
-    Ok(ToolOutput::Json(observe(&store, path, expected_launch)?))
+    Ok(ToolOutput::Json(observe(
+        &store,
+        path,
+        None,
+        expected_launch,
+    )?))
+}
+
+pub(crate) fn verify_bytes_in_store(
+    runtime: &RuntimeStore,
+    key: &str,
+    copy_bytes: Option<&[u8]>,
+    expected_launch: Option<&str>,
+) -> Result<ToolOutput, LinkError> {
+    let (store, _) = Store::open(runtime, key, false).map_err(error)?;
+    Ok(ToolOutput::Json(observe(
+        &store,
+        None,
+        copy_bytes,
+        expected_launch,
+    )?))
 }

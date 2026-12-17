@@ -25,6 +25,8 @@ binds their hashes. It verifies the actual CPU/DSP selection and initialized
 audio backend; this CPU/VI/SI fixture does not measure DSP program execution
 or audible sample delivery.
 
+Pass `--carry` after the output filename to generate the debugger variant. The poll loop clears XER.CA, loads `0xffffffff` and adds one. The native trace witness uses adjacent exec stops to compare XER.CA and the integer result across the add.
+
 ## Guest work and clocks
 
 The CPU configures a 320x240 XFB in main RAM and changes its first pixel pair once

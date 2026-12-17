@@ -1,7 +1,6 @@
 use super::add;
 use crate::args::{
-    HoldTouchArgs, HoldUntilArgs, InputArgs, PressArgs, PulseTouchArgs, ReadInputPollsArgs,
-    ReleaseTouchArgs, TouchArgs,
+    HoldTouchArgs, HoldUntilArgs, InputArgs, PressArgs, PulseTouchArgs, ReleaseTouchArgs, TouchArgs,
 };
 use crate::{analysis_surface, invalid_request_result, Emucap};
 use rmcp::handler::server::wrapper::Parameters;
@@ -10,8 +9,39 @@ use serde_json::{Map, Value};
 
 pub(crate) use emucap::live::controller_input::validate_controller_axes;
 
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReadInputPollsArgs {
+    #[serde(default)]
+    after_sequence: u64,
+    #[serde(default)]
+    limit: Option<u64>,
+}
+#[derive(serde::Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct QueueInputPollReplayArgs {
+    generation: String,
+    clock_epoch: u64,
+    after_sequence: u64,
+    /// NES physical device generation returned by the native poll cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    topology_generation: Option<u64>,
+    entries: Vec<ControllerPollSample>,
+}
+#[derive(serde::Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ControllerPollSample {
+    selector: u16,
+    /// Complete response word in the encoding advertised by input_poll_capability.
+    controller_word: u32,
+}
+
 pub(super) fn describe(status: &Value, operations: &mut Map<String, Value>) {
-    add::<ReadInputPollsArgs>(operations,status,"read_input_polls","Read bounded controller-response history after an exclusive sequence cursor. Check generation and dropped_before_cursor before joining records.");
+    add::<ReadInputPollsArgs>(operations, status, "read_input_polls", "Read native controller responses after an exclusive sequence cursor. Consult input_poll_capability for the poll boundary, clock and word encoding. Check the generation, clock epoch and dropped_before_cursor before joining samples.");
+    add::<QueueInputPollReplayArgs>(operations, status, "queue_input_poll_replay", "Queue ordered port 0 controller samples at the current frozen generation, clock epoch and sequence. Empty entries cancel pending input. Inspect read_input_polls for consumption or selector mismatch.");
     add::<InputArgs>(
         operations,
         status,
@@ -57,28 +87,37 @@ pub(crate) async fn execute(
     arguments: Option<Map<String, Value>>,
 ) -> CallToolResult {
     match operation {
-        "read_input_polls" => {
-            match analysis_surface::parse_arguments::<ReadInputPollsArgs>(operation, arguments) {
-                Ok(a) => {
-                    let mut link = match server.link.try_lock() {
-                        Ok(link) => link,
-                        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-                        Err(std::sync::TryLockError::WouldBlock) => {
-                            return crate::link_error_result(emucap::live::link::LinkError::Busy)
+        "read_input_polls" | "queue_input_poll_replay" => {
+            let params = if operation == "read_input_polls" {
+                analysis_surface::parse_arguments::<ReadInputPollsArgs>(operation, arguments).map(
+                    |a| {
+                        let mut params = serde_json::json!({"after_sequence": a.after_sequence});
+                        if let Some(limit) = a.limit {
+                            params["limit"] = serde_json::json!(limit);
                         }
-                    };
-                    let mut params = serde_json::json!({"after_sequence":a.after_sequence});
-                    if let Some(limit) = a.limit {
-                        params["limit"] = serde_json::json!(limit);
-                    }
-                    match link.call("read_input_polls", params) {
-                        Ok(value) => {
-                            crate::tool_output_result(emucap::live::tools::ToolOutput::Json(value))
-                        }
-                        Err(error) => crate::link_error_result(error),
-                    }
+                        params
+                    },
+                )
+            } else {
+                analysis_surface::parse_arguments::<QueueInputPollReplayArgs>(operation, arguments)
+                    .map(|a| serde_json::json!(a))
+            };
+            let params = match params {
+                Ok(params) => params,
+                Err(error) => return invalid_request_result(error),
+            };
+            let mut link = match server.link.try_lock() {
+                Ok(link) => link,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return crate::link_error_result(emucap::live::link::LinkError::Busy)
                 }
-                Err(error) => invalid_request_result(error),
+            };
+            match link.call(operation, params) {
+                Ok(value) => {
+                    crate::tool_output_result(emucap::live::tools::ToolOutput::Json(value))
+                }
+                Err(error) => crate::link_error_result(error),
             }
         }
         "set_input" => match analysis_surface::parse_arguments::<InputArgs>(operation, arguments) {

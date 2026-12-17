@@ -66,6 +66,37 @@ impl Mupen64PlusHost {
         std::fs::create_dir_all(runtime_home.join("data"))?;
         std::fs::create_dir_all(runtime_home.join("screens"))?;
 
+        let launch_id = std::env::var("EMUCAP_LAUNCH_ID").ok();
+        let shared_data = runtime_home.join("shared-data");
+        let mut host_build = if launch_id.is_some() {
+            provenance::verified_host(root, &shared_data)?
+        } else {
+            None
+        };
+        let rsp_mode = std::env::var("EMUCAP_N64_RSP_LLE").unwrap_or_default();
+        let vi_mode = std::env::var("EMUCAP_N64_TRACE_VI");
+        let vi_joint = vi_mode.as_deref() == Ok("joint");
+        let trace_on_vi = vi_joint || vi_mode.as_deref() == Ok("1");
+        if trace_on_vi && rsp_mode != "repeatable" {
+            return Err(N64Error::BadState(
+                "VI recording requires repeatable cxd4".into(),
+            ));
+        }
+        let lle = matches!(rsp_mode.as_str(), "1" | "repeatable");
+        let rsp_path = if lle {
+            let build = host_build
+                .as_mut()
+                .ok_or_else(|| N64Error::BadState("rsp_lle needs pinned managed core".into()))?;
+            Some(rsp::plugin(
+                root,
+                runtime_home,
+                build,
+                rsp_mode == "repeatable",
+                trace_on_vi,
+            )?)
+        } else {
+            None
+        };
         let core_path = platform_library(root, "libmupen64plus")?;
         let core_handle = open_library(&core_path)?;
         let api = match unsafe { load_api(core_handle) } {
@@ -78,8 +109,21 @@ impl Mupen64PlusHost {
         control::configure_state_pause(api.debug_set_run_state);
         let mut preparation = PreparationGuard::new(api, core_handle);
 
+        if trace_on_vi
+            && api
+                .trace
+                .is_none_or(|t| t.boundary_domain.is_none() || t.blocks.is_none())
+        {
+            return Err(N64Error::BadState(
+                "VI recording requires the 0024 native dispatch fence".into(),
+            ));
+        }
         let config = path_cstring(&runtime_home.join("config"))?;
-        let data = path_cstring(root)?;
+        let data = path_cstring(if host_build.is_some() {
+            &shared_data
+        } else {
+            root
+        })?;
         check_core("CoreStartup", unsafe {
             symbol::<CoreStartup>(core_handle, b"CoreStartup\0")?(
                 CORE_API_VERSION,
@@ -99,6 +143,16 @@ impl Mupen64PlusHost {
             (api.config_open_section)(cstr(b"Core\0").as_ptr(), &mut core_section)
         })?;
         set_config_int(&api, core_section, b"R4300Emulator\0", M64TYPE_INT, 0)?;
+        set_config_int(
+            &api,
+            core_section,
+            b"EmucapTraceOnVI\0",
+            M64TYPE_BOOL,
+            i32::from(trace_on_vi),
+        )?;
+        if rsp_mode == "repeatable" {
+            set_config_int(&api, core_section, b"RandomizeInterrupt\0", M64TYPE_BOOL, 0)?;
+        }
         set_config_int(&api, core_section, b"EnableDebugger\0", M64TYPE_BOOL, 1)?;
         set_config_int(&api, core_section, b"OnScreenDisplay\0", M64TYPE_BOOL, 0)?;
         set_config_string(
@@ -115,17 +169,42 @@ impl Mupen64PlusHost {
             (api.core_do_command)(M64CMD_ROM_OPEN, rom_len, rom.as_ptr() as *mut c_void)
         })?;
         preparation.rom_open = true;
+        let pinned_tasks = host_build.as_ref().is_some_and(|build| {
+            let hash = build["runtime_components"]["rsp_lle"]["task_patch_sha256"].as_str();
+            hash.is_some_and(|hash| {
+                include_str!("../adapters/mupen64plus/rsp-cxd4/upstream.lock")
+                    .lines()
+                    .any(|line| line.strip_prefix("RSP_TASK_PATCH_SHA256=") == Some(hash))
+            })
+        });
+        let pinned_blocks = host_build.as_ref().is_some_and(|build| {
+            let rsp = &build["runtime_components"]["rsp_lle"];
+            let pin = include_str!("../adapters/mupen64plus/rsp-cxd4/upstream.lock");
+            [
+                ("block_patch_sha256", "RSP_BLOCK_PATCH_SHA256"),
+                ("block_header_sha256", "RSP_EIB_HEADER_SHA256"),
+            ]
+            .iter()
+            .all(|(key, name)| {
+                rsp[*key].as_str().is_some_and(|hash| {
+                    pin.lines()
+                        .any(|l| l.split_once('=') == Some((*name, hash)))
+                })
+            })
+        });
+        let recording_identity = host_build
+            .map(|host| provenance::RecordingIdentity::from_cartridge(host, rom))
+            .transpose()?;
         eprintln!("[mupen64plus-native] ROM opened");
 
         let display = display_requested();
-        let requested_plugins = [
-            (M64PLUGIN_GFX, "mupen64plus-video-rice"),
-            (M64PLUGIN_INPUT, "mupen64plus-input-sdl"),
-            (M64PLUGIN_RSP, "mupen64plus-rsp-hle"),
-        ];
-
-        for (kind, stem) in requested_plugins {
-            let path = platform_library(root, stem)?;
+        let mut rsp_profile = None;
+        for (kind, default_stem) in provenance::PLUGINS {
+            let selected = rsp_path.as_ref().filter(|_| kind == M64PLUGIN_RSP);
+            let (stem, path) = match selected {
+                Some(path) => (rsp::STEM, path.clone()),
+                None => (default_stem, platform_library(root, default_stem)?),
+            };
             eprintln!("[mupen64plus-native] loading plugin {}", path.display());
             let handle = open_library(&path)?;
             eprintln!("[mupen64plus-native] loaded plugin {stem}");
@@ -148,6 +227,33 @@ impl Mupen64PlusHost {
             }) {
                 unsafe { close_library(handle) };
                 return Err(error);
+            }
+            if selected.is_some() {
+                let configured = (|| -> N64Result<rsp::Api> {
+                    let mut section = ptr::null_mut();
+                    check_core("cxd4 configuration", unsafe {
+                        (api.config_open_section)(c"rsp-cxd4".as_ptr(), &mut section)
+                    })?;
+                    for key in [
+                        b"DisplayListToGraphicsPlugin\0".as_slice(),
+                        b"AudioListToAudioPlugin\0",
+                        b"WaitForCPUHost\0",
+                        b"SupportCPUSemaphoreLock\0",
+                    ] {
+                        set_config_int(&api, section, key, M64TYPE_BOOL, 0)?;
+                    }
+                    unsafe { rsp::Api::load(handle, core_handle, pinned_tasks, pinned_blocks) }
+                })();
+                match configured {
+                    Ok(a) => rsp_profile = Some(a),
+                    Err(e) => {
+                        unsafe {
+                            let _ = shutdown();
+                            close_library(handle);
+                        }
+                        return Err(e);
+                    }
+                }
             }
             if kind == M64PLUGIN_INPUT {
                 if let Err(error) = control::configure_input(&api) {
@@ -178,6 +284,9 @@ impl Mupen64PlusHost {
         check_core("CoreEmucapSetStateBoundaryCallback", unsafe {
             (api.core_set_state_boundary_callback)(1, control::pause_on_state_boundary)
         })?;
+        check_core("CoreEmucapSetPollReplayCallback", unsafe {
+            (api.core_set_poll_replay_callback)(1, poll::select_word)
+        })?;
         check_core("CoreEmucapSetPollCallback", unsafe {
             (api.core_set_poll_callback)(1, poll::completed)
         })?;
@@ -197,15 +306,59 @@ impl Mupen64PlusHost {
         })?;
         eprintln!("[mupen64plus-native] debugger callbacks registered");
 
+        let entry_requested = std::env::var("EMUCAP_N64_CONTROLLED_ENTRY").as_deref() == Ok("1");
+        if entry_requested
+            && (display
+                || launch_id.is_none()
+                || recording_identity.is_none()
+                || api.trace.is_none_or(|api| api.launch.is_none()))
+        {
+            return Err(N64Error::BadState(
+                "controlled entry needs pinned headless 0021 interpreter".into(),
+            ));
+        }
+        let recording = if vi_joint {
+            Some(rsp::vi_capability(rsp_profile.ok_or_else(|| {
+                N64Error::BadState("VI joint requires cxd4".into())
+            })?)?)
+        } else if trace_on_vi {
+            Some(recording::vi_capability()?)
+        } else if let Some(rsp) = rsp_profile {
+            Some(rsp::capability(
+                entry_requested && rsp_mode == "repeatable",
+                rsp,
+                api.trace.is_some_and(|t| t.blocks.is_some()),
+            )?)
+        } else if recording_identity.is_some() && api.trace.is_some() {
+            Some(recording::capability(
+                api.trace.is_some_and(recording::Exports::supports_restore),
+                api.trace.is_some_and(|t| t.pi_dma.is_some()),
+                entry_requested,
+                api.trace.is_some_and(|t| t.blocks.is_some()),
+            )?)
+        } else {
+            None
+        };
         let (api, core_handle, plugins) = preparation.finish();
         frame::set_frame_resume_hook(api.debug_frame_resume);
         Ok(Self {
+            recording,
+            entry_requested,
+            launch_trace: None,
+            compact_trace: None,
+            rsp_profile,
+            trace_on_vi,
+            pi_dma_active: false,
+            recording_deadline: None,
+            recording_progress: Default::default(),
+            last_recording: None,
             api,
             core_handle,
             plugins,
             rom_path: rom_path.to_path_buf(),
+            recording_identity,
             name: std::env::var("EMUCAP_NAME").ok(),
-            launch_id: std::env::var("EMUCAP_LAUNCH_ID").ok(),
+            launch_id,
             build: crate::build_identity::BUILD_HASH.to_string(),
             runtime_home: runtime_home.to_path_buf(),
             display,
@@ -263,7 +416,7 @@ pub(super) fn set_config_string(
 }
 
 // Mupen64Plus 2.6.0 CART_ROM_MAX_SIZE, enforced by M64CMD_ROM_OPEN.
-const MAX_ROM_BYTES: u64 = 0x4000000;
+use crate::n64_cartridge::MAX_CART_BYTES as MAX_ROM_BYTES;
 
 fn read_rom(path: &Path) -> N64Result<Vec<u8>> {
     // Explicit ROM paths may be symlinks. Inspect and read the same opened file.

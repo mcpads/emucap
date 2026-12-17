@@ -1,0 +1,50 @@
+# Match the launcher's SHA-256 of serde_json's compact, sorted asset map.
+cmake_minimum_required(VERSION 3.16)
+get_filename_component(directory "${BINARY}" DIRECTORY)
+set(root "${directory}/assets")
+if(NOT IS_DIRECTORY "${root}" OR IS_SYMLINK "${root}" OR IS_SYMLINK "${BINARY}")
+  message(FATAL_ERROR "Invalid PPSSPP binary or asset root")
+endif()
+if(NOT UPSTREAM MATCHES "^https://[A-Za-z0-9_./-]+$" OR NOT COMMIT MATCHES "^[A-Za-z0-9_./-]+$"
+   OR NOT PATCHSET MATCHES "^[0-9a-f]+$")
+  message(FATAL_ERROR "Invalid PPSSPP source identity")
+endif()
+if(UNIX)
+  # Never open a FIFO or follow a link. Semicolons cannot round-trip through a CMake list.
+  execute_process(COMMAND find . "(" "(" ! -type f ! -type d ")" -o -name "*;*" ")" -print
+    WORKING_DIRECTORY "${root}" OUTPUT_VARIABLE unsafe RESULT_VARIABLE status)
+  if(NOT status EQUAL 0 OR NOT unsafe STREQUAL "")
+    message(FATAL_ERROR "Invalid PPSSPP asset tree")
+  endif()
+endif()
+file(GLOB_RECURSE members LIST_DIRECTORIES true RELATIVE "${root}" "${root}/*")
+list(SORT members)
+set(manifest "")
+foreach(name IN LISTS members)
+  set(path "${root}/${name}")
+  if(IS_SYMLINK "${path}" OR name MATCHES "[\r\n\t]")
+    message(FATAL_ERROR "Invalid PPSSPP asset")
+  elseif(NOT IS_DIRECTORY "${path}")
+    file(SHA256 "${path}" digest)
+    string(REPLACE "\\" "\\\\" key "${name}")
+    string(REPLACE "\"" "\\\"" key "${key}")
+    if(NOT manifest STREQUAL "")
+      string(APPEND manifest ",")
+    endif()
+    string(APPEND manifest "\"${key}\":\"${digest}\"")
+  endif()
+endforeach()
+if(manifest STREQUAL "")
+  message(FATAL_ERROR "Empty PPSSPP asset tree")
+endif()
+string(SHA256 assets "{${manifest}}")
+file(SHA256 "${BINARY}" binary_hash)
+set(sidecar "${directory}/emucap-ppsspp-build.json")
+string(RANDOM LENGTH 16 suffix)
+file(WRITE "${sidecar}.${suffix}" "{\n"
+  "  \"upstream\": \"${UPSTREAM}\",\n"
+  "  \"commit\": \"${COMMIT}\",\n"
+  "  \"patchset_sha256\": \"${PATCHSET}\",\n"
+  "  \"binary_sha256\": \"${binary_hash}\",\n"
+  "  \"assets_sha256\": \"${assets}\"\n}\n")
+file(RENAME "${sidecar}.${suffix}" "${sidecar}")

@@ -360,6 +360,16 @@ impl<G: GdbTransport> Bridge<G> {
         items: Option<&Path>,
         regions: &[(String, Vec<u8>)],
     ) -> BridgeResult<serde_json::Map<String, Value>> {
+        // Memory-only legacy archives do not invoke the machine post-load notifier.
+        // Invalidate before the first mutation, including a partially failed restore.
+        if self.mame_features().contains("cpu_hook_clock_v1") {
+            let reply = self.send_cmd_data("qEmucap,clocknewtimeline")?;
+            if reply != "CLOCK:invalidated" {
+                return Err(BridgeError::Emulator(format!(
+                    "clock invalidation failed: {reply}"
+                )));
+            }
+        }
         let mut result = match items {
             Some(dir) => self.load_lua_save_items(dir)?,
             None => serde_json::Map::new(),

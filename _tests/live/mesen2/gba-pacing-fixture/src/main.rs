@@ -51,7 +51,8 @@ fn half(c: &mut ArmAssembler, load: bool, reg: u8, base: u8, offset: u8) {
 }
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().collect();
-    if args.len() != 3 {
+    let mixed = args.get(3).is_some_and(|arg| arg == "--fetch-witness");
+    if args.len() != 3 && !(args.len() == 4 && mixed) {
         return Err("usage: gba-pacing-fixture HEADER_SOURCE.gba OUTPUT.gba".into());
     }
     let donor = std::fs::read(&args[1])?;
@@ -116,6 +117,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .fold(0u8, |a, b| a.wrapping_sub(*b))
         .wrapping_sub(0x19);
     rom[0xc0..0xc0 + program.bytes().len()].copy_from_slice(program.bytes());
+    if mixed {
+        // A repeating mode switch exercises both widths and discarded sequential prefetch.
+        let mut arm = ArmAssembler::new();
+        op(&mut arm, Move, 0, 0, 0x08000000, false);
+        op(&mut arm, Add, 1, 0, 0xc0, false); // even ARM return address
+        op(&mut arm, Add, 0, 0, 0xe1, false); // odd Thumb target
+        arm.emit(ArmInstruction::BranchExchange { condition: Condition::Always, target: r(0) });
+        let arm_code = arm.assemble(0x080000c0)?;
+        rom[0xc0..0xc0 + arm_code.bytes().len()].copy_from_slice(arm_code.bytes());
+        let mut thumb = ThumbAssembler::new();
+        thumb.emit(ThumbInstruction::BranchExchange { source: r(1) });
+        let thumb_code = thumb.assemble(0x080000e0)?;
+        rom[0xe0..0xe0 + thumb_code.bytes().len()].copy_from_slice(thumb_code.bytes());
+    }
     std::fs::write(&args[2], rom)?;
     println!(
         "verified {} ARM instructions; header supplied separately",

@@ -359,7 +359,11 @@ impl OpenMsxControl for XmlControl {
         // VDP frame counter boundary when restored exactly at a boundary.
         // `next_frame` targets the start of the Nth following frame instead.
         self.command(&format!("::emucap::next_frame {count}"))?;
-        let deadline = Instant::now() + ADVANCE_TIMEOUT;
+        let deadline = self
+            .command_deadline
+            .map_or(Instant::now() + ADVANCE_TIMEOUT, |d| {
+                d.min(Instant::now() + ADVANCE_TIMEOUT)
+            });
         loop {
             if self.pause == Some(true) {
                 return Ok(());

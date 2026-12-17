@@ -135,3 +135,105 @@ fn eof_during_parent_observation_still_interrupts_wait_and_cleans_input_owner() 
         vec!["attach", "status", "child-stopped", "parent-cleanup"]
     );
 }
+
+#[test]
+fn recording_progress_and_aborts_are_bound_to_the_admitted_capture() {
+    struct Recorder {
+        progress: RecordingProgress,
+    }
+    impl OwnedHandler for Recorder {
+        fn recording_progress(&mut self) -> Option<RecordingProgress> {
+            Some(self.progress.clone())
+        }
+        fn lifecycle(&mut self, _: SessionEvent) -> io::Result<BridgeDirective> {
+            Ok(BridgeDirective::Continue)
+        }
+        fn request(
+            &mut self,
+            _: &Attachment,
+            r: Request,
+            cancel: RequestCancellation,
+        ) -> BridgeReply {
+            // A reused slot is cleared before the new worker, even if the old operation ended early.
+            assert!(self.progress.lock().unwrap().is_none());
+            *self.progress.lock().unwrap() = Some(serde_json::json!({
+                "status":"working", "capture_id":"previous", "frame":99
+            }));
+            // A late old snapshot must not consume sequence zero while this worker prepares.
+            std::thread::sleep(Duration::from_millis(100));
+            *self.progress.lock().unwrap() = Some(
+                serde_json::json!({"status":"working","capture_id":"rec-1","frame":5,"frames":0,"events":3,"bytes":75}),
+            );
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !cancel.is_cancelled() {
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            BridgeReply::continue_with(Response {
+                id: r.id,
+                ok: true,
+                error: None,
+                result: Some(serde_json::json!({"status":"interrupted"})),
+            })
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let server = listener.accept().unwrap().0;
+    let worker = std::thread::spawn(move || {
+        serve_one(
+            server,
+            &mut Recorder {
+                progress: Arc::new(Mutex::new(Some(
+                    serde_json::json!({"capture_id":"previous"}),
+                ))),
+            },
+            &mut || None,
+            &TemporalAdmission {
+                runtime: "native".into(),
+                methods: vec![],
+            },
+        )
+    });
+    let mut reader = BufReader::new(client.try_clone().unwrap());
+    writeln!(client,"{}",serde_json::json!({"v":1,"id":1,"method":"record_window","params":{"capture_id":"rec-1","launch_id":"native","limits":{"progress_interval_ms":10}}})).unwrap();
+    let mut next_sequence = 0;
+    let mut read = || {
+        use std::io::BufRead;
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let reply: Response = serde_json::from_str(&line).unwrap();
+        let value = reply.result.unwrap();
+        if value["status"] == "working" {
+            assert_eq!(reply.id, 1);
+            assert_eq!(value["sequence"], next_sequence);
+            assert_eq!(value["capture_id"], "rec-1");
+            assert_eq!(value["frames"], 0);
+            assert_eq!(value["events"], 3);
+            next_sequence += 1;
+        }
+        (reply.id, value)
+    };
+    assert_eq!(read().1["status"], "working");
+    for (id, capture, status) in [(2, "wrong", "not_active"), (3, "rec-1", "requested")] {
+        writeln!(client,"{}",serde_json::json!({"v":1,"id":id,"method":"abort_recording","params":{"launch_id":"native","capture_id":capture}})).unwrap();
+        loop {
+            let (actual, value) = read();
+            if actual == id {
+                assert_eq!(value["status"], status);
+                break;
+            }
+            assert_eq!(value["status"], "working");
+        }
+    }
+    while read().1["status"] == "working" {}
+    drop(reader);
+    drop(client);
+    assert!(matches!(
+        worker.join().unwrap().unwrap(),
+        SessionEnd::FrontDisconnected
+    ));
+}

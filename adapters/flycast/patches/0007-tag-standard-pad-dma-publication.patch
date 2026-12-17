@@ -1,0 +1,94 @@
+--- a/core/hw/maple/maple_if.cpp
++++ b/core/hw/maple/maple_if.cpp
+@@ -9,6 +9,7 @@
+ #include "hw/naomi/card_reader.h"
+ 
+ #include <memory>
++#include "emucap_maple.h"
+ 
+ enum MaplePattern
+ {
+@@ -42,7 +43,17 @@
+ //now with proper maple delayed DMA maybe its time to look into it ?
+ bool maple_ddt_pending_reset;
+ // pending DMA xfers
+-std::vector<std::pair<u32, std::vector<u32>>> mapleDmaOut;
++std::vector<EmucapMapleReply> mapleDmaOut;
++uint64_t emucap_maple_clock() { return sh4_sched_now64(); }
++bool emucap_maple_identified_queue() {
++    for (const auto& reply : mapleDmaOut)
++        if (!reply.identified) return false;
++    return true;
++}
++bool emucap_maple_standard_pad() {
++    return settings.platform.isConsole() && MapleDevices[0][5] != nullptr
++        && MapleDevices[0][5]->get_device_type() == MDT_SegaController;
++}
+ bool SDCKBOccupied;
+ 
+ void maple_vblank()
+@@ -253,12 +264,24 @@
+ 					for (u32 i = 0; i < outlen / 4; i++)
+ 						outbuf[i] = SWAP32(outbuf[i]);
+ 				mapleDmaOut.emplace_back(header_2, std::vector<u32>(outbuf, outbuf + outlen / 4));
++                auto& reply = mapleDmaOut.back();
++                reply.identified = true;
++                if (bus == 0 && port == 5 && reci == 0x20 && emucap_maple_standard_pad()
++                    && frame_header == 0x01002009 && plen == 2 && p_data[1] == MFID_0_Input
++                    && outlen == 16 && (swap_msb ? SWAP32(outbuf[1]) : outbuf[1]) == MFID_0_Input) {
++                    reply.pad = true;
++                    reply.swapped = swap_msb;
++                    reply.descriptor = addr;
++                    reply.request = frame_header;
++                    reply.sample_tick = emucap_maple_clock();
++                }
+ 			}
+ 			else
+ 			{
+ 				if (port != 5 && command != 1)
+ 					INFO_LOG(MAPLE, "MAPLE: Unknown device bus %d port %d cmd %d reci %d", bus, port, command, reci);
+ 				mapleDmaOut.emplace_back(header_2, std::vector<u32>(1, 0xFFFFFFFF));
++                mapleDmaOut.back().identified = true;
+ 			}
+ 
+ 			//goto next command
+@@ -325,7 +348,10 @@
+ 			}
+ 			size_t size = pair.second.size() * sizeof(u32);
+ 			u32 *p = (u32 *)GetMemPtr(pair.first, size);
+-			memcpy(p, pair.second.data(), size);
++			if (pair.pad)
++                emucap_maple_commit(pair, p);
++            else
++                memcpy(p, pair.second.data(), size);
+ 		}
+ 		SB_MDST = 0;
+ 		asic_RaiseInterrupt(holly_MAPLE_DMA);
+--- a/core/hw/maple/maple_cfg.cpp
++++ b/core/hw/maple/maple_cfg.cpp
+@@ -12,7 +12,8 @@
+ 
+ MapleInputState mapleInputState[4];
+ extern bool maple_ddt_pending_reset;
+-extern std::vector<std::pair<u32, std::vector<u32>>> mapleDmaOut;
++#include "emucap_maple.h"
++uint64_t emucap_maple_save_offset = 0, emucap_maple_load_offset = 0;
+ extern bool SDCKBOccupied;
+ 
+ void (*MapleConfigMap::UpdateVibration)(u32 port, float power, float inclination, u32 duration_ms);
+@@ -502,6 +503,7 @@
+ {
+ 	ser << maple_ddt_pending_reset;
+ 	ser << SDCKBOccupied;
++	emucap_maple_save_offset = 24 + ser.size();
+ 	ser << (u32)mapleDmaOut.size();
+ 	for (const auto& pair : mapleDmaOut)
+ 	{
+@@ -540,6 +542,7 @@
+ 	if (deser.version() >= Deserializer::V23)
+ 	{
+ 		u32 size;
++		emucap_maple_load_offset = 24 + deser.size();
+ 		deser >> size;
+ 		for (u32 i = 0; i < size; i++)
+ 		{

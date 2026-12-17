@@ -1,0 +1,138 @@
+--- a/src/api/emucap_dispatch.h
++++ b/src/api/emucap_dispatch.h
+@@ -5,5 +5,8 @@
+ void emucap_trace_render_begin(uint64_t frame);
+ void emucap_trace_render_end(void);
+ void emucap_trace_shutdown(void);
++void emucap_trace_pi_copy(struct r4300_core* r, uint32_t bus, uint32_t offset,
++    uint32_t address, uint32_t length, uint32_t backed, const uint8_t* rom,
++    const uint8_t* ram, unsigned int endian_xor);
+ void emucap_trace_native_state_loaded(void);
+ uint64_t emucap_completed_render_frames(void);
+--- a/src/device/cart/cart_rom.c
++++ b/src/device/cart/cart_rom.c
+@@ -20,6 +20,7 @@
+  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
+ #include "cart_rom.h"
++#include "api/emucap_dispatch.h"
+ 
+ #define M64P_CORE_PROTOTYPES 1
+ #include "api/callbacks.h"
+@@ -97,6 +98,7 @@
+     struct cart_rom* cart_rom = (struct cart_rom*)opaque;
+     const uint8_t* mem = cart_rom->rom;
+ 
++    uint32_t bus = cart_addr;
+     cart_addr &= CART_ROM_ADDR_MASK;
+ 
+     if (cart_addr + length < cart_rom->rom_size)
+@@ -119,6 +121,12 @@
+         }
+     }
+ 
++    /* Both backing stores have completed the actual cart-ROM PI copy. */
++    const uint32_t available = (cart_addr < cart_rom->rom_size)
++        ? (uint32_t)(cart_rom->rom_size - cart_addr) : 0;
++    emucap_trace_pi_copy(cart_rom->r4300, bus, cart_addr, dram_addr, length,
++        length < available ? length : available, mem, dram, S8);
++
+     /* invalidate cached code */
+     invalidate_r4300_cached_code(cart_rom->r4300, 0x80000000 + dram_addr, length);
+     invalidate_r4300_cached_code(cart_rom->r4300, 0xa0000000 + dram_addr, length);
+--- a/src/api/emucap_dispatch.inc
++++ b/src/api/emucap_dispatch.inc
+@@ -25,6 +25,71 @@
+ #else
+     return 0;
+ #endif
++}
++
++/* Native cart_rom_dma_write calls, generation-local even with sampling off.
++ * Accessors are only used while the emulation thread is parked. */
++#define PI_CAPACITY 128u
++#define PI_PREFIX 64u
++struct pi_copy {
++    uint64_t sequence, epoch, next, tick;
++    uint32_t bus, offset, address, length, backed, sampled;
++    uint8_t rom[PI_PREFIX], ram[PI_PREFIX];
++};
++static SDL_atomic_t pi_enabled;
++static uint64_t pi_epoch, pi_count;
++static struct pi_copy pi_ring[PI_CAPACITY];
++
++void emucap_trace_pi_copy(struct r4300_core* r, uint32_t bus, uint32_t offset,
++    uint32_t address, uint32_t length, uint32_t backed, const uint8_t* rom,
++    const uint8_t* ram, unsigned int endian_xor)
++{
++    if (!trace_supported()) return;
++    if (pi_epoch != r->debugger_epoch) {
++        pi_epoch = r->debugger_epoch;
++        pi_count = 0;
++    }
++    if (pi_count == UINT64_MAX) return;
++    uint64_t n = ++pi_count;
++    if (!SDL_AtomicGet(&pi_enabled)) return;
++    struct pi_copy* p = &pi_ring[(n - 1) % PI_CAPACITY];
++    p->sequence = n; p->epoch = pi_epoch; p->next = r->debugger_dispatches;
++    p->tick = r->debugger_count_ticks; p->bus = bus; p->offset = offset;
++    p->address = address; p->length = length; p->backed = backed;
++    p->sampled = backed < PI_PREFIX ? backed : PI_PREFIX;
++    for (uint32_t i = 0; i < p->sampled; ++i) {
++        p->rom[i] = rom[(offset + i) ^ endian_xor];
++        p->ram[i] = ram[(address + i) ^ endian_xor];
++    }
++}
++
++EXPORT int CALL DebugEmucapPiDmaEnable(int enabled)
++{
++    if (enabled && !trace_supported()) return 0;
++    SDL_AtomicSet(&pi_enabled, enabled != 0);
++    return 1;
++}
++EXPORT int CALL DebugEmucapPiDmaPosition(uint64_t* out, unsigned int n)
++{
++    if (!trace_supported() || !out || n != 3 || pi_count == UINT64_MAX) return 0;
++    struct r4300_core* r = &g_dev.r4300;
++    out[0] = r->debugger_epoch; out[1] = r->debugger_count_ticks;
++    out[2] = pi_epoch == out[0] ? pi_count : 0;
++    return 1;
++}
++EXPORT int CALL DebugEmucapPiDmaRead(uint64_t sequence, uint64_t* out, unsigned int n,
++    uint8_t* rom, uint8_t* ram, unsigned int capacity)
++{
++    if (!trace_supported() || !sequence || !out || n != 10 || !rom || !ram ||
++        capacity != PI_PREFIX || !SDL_AtomicGet(&pi_enabled)) return 0;
++    const struct pi_copy* p = &pi_ring[(sequence - 1) % PI_CAPACITY];
++    if (p->sequence != sequence || p->epoch != g_dev.r4300.debugger_epoch) return 0;
++    out[0]=p->sequence; out[1]=p->epoch; out[2]=p->next; out[3]=p->tick;
++    out[4]=p->bus; out[5]=p->offset; out[6]=p->address; out[7]=p->length;
++    out[8]=p->backed; out[9]=p->sampled;
++    memcpy(rom, p->rom, p->sampled);
++    memcpy(ram, p->ram, p->sampled);
++    return 1;
+ }
+ 
+ static void trace_release(void)
+@@ -190,6 +255,9 @@
+ 
+ void emucap_trace_shutdown(void)
+ {
++    SDL_AtomicSet(&pi_enabled, 0);
++    pi_count = pi_epoch = 0;
++    memset(pi_ring, 0, sizeof(pi_ring));
+     SDL_AtomicLock(&trace_lock);
+     restore_pending = restore_observed = 0;
+     trace_in_callback = 0;
+--- a/src/api/api_export.ver
++++ b/src/api/api_export.ver
+@@ -52,6 +52,9 @@
+ DebugEmucapTracePosition;
+ DebugEmucapTraceRestored;
+ DebugEmucapTraceRestoredRow;
++DebugEmucapPiDmaEnable;
++DebugEmucapPiDmaPosition;
++DebugEmucapPiDmaRead;
+ DebugEmucapTraceStart;
+ DebugEmucapTraceFinish;
+ DebugEmucapTracePart;

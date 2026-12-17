@@ -5,7 +5,9 @@
 //! recorded in its sidecar.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::io;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -15,6 +17,7 @@ mod profile;
 mod session;
 
 pub use profile::{MediaKind, OpenMsxProfile};
+pub(crate) use session::{firmware_digest, firmware_requirements};
 #[cfg(test)]
 use session::{
     prepare_media, resolve_firmware_inventory, validate_firmware_root, FirmwareRequirement,
@@ -29,7 +32,7 @@ use super::{
     terminate_detached, LaunchSpec, RuntimeEnv,
 };
 
-pub const REQUIRED_HOST_API: u32 = 6;
+pub const REQUIRED_HOST_API: u32 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildMetadata {
@@ -43,8 +46,112 @@ pub struct BuildMetadata {
     pub raster_patch_sha256: String,
     pub disk_state_patch_sha256: String,
     pub realtime_patch_sha256: String,
+    pub pkg_config_patch_sha256: String,
+    pub msys2_patch_sha256: String,
+    pub link_response_patch_sha256: String,
+    pub cpu_clock_patch_sha256: String,
+    pub dispatch_patch_sha256: String,
+    #[serde(default)]
+    pub fetch_slots_patch_sha256: Option<String>,
+    pub rom_fetch_patch_sha256: Option<String>,
+    pub reset_trace_patch_sha256: Option<String>,
+    pub saved_trace_patch_sha256: Option<String>,
+    pub psg_trace_patch_sha256: Option<String>,
+    pub program_patch_sha256: Option<String>,
+    pub binary_sha256: String,
     pub console_patch_sha256: String,
     pub native_patch: bool,
+}
+
+impl BuildMetadata {
+    // Keep the build script's patch order. The binary digest identifies the linked executable.
+    fn patches(&self) -> impl Iterator<Item = (&str, &str)> {
+        [
+            (
+                "OPENMSX_SDL2_COMPAT_PATCH_SHA256",
+                &self.sdl2_compat_patch_sha256,
+            ),
+            ("OPENMSX_EMUCAP_PATCH_SHA256", &self.emucap_patch_sha256),
+            (
+                "OPENMSX_FRAME_PROBE_PATCH_SHA256",
+                &self.frame_probe_patch_sha256,
+            ),
+            ("OPENMSX_RASTER_PATCH_SHA256", &self.raster_patch_sha256),
+            (
+                "OPENMSX_DISK_STATE_PATCH_SHA256",
+                &self.disk_state_patch_sha256,
+            ),
+            ("OPENMSX_REALTIME_PATCH_SHA256", &self.realtime_patch_sha256),
+            (
+                "OPENMSX_PKG_CONFIG_PATCH_SHA256",
+                &self.pkg_config_patch_sha256,
+            ),
+            ("OPENMSX_MSYS2_PATCH_SHA256", &self.msys2_patch_sha256),
+            (
+                "OPENMSX_LINK_RESPONSE_PATCH_SHA256",
+                &self.link_response_patch_sha256,
+            ),
+            ("OPENMSX_CONSOLE_PATCH_SHA256", &self.console_patch_sha256),
+            (
+                "OPENMSX_CPU_CLOCK_PATCH_SHA256",
+                &self.cpu_clock_patch_sha256,
+            ),
+            ("OPENMSX_DISPATCH_PATCH_SHA256", &self.dispatch_patch_sha256),
+        ]
+        .into_iter()
+        .map(|(key, digest)| (key, digest.as_str()))
+        .chain(
+            self.fetch_slots_patch_sha256
+                .as_deref()
+                .map(|digest| ("OPENMSX_FETCH_SLOTS_PATCH_SHA256", digest)),
+        )
+        .chain(
+            self.rom_fetch_patch_sha256
+                .as_deref()
+                .map(|digest| ("OPENMSX_ROM_FETCH_PATCH_SHA256", digest)),
+        )
+        .chain(
+            self.reset_trace_patch_sha256
+                .as_deref()
+                .map(|digest| ("OPENMSX_RESET_TRACE_PATCH_SHA256", digest)),
+        )
+        .chain(
+            self.saved_trace_patch_sha256
+                .as_deref()
+                .map(|digest| ("OPENMSX_SAVED_TRACE_PATCH_SHA256", digest)),
+        )
+        .chain(
+            self.psg_trace_patch_sha256
+                .as_deref()
+                .map(|digest| ("OPENMSX_PSG_TRACE_PATCH_SHA256", digest)),
+        )
+        .chain(
+            self.program_patch_sha256
+                .as_deref()
+                .map(|digest| ("OPENMSX_PROGRAM_PATCH_SHA256", digest)),
+        )
+    }
+
+    fn recording_host_identity(&self) -> serde_json::Value {
+        let mut patchset = Sha256::new();
+        patchset.update(b"emucap-openmsx-patch-digests-v1\0");
+        for (_, digest) in self.patches() {
+            patchset.update(digest.as_bytes());
+        }
+        serde_json::json!({
+            "upstream":self.upstream,
+            "commit":format!("{}@sha256:{}", self.version, self.archive_sha256),
+            "patchset_sha256":hex::encode(patchset.finalize()),
+            "binary_sha256":self.binary_sha256,
+            "host_api":self.host_api,
+            "reset_trace":self.reset_trace_patch_sha256.is_some(),
+            "saved_trace":self.saved_trace_patch_sha256.is_some(),
+            "program_trace":self.program_patch_sha256.is_some(),
+            "psg_trace":self.psg_trace_patch_sha256.is_some(),
+            "rom_fetch":self.rom_fetch_patch_sha256.is_some(),
+            "fetch_slots":self.fetch_slots_patch_sha256.is_some(),
+        })
+    }
 }
 
 pub struct Launch<'a> {
@@ -184,22 +291,25 @@ pub fn require_compatible_build(repo_root: &Path, binary: &Path) -> io::Result<B
         && metadata.host_api == expected_api
         && metadata.host_api == REQUIRED_HOST_API
         && metadata.archive_sha256 == required_lock_value(&lock, "OPENMSX_SHA256")?
-        && metadata.sdl2_compat_patch_sha256
-            == required_lock_value(&lock, "OPENMSX_SDL2_COMPAT_PATCH_SHA256")?
-        && metadata.emucap_patch_sha256
-            == required_lock_value(&lock, "OPENMSX_EMUCAP_PATCH_SHA256")?
-        && metadata.frame_probe_patch_sha256
-            == required_lock_value(&lock, "OPENMSX_FRAME_PROBE_PATCH_SHA256")?
-        && metadata.raster_patch_sha256
-            == required_lock_value(&lock, "OPENMSX_RASTER_PATCH_SHA256")?
-        && metadata.disk_state_patch_sha256
-            == required_lock_value(&lock, "OPENMSX_DISK_STATE_PATCH_SHA256")?
-        && metadata.realtime_patch_sha256
-            == required_lock_value(&lock, "OPENMSX_REALTIME_PATCH_SHA256")?
-        && metadata.console_patch_sha256
-            == required_lock_value(&lock, "OPENMSX_CONSOLE_PATCH_SHA256")?
         && metadata.native_patch;
-    if !matches_lock {
+    let patches_match = metadata.patches().all(|(key, digest)| {
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            && lock_value(&lock, key).as_deref() == Some(digest)
+    });
+    let mut hash = Sha256::new();
+    let mut executable = std::fs::File::open(binary)?;
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let count = executable.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    if !matches_lock || !patches_match || metadata.binary_sha256 != hex::encode(hash.finalize()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -303,7 +413,7 @@ pub fn launch(launch: &Launch<'_>) -> io::Result<Launched> {
         )
     })?;
     validate_content_for_profile(profile, launch.content)?;
-    require_compatible_build(launch.repo_root, launch.binary)?;
+    let build = require_compatible_build(launch.repo_root, launch.binary)?;
     let runtime_home = super::emu_generation_dir("openmsx", launch.port, launch.runtime)?;
     let generation_key = launch
         .runtime
@@ -331,12 +441,11 @@ pub fn launch(launch: &Launch<'_>) -> io::Result<Launched> {
     if launch.display {
         super::wake_display_before_gui_launch();
     }
-    let bridge_pid = match spawn_detached(&launch_spec(
-        launch,
-        &prepared.manifest,
-        &runtime_home,
-        &pid_file,
-    )) {
+    let spec = launch_spec(launch, &prepared.manifest, &runtime_home, &pid_file).env(
+        "EMUCAP_OPENMSX_HOST_BUILD",
+        build.recording_host_identity().to_string(),
+    );
+    let bridge_pid = match spawn_detached(&spec) {
         Ok(pid) => pid,
         Err(error) => {
             let _ = std::fs::remove_dir_all(&prepared.root);

@@ -1,0 +1,215 @@
+--- /dev/null
++++ b/pcsx2/EmuCapEEClock.h
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: GPL-3.0+
++#pragma once
++
++#include "common/Pcsx2Types.h"
++
++struct EmuCapEEClock
++{
++	u64 epoch = 0;
++	u64 tick = 0;
++};
++
++// CPU-thread only. Zero epoch means no exact interpreter execution stop.
++bool EmuCapHasEEClock();
++EmuCapEEClock EmuCapGetEEStop(u32 pc);
++void EmuCapBeginEEClockEpoch();
+--- a/pcsx2/Interpreter.cpp
++++ b/pcsx2/Interpreter.cpp
+@@ -4,6 +4,7 @@
+ #include "Common.h"
+ #include "R5900OpcodeTables.h"
+ #include "VMManager.h"
++#include "EmuCapEEClock.h"
+ #include "Elfheader.h"
+ #include "Cache.h"
+ 
+@@ -19,6 +20,26 @@
+ 
+ static int branch2 = 0;
+ static u32 cpuBlockCycles = 0;		// 3 bit fixed point version of cycle count
++static u64 s_ee_clock_epoch = 1;
++static u32 s_ee_stop_pc = 0;
++static EmuCapEEClock s_ee_stop;
++
++bool EmuCapHasEEClock()
++{
++	return Cpu == &intCpu && EmuConfig.Speedhacks.EECycleRate == 0;
++}
++
++void EmuCapBeginEEClockEpoch()
++{
++	++s_ee_clock_epoch;
++	s_ee_stop = {};
++}
++
++EmuCapEEClock EmuCapGetEEStop(u32 pc)
++{
++	return EmuCapHasEEClock() && pc == s_ee_stop_pc ? s_ee_stop : EmuCapEEClock{};
++}
++
+ static std::string disOut;
+ static bool intExitExecution = false;
+ static fastjmp_buf intJmpBuf;
+@@ -77,6 +98,15 @@
+ 		auto cond = CBreakPoints::GetBreakPointCondition(BREAKPOINT_EE, pc);
+ 		if (cond && !cond->Evaluate())
+ 			return;
++		// Delay-slot requests may stop on the preceding branch. Attribute an
++		// instruction clock only to an exact breakpoint at the current PC.
++		if (EmuCapHasEEClock() && !cpuRegs.branch && !eeEventTestIsActive &&
++			CBreakPoints::IsAddressBreakPoint(BREAKPOINT_EE, pc) &&
++			cpuRegs.cycle <= ((UINT64_MAX - cpuBlockCycles) >> 3))
++		{
++			s_ee_stop_pc = pc;
++			s_ee_stop = {s_ee_clock_epoch, (cpuRegs.cycle << 3) + cpuBlockCycles};
++		}
+ 		CBreakPoints::RecordBreakpointHit(BreakpointHitKind::Execution, pc, pc, 4);
+ 	}
+ 
+@@ -159,6 +189,7 @@
+ 
+ static void execI()
+ {
++	s_ee_stop = {};
+ 	// execI is called for every instruction so it must remains as light as possible.
+ 	// If you enable the next define, Interpreter will be much slower (around
+ 	// ~4fps on 3.9GHz Haswell vs ~8fps (even 10fps on dev build))
+--- a/pcsx2/R5900.cpp
++++ b/pcsx2/R5900.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-3.0+
+ 
+ #include "Common.h"
++#include "EmuCapEEClock.h"
+ 
+ #include "common/Path.h"
+ #include "common/StringUtil.h"
+@@ -59,6 +60,7 @@
+ 
+ void cpuReset()
+ {
++	EmuCapBeginEEClockEpoch();
+ 	std::memset(&cpuRegs, 0, sizeof(cpuRegs));
+ 	std::memset(&fpuRegs, 0, sizeof(fpuRegs));
+ 	std::memset(&tlb, 0, sizeof(tlb));
+--- a/pcsx2/SaveState.cpp
++++ b/pcsx2/SaveState.cpp
+@@ -27,6 +27,7 @@
+ #include "SIO/Sio2.h"
+ #include "SPU2/spu2.h"
+ #include "SaveState.h"
++#include "EmuCapEEClock.h"
+ #include "StateWrapper.h"
+ #include "USB/USB.h"
+ #include "VMManager.h"
+@@ -186,6 +187,8 @@
+ 	if (!FreezeTag("cpuRegs"))
+ 		return false;
+ 
++	if (IsLoading())
++		EmuCapBeginEEClockEpoch();
+ 	Freeze(cpuRegs);		// cpu regs + COP0
+ 	Freeze(psxRegs);		// iop regs
+ 	Freeze(fpuRegs);
+--- a/pcsx2/DebugTools/Breakpoints.h
++++ b/pcsx2/DebugTools/Breakpoints.h
+@@ -2,6 +2,8 @@
+ // SPDX-License-Identifier: GPL-2.0+
+ 
+ #pragma once
++
++#include "EmuCapEEClock.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -84,6 +86,7 @@
+ 	u32 address = 0;
+ 	u32 size = 0;
+ 	std::array<u64, 34> registers = {};
++	EmuCapEEClock clock;
+ };
+ 
+ struct BreakpointHitBatch
+--- a/pcsx2/DebugTools/Breakpoints.cpp
++++ b/pcsx2/DebugTools/Breakpoints.cpp
+@@ -29,6 +29,8 @@
+ 	hit.pc = pc;
+ 	hit.address = address;
+ 	hit.size = size;
++	if (kind == BreakpointHitKind::Execution)
++		hit.clock = EmuCapGetEEStop(pc);
+ 	for (int index = 0; index < 32; index++)
+ 		hit.registers[index] = r5900Debug.getRegister(EECAT_GPR, index).lo;
+ 	hit.registers[32] = r5900Debug.getHI().lo;
+--- a/pcsx2/PINE.cpp
++++ b/pcsx2/PINE.cpp
+@@ -90,7 +90,7 @@
+ #endif
+ 
+ #define PINE_EMULATOR_NAME "pcsx2"
+-#define EMUCAP_HOST_API 9
++#define EMUCAP_HOST_API 10
+ #define EMUCAP_EE_RAM_SIZE 0x02000000
+ #define EMUCAP_MAX_MEMORY_TRANSFER 0x20000
+ #define EMUCAP_MAX_FRAME_ADVANCE 5000
+@@ -1298,10 +1298,15 @@
+ 			}
+ 			case MsgEmuCapVersion:
+ 			{
+-				if (!SafetyChecks(buf_cnt, 0, ret_cnt, 4, buf_size)) [[unlikely]]
++				if (!SafetyChecks(buf_cnt, 0, ret_cnt, 8, buf_size)) [[unlikely]]
+ 					goto error;
+ 				ToResultVector(ret_buffer, static_cast<u32>(EMUCAP_HOST_API), ret_cnt);
+-				ret_cnt += 4;
++				u32 clock_supported = 0;
++				Host::RunOnCPUThread([&clock_supported]() {
++					clock_supported = EmuCapHasEEClock() ? 1 : 0;
++				}, true);
++				ToResultVector(ret_buffer, clock_supported, ret_cnt + 4);
++				ret_cnt += 8;
+ 				break;
+ 			}
+ 			case MsgEmuCapFrameProtocol:
+@@ -1413,7 +1418,7 @@
+ 			}
+ 			case MsgEmuCapEEState:
+ 			{
+-				constexpr u32 reply_size = 4 + (32 * 8) + 8 + 8;
++				constexpr u32 reply_size = 4 + (32 * 8) + 8 + 8 + 16;
+ 				if (!VMManager::HasValidVM())
+ 					goto error;
+ 				if (!SafetyChecks(buf_cnt, 0, ret_cnt, reply_size, buf_size)) [[unlikely]]
+@@ -1431,6 +1436,11 @@
+ 					ret_cnt += 8;
+ 					ToResultVector(ret_buffer, r5900Debug.getLO().lo, ret_cnt);
+ 					ret_cnt += 8;
++					const EmuCapEEClock clock = VMManager::IsEmucapExecutionParkedOnCPUThread() ?
++						EmuCapGetEEStop(r5900Debug.getPC()) : EmuCapEEClock{};
++					ToResultVector(ret_buffer, clock.epoch, ret_cnt);
++					ToResultVector(ret_buffer, clock.tick, ret_cnt + 8);
++					ret_cnt += 16;
+ 				}, true);
+ 				break;
+ 			}
+@@ -1848,7 +1858,7 @@
+ 					goto error;
+ 				BreakpointHitBatch batch;
+ 				Host::RunOnCPUThread([&batch]() { batch = CBreakPoints::TakeBreakpointHits(); }, true);
+-				constexpr u32 hit_size = 16 + (34 * 8);
++				constexpr u32 hit_size = 16 + (34 * 8) + 16;
+ 				if (!SafetyChecks(buf_cnt, 0, ret_cnt, 8 + (batch.hits.size() * hit_size), buf_size)) [[unlikely]]
+ 					goto error;
+ 				ToResultVector(ret_buffer, static_cast<u32>(batch.hits.size()), ret_cnt);
+@@ -1870,6 +1880,9 @@
+ 						ToResultVector(ret_buffer, value, ret_cnt);
+ 						ret_cnt += 8;
+ 					}
++					ToResultVector(ret_buffer, hit.clock.epoch, ret_cnt);
++					ToResultVector(ret_buffer, hit.clock.tick, ret_cnt + 8);
++					ret_cnt += 16;
+ 				}
+ 				break;
+ 			}

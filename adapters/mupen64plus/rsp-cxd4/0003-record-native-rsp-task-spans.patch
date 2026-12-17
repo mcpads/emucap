@@ -1,0 +1,148 @@
+diff --git i/emucap_rsp_trace.inc w/emucap_rsp_trace.inc
+index d68c690..97963f2 100644
+--- i/emucap_rsp_trace.inc
++++ w/emucap_rsp_trace.inc
+@@ -12,9 +12,15 @@ static uint32_t (*rsp_rows)[RSP_TRACE_WORDS];
+ static unsigned rsp_limit, rsp_size;
+ static uint64_t rsp_first;
+ static int rsp_lost, rsp_online;
++extern int (CALL *emucap_rsp_parent_probe)(uint64_t*, unsigned);
++enum { PARENT_WORDS = 10, TASK_WORDS = PARENT_WORDS + 3 };
++static uint64_t (*task_spans)[TASK_WORDS];
++static unsigned task_count;
++static int task_active;
+ 
+ EXPORT void CALL DebugEmucapRspClear(void)
+ {
++    free(task_spans); task_spans = NULL; task_count = 0; task_active = 0;
+     free(rsp_rows); rsp_rows = NULL; rsp_size = rsp_limit = 0; rsp_lost = 0;
+ }
+ 
+@@ -33,7 +39,26 @@ void emucap_rsp_task(unsigned route)
+ {
+     if (route == 1) ++rsp_gfx_bypass;
+     else if (route == 2) ++rsp_audio_bypass;
+-    else ++rsp_tasks;
++    else {
++        uint64_t task = rsp_tasks++;
++        if (!task_spans || rsp_lost) return;
++        if (task_active || task_count >= rsp_limit ||
++                emucap_rsp_parent_probe(task_spans[task_count] + 3, PARENT_WORDS) != 1) {
++            rsp_lost = 1;
++            return;
++        }
++        task_spans[task_count][0] = task;
++        task_spans[task_count][1] = rsp_ordinal;
++        task_active = 1;
++    }
++}
++
++void emucap_rsp_task_end(void)
++{
++    if (task_active && !rsp_lost) {
++        task_spans[task_count++][2] = rsp_ordinal;
++        task_active = 0;
++    }
+ }
+ 
+ EXPORT int CALL DebugEmucapRspPosition(uint64_t* out, unsigned n)
+@@ -53,11 +78,29 @@ EXPORT int CALL DebugEmucapRspStart(unsigned capacity, uint64_t* out, unsigned n
+     return 1;
+ }
+ 
++/* Task mode keeps zero-dispatch spans and uses an independent task count. */
++EXPORT int CALL DebugEmucapRspStartTasks(unsigned capacity, uint64_t* out, unsigned n)
++{
++    if (!emucap_rsp_parent_probe || !DebugEmucapRspStart(capacity, out, n)) return 0;
++    task_spans = calloc(capacity, sizeof(*task_spans));
++    if (!task_spans) { DebugEmucapRspClear(); return 0; }
++    return 1;
++}
++
++EXPORT int CALL DebugEmucapRspReadTask(unsigned index, uint64_t* out, unsigned n)
++{
++    if (!out || n != TASK_WORDS || !task_spans || rsp_lost || task_active || index >= task_count)
++        return 0;
++    memcpy(out, task_spans[index], sizeof(*task_spans));
++    return 1;
++}
++
+ static void emucap_rsp_dispatch(unsigned pc, unsigned opcode, unsigned slot)
+ {
+     if (rsp_ordinal == UINT64_MAX) { rsp_lost = 1; return; }
+     uint64_t ordinal = rsp_ordinal++;
+     if (!rsp_rows || rsp_lost) return;
++    if (task_spans && !task_active) { rsp_lost = 1; return; }
+     if (rsp_size == rsp_limit || ordinal != rsp_first + rsp_size) { rsp_lost = 1; return; }
+     uint32_t* w = rsp_rows[rsp_size++];
+     *w++ = 0x04001000 | pc; *w++ = opcode; *w++ = slot;
+@@ -74,7 +117,7 @@ static void emucap_rsp_dispatch(unsigned pc, unsigned opcode, unsigned slot)
+ EXPORT int CALL DebugEmucapRspFinish(uint64_t* out, unsigned n)
+ {
+     if (!rsp_rows || !DebugEmucapRspPosition(out,n)) return 0;
+-    return !rsp_lost && rsp_ordinal - rsp_first == rsp_size ? 1 : -2;
++    return !rsp_lost && !task_active && rsp_ordinal - rsp_first == rsp_size ? 1 : -2;
+ }
+ 
+ EXPORT int CALL DebugEmucapRspRead(unsigned index, uint32_t* out, unsigned words)
+diff --git i/module.c w/module.c
+index ae6c449..6c50441 100644
+--- i/module.c
++++ w/module.c
+@@ -112,6 +112,9 @@ void DebugMessage(int level, const char *message, ...)
+   va_end(args);
+ }
+ 
++typedef int (CALL *rsp_parent_probe)(uint64_t*, unsigned);
++rsp_parent_probe emucap_rsp_parent_probe;
++
+ EXPORT m64p_error CALL PluginStartup(m64p_dynlib_handle CoreLibHandle, void *Context,
+                                      void (*DebugCallback)(void *, int, const char *))
+ {
+@@ -128,6 +131,7 @@ EXPORT m64p_error CALL PluginStartup(m64p_dynlib_handle CoreLibHandle, void *Con
+     l_DebugCallContext = Context;
+ 
+     /* attach and call the CoreGetAPIVersions function, check Config API version for compatibility */
++    emucap_rsp_parent_probe = (rsp_parent_probe)osal_dynlib_getproc(CoreLibHandle, "DebugEmucapRspTaskContext");
+     CoreAPIVersionFunc = (ptr_CoreGetAPIVersions) osal_dynlib_getproc(CoreLibHandle, "CoreGetAPIVersions");
+     if (CoreAPIVersionFunc == NULL)
+     {
+@@ -206,6 +210,7 @@ EXPORT m64p_error CALL PluginShutdown(void)
+     if (!l_PluginInit)
+         return M64ERR_NOT_INIT;
+ 
++    emucap_rsp_parent_probe = NULL;
+     l_PluginInit = 0;
+     return M64ERR_SUCCESS;
+ }
+@@ -235,6 +240,7 @@ EXPORT m64p_error CALL PluginGetVersion(m64p_plugin_type *PluginType, int *Plugi
+ 
+ void emucap_rsp_open(void);
+ void emucap_rsp_task(unsigned route);
++void emucap_rsp_task_end(void);
+ void emucap_rsp_close(void);
+ 
+ static int repeatable_power_on(void)
+@@ -504,6 +510,9 @@ EXPORT unsigned int CALL DoRspCycles(unsigned int cycles)
+     emucap_rsp_task(0);
+ #endif
+     run_task();
++#ifdef M64P_PLUGIN_API
++    emucap_rsp_task_end();
++#endif
+ 
+ /*
+  * An optional EMMS when compiling with Intel SIMD or MMX support.
+diff --git i/rsp_api_export.ver w/rsp_api_export.ver
+index 203e9bf..797108c 100644
+--- i/rsp_api_export.ver
++++ w/rsp_api_export.ver
+@@ -6,6 +6,8 @@ RomOpen;
+ DoRspCycles;
+ DebugEmucapRspPosition;
+ DebugEmucapRspStart;
++DebugEmucapRspStartTasks;
++DebugEmucapRspReadTask;
+ DebugEmucapRspFinish;
+ DebugEmucapRspRead;
+ DebugEmucapRspClear;

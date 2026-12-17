@@ -13,16 +13,21 @@ use super::link::{
 };
 use super::runtime::{
     capture_process, control_session_key, process_state, CurrentManifest, LeaseRecord, LeaseState,
-    LeaseView, ProcessIdentity, ProcessState, RuntimeStore, TerminationRecord,
+    LeaseView, LinkEdit, ProcessIdentity, ProcessState, RuntimeStore, TerminationRecord,
 };
 
+#[path = "continuity_observation.rs"]
+mod observation;
 #[path = "continuity_state.rs"]
 mod state;
+#[path = "continuity_temporal.rs"]
+mod temporal;
 pub use state::{
     ContinuitySnapshot, EvidenceContinuity, EvidenceState, ExecutionContinuity, ExecutionState,
     FailureObservation, LinkRecord, RuntimeBinding, RuntimeBindingState, RuntimeDiagnostic,
     TemporalOperation, TemporalState, TransportContinuity, TransportState,
 };
+use temporal::{quarantined, ResponsePublication, TemporalAdmission};
 
 /// Common wrapper for direct and broker links. All durable writes are scoped to the current launch
 /// generation; records from another launch id are read as stale evidence and never merged as active.
@@ -32,7 +37,7 @@ pub struct ObservedLink<L> {
     control_key: Option<String>,
     holder: ProcessIdentity,
     current: Option<CurrentManifest>,
-    temporal_port: Option<u16>,
+    admitted: Option<TemporalAdmission>,
     record: Option<LinkRecord>,
     live_record: Option<LinkRecord>,
     runtime_binding: RuntimeBinding,
@@ -58,7 +63,7 @@ impl<L: EmulatorLink> ObservedLink<L> {
             control_key: control_session_key(),
             holder: capture_process(std::process::id()),
             current: None,
-            temporal_port: None,
+            admitted: None,
             record: None,
             live_record: None,
             runtime_binding: RuntimeBinding::default(),
@@ -133,7 +138,7 @@ impl<L: EmulatorLink> ObservedLink<L> {
             &self.inner.capabilities().identity,
             !self.inner.capabilities().methods.is_empty(),
         );
-        self.record = match self.current.as_ref() {
+        let record = match self.current.as_ref() {
             Some(current) => {
                 match self
                     .store
@@ -152,6 +157,7 @@ impl<L: EmulatorLink> ObservedLink<L> {
             }
             None => None,
         };
+        self.refresh_observations(record);
         self.adapter_failure = match self.current.as_ref() {
             Some(current) => match self.store.read_adapter_failure(port, &current.launch_id) {
                 Ok(failure) => failure,
@@ -325,15 +331,6 @@ impl<L: EmulatorLink> ObservedLink<L> {
         Ok(())
     }
 
-    fn claim_lease(&mut self) -> io::Result<LeaseView> {
-        self.refresh_runtime();
-        self.require_runtime_lookup()?;
-        if self.runtime_binding.state != RuntimeBindingState::Bound {
-            return Ok(LeaseView::unknown());
-        }
-        self.claim_lease_for(None)
-    }
-
     fn claim_lease_for(&mut self, expected_launch_id: Option<&str>) -> io::Result<LeaseView> {
         self.refresh_runtime();
         self.require_runtime_lookup()?;
@@ -352,14 +349,32 @@ impl<L: EmulatorLink> ObservedLink<L> {
                 "runtime current generation changed before lease acquisition",
             ));
         }
-        let updated = claim_generation_lease(
-            &self.store,
-            port,
-            &launch_id,
-            self.holder.clone(),
-            self.control_key.clone(),
-            None,
-        );
+        let updated = if expected_launch_id.is_none() {
+            self.store
+                .edit_current_link_json::<LinkRecord, _>(port, &launch_id, |record| {
+                    let record = match record {
+                        Some(existing)
+                            if self.owns_lease(&existing, &launch_id)
+                                && existing.temporal_operation.is_none() =>
+                        {
+                            return Ok(LinkEdit::Retain(existing))
+                        }
+                        other => other,
+                    };
+                    let claimed =
+                        claim_record_lease(record, &launch_id, &self.holder, &self.control_key)?;
+                    Ok(LinkEdit::Publish(claimed.bounded()))
+                })
+        } else {
+            claim_generation_lease(
+                &self.store,
+                port,
+                &launch_id,
+                self.holder.clone(),
+                self.control_key.clone(),
+                None,
+            )
+        };
         let updated = match updated {
             Ok(updated) => updated,
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
@@ -383,176 +398,121 @@ impl<L: EmulatorLink> ObservedLink<L> {
         Ok(view)
     }
 
-    fn ensure_mutation_lease(&mut self, method: &str, params: &Value) -> Result<(), LinkError> {
+    fn prepare_request(
+        &mut self,
+        method: &str,
+        params: &Value,
+    ) -> Result<ResponsePublication, LinkError> {
+        if !requires_control_lease(method) {
+            return Ok(ResponsePublication::Immediate);
+        }
+        if self.admitted.is_some() || params.get("_temporal_owner").is_some() {
+            return self.check_temporal_request(method, params);
+        }
         match self
-            .claim_lease()
+            .claim_lease_for(None)
             .map_err(|e| LinkError::Protocol(format!("lease: {e}")))?
             .state
         {
             LeaseState::Held => {
-                let Some((port, launch_id)) = self
-                    .current_location()
-                    .map(|(port, launch_id)| (port, launch_id.to_string()))
-                else {
-                    return Ok(());
-                };
-                let record = self
-                    .store
-                    .read_link_json::<LinkRecord>(port, &launch_id)
-                    .map_err(|e| LinkError::Protocol(format!("temporal safety metadata: {e}")))?;
-                if let Some(operation) = record.and_then(|record| record.temporal_operation) {
-                    let owned = operation.state == TemporalState::Active
-                        && operation.key.runtime == launch_id
-                        && operation.holder == self.holder
-                        && operation.control_session_key == self.control_key
-                        && params.get("_temporal_owner")
-                            == Some(
-                                &serde_json::to_value(&operation.key)
-                                    .map_err(|e| LinkError::Protocol(e.to_string()))?,
-                            )
-                        && matches!(
-                            method,
-                            "pause"
-                                | "set_input"
-                                | "step"
-                                | "step_instructions"
-                                | "step_input_polls"
-                                | "poll_events"
-                                | "begin_temporal_operation"
-                                | "finish_temporal_operation"
-                        );
-                    if !owned {
-                        return Err(LinkError::Emulator {
-                            kind: "temporal_quarantined".into(),
-                            message:
-                                "this runtime has a temporal operation without verified cleanup"
-                                    .into(),
-                        });
-                    }
+                let (port, launch_id) = self.current_location().ok_or(LinkError::Busy)?;
+                if self
+                    .record
+                    .as_ref()
+                    .is_some_and(|record| record.temporal_operation.is_some())
+                {
+                    return Err(quarantined());
                 }
-                let capsule = self
-                    .store
-                    .read_capture_json::<super::capture_capsule::CaptureCapsule>(port, &launch_id)
-                    .map_err(|error| {
-                        LinkError::Protocol(format!(
-                            "recording capture safety metadata is invalid: {error}"
-                        ))
-                    })?;
-                let Some(capsule) = capsule else {
-                    return Ok(());
-                };
-                if capsule.generation_mutation_blocker().is_none() {
-                    return Ok(());
-                }
-
-                // The recording executor persists Arming before it sends the one matching wire
-                // transaction. That exact owner/capture pair is the only mutation admitted while
-                // a nonterminal capture exists; every other request must wait for its terminal.
-                let owned_arming = method == "record_window"
-                    && capsule.state == super::capture_capsule::CaptureState::Arming
-                    && params.get("capture_id").and_then(Value::as_str)
-                        == Some(capsule.capture_id.as_str())
-                    && capsule.lease.holder == self.holder
-                    && capsule.lease.control_session_key == self.control_key;
-                if owned_arming {
-                    return Ok(());
-                }
-                Err(LinkError::Emulator {
-                    kind: "recording_quarantined".into(),
-                    message: capsule
-                        .generation_mutation_blocker()
-                        .unwrap_or_else(|| "recording capture safety is unresolved".into()),
-                })
+                self.check_capture(port, launch_id, method, params)?;
             }
-            // Before a launch generation exists there is no lease to guard; the launcher creates
-            // the generation and rotates the reclaim capability atomically with its own checks.
+            // Before a launch generation exists there is no lease to guard.
             LeaseState::Unknown
-                if self.current_location().is_none() && self.inner.has_exclusive_control() =>
-            {
-                Ok(())
-            }
-            LeaseState::Occupied | LeaseState::Available | LeaseState::Unknown => {
-                Err(LinkError::Busy)
-            }
+                if self.current_location().is_none() && self.inner.has_exclusive_control() => {}
+            _ => return Err(LinkError::Busy),
         }
+        Ok(ResponsePublication::Immediate)
     }
 
-    fn record_success(&mut self, method: &str, result: &Value) {
-        self.refresh_runtime();
-        if self.current_location().is_some()
-            && self
-                .claim_lease()
-                .map(|lease| lease.state != LeaseState::Held)
-                .unwrap_or(true)
+    fn check_capture(
+        &self,
+        port: u16,
+        launch_id: &str,
+        method: &str,
+        params: &Value,
+    ) -> Result<(), LinkError> {
+        let capsule = self
+            .store
+            .read_capture_json::<super::capture_capsule::CaptureCapsule>(port, launch_id)
+            .map_err(|error| {
+                LinkError::Protocol(format!(
+                    "recording capture safety metadata is invalid: {error}"
+                ))
+            })?;
+        let Some(capsule) = capsule else {
+            return Ok(());
+        };
+        let Some(message) = capsule.generation_mutation_blocker() else {
+            return Ok(());
+        };
+        // Arming admits exactly the capture that owns this transaction.
+        if method == "record_window"
+            && capsule.state == super::capture_capsule::CaptureState::Arming
+            && params.get("capture_id").and_then(Value::as_str) == Some(capsule.capture_id.as_str())
+            && capsule.lease.holder == self.holder
+            && capsule.lease.control_session_key == self.control_key
         {
+            return Ok(());
+        }
+        Err(LinkError::Emulator {
+            kind: "recording_quarantined".into(),
+            message,
+        })
+    }
+
+    fn record_success(
+        &mut self,
+        method: &str,
+        result: &Value,
+        publication: ResponsePublication,
+        now: u64,
+        cancelled: bool,
+    ) {
+        let mut identity = self.inner.capabilities().identity.clone();
+        identity.session_token = None;
+        // Compare exactly the identity persisted in link.json. Debugger choices
+        // live in capabilities and are skipped by EmulatorIdentity's serializer.
+        identity.state_groups.clear();
+        identity.cpu_targets.clear();
+        let success = SuccessfulResponse {
+            identity,
+            method: method.into(),
+            at: now,
+            first_at: now,
+            cancelled_step: cancelled
+                && method == "step"
+                && result["status"] == "interrupted"
+                && result["reason"] == "cancelled"
+                && result["state"] == "frozen"
+                && result["unit"] == "frames",
+        };
+        let defer = match publication {
+            ResponsePublication::Immediate => false,
+            ResponsePublication::WithCompletion => true,
+            ResponsePublication::CancelledInputRelease => self
+                .record
+                .as_ref()
+                .is_some_and(|previous| success.same_metadata(previous)),
+        };
+        if defer {
+            self.observe_temporal_success(success);
             return;
         }
-        let Some((port, launch_id)) = self
-            .current_location()
-            .map(|(port, id)| (port, id.to_string()))
-        else {
-            let now = super::runtime::now_unix_ms();
-            let mut identity = self.inner.capabilities().identity.clone();
-            identity.session_token = None;
-            let record = self.live_record.get_or_insert_with(|| {
-                LinkRecord::new(
-                    identity
-                        .launch_id
-                        .clone()
-                        .unwrap_or_else(|| "unmanaged".into()),
-                )
-            });
-            record.last_identity = Some(identity);
-            record.last_response_unix_ms = Some(now);
-            record.last_method = Some(method.into());
+        self.persist_observation(Some((&success, result)), |record| {
+            success.apply(record);
             if method == "status" {
                 record.last_status = Some(result.clone());
             }
-            record.transport_state = TransportState::Connected;
-            record.consecutive_timeouts = 0;
-            if let Some(failure) = record.last_failure.as_mut() {
-                if failure.active {
-                    failure.active = false;
-                    failure.recovered_at_unix_ms = Some(now);
-                }
-            }
-            record.updated_at_unix_ms = now;
-            self.rebuild_snapshot();
-            return;
-        };
-        let mut identity = self.inner.capabilities().identity.clone();
-        identity.session_token = None;
-        let method = method.to_string();
-        let result = result.clone();
-        let record_launch_id = launch_id.clone();
-        if let Ok(updated) =
-            self.store
-                .update_link_json::<LinkRecord, _>(port, &launch_id, move |record| {
-                    let mut record = record
-                        .filter(|record| record.launch_id == record_launch_id)
-                        .unwrap_or_else(|| LinkRecord::new(record_launch_id.clone()));
-                    let now = super::runtime::now_unix_ms();
-                    record.last_identity = Some(identity);
-                    record.last_response_unix_ms = Some(now);
-                    record.last_method = Some(method.clone());
-                    if method == "status" {
-                        record.last_status = Some(result);
-                    }
-                    record.transport_state = TransportState::Connected;
-                    record.consecutive_timeouts = 0;
-                    if let Some(failure) = record.last_failure.as_mut() {
-                        if failure.active {
-                            failure.active = false;
-                            failure.recovered_at_unix_ms = Some(now);
-                        }
-                    }
-                    record.updated_at_unix_ms = now;
-                    Ok(record.bounded())
-                })
-        {
-            self.record = Some(updated);
-        }
-        self.refresh_runtime();
+        });
     }
 
     fn record_failure(&mut self, method: &str, error: &LinkError) {
@@ -566,38 +526,16 @@ impl<L: EmulatorLink> ObservedLink<L> {
         ) {
             return;
         }
-        self.refresh_runtime();
-        if self.current_location().is_some()
-            && self
-                .claim_lease()
-                .map(|lease| lease.state != LeaseState::Held)
-                .unwrap_or(true)
-        {
-            return;
-        }
-        let connected_caps = !self.inner.capabilities().methods.is_empty();
-        let transport = if matches!(error, LinkError::Timeout) && connected_caps {
-            TransportState::Stalled
-        } else {
-            TransportState::Disconnected
-        };
-        let Some((port, launch_id)) = self
-            .current_location()
-            .map(|(port, id)| (port, id.to_string()))
-        else {
-            let now = super::runtime::now_unix_ms();
-            let unmanaged_id = self
-                .inner
-                .capabilities()
-                .identity
-                .launch_id
-                .clone()
-                .unwrap_or_else(|| "unmanaged".into());
-            let record = self
-                .live_record
-                .get_or_insert_with(|| LinkRecord::new(unmanaged_id));
-            record.transport_state = transport;
-            if matches!(error, LinkError::Timeout) {
+        let connected = !self.inner.capabilities().methods.is_empty();
+        let timeout = matches!(error, LinkError::Timeout);
+        let now = super::runtime::now_unix_ms();
+        self.persist_observation(None, |record| {
+            record.transport_state = if timeout && connected {
+                TransportState::Stalled
+            } else {
+                TransportState::Disconnected
+            };
+            if timeout {
                 record.consecutive_timeouts = record.consecutive_timeouts.saturating_add(1);
             }
             record.last_failure = Some(FailureObservation {
@@ -608,37 +546,64 @@ impl<L: EmulatorLink> ObservedLink<L> {
                 recovered_at_unix_ms: None,
             });
             record.updated_at_unix_ms = now;
-            self.rebuild_snapshot();
-            return;
-        };
-        let method = method.to_string();
-        let kind = error.kind().to_string();
-        let record_launch_id = launch_id.clone();
-        if let Ok(updated) =
-            self.store
-                .update_link_json::<LinkRecord, _>(port, &launch_id, move |record| {
-                    let mut record = record
-                        .filter(|record| record.launch_id == record_launch_id)
-                        .unwrap_or_else(|| LinkRecord::new(record_launch_id.clone()));
-                    let now = super::runtime::now_unix_ms();
-                    record.transport_state = transport;
-                    if kind == "request_timeout" {
-                        record.consecutive_timeouts = record.consecutive_timeouts.saturating_add(1);
-                    }
-                    record.last_failure = Some(FailureObservation {
-                        active: true,
-                        kind,
-                        operation: method,
-                        observed_at_unix_ms: now,
-                        recovered_at_unix_ms: None,
-                    });
-                    record.updated_at_unix_ms = now;
-                    Ok(record.bounded())
-                })
-        {
-            self.record = Some(updated);
-        }
+        });
+    }
+
+    fn persist_observation(
+        &mut self,
+        success: Option<(&SuccessfulResponse, &Value)>,
+        apply: impl Fn(&mut LinkRecord),
+    ) {
         self.refresh_runtime();
+        let (port, launch_id) = if let Some(bound) = self.current_location() {
+            bound
+        } else {
+            let id = self.inner.capabilities().identity.launch_id.clone();
+            let record = self
+                .live_record
+                .get_or_insert_with(|| LinkRecord::new(id.unwrap_or_else(|| "unmanaged".into())));
+            apply(record);
+            self.rebuild_snapshot();
+            // A lost broker can discard both its port and hello. Only an admission
+            // that is still the exact current owner may persist that disconnect.
+            let Some(active) = self.admitted.as_ref() else {
+                return;
+            };
+            if !self.inner.capabilities().methods.is_empty() {
+                return;
+            }
+            active.location()
+        };
+        // Revalidate ownership in the same critical section that publishes the
+        // observation. A stale reply cannot replace a new controller's evidence.
+        let written =
+            self.store
+                .edit_current_link_json::<LinkRecord, _>(port, launch_id, |record| {
+                    let mut record = match (&self.admitted, success, record) {
+                        (Some(active), _, record) => active.resume(port, record)?,
+                        (None, Some((reply, value)), Some(mut old))
+                            if self.owns_lease(&old, launch_id) && reply.repeats(&old, value) =>
+                        {
+                            old.last_response_unix_ms = Some(reply.at);
+                            return Ok(LinkEdit::Retain(old));
+                        }
+                        (None, _, record) => {
+                            claim_record_lease(record, launch_id, &self.holder, &self.control_key)?
+                        }
+                    };
+                    apply(&mut record);
+                    record.updated_at_unix_ms = super::runtime::now_unix_ms();
+                    Ok(LinkEdit::Publish(record.bounded()))
+                });
+        if let Ok(updated) = written {
+            if let Some(active) = self.admitted.as_mut() {
+                active.pending = None;
+            }
+            self.record = Some(updated);
+            self.rebuild_snapshot();
+        } else {
+            self.refresh_runtime();
+        }
     }
 
     fn failure_context_value(&self) -> Value {
@@ -673,6 +638,31 @@ impl<L: EmulatorLink> ObservedLink<L> {
     }
 }
 
+struct SuccessfulResponse {
+    identity: EmulatorIdentity,
+    method: String,
+    at: u64,
+    first_at: u64,
+    cancelled_step: bool,
+}
+
+impl SuccessfulResponse {
+    fn apply(&self, record: &mut LinkRecord) {
+        record.last_identity = Some(self.identity.clone());
+        record.last_response_unix_ms = Some(self.at);
+        record.last_method = Some(self.method.clone());
+        record.transport_state = TransportState::Connected;
+        record.consecutive_timeouts = 0;
+        if let Some(failure) = record.last_failure.as_mut() {
+            if failure.active {
+                failure.active = false;
+                failure.recovered_at_unix_ms = Some(self.first_at);
+            }
+        }
+        record.updated_at_unix_ms = self.at;
+    }
+}
+
 pub(crate) fn claim_generation_lease(
     store: &RuntimeStore,
     port: u16,
@@ -681,63 +671,78 @@ pub(crate) fn claim_generation_lease(
     control_key: Option<String>,
     compatibility_token: Option<String>,
 ) -> io::Result<LinkRecord> {
-    let record_launch_id = launch_id.to_string();
-    let compatibility_store = store.clone();
-    store.update_current_link_json::<LinkRecord, _>(port, launch_id, move |record| {
-        if record
+    store.update_current_link_json::<LinkRecord, _>(port, launch_id, |record| {
+        let record = claim_record_lease(record, launch_id, &holder, &control_key)?;
+        if let Some(token) = compatibility_token.as_deref() {
+            store.write_compatibility_token(port, token)?;
+        }
+        Ok(record.bounded())
+    })
+}
+
+fn claim_record_lease(
+    record: Option<LinkRecord>,
+    launch_id: &str,
+    holder: &ProcessIdentity,
+    control_key: &Option<String>,
+) -> io::Result<LinkRecord> {
+    if record.as_ref().is_some_and(|r| {
+        r.temporal_operation
             .as_ref()
-            .is_some_and(|r| r.temporal_operation.is_some() && r.launch_id != record_launch_id)
-        {
+            .is_some_and(|op| r.launch_id != launch_id || op.key.runtime != launch_id)
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "temporal marker belongs to a mismatched runtime record",
+        ));
+    }
+    let mut record = record
+        .filter(|record| record.launch_id == launch_id)
+        .unwrap_or_else(|| LinkRecord::new(launch_id.to_owned()));
+    let now = super::runtime::now_unix_ms();
+    match record.lease.as_mut() {
+        Some(lease) if &lease.holder == holder && &lease.control_session_key != control_key => {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "temporal marker belongs to a mismatched runtime record",
+                io::ErrorKind::WouldBlock,
+                "runtime lease belongs to a different control session in this process",
             ));
         }
-        let mut record = record
-            .filter(|record| record.launch_id == record_launch_id)
-            .unwrap_or_else(|| LinkRecord::new(record_launch_id.clone()));
-        let now = super::runtime::now_unix_ms();
-        match record.lease.as_mut() {
-            Some(lease) if lease.holder == holder => {
-                lease.refreshed_at_unix_ms = now;
+        Some(lease) if &lease.holder == holder => {
+            lease.refreshed_at_unix_ms = now;
+        }
+        Some(lease) => match process_state(&lease.holder) {
+            ProcessState::Alive => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "runtime lease is held by a live controller",
+                ));
             }
-            Some(lease) => match process_state(&lease.holder) {
-                ProcessState::Alive => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "runtime lease is held by a live controller",
-                    ));
-                }
-                ProcessState::Exited => {
-                    *lease = LeaseRecord {
-                        control_session_key: control_key.clone(),
-                        holder: holder.clone(),
-                        acquired_at_unix_ms: now,
-                        refreshed_at_unix_ms: now,
-                    };
-                }
-                ProcessState::Unknown => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "runtime lease cannot be reclaimed safely",
-                    ));
-                }
-            },
-            None => {
-                record.lease = Some(LeaseRecord {
+            ProcessState::Exited => {
+                *lease = LeaseRecord {
                     control_session_key: control_key.clone(),
                     holder: holder.clone(),
                     acquired_at_unix_ms: now,
                     refreshed_at_unix_ms: now,
-                });
+                };
             }
+            ProcessState::Unknown => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "runtime lease cannot be reclaimed safely",
+                ));
+            }
+        },
+        None => {
+            record.lease = Some(LeaseRecord {
+                control_session_key: control_key.clone(),
+                holder: holder.clone(),
+                acquired_at_unix_ms: now,
+                refreshed_at_unix_ms: now,
+            });
         }
-        record.updated_at_unix_ms = now;
-        if let Some(token) = compatibility_token.as_deref() {
-            compatibility_store.write_compatibility_token(port, token)?;
-        }
-        Ok(record.bounded())
-    })
+    }
+    record.updated_at_unix_ms = now;
+    Ok(record)
 }
 
 fn runtime_binding(
@@ -839,12 +844,16 @@ impl<L: EmulatorLink> EmulatorLink for ObservedLink<L> {
     }
 
     fn call(&mut self, method: &str, params: Value) -> Result<Value, LinkError> {
-        if requires_control_lease(method) {
-            self.ensure_mutation_lease(method, &params)?;
-        }
+        let publication = self.prepare_request(method, &params)?;
         let result = self.inner.call(method, params);
         match &result {
-            Ok(value) => self.record_success(method, value),
+            Ok(value) => self.record_success(
+                method,
+                value,
+                publication,
+                super::runtime::now_unix_ms(),
+                false,
+            ),
             Err(error) => self.record_failure(method, error),
         }
         result
@@ -858,15 +867,19 @@ impl<L: EmulatorLink> EmulatorLink for ObservedLink<L> {
         control: &ProgressCallControl,
     ) -> Result<Value, LinkError> {
         self.check_temporal_deadline(control)?;
-        if requires_control_lease(method) {
-            self.ensure_mutation_lease(method, &params)?;
-        }
+        let publication = self.prepare_request(method, &params)?;
         self.check_temporal_deadline(control)?;
         let result = self
             .inner
             .call_with_progress(method, params, observer, control);
         match &result {
-            Ok(value) => self.record_success(method, value),
+            Ok(value) => self.record_success(
+                method,
+                value,
+                publication,
+                super::runtime::now_unix_ms(),
+                control.cancellation.is_cancelled(),
+            ),
             Err(error) => self.record_failure(method, error),
         }
         result
@@ -876,46 +889,7 @@ impl<L: EmulatorLink> EmulatorLink for ObservedLink<L> {
         &mut self,
         key: &super::reconnect::cancellation::OperationKey,
     ) -> Result<(), LinkError> {
-        key.validate()
-            .map_err(|e| LinkError::Protocol(e.to_string()))?;
-        self.ensure_mutation_lease("begin_temporal_control", &serde_json::json!({}))?;
-        let (port, runtime) = self.current_location().ok_or_else(|| LinkError::Emulator {
-            kind: "unsupported".into(),
-            message: "temporal control requires a durable bound runtime".into(),
-        })?;
-        if runtime != key.runtime {
-            return Err(LinkError::Protocol("temporal runtime mismatch".into()));
-        }
-        let key = key.clone();
-        let holder = self.holder.clone();
-        let control_session_key = self.control_key.clone();
-        let updated = self
-            .store
-            .update_current_link_json::<LinkRecord, _>(port, &key.runtime.clone(), move |record| {
-                let mut record =
-                    record.ok_or_else(|| io::Error::other("runtime lease record missing"))?;
-                if record.launch_id != key.runtime
-                    || record.temporal_operation.is_some()
-                    || !record.lease.as_ref().is_some_and(|lease| {
-                        lease.holder == holder && lease.control_session_key == control_session_key
-                    })
-                {
-                    return Err(io::Error::other("temporal admission ownership changed"));
-                }
-                record.temporal_operation = Some(TemporalOperation {
-                    key,
-                    holder,
-                    control_session_key,
-                    state: TemporalState::Active,
-                });
-                record.updated_at_unix_ms = super::runtime::now_unix_ms();
-                Ok(record.bounded())
-            })
-            .map_err(|e| LinkError::Protocol(format!("persist temporal admission: {e}")))?;
-        self.record = Some(updated);
-        self.temporal_port = Some(port);
-        self.rebuild_snapshot();
-        Ok(())
+        self.admit_temporal(key)
     }
 
     fn finish_temporal_control(
@@ -923,61 +897,7 @@ impl<L: EmulatorLink> EmulatorLink for ObservedLink<L> {
         key: &super::reconnect::cancellation::OperationKey,
         verified: bool,
     ) -> Result<(), LinkError> {
-        self.refresh_runtime();
-        if verified {
-            self.require_runtime_lookup()
-                .map_err(|e| LinkError::Protocol(e.to_string()))?;
-        }
-        let port = self
-            .temporal_port
-            .or_else(|| self.current_location().map(|(port, _)| port))
-            .ok_or_else(|| LinkError::Protocol("temporal runtime location missing".into()))?;
-        if verified && self.inner.capabilities().identity.launch_id.as_deref() != Some(&key.runtime)
-        {
-            return Err(LinkError::Protocol(
-                "verified temporal cleanup belongs to another runtime".into(),
-            ));
-        }
-        let holder = self.holder.clone();
-        let control_key = self.control_key.clone();
-        let updated = self
-            .store
-            .update_current_link_json::<LinkRecord, _>(port, &key.runtime, |record| {
-                let mut record =
-                    record.ok_or_else(|| io::Error::other("temporal record missing"))?;
-                if record.launch_id != key.runtime
-                    || !record.lease.as_ref().is_some_and(|lease| {
-                        lease.holder == holder && lease.control_session_key == control_key
-                    })
-                {
-                    return Err(io::Error::other("temporal completion lease changed"));
-                }
-                let operation = record
-                    .temporal_operation
-                    .as_mut()
-                    .ok_or_else(|| io::Error::other("temporal owner missing"))?;
-                if operation.key != *key
-                    || operation.holder != holder
-                    || operation.control_session_key != control_key
-                    || operation.state != TemporalState::Active
-                {
-                    return Err(io::Error::other("temporal completion ownership changed"));
-                }
-                if verified {
-                    record.temporal_operation = None;
-                } else {
-                    operation.state = TemporalState::Unverified;
-                }
-                record.updated_at_unix_ms = super::runtime::now_unix_ms();
-                Ok(record.bounded())
-            })
-            .map_err(|e| LinkError::Protocol(format!("persist temporal completion: {e}")))?;
-        self.record = Some(updated);
-        if verified {
-            self.temporal_port = None;
-        }
-        self.rebuild_snapshot();
-        Ok(())
+        self.complete_temporal(key, verified)
     }
 
     fn attachment_id(&self) -> Option<&str> {
@@ -1012,6 +932,18 @@ impl<L: EmulatorLink> EmulatorLink for ObservedLink<L> {
 
     fn session_token(&self) -> Option<&str> {
         self.inner.session_token()
+    }
+
+    fn stage_broker_launch(
+        &mut self,
+        id: &str,
+    ) -> Result<Option<super::broker_link::BrokerBinding>, LinkError> {
+        self.inner.stage_broker_launch(id)
+    }
+
+    fn finish_broker_launch(&mut self, committed: bool) {
+        self.inner.finish_broker_launch(committed);
+        self.refresh_runtime();
     }
 
     fn stage_reclaim_token(&mut self, token: &str) -> Result<bool, LinkError> {
@@ -1063,6 +995,7 @@ pub(crate) fn is_read_only(method: &str) -> bool {
     matches!(
         method,
         "hello"
+            | "read_irq_transitions"
             | "read_input_polls"
             | "status"
             | "get_state"

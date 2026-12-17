@@ -1,0 +1,225 @@
+diff --git a/desmume/src/armcpu.cpp b/desmume/src/armcpu.cpp
+index b0d98b3..908d553 100644
+--- a/desmume/src/armcpu.cpp
++++ b/desmume/src/armcpu.cpp
+@@ -18,6 +18,7 @@
+ 
+ #ifdef GDB_STUB
+ void emucap_gdbstub_decoder_input(unsigned cpu);
++void emucap_gdbstub_decoder_done(unsigned cpu);
+ void emucap_gdbstub_opcode_fetched(unsigned cpu, unsigned pc, unsigned width);
+ #endif
+ #include <stdlib.h>
+@@ -698,6 +699,7 @@ u32 armcpu_exec()
+ 		else
+ 			cExecute = 1; // If condition=false: 1S cycle
+ #ifdef GDB_STUB
++		emucap_gdbstub_decoder_done(PROCNUM);
+ 		if ( ARMPROC.post_ex_fn != NULL) {
+ 			/* call the external post execute function */
+ 			ARMPROC.post_ex_fn(ARMPROC.post_ex_fn_data, ARMPROC.instruct_adr, 0);
+@@ -723,6 +725,7 @@ u32 armcpu_exec()
+ 	cExecute = thumb_instructions_set[PROCNUM][ARMPROC.instruction>>6](ARMPROC.instruction);
+ 
+ #ifdef GDB_STUB
++	emucap_gdbstub_decoder_done(PROCNUM);
+ 	if ( ARMPROC.post_ex_fn != NULL) {
+ 		/* call the external post execute function */
+ 		ARMPROC.post_ex_fn( ARMPROC.post_ex_fn_data, ARMPROC.instruct_adr, 1);
+diff --git a/desmume/src/gdbstub/EmucapKeyReads.h b/desmume/src/gdbstub/EmucapKeyReads.h
+new file mode 100644
+index 0000000..c0b60af
+--- /dev/null
++++ b/desmume/src/gdbstub/EmucapKeyReads.h
+@@ -0,0 +1,119 @@
++// Accessed on the scheduler thread or under its verified park. Only data reads made
++// inside a decoded guest instruction can enter here; debugger reads and DMA bypass it.
++struct EmucapKeyRead {
++  u64 sequence, global, local, tick;
++  u32 cpu, pc, opcode, address, width, original, mask, applied, replayed;
++};
++struct EmucapKeyPlan { u32 cpu, address, width, value; };
++static std::vector<EmucapKeyRead> key_reads;
++static std::vector<EmucapKeyPlan> key_plan;
++static u64 key_count, key_start, key_frame, key_epoch;
++static unsigned key_consumed;
++static bool key_armed, key_closed, key_lost, key_executing[2];
++static const unsigned KEY_LIMIT = 16384;
++
++static u32 emucap_key_mask(unsigned cpu, u32 address, unsigned width, bool &selected) {
++  selected = false;
++  u32 mask = 0;
++  for (unsigned i = 0; i < width; ++i) {
++    u32 byte = address + i;
++    if (byte == 0x04000130 || byte == 0x04000131) {
++      selected = true;
++      mask |= (byte == 0x04000130 ? 0xffU : 3U) << (8*i);
++    } else if (cpu == 1 && (byte == 0x04000136 || byte == 0x04000137)) {
++      selected = true;
++      // Only physical X/Y buttons may be replaced. Keep pen, lid and debug bits.
++      if (byte == 0x04000136) mask |= 3U << (8*i);
++    }
++  }
++  return mask;
++}
++
++static u32 emucap_key_read(gdb_stub_state *stub, u32 address, unsigned width, u32 value) {
++  if ((address & ~7U) != 0x04000130) return value;
++  const unsigned cpu = stub == emucap_gdb_stubs[0] ? 0 : 1;
++  if (!key_executing[cpu] || (cpu == 0 && (address & ~0x3fffU) == MMU.DTCMRegion)) return value;
++  bool selected;
++  u32 mask = emucap_key_mask(cpu, address, width, selected);
++  if (!selected) return value;
++  u64 sequence = key_count++;
++  if (!key_armed || key_closed || key_lost || key_epoch != emucap_scheduler_epoch) return value;
++  if (key_reads.size() >= KEY_LIMIT) { key_lost = true; return value; }
++  u32 applied = value;
++  bool replayed = false;
++  if (!key_plan.empty()) {
++    if (key_consumed == key_plan.size()) { key_lost = true; return value; }
++    const auto &plan = key_plan[key_consumed];
++    if (plan.cpu != cpu || plan.address != address || plan.width != width ||
++        ((plan.value ^ value) & ~mask) != 0) { key_lost = true; return value; }
++    applied = plan.value;
++    ++key_consumed;
++    replayed = true;
++  }
++  key_reads.push_back({sequence, emucap_global_ordinal-1, emucap_cpu_ordinals[cpu]-1,
++    emucap_dispatch_start_tick[cpu], cpu, emucap_decoder_input[cpu].pc,
++    emucap_decoder_input[cpu].opcode, address, width, value, mask, applied, u32(replayed)});
++  return applied;
++}
++
++static std::string emucap_keys_command(const char *cmd, bool parked, bool interpreter) {
++  if (!strcmp(cmd,"Version")) return interpreter ? "NDK1" : "NONE";
++  if (!parked || !interpreter) return "OFF_FENCE";
++  if (!strcmp(cmd,"Clear")) {
++    key_reads.clear(); key_plan.clear(); key_armed = key_lost = false; key_consumed = 0;
++    return "OK";
++  }
++  if (!emucap_fenced || emucap_fence.epoch != emucap_scheduler_epoch ||
++      emucap_fence.tick[0] != nds_arm9_timer || emucap_fence.tick[1] != nds_arm7_timer) return "OFF_FENCE";
++  if (!strcmp(cmd,"Cursor")) return std::to_string(key_count) + " " + std::to_string(emucap_fence.global) +
++      " " + std::to_string(emucap_fence.epoch);
++  if (!strncmp(cmd,"Arm:",4)) {
++    const char *args = cmd+4;
++    u64 frame, epoch, count;
++    if (!emucap_read_decimal(args,frame,',') || !emucap_read_decimal(args,epoch,',') ||
++        !emucap_read_decimal(args,count,0) || key_armed || emucap_mask != 3 || frame != emucap_fence.frame ||
++        epoch != emucap_fence.epoch || count != key_count) return "OFF_FENCE";
++    key_reads.clear(); key_plan.clear(); key_consumed = 0; key_armed = true; key_closed = key_lost = false;
++    key_start=count; key_frame=frame; key_epoch=epoch;
++    return "OK";
++  }
++  if (!key_armed || key_epoch != emucap_fence.epoch) return "OFF_FENCE";
++  if (!strncmp(cmd,"Plan:",5)) {
++    if (key_frame != emucap_fence.frame || !key_plan.empty()) return "OFF_FENCE";
++    const char *args=cmd+5;
++    std::vector<EmucapKeyPlan> entries;
++    while (*args) {
++      u64 cpu,address,width,value;
++      if (!emucap_read_decimal(args,cpu,',') || !emucap_read_decimal(args,address,',') ||
++          !emucap_read_decimal(args,width,',') || !emucap_read_decimal(args,value,';') ||
++          cpu>1 || address>UINT32_MAX || value>UINT32_MAX || (width!=1 && width!=2 && width!=4) ||
++          address%width || entries.size()>=1024) return "BAD_ARGS";
++      bool selected;
++      emucap_key_mask(cpu,address,width,selected);
++      if (!selected || (width<4 && value>=(1ULL<<(width*8)))) return "BAD_ARGS";
++      entries.push_back({u32(cpu),u32(address),u32(width),u32(value)});
++    }
++    if (entries.empty()) return "BAD_ARGS";
++    key_plan.swap(entries);
++    return "OK";
++  }
++  if (emucap_fence.frame != key_frame+1 || key_lost || key_consumed != key_plan.size() ||
++      key_count-key_start != key_reads.size()) return "TRACE_LOST";
++  if (!strcmp(cmd,"Finish")) return std::to_string(key_reads.size());
++  if (!strncmp(cmd,"Part:",5)) {
++    const char *args=cmd+5; u64 offset,count;
++    if (!emucap_read_decimal(args,offset,',') || !emucap_read_decimal(args,count,0) ||
++        !count || count>256 || offset>key_reads.size() || count>key_reads.size()-offset) return "BAD_ARGS";
++    std::string out;
++    for (u64 i=offset; i<offset+count; ++i) {
++      const auto &r=key_reads[i];
++      for (u64 n : std::array<u64,13>{{r.sequence,r.global,r.local,r.tick,r.cpu,r.pc,r.opcode,
++          r.address,r.width,r.original,r.mask,r.applied,r.replayed}}) {
++        if (!out.empty()) out += ' ';
++        out += std::to_string(n);
++      }
++    }
++    return out;
++  }
++  return "BAD_ARGS";
++}
+diff --git a/desmume/src/gdbstub/gdbstub.cpp b/desmume/src/gdbstub/gdbstub.cpp
+index cb07def..93ccaa7 100644
+--- a/desmume/src/gdbstub/gdbstub.cpp
++++ b/desmume/src/gdbstub/gdbstub.cpp
+@@ -81,6 +81,8 @@ struct EmucapDecoderInput {
+ };
+ static EmucapDecoderInput emucap_decoder_input[2];
+ static char emucap_instruction_stop[2][256];
++#include "EmucapKeyReads.h"
++void emucap_gdbstub_decoder_done(unsigned cpu) { key_executing[cpu] = false; }
+ 
+ static bool emucap_interpreter_active() {
+ #ifdef HAVE_JIT
+@@ -93,6 +95,7 @@ static bool emucap_interpreter_active() {
+ void emucap_gdbstub_decoder_input(unsigned cpu) {
+   const armcpu_t &core = cpu == 0 ? NDS_ARM9 : NDS_ARM7;
+   emucap_trace_dispatch(cpu, core);
++  key_executing[cpu] = true;
+   if (!emucap_gdb_stubs[cpu] || !emucap_gdb_stubs[cpu]->active) return;
+   emucap_decoder_input[cpu] = {emucap_dispatch_start_tick[cpu], emucap_scheduler_epoch, core.instruct_adr, core.instruction, core.CPSR.bits.T ? 2U : 4U};
+ }
+@@ -205,6 +208,7 @@ static bool emucap_shared_halt_verified() {
+ // Requests the stub answers while the guest runs: they read or set pacing and override counters
+ // only, so they neither touch guest state nor need a stopped CPU.
+ static bool emucap_running_safe_packet(const uint8_t *packet) {
++  if (strcmp((const char *)packet, "qEmucap,keysVersion") == 0) return true;
+   if (strcmp((const char *)packet, "qEmucap,traceVersion") == 0) return true;
+   if (strcmp((const char *)packet, "qEmucap,decodeVersion") == 0) return true;
+   if (strcmp((const char *)packet, "qEmucap,clockVersion") == 0) return true;
+@@ -553,6 +557,7 @@ static void emucap_stop_sibling_gdb_stubs(struct gdb_stub_state *source) {
+ 
+ void emucap_gdbstub_vblank_start_complete() {
+   emucap_frame_step.clock++;
++  if (key_armed) key_closed = true;
+   emucap_trace_vblank(emucap_vblank_clock.fetch_add(1, std::memory_order_relaxed) + 1);
+   if (emucap_frame_step.terminal != EMUCAP_FRAME_STEP_RUNNING)
+     return;
+@@ -1436,6 +1441,10 @@ processPacket_gdb( SOCKET_TYPE sock, const uint8_t *packet,
+           emucap_shared_halt_verified() ? "parked" : "running",
+           (unsigned long long)emucap_vblank_clock.load());
+     }
++    else if (!strncmp((const char *)packet, "qEmucap,keys", 12)) {
++      emucap_big_reply = emucap_keys_command((const char *)packet + 12, emucap_shared_halt_verified(), emucap_interpreter_active());
++      emucap_have_big_reply = true; send_reply = 0;
++    }
+     else if (!strncmp((const char *)packet, "qEmucap,trace", 13)) {
+       emucap_big_reply = emucap_trace_command((const char *)packet + 13, emucap_shared_halt_verified(), emucap_interpreter_active());
+       emucap_have_big_reply = true;
+@@ -2385,6 +2394,7 @@ gdb_read8( void *data, uint32_t adr) {
+ 
+   /* pass down to the CPU's memory interface */
+   value = stub->cpu_memio->read8( stub->cpu_memio->data, adr);
++  value = emucap_key_read(stub, adr, 1, value);
+ 
+   breakpoint = check_breaks_gdb( stub, stub->read_breakpoints, adr, 1,
+                                  STOP_RWATCHPOINT);
+@@ -2404,6 +2414,7 @@ gdb_read16( void *data, uint32_t adr) {
+ 
+   /* pass down to the CPU's memory interface */
+   value = stub->cpu_memio->read16( stub->cpu_memio->data, adr);
++  value = emucap_key_read(stub, adr, 2, value);
+ 
+   breakpoint = check_breaks_gdb( stub, stub->read_breakpoints, adr, 2,
+                                  STOP_RWATCHPOINT);
+@@ -2422,6 +2433,7 @@ gdb_read32( void *data, uint32_t adr) {
+ 
+   /* pass down to the CPU's memory interface */
+   value = stub->cpu_memio->read32( stub->cpu_memio->data, adr);
++  value = emucap_key_read(stub, adr, 4, value);
+ 
+   breakpoint = check_breaks_gdb( stub, stub->read_breakpoints, adr, 4,
+                                  STOP_RWATCHPOINT);

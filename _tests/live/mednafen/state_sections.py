@@ -12,10 +12,16 @@ class StateSections:
         assert 32 <= native_size <= len(data)
         self.history = data[native_size:]
         if self.history:
-            assert len(self.history) >= 104 and self.history[:8] == b'ECHSTATE'
+            extra = {
+                b'ECHSTATE': 0, b'ECHSSFRM': 48, b'ECHFXFRM': 113,
+                b'ECHWSCPU': 48, b'ECHWSFRM': 48,
+                b'ECHNGCPU': 48, b'ECHNGFRM': 48,
+                b'ECHPSCPU': 48, b'ECHPSFRM': 48,
+            }[self.history[:8]]
+            assert len(self.history) >= 104 + extra
             assert hashlib.sha256(data[:-32]).digest() == data[-32:]
             lengths = struct.unpack_from('<QQQQ', self.history, 40)
-            assert 72 + sum(lengths) + 32 == len(self.history)
+            assert 72 + extra + sum(lengths) + 32 == len(self.history)
         data = data[:native_size]
         offset = 32 + width * height * 3
         self.prefix = data[:offset]

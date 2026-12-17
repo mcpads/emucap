@@ -404,7 +404,7 @@ fn pacing_observes_concurrent_stop_and_preserves_its_event() {
             !diverged,
             hex::encode(concat!(
                 "0\n",
-                "1|1|x|16384|-|-|1,2,3,4,5,6,7,8,9,10,16384,65534,11,12,1,1|m,16,2,aabb|"
+                "1|1|x|16384|-|-|1,2,3,4,5,6,7,8,9,10,16384,65534,11,12,1,1|m,16,2,aabb||00000000000000000000000000@9600"
             )),
         ));
         commands.lock().unwrap().clear();

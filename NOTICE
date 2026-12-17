@@ -81,6 +81,9 @@ Dolphin
 
 Mupen64Plus
   Upstream: https://github.com/mupen64plus
+  Optional RSP: separately fetched rsp-cxd4 2.6.0. CC0-1.0 interpreter,
+                GPL-2.0-or-later platform files, optional MIT sse2neon header.
+                See adapters/mupen64plus/LICENSE.
   Pinned source: 2.6.0 (core b0d68c20f49b8f833afa21450e0e8874c87c13c4)
   License: GNU GPL version 2 for the core and selected plugins; representative
            source-file headers permit version 2 or later. Bundled components

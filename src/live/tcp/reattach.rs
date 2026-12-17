@@ -49,6 +49,12 @@ pub(super) fn returned_generation(
             });
         }
     };
+    if current.broker_binding.is_some() {
+        return Err(LinkError::Emulator {
+            kind: "dedicated_broker_required".into(),
+            message: "restart Control with the original dedicated broker configuration".into(),
+        });
+    }
     if current.process_state() != runtime::ProcessState::Alive {
         return Err(LinkError::Emulator {
             kind: "execution_not_alive".into(),

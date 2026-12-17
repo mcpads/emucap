@@ -8,10 +8,32 @@ local READ = {hello=true, status=true, get_rom_info=true, poll_events=true,
 local function same(a,b)
   return a and b and a.runtime==b.runtime and a.owner_id==b.owner_id and a.operation_id==b.operation_id
 end
+local function observation(hooks, request)
+  local p=request.params._observe_breakpoint
+  if not hooks.breakpoints or type(p)~='table' or not request.parent
+    or math.type(p.breakpoint_id)~='integer' or p.breakpoint_id<1
+    or math.type(p.hits)~='integer' or p.hits<1 or p.hits>64 then
+    return nil,'expected a breakpoint id and 1 to 64 hits'
+  end
+  local bp=hooks.breakpoints[p.breakpoint_id]
+  -- mirror_refs identifies a direct CPU callback, including translated bus windows.
+  if not bp or bp.registration_failed or bp.pause_on_hit or not bp.mirror_refs
+    or not ({exec=true,read=true,write=true})[bp.kind] then
+    return nil,'select an installed nonpausing CPU exec, read or write breakpoint'
+  end
+  local bytes=0
+  local specs=bp.snapshot_specs or {}
+  for _,spec in ipairs(specs) do bytes=bytes+spec.len end
+  if #specs*p.hits>256 or bytes*p.hits>65536 then
+    return nil,'observation exceeds 256 slices or 65536 snapshot bytes'
+  end
+  return {bp=bp,hits=p.hits,events={},dropped=hooks.dropped()}
+end
 function M.new(runtime, host, hooks)
   local owner = assert(Owner.new(runtime))
   local attachment, broker, pinned, epoch
   local child, pause, cleanup, stop_deadline, generation
+  local audio_owned = false
   local self = {}
   local function observe()
     local ok,s = pcall(host.getControlState)
@@ -68,6 +90,7 @@ function M.new(runtime, host, hooks)
   function self:disconnected()
     local old=attachment; attachment=nil
     if old then
+      if hooks.detached then hooks.detached() end
       local ok,plan=owner:detach(old)
       if not ok then fail(plan); return end
       if plan then start_cleanup(plan) end
@@ -82,19 +105,45 @@ function M.new(runtime, host, hooks)
   function self:owns_parent() return owner:active_key()~=nil end
   function self:retired() return owner:is_retired() end
   function self:input_failure(message) fail(message) end
-  function self:interrupt(why, bp)
+  function self:interrupt(why, bp, cpu)
     if not child then return false end
+    if child.driver:stop_deadline() then return true end
     child.breakpoint_id=bp
-    local ok,err=child.driver:cancel(why)
+    local ok,err=child.driver:cancel(why, cpu)
     stop_deadline=stop_deadline or child.driver:stop_deadline()
     if not ok then fail(err) end
+    return true
+  end
+  function self:selects(bp)
+    return child and child.observation and child.observation.bp==bp
+      and not child.driver:stop_deadline()
+  end
+  function self:collect(bp,event)
+    if not self:selects(bp) then return false end
+    local batch=child.observation
+    local clock=event.processor_observation and event.processor_observation.clock
+    if not clock or not clock.valid then
+      self:interrupt('observation_error',nil,bp.target and bp.target.native)
+      return true
+    end
+    batch.events[#batch.events+1]=event
+    if #batch.events==batch.hits then
+      self:interrupt('breakpoint',bp.id,bp.target and bp.target.native)
+    end
     return true
   end
   function self:decorate(r)
     r.control_session_lifecycle=true
     r.temporal_cancellation_capability={methods=hooks.array({'step','step_instructions'}),
       control_service_ms=50,stop_host_ms=5000}
-    if r.methods then r.methods[#r.methods+1]='cancel_operation' end
+    if r.methods then
+      r.methods[#r.methods+1]='cancel_operation'
+      if hooks.breakpoints then r.methods[#r.methods+1]='observe_breakpoint' end
+      if type(host.captureSnesAudio)=='function' and hooks.audio_supported then
+        r.methods[#r.methods+1]='record_audio'
+        r.methods[#r.methods+1]='capture_audio'
+      end
+    end
     return r
   end
   function self:poll()
@@ -105,6 +154,11 @@ function M.new(runtime, host, hooks)
       if r then
         if r.stop_deadline_ms then stop_deadline=stop_deadline or r.stop_deadline_ms end
         r.frame=hooks.frame(); r.breakpoint_id=child.breakpoint_id
+        local batch=child.observation
+        if batch then
+          r.observation={breakpoint_id=batch.bp.id,requested_hits=batch.hits,
+            events=hooks.array(batch.events),other_events_dropped=hooks.dropped()-batch.dropped}
+        end
         hooks.stopped(r)
         reply(child.request,r)
         child=nil
@@ -125,6 +179,13 @@ function M.new(runtime, host, hooks)
       end
       if plan then
         local ok,err=owner:authorize_cleanup(plan); if not ok then fail(err); return end
+        if audio_owned then
+          local called,result=pcall(host.captureSnesAudio,'discard',0,0)
+          if not called or type(result)~='table' or result.outcome~='empty' then
+            fail('audio cleanup failed'); return
+          end
+          audio_owned=false
+        end
         local released={}
         for port in pairs(plan.input_ports) do
           s=observe()
@@ -159,6 +220,7 @@ function M.new(runtime, host, hooks)
       if cleanup or child or pause then hooks.disconnect(); return nil end
       if attachment and not broker then
         if owner:active_key() then hooks.disconnect(); return nil end
+        if hooks.detached then hooks.detached() end
         owner:detach(attachment); attachment=nil
       end
       local ok; ok,err=owner:attach(e.attachment)
@@ -218,6 +280,39 @@ function M.new(runtime, host, hooks)
     if r.parent then ok,err=owner:authorize(attachment,r.parent)
     else ok,err=owner:authorize_unscoped(attachment,READ[r.method]==true) end
     if not ok then reply(r,err,'busy'); return nil end
+    if r.method=='capture_audio' then
+      if not r.parent or not hooks.audio_supported or type(host.captureSnesAudio)~='function' then
+        reply(r,'owned SNES audio capture required','unsupported'); return nil
+      end
+      local p=r.params
+      local first=p.max_sample_frames or p.offset or 0
+      local count=p.sample_frames or 0
+      if math.type(first)~='integer' or math.type(count)~='integer' or first<0 or count<0
+        or first>16777216 or count>4096
+        or not ({begin=true,stop=true,discard=true,read=true,status=true})[p.action] then
+        reply(r,'invalid audio request','bad_params'); return nil
+      end
+      local native=observe()
+      if not native or not native.halted then reply(r,'native halt required','not_paused'); return nil end
+      if p.action=='begin' then
+        if audio_owned or first<1 or first>16777216 then reply(r,'invalid audio admission','bad_state'); return nil end
+        generation=native.generation
+        ok,err=owner:effect(attachment,r.parent)
+        if not ok then reply(r,err,'bad_state'); return nil end
+        audio_owned=true -- Lost native acknowledgement still requires cleanup.
+      elseif not audio_owned then reply(r,'no owned audio capture','bad_state'); return nil end
+      local called,result=pcall(host.captureSnesAudio,p.action,first,count)
+      if not called or type(result)~='table' then reply(r,tostring(result),'audio_capture_failed'); return nil end
+      if p.action=='discard' and result.outcome=='empty' then audio_owned=false end
+      if result.pcm then
+        result.hex=result.pcm:gsub('.',function(c) return string.format('%02x',string.byte(c)) end)
+        result.pcm=nil
+      end
+      reply(r,result); return nil
+    end
+    if r.params._observe_breakpoint~=nil and (not r.child or not r.parent or r.method~='step') then
+      reply(r,'observation requires an owned frame advance','bad_params'); return nil
+    end
     if r.child then
       if stop_deadline then reply(r,'cancelled parent awaits cleanup','busy'); return nil end
       if r.child.runtime~=runtime or hooks.legacy_busy() then reply(r,'invalid controlled execution admission','bad_state'); return nil end
@@ -226,10 +321,16 @@ function M.new(runtime, host, hooks)
       count=math.tointeger(count) -- legacy step accepts integral JSON float syntax
       local s=observe()
       if not s or not s.halted then reply(r,'native halt required','not_paused'); return nil end
+      local batch
+      if r.params._observe_breakpoint~=nil then
+        if unit~='frames' then reply(r,'frame bound required','bad_params'); return nil end
+        batch,why=observation(hooks,r)
+        if not batch then reply(r,why,'bad_params'); return nil end
+      end
       generation=s.generation
       if r.parent then owner:effect(attachment,r.parent) end
       hooks.advancing()
-      child={request=r,key=r.child,driver=Advance.new(host,unit,count)}
+      child={request=r,key=r.child,observation=batch,driver=Advance.new(host,unit,count,r.params._cpu_type)}
       return nil
     end
     if r.parent and not READ[r.method] then

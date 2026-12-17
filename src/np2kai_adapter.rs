@@ -19,8 +19,12 @@ use crate::live::protocol::{ProtocolError, Request, Response, PROTOCOL_VERSION};
 
 mod debug;
 mod ffi;
+mod marked;
 mod observation;
 mod operations;
+mod opna;
+mod recording;
+mod rtc;
 mod support;
 
 use ffi::*;
@@ -169,6 +173,8 @@ struct StateIdentity {
     patchset_sha256: String,
     build_profile: String,
     frontend_build: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rtc_conditions_sha256: Option<String>,
     state_sha256: String,
 }
 
@@ -189,10 +195,16 @@ pub struct Np2kaiHost {
     runtime_home: PathBuf,
     held_buttons: BTreeSet<String>,
     controlled_start: bool,
+    fixed_rtc: bool,
     frozen: bool,
     initialized: bool,
     video_fresh: bool,
     frame: u64,
+    recording: Option<crate::live::recording_capability::RecordingCapability>,
+    recording_progress: crate::live::reconnect::owned::RecordingProgress,
+    last_recording: Option<Value>,
+    recording_media_changed: bool,
+    issued_mark: bool,
     fps: f64,
     loaded: bool,
     core_initialized: bool,
@@ -224,7 +236,17 @@ impl Np2kaiHost {
         patchset_sha256: &str,
         build_profile: &str,
     ) -> Np2kaiResult<Self> {
+        let controlled_start = std::env::var("EMUCAP_START_FROZEN").ok().as_deref() == Some("1");
+        let launch_id = std::env::var("EMUCAP_LAUNCH_ID")
+            .ok()
+            .filter(|s| !s.is_empty());
+        let fixed_rtc = rtc::requested(
+            std::env::var_os("EMUCAP_NP2KAI_RTC_MODE").as_deref(),
+            controlled_start,
+            launch_id.as_deref(),
+        )?;
         validate_content(content_path)?;
+        let content_path = content_path.canonicalize()?;
         if !core_path.is_file() {
             return Err(Np2kaiError::BadParams(format!(
                 "NP2kai core not found: {}",
@@ -307,7 +329,14 @@ impl Np2kaiHost {
             (api.set_input_state)(input_state_callback);
             (api.init)();
         }
-        let content_c = path_cstring(content_path)?;
+        if fixed_rtc {
+            if let Err(error) = rtc::configure(&api) {
+                unsafe { (api.deinit)() };
+                clear_callback_state();
+                return Err(error);
+            }
+        }
+        let content_c = path_cstring(&content_path)?;
         let game_info = RetroGameInfo {
             path: content_c.as_ptr(),
             data: ptr::null(),
@@ -333,12 +362,29 @@ impl Np2kaiHost {
             )));
         }
 
-        let content_path = content_path.canonicalize()?;
         let content_size = content_path.metadata()?.len();
         let content_sha1 = crate::rom::sha1_of_file(&content_path)?;
         let content_sha256 = sha256_file(&content_path)?;
-        let controlled_start = std::env::var("EMUCAP_START_FROZEN").ok().as_deref() == Some("1");
-        Ok(Self {
+        let recording = if launch_id.is_some() && api.record.is_some() {
+            Some(recording::capability(
+                fixed_rtc,
+                fixed_rtc && api.marked.is_some(),
+                fixed_rtc && api.record.is_some_and(|r| r.launch.is_some()),
+                fixed_rtc
+                    && firmware_sha256 == crate::bundle::np2kai_reset_stream::FIRMWARE
+                    && api
+                        .record
+                        .is_some_and(|r| r.reset_enable.is_some() && r.reset_edge.is_some()),
+            )?)
+        } else {
+            None
+        };
+        let mut host = Self {
+            recording,
+            recording_progress: Default::default(),
+            last_recording: None,
+            recording_media_changed: false,
+            issued_mark: false,
             api,
             content_path,
             content_size,
@@ -351,10 +397,11 @@ impl Np2kaiHost {
             build_profile: build_profile.to_string(),
             frontend_build: crate::build_identity::BUILD_HASH.to_string(),
             name: std::env::var("EMUCAP_NAME").ok(),
-            launch_id: std::env::var("EMUCAP_LAUNCH_ID").ok(),
+            launch_id,
             runtime_home: runtime_home.to_path_buf(),
             held_buttons: BTreeSet::new(),
             controlled_start,
+            fixed_rtc,
             frozen: controlled_start,
             initialized: false,
             video_fresh: false,
@@ -375,7 +422,17 @@ impl Np2kaiHost {
             producer_ownership: None,
             control_unverified: false,
             boundary_seq: 0,
-        })
+        };
+        if host.fixed_rtc && host.recording.is_some() {
+            if let Some(api) = host.api.opna {
+                // The first libretro run configures and resets the board without dispatching the guest.
+                host.ensure_initialized()?;
+                if unsafe { (api.eligible)() } == 1 {
+                    opna::extend_capability(host.recording.as_mut().unwrap())?;
+                }
+            }
+        }
+        Ok(host)
     }
 
     pub fn is_running(&self) -> bool {
@@ -418,6 +475,8 @@ impl Np2kaiHost {
         let result = match request.method.as_str() {
             "hello" => self.hello(),
             "status" => self.status(),
+            "record_window" if self.recording.is_some() => self.record_window(&request.params),
+            "abort_recording" if self.recording.is_some() => Ok(json!({"status":"not_active"})),
             "get_rom_info" => self.get_rom_info(),
             "read_memory" => self.read_memory(&request.params),
             "read_memory_batch" => self.read_memory_batch(&request.params),
@@ -448,6 +507,8 @@ impl Np2kaiHost {
             "press_buttons" => self.press_buttons(&request.params),
             "move_pointer" => self.move_pointer(&request.params),
             "screenshot" => self.screenshot(),
+            "save_state_marked" => self.save_marked(&request.params),
+            "calibrate_saved_dispatch" => self.calibrate_marked(&request.params),
             "save_state" => self.save_state(&request.params),
             "load_state" => self.load_state(&request.params),
             "reset" => self.reset(),

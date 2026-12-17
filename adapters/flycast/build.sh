@@ -147,6 +147,7 @@ echo "→ Flycast work tree 준비: $SRC (source: $UPSTREAM)"
 patch -d "$SRC" -p1 < "$HERE/patches/0001-bound-cocoa-display-link-wait.patch"
 patch -d "$SRC" -p1 < "$HERE/patches/0002-preserve-interpreter-timing-state.patch"
 patch -d "$SRC" -p1 < "$HERE/patches/0003-renderer-observation-fence.patch"
+patch -d "$SRC" -p1 < "$HERE/patches/0004-observe-sh4-decoded-dispatch.patch"
 cp "$HERE/emucap_sdl_swap_wait.h" "$SRC/core/deps/SDL/src/video/cocoa/"
 
 # 공용 빌드 env 정규화(macOS homebrew LLVM 오염 걷어내기 — Apple clang/Cocoa 빌드가 깨지지 않도록).
@@ -159,21 +160,23 @@ inject_check() {  # 주입이 실제로 들어갔는지 검증(조용한 실패 
 
 # 1. 어댑터 소스 복사
 cp "$HERE/emucap.cpp" "$HERE/emucap.h" "$HERE/emucap_input.h" "$HERE/emucap_pacing.h" "$HERE/emucap_failure.cpp" "$HERE/emucap_failure.h" "$SRC/core/"
-cp "$HERE/emucap_state.h" "$HERE/emucap_render_fence.h" "$SRC/core/"
-cp "$HERE/../_common/emucap_pattern.h" "$SRC/core/"
-cp "$HERE/../_common/emucap_front_auth.h" "$SRC/core/"
-cp "$HERE/../_common/emucap_atomic_file.h" "$SRC/core/"
-cp "$HERE/../_common/emucap_native_failure.cpp" "$HERE/../_common/emucap_native_failure.h" "$SRC/core/"
+patch -d "$SRC" -p1 < "$HERE/patches/0009-observe-aica-arm7-interpreter.patch"
+patch -d "$SRC" -p1 < "$HERE/patches/0010-archive-sh4-direct-aica-stores.patch"
+cp "$HERE/emucap_aica_trace.h" "$HERE/emucap_aica_window.h" "$SRC/core/"
+cp "$HERE/emucap_sh4_dispatch.h" "$HERE/emucap_state.h" "$HERE/emucap_render_fence.h" "$SRC/core/"
+cp "$HERE/emucap_sha256.c" "$HERE/emucap_record_window.h" "$HERE/emucap_recording_identity.h" "$HERE/emucap_saved_state.h" "$HERE/emucap_maple.h" "$SRC/core/"
+RECORDING_PATCHSET_SHA256="$(perl "$HERE/recording-build.pl" stage "$SRC/core")"
 echo "→ emucap.cpp/.h + input ownership + failure serializers 복사: $SRC/core/"
 # 빌드 hash: 이 .app이 어느 emucap 커밋에서 빌드됐는지 hello/status.emulator_build로 알린다(사용자가 git
 # HEAD와 대조해 재빌드 필요 여부 확인 — build-time 임베드라 재빌드 안 하면 옛 hash 그대로). 미커밋이면 -dirty.
 BUILD_HASH="$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 git -C "$HERE" diff --quiet HEAD -- \
-  build.sh patches/0001-bound-cocoa-display-link-wait.patch emucap_sdl_swap_wait.h \
+  build.sh recording-build.pl patches/0001-bound-cocoa-display-link-wait.patch emucap_sdl_swap_wait.h \
   patches/0002-preserve-interpreter-timing-state.patch emucap_state.h \
   patches/0003-renderer-observation-fence.patch emucap_render_fence.h \
+  patches/0004-observe-sh4-decoded-dispatch.patch emucap_sh4_dispatch.h \
   emucap.cpp emucap.h emucap_input.h emucap_pacing.h emucap_failure.cpp emucap_failure.h \
-  ../_common/emucap_front_auth.h ../_common/emucap_pattern.h ../_common/emucap_atomic_file.h ../_common/emucap_native_failure.cpp ../_common/emucap_native_failure.h \
+  ../_common/emucap_recording_sink.cpp ../_common/emucap_recording_sink.h ../_common/emucap_front_auth.h ../_common/emucap_pattern.h ../_common/emucap_atomic_file.h ../_common/emucap_native_failure.cpp ../_common/emucap_native_failure.h \
   2>/dev/null || BUILD_HASH="${BUILD_HASH}-dirty"
 BUILD_HASH="${BUILD_HASH}@flycast-${FLYCAST_COMMIT:0:12}"
 SWAP_PATCH_SHA256="$(cat "$HERE/patches/0001-bound-cocoa-display-link-wait.patch" "$HERE/emucap_sdl_swap_wait.h" | { if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi; } | awk '{print $1}')"
@@ -194,6 +197,16 @@ FENCE_PATCH_SHA256="$(cat "$HERE/patches/0003-renderer-observation-fence.patch" 
   exit 1
 }
 BUILD_HASH="${BUILD_HASH}+fence-${FENCE_PATCH_SHA256}"
+DISPATCH_PATCH_SHA256="$(cat "$HERE/patches/0004-observe-sh4-decoded-dispatch.patch" "$HERE/emucap_sh4_dispatch.h" "$HERE/emucap.h" "$HERE/emucap.cpp" | { if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi; } | awk '{print $1}')"
+[ "$DISPATCH_PATCH_SHA256" = "$(lock_value FLYCAST_DISPATCH_PATCH_SHA256)" ] || {
+  echo "ERROR: Flycast SH4 dispatch patch digest mismatch: $DISPATCH_PATCH_SHA256" >&2
+  exit 1
+}
+BUILD_HASH="${BUILD_HASH}+dispatch-${DISPATCH_PATCH_SHA256}"
+[ "$RECORDING_PATCHSET_SHA256" = "$(lock_value FLYCAST_RECORDING_PATCHSET_SHA256)" ] || {
+  echo "ERROR: Flycast recording patchset digest mismatch: $RECORDING_PATCHSET_SHA256" >&2; exit 1;
+}
+BUILD_HASH="${BUILD_HASH}+recording-${RECORDING_PATCHSET_SHA256}"
 
 printf '#define EMUCAP_BUILD_HASH "%s"\n' "$BUILD_HASH" > "$SRC/core/emucap_build.h"
 
@@ -299,6 +312,11 @@ perl -0777 -pi -e 's/(\t+)(u32 op = ReadNexOp\(\);\n\n\t+ExecuteOpcode\(op\);\n\
 inject_check 'emucap_crash_pc_hook' "$SRC/core/hw/sh4/interpr/sh4_interpreter.cpp"
 echo "→ sh4_interpreter.cpp always-on fatal PC ring 훅 주입"
 
+# The requested reset is asynchronous. Invalidate coordinates at the native reset itself.
+perl -0777 -pi -e 's/(void Sh4Interpreter::Reset\(bool hard\)\n\{)/${1}\n\temucap_clock_new_epoch();/' \
+  "$SRC/core/hw/sh4/interpr/sh4_interpreter.cpp"
+inject_check 'emucap_clock_new_epoch();' "$SRC/core/hw/sh4/interpr/sh4_interpreter.cpp"
+
 # 2f. sh4_interpreter Run() 루프 exec breakpoint 훅: 매 명령 실행 전 pc가 BP면 그 자리에서 정지(명령-정밀).
 #    armed(전역 bool)가 false면 bool 한 번만 봐서 핫루프 비용 0. Run()의 inner do{}만 노린다(delay slot 제외).
 perl -0777 -pi -e 's/(#include [^\n]*\n)/${1}#include "emucap.h"\n/ unless m{emucap\.h}' \
@@ -341,8 +359,17 @@ grep -Fq '(uint32_t)CCN_EXPEVT, (uint32_t)CCN_INTEVT, (uint32_t)CCN_TEA' \
 }
 echo "→ sh4_interrupts.cpp blocked exception exact-capture/quarantine 훅 주입"
 
+# Apply the nested SLEEP park after the pinned outer-loop hook anchors.
+patch -d "$SRC" -p1 < "$HERE/patches/0005-bind-recording-firmware-media.patch"
+patch -d "$SRC" -p1 < "$HERE/patches/0006-fixed-profile-boot-rtc.patch"
+patch -d "$SRC" -p1 < "$HERE/patches/0007-tag-standard-pad-dma-publication.patch"
+patch -d "$SRC" -p1 < "$HERE/patches/0008-park-before-direct-elf-fetch.patch"
+patch -d "$SRC" -p1 < "$HERE/patches/0011-archive-aica-g2-wave-dma.patch"
+patch -d "$SRC" -p1 < "$HERE/patches/0012-fixed-aica-neutral-maple-topology.patch"
+cp "$HERE/emucap_wave_dma.h" "$SRC/core/"
+
 # 3. CMakeLists에 emucap sources 추가(core 'main' target_sources 블록의 nullDC.cpp 뒤).
-perl -0777 -pi -e 's{(\n\t\tcore/nullDC\.cpp\n)}{$1\t\tcore/emucap.cpp\n} unless m{core/emucap\.cpp}' \
+perl -0777 -pi -e 's{(\n\t\tcore/nullDC\.cpp\n)}{$1\t\tcore/emucap.cpp\n\t\tcore/emucap_recording_sink.cpp\n\t\tcore/emucap_sha256.c\n} unless m{core/emucap\.cpp}' \
   "$SRC/CMakeLists.txt"
 perl -0777 -pi -e 's{(\n\t\tcore/emucap\.cpp\n)}{$1\t\tcore/emucap_failure.cpp\n} unless m{core/emucap_failure\.cpp}' \
   "$SRC/CMakeLists.txt"
@@ -365,9 +392,9 @@ echo "→ CMakeLists.txt target_sources에 emucap + failure serializers 추가"
 
 # 3b. macOS 필수 빌드 픽스(클린 upstream엔 없음 — 텍스처 디버그 mods와 무관한 빌드 자체 픽스).
 #     (1) enable_language(OBJC): macOS는 .mm(Objective-C)라 OBJC 언어 활성 없으면 generate가
-#         'CMAKE_OBJC_COMPILE_OBJECT 미설정'으로 실패한다. (2) zlib: -lz → CommandLineTools libz.tbd(여러 SDK).
+#         'CMAKE_OBJC_COMPILE_OBJECT 미설정'으로 실패한다. (2) zlib: -lz → 현재 macOS SDK의 libz.tbd.
 #     APPLE 블록(set(ZLIB_LIBRARY ...)) 안에 주입하므로 macOS에서만 적용된다.
-perl -0777 -pi -e 's{set\(ZLIB_LIBRARY "-lz"}{set(ZLIB_LIBRARY "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/lib/libz.tbd"} unless m{libz\.tbd}' \
+perl -0777 -pi -e 's{set\(ZLIB_LIBRARY "-lz"}{set(ZLIB_LIBRARY "\$\{CMAKE_OSX_SYSROOT\}/usr/lib/libz.tbd"} unless m{libz\.tbd}' \
   "$SRC/CMakeLists.txt"
 perl -0777 -pi -e 's/(set\(ZLIB_LIBRARY [^\n]*\n)/${1}\tenable_language(OBJC)\n/ unless m{enable_language\(OBJC\)}' \
   "$SRC/CMakeLists.txt"
@@ -433,7 +460,7 @@ if [ ! -f "$SRC/build/CMakeCache.txt" ]; then
   if [ "$(uname -s)" = "Darwin" ]; then
     # env는 emucap_scrub_build_env가 이미 정규화. -DCMAKE_*_COMPILER로 Apple clang까지 명시 고정.
     cmake -S "$SRC" -B "$SRC/build" -DCMAKE_BUILD_TYPE=Release -DENABLE_GDB_SERVER=ON -DUSE_VULKAN=OFF \
-      -DUSE_BREAKPAD=OFF -DUSE_HOST_SDL=OFF -DCMAKE_OSX_ARCHITECTURES=arm64 \
+      -DUSE_BREAKPAD=OFF -DUSE_HOST_SDL=OFF -DCMAKE_OSX_ARCHITECTURES="$(uname -m)" -DCMAKE_OSX_SYSROOT="$(xcrun --sdk macosx --show-sdk-path)" \
       -DCMAKE_C_COMPILER=/usr/bin/clang -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
       -DCMAKE_OBJC_COMPILER=/usr/bin/clang -DCMAKE_OBJCXX_COMPILER=/usr/bin/clang++
   else
@@ -450,9 +477,15 @@ if [ "$(uname -s)" = "Darwin" ] && ! grep -q '^USE_HOST_SDL:BOOL=OFF$' "$SRC/bui
 fi
 cmake --build "$SRC/build" -j"$JOBS"
 if [ -x "$SRC/build/Flycast.app/Contents/MacOS/Flycast" ]; then
+  perl "$HERE/recording-build.pl" sidecar "$SRC/build/Flycast.app/Contents/MacOS/Flycast" "$FLYCAST_COMMIT" "$RECORDING_PATCHSET_SHA256"
   echo "✓ 빌드 완료: $SRC/build/Flycast.app/Contents/MacOS/Flycast"
+elif [ -x "$SRC/build/flycast.exe" ]; then
+  perl "$HERE/recording-build.pl" sidecar "$SRC/build/flycast.exe" "$FLYCAST_COMMIT" "$RECORDING_PATCHSET_SHA256"
+  echo "✓ 빌드 완료: $SRC/build/flycast.exe"
 elif [ -x "$SRC/build/flycast" ]; then
+  perl "$HERE/recording-build.pl" sidecar "$SRC/build/flycast" "$FLYCAST_COMMIT" "$RECORDING_PATCHSET_SHA256"
   echo "✓ 빌드 완료: $SRC/build/flycast"
 else
-  echo "✓ 빌드 완료: $SRC/build"
+  echo "ERROR: Flycast executable missing from $SRC/build" >&2
+  exit 1
 fi

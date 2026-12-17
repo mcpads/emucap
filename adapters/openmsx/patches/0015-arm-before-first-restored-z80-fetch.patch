@@ -1,0 +1,272 @@
+--- a/src/cpu/EmucapZ80Trace.hh
++++ b/src/cpu/EmucapZ80Trace.hh
+@@ -30,7 +30,7 @@
+ 	};
+ 
+ 	void newEpoch() {
+-		resetReady = false;
++		resetReady = savedReady = false;
+ 		clear();
+ 		last = {};
+ 		ordinal = 0;
+@@ -44,7 +44,8 @@
+ 		const auto n = ordinal;
+ 		if (ordinal < std::numeric_limits<uint64_t>::max()) ++ordinal;
+ 		if (state != State::ARMED) return;
+-		if (n == ordinal || rows.size() == capacity || pendingByte) {
++		if (n == ordinal || rows.size() == capacity || pendingByte ||
++		    (savedArmed && !n && (tick != opening.tick || cpu.getPC() != savedPC))) {
+ 			state = State::FAILED;
+ 			return;
+ 		}
+@@ -91,7 +92,7 @@
+ 			bool valid = frame > 0 && opening.frame == frame - 1 && opening.epoch == epoch &&
+ 			             tick >= opening.tick && ordinal >= opening.ordinal &&
+ 			             ordinal - opening.ordinal == rows.size();
+-			state = valid ? State::SEALED : State::FAILED;
++			state = valid && (!savedArmed || !rows.empty()) ? State::SEALED : State::FAILED;
+ 			closing = last;
+ 		}
+ 	}
+@@ -116,17 +117,42 @@
+ 		}
+ 		return {0, 0, resetTick, epoch};
+ 	}
++	void loaded(uint64_t tick, uint16_t pc) {
++		savedTick = tick;
++		savedPC = pc;
++		savedReady = true;
++	}
++	Fence savedPosition(int frame, uint64_t now, uint16_t pc) const {
++		if (!savedReady || resetReady || state != State::IDLE || ordinal != 0 ||
++		    last.frame >= 0 || frame < 0 || !epoch || epoch == std::numeric_limits<uint64_t>::max() ||
++		    now != savedTick || pc != savedPC) {
++			throw CommandException("Z80 is not at the restored instruction boundary");
++		}
++		return {frame, ordinal, now, epoch};
++	}
++	std::string startSaved(Fence restored, int frame, int bound) {
++		if (restored.frame != frame) throw CommandException("VDP trace frame changed");
++		auto result = arm(restored, bound);
++		savedArmed = true;
++		return result;
++	}
+ 	std::string start(int frame, int bound, uint64_t now, bool reset = false) {
++		auto source = reset ? resetPosition(now) : position(now);
++		if (source.frame != frame) throw CommandException("VDP trace frame changed");
++		return arm(source, bound);
++	}
++private:
++	std::string arm(Fence source, int bound) {
+ 		if (state != State::IDLE || bound < 1 || unsigned(bound) > MAX_ROWS)
+ 			throw CommandException("invalid Z80 trace state or record bound");
+-		opening = reset ? resetPosition(now) : position(now);
+-		if (opening.frame != frame) throw CommandException("VDP trace frame changed");
++		opening = source;
+ 		rows.reserve(unsigned(bound));
+ 		capacity = unsigned(bound);
+ 		state = State::ARMED;
+-		resetReady = false;
++		resetReady = savedReady = false;
+ 		return opening.text();
+ 	}
++public:
+ 	std::string finish() const {
+ 		if (state != State::SEALED || pendingByte)
+ 			throw CommandException("Z80 trace incomplete or record bound exceeded");
+@@ -152,6 +178,7 @@
+ 	}
+ 	void clear() {
+ 		rows.clear();
++		savedArmed = false;
+ 		romBase = 0;
+ 		pendingByte = false;
+ 		state = State::IDLE;
+@@ -165,7 +192,9 @@
+ 	State state = State::IDLE;
+ 	unsigned capacity = 0;
+ 	bool pendingByte = false, resetReady = false;
+-	uint64_t resetTick = 0;
++	uint64_t resetTick = 0, savedTick = 0;
++	uint16_t savedPC = 0;
++	bool savedReady = false, savedArmed = false;
+ 	uint8_t romMapper = 0;
+ 	uintptr_t romBase = 0;
+ 	size_t rawSize = 0, totalSize = 0;
+--- a/src/cpu/CPUCore.cc
++++ b/src/cpu/CPUCore.cc
+@@ -4450,6 +4450,10 @@
+ 		ar.serialize("nmiEdge", nmiEdge);
+ 	}
+ 
++	if constexpr (Archive::IS_LOADER && !T::IS_R800) {
++		emucapTrace.loaded((getCurrentTime() - EmuTime::zero()).length(), getPC());
++	}
++
+ 	// Don't serialize:
+ 	// - IRQStatus, NMIStatus:
+ 	//     the IRQHelper deserialization makes sure these get the right value
+--- a/src/cpu/MSXCPU.cc
++++ b/src/cpu/MSXCPU.cc
+@@ -7,6 +7,7 @@
+ 
+ #include "MSXMotherBoard.hh"
+ #include "MSXRom.hh"
++#include "VDP.hh"
+ #include "Debugger.hh"
+ #include "Scheduler.hh"
+ #include "IntegerSetting.hh"
+@@ -391,6 +392,17 @@
+ 	if (cpu.r800) throw CommandException("Z80-only machine required");
+ 	auto& trace = cpu.z80->emucapTrace;
+ 	auto now = (cpu.z80->getCurrentTime() - EmuTime::zero()).length();
++	if ((tokens.size() == 3 && tokens[2] == "saved_position") ||
++	    (tokens.size() == 5 && tokens[2] == "start_saved")) {
++		auto* vdp = dynamic_cast<VDP*>(cpu.motherboard.findDevice("VDP"));
++		if (!vdp) throw CommandException("missing native VDP");
++		auto pos = trace.savedPosition(vdp->getEmucapFrameCount(), now, cpu.z80->getPC());
++		if (tokens.size() == 3) { result = pos.text(); return; }
++		auto frame = tokens[3].getOptionalInt(), bound = tokens[4].getOptionalInt();
++		if (!frame || !bound) throw CommandException("invalid saved Z80 frame or row bound");
++		result = trace.startSaved(pos, *frame, *bound);
++		return;
++	}
+ 	if (tokens.size() >= 4 && (tokens[2] == "rom_info" || tokens[2] == "rom_part" ||
+ 	                          (tokens[2] == "start_rom" || tokens[2] == "start_reset_rom"))) {
+ 		auto* device = dynamic_cast<MSXRom*>(cpu.motherboard.findDevice(tokens[3].getString()));
+--- a/src/MSXMotherBoard.hh
++++ b/src/MSXMotherBoard.hh
+@@ -277,6 +277,11 @@
+ 		bool consumed = false;
+ 	};
+ 	std::optional<RestoreDiskImage> restoreDiskImage;
++	struct RestoreCart {
++		std::string path, mapper, sha1;
++		bool consumed = false;
++	};
++	std::optional<RestoreCart> restoreCart;
+ 
+ 	template<typename Archive>
+ 	void serialize(Archive& ar, unsigned version);
+--- a/src/config/HardwareConfig.hh
++++ b/src/config/HardwareConfig.hh
+@@ -58,6 +58,8 @@
+ 	[[nodiscard]] const std::string& getName() const { return name; }
+ 	[[nodiscard]] const std::string& getConfigName() const { return hwName; }
+ 	[[nodiscard]] std::string_view getRomFilename() const;
++	[[nodiscard]] std::string emucapCartDigest(std::string_view path) const;
++	[[nodiscard]] const XMLElement& emucapCartDevice() const;
+ 	[[nodiscard]] const XMLElement& getDevicesElem() const;
+ 	[[nodiscard]] XMLElement& getDevicesElem();
+ 	[[nodiscard]] Type getType() const { return type; }
+--- a/src/config/HardwareConfig.cc
++++ b/src/config/HardwareConfig.cc
+@@ -6,6 +6,8 @@
+ #include "DeviceFactory.hh"
+ #include "FileOperations.hh"
+ #include "MSXCPUInterface.hh"
++#include "MSXRom.hh"
++#include "sha1.hh"
+ #include "MSXMotherBoard.hh"
+ #include "TclArgParser.hh"
+ #include "XMLException.hh"
+@@ -152,6 +154,27 @@
+ 	return f->getData();
+ }
+ 
++const XMLElement& HardwareConfig::emucapCartDevice() const
++{
++	const XMLElement* node = &getConfig();
++	for (auto tag : {"devices", "primary", "secondary", "ROM"}) {
++		if (node->numChildren() != 1) throw MSXException("Expected one cartridge device");
++		node = &node->getChild(tag);
++	}
++	return *node;
++}
++
++std::string HardwareConfig::emucapCartDigest(std::string_view path) const
++{
++	const auto* device = devices.size() == 1 ? dynamic_cast<const MSXRom*>(devices.front().get()) : nullptr;
++	if (!device) throw MSXException("Expected one loaded cartridge ROM");
++	const auto& rom = device->emucapRom();
++	auto raw = rom.rawFileSize();
++	if (!raw || raw > rom.data().size() || rom.getFilename() != path)
++		throw MSXException("Expected exact staged raw cartridge backing");
++	return SHA1::calc(rom.data().first(raw)).toString();
++}
++
+ HardwareConfig::HardwareConfig(MSXMotherBoard& motherBoard_, std::string hwName_)
+ 	: motherBoard(motherBoard_)
+ 	, hwName(std::move(hwName_))
+@@ -505,6 +528,20 @@
+ 		} else {
+ 			// already set because this is an extension
+ 		}
++		if (auto& binding = motherBoard.restoreCart; binding && hwName == "rom") {
++			if (binding->consumed) throw MSXException("Multiple saved cartridge devices");
++			const auto& device = emucapCartDevice();
++			if (device.getChildData("mappertype") != binding->mapper)
++				throw MSXException("Saved cartridge mapper differs");
++			auto& rom = getConfig().getChild("devices").getChild("primary").getChild("secondary")
++			                       .getChild("ROM").getChild("rom");
++			if (rom.numChildren() != 3 || rom.getChildData("resolvedSha1") != binding->sha1)
++				throw MSXException("Saved raw cartridge digest or configuration differs");
++			auto* path = config.allocateString(binding->path);
++			rom.getChild("resolvedFilename").setData(path);
++			rom.getChild("filename").setData(path);
++			binding->consumed = true;
++		}
+ 		parseSlots();
+ 		createDevices();
+ 	}
+@@ -513,6 +550,13 @@
+ 		ar.serializePolymorphic("device", *d);
+ 	}
+ 	ar.serialize("name", name);
++	if constexpr (Archive::IS_LOADER) {
++		if (auto& binding = motherBoard.restoreCart; binding && hwName == "rom") {
++			if (emucapCartDigest(binding->path) != binding->sha1)
++				throw MSXException("Restored cartridge backing differs");
++			name = binding->path;
++		}
++	}
+ 	if (ar.versionAtLeast(version, 5)) {
+ 		ar.serialize("type", type);
+ 	} else {
+--- a/src/Reactor.cc
++++ b/src/Reactor.cc
+@@ -1065,11 +1065,22 @@
+                                     TclObject& result)
+ {
+ 	checkNumArgs(tokens, Between{2, 4}, Prefix{1}, "filename ?-emucap ?disk-image??");
++	const bool cart = tokens.size() == 4 && tokens[2] == "-emucap-cart";
+ 	const bool managed = tokens.size() >= 3;
+-	if (managed && tokens[2] != "-emucap") throw CommandException("Expected -emucap");
++	if (managed && !cart && tokens[2] != "-emucap") throw CommandException("Expected -emucap");
+ 	if (managed && !reactor.getMotherBoard()) throw CommandException("No active machine");
+ 	auto newBoard = reactor.createEmptyMotherBoard();
+-	if (tokens.size() == 4) {
++	if (cart) {
++		auto path = std::string(tokens[3].getString());
++		auto& extensions = reactor.getMotherBoard()->getExtensions();
++		if (extensions.size() != 1 || extensions.front()->getType() != HardwareConfig::Type::ROM)
++			throw CommandException("Expected a single active cartridge extension");
++		auto& active = *extensions.front();
++		auto mapper = std::string(active.emucapCartDevice().getChildData("mappertype"));
++		auto digest = active.emucapCartDigest(path);
++		if (mapper.empty() || mapper == "auto") throw CommandException("Unresolved cartridge mapper");
++		newBoard->restoreCart.emplace(MSXMotherBoard::RestoreCart{std::move(path), std::move(mapper), std::move(digest)});
++	} else if (tokens.size() == 4) {
+ 		newBoard->restoreDiskImage.emplace(std::string(tokens[3].getString()));
+ 	}
+ 
+@@ -1081,6 +1092,9 @@
+ 		if (newBoard->restoreDiskImage && !newBoard->restoreDiskImage->consumed) {
+ 			throw MSXException("Managed disk snapshot has no populated drive A");
+ 		}
++		if (newBoard->restoreCart && (!newBoard->restoreCart->consumed || newBoard->getExtensions().size() != 1))
++			throw MSXException("Expected one restored raw cartridge extension");
++		newBoard->restoreCart.reset();
+ 		newBoard->restoreDiskImage.reset();
+ 		if (managed) newBoard->getDebugger().transfer(reactor.getMotherBoard()->getDebugger());
+ 	} catch (XMLException& e) {

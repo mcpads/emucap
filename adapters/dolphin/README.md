@@ -6,6 +6,19 @@ and connects directly to the Control MCP listener over NDJSON.
 
 `status.methods` and `status.memory_types` are authoritative for every live session.
 
+API 10 can mark a frozen VI field and record the next PowerPC dispatch after restoration.
+`save_state_marked` serializes at the live VI callback coordinate and checks frame, ordinal,
+epoch and tick again after serialization. It writes a pending file without advancing the guest.
+In a separately launched recording session, `calibrate_saved_dispatch` restores that file and
+executes one VI field. Calibration observes the actual interpreter fetch and all 237 state cells,
+leaves the session at the following field, and publishes a finalized file to a new path.
+A session that has issued a pending file cannot perform calibration. The files retain the
+exact native save bytes and bind the managed content, firmware, binary and runtime component
+identities. Recording accepts the finalized file at zero alignment frames and compares the
+first fetch and both native counter fences. The VI callback observation belongs to the runtime
+that issued the pending file. Its embedded digest checks file integrity, and provides no
+authentication against a local writer who replaces both the data and its digest.
+
 `launch(sound=true)` selects Dolphin's native default audio backend and verifies initialization
 and successful start before accepting the managed launch. The default `sound=false` selects
 `No Audio Output`. `status.audio_output` reports the actual backend, stream lifetime and native
@@ -47,6 +60,32 @@ Texture-cache save and restore share limits of 4,096 entries, 1 GiB of serialize
 associations. Required presentation textures count toward these limits. Restore checks the complete
 cache section before replacing the existing cache; an over-limit save fails before texture readback.
 
+## Recording a PowerPC instruction interval
+
+Use a managed headless launch with `execution_profile="instruction_recording"` and a
+standalone DOL, ELF or supported single-file disc. The launcher selects the single-core
+PowerPC interpreter, creates a fresh user directory, and verifies the executable, Sys
+tree and media bytes copied into the generation. External configuration imports and
+multipart media cannot establish this profile. The selected input and its private boot
+copy must have matching hashes. The runtime identity also includes the bundled GC/Wii
+firmware-resource manifest.
+
+After pausing, read the current capability revision. Request `debug(record_window)` with
+`origin="next_frame_boundary"`, a frame count and the four event classes
+`frame_boundary`, `dolphin_ppc_instruction_block`, `dolphin_ppc_instruction_fence`
+and `frame_completed`. Each recorded frame is one completed native VI field. If the
+current stop has no exact VI fence, the producer advances to the next field boundary
+before opening the window. A subsequent adjacent window can reuse an exact closing
+fence. The clock is the Dolphin CoreTiming scheduler tick.
+
+Each instruction carries the actual fetched word, effective and physical PC, translation
+mode and 237 architectural state cells covering GPRs, paired FPRs, status and mapping
+registers. An HLE instruction hook, failed fetch, zero-word exception, interrupted field,
+loss, or unverified terminal stop prevents a complete trace receipt. The witness compares
+the archive with the independent native ring and checks adjacent windows and save replay.
+[Managed recording witness](../../_tests/live/dolphin/record_window.py) ·
+[Instruction block decoder](../../src/bundle/instruction_block.rs)
+
 ## Native adapter
 
 The native adapter keeps Dolphin's normal JIT for free-running execution. It temporarily switches
@@ -75,8 +114,10 @@ On macOS or Linux:
 adapters/dolphin/build.sh
 ```
 
-The script checks out the pinned Dolphin revision under `adapters/dolphin/work`, applies the patch
-stack, and builds:
+Dolphin uses the [native patch series](patches/0000-baseline.patch). The 51 original patches
+are now in `patches/0000-baseline.patch`. Both build recipes apply later changes
+in filename order. The script checks out the pinned revision under
+`adapters/dolphin/work`, applies the series and builds the following targets.
 
 - `dolphin-emu-nogui` for the default headless path;
 - `DolphinQt` for `display=true`, when the Qt dependencies are available.
@@ -142,8 +183,9 @@ The native adapter currently advertises:
 - running core only: `screenshot`;
 - GameCube and Wii: `set_input`, with a system-specific port-0 button surface.
 
-It does not currently advertise tracing, real Wii Remote input, IR, motion, or extension injection.
-These methods must not be inferred from dormant handler code.
+Interpreter64 exposes `set_trace` and `get_trace` at a parked CPU. Enabling trace starts a fresh 512-row ring. Each row contains the word returned by the guest instruction cache, effective PC, MMU-resolved physical address, translation mode, native dispatch ordinal and CoreTiming tick. The tick includes completed operations in the current interpreter block. Floating-point and paired-single register halves use exact 16-digit hexadecimal bit patterns. The response reports overwritten rows and separate epoch counters for failed fetches, zero words, HLE replacements and HLE start hooks. State loads and reset start a new epoch. Cached Interpreter and JIT keep their existing breakpoint and step surfaces.
+
+Wii input supports the emulated Remote's core buttons. Real Remotes, IR, motion and extension injection are outside the maintained input surface.
 
 Read/write watchpoints use PowerPC effective addresses and are pausing only. A hit preserves the
 public breakpoint ID, access-phase instruction PC, effective address, byte length, and value. Each
@@ -172,6 +214,47 @@ responses with the original request ID. A debugger stop, deadline or lost connec
 work and joins native cleanup before another session can take ownership. Interrupted replies carry
 the actual completed `count` and a budget stop reports `reason: "host_deadline"`; failure to
 confirm cleanup is an error, not a frozen success. Split longer advances into checked calls.
+
+Select `execution_profile=instruction_recording` in a managed launch or set
+`EMUCAP_DOLPHIN_RECORDING=1` to use the headless interpreter
+archive profile for a direct DOL, ELF or single-file GC/Wii disc. It uses a new
+generation user directory, single-core interpretation, HLE DSP, skipped IPL and
+a disabled Wii SD card. The loader places the boot file and the shipped `Sys`
+tree under the generation, verifies both against their source identities and
+marks staged files read-only. External user profiles and split or extracted
+media require a separate input contract.
+
+The host identity binds the executable and the complete shipped `Sys` tree.
+`runtime_components_sha256` hashes the UTF-8 SHA256 listing in sorted relative
+path order. Each record is the lowercase file SHA256, two spaces, the
+slash-separated path, and a newline. `firmware_manifest_sha256` uses the same
+listing restricted to `GC/` and `Wii/`. The boot identity includes SHA1,
+SHA256 and byte length.
+
+Set `EMUCAP_DOLPHIN_CONFIG_DIR` in the managed launcher's environment to a
+directory containing `Dolphin.ini` and optionally `GFX.ini`. The launcher copies
+those files into the generation-owned native user directory before starting Dolphin.
+
+GameCube and Wii with the selected Interpreter64 (CPUCore = 0) publish
+processor_observation on an owned exec breakpoint. The event binds the PC and
+register snapshot to the native dolphin.ppc_core_timing scheduler tick before
+the instruction. The interpreter accounts for previously executed opcodes even
+when the breakpoint interrupts a straight-line block. At the same parked CPU
+boundary, get_state returns the matching observation. Execution invalidates
+that stop. State deserialization and managed reset release advance its clock
+epoch. Compare ticks within one launch and epoch under the same timing profile.
+The scheduler models elapsed guest time and can reflect overclock settings.
+JIT and Cached Interpreter retain their existing breakpoint and register surfaces.
+
+The headless macOS arm64 witness uses
+`_tests/live/dolphin/instruction_breakpoints.py --cpu 0 --adjacent-ticks 1`
+with the generated GC pacing DOL at PCs `0x800031f4/0x800031f8` and the Wii
+libogc pacing ELF at `0x8000419c/0x800041a0`. Each site was reached twice from
+the same saved origin. GC returned ticks 1,954,067,824 and 1,954,067,825.
+Wii returned 1,495,962,019 and 1,495,962,020. Absolute values depend on the
+saved origin. Both parked reads matched every register and the event clock.
+The GC Cached Interpreter and JITARM64 runs each checked two halts with the
+instruction clock omitted.
 
 ### Batched memory and execution speed
 
@@ -265,3 +348,99 @@ Linux GUI compilation needs Qt's private development headers (`qt6-base-private-
 Debian/Ubuntu). Set `EMUCAP_DOLPHIN_REQUIRE_GUI=1` to require the GUI target as well as
 headless; release CI uses this mode. Local headless-only builds can use
 `EMUCAP_DOLPHIN_BUILD_GUI=0` with the GUI requirement unset.
+
+### First PowerPC instruction of a standalone executable
+
+With a standalone DOL or ELF, request `execution_profile="instruction_recording"`
+and `start_frozen=true` in a managed headless launch. Inspect `status.launch_start`
+for the executable entry PC and frozen boundary. Choose `origin="launch_first_instruction"`
+with `frame_boundary`, `dolphin_ppc_launch_fence`, `dolphin_ppc_instruction_block`,
+and `frame_completed`. The capture starts with ordinal zero before the first guest
+PowerPC dispatch and ends at the requested completed VI field. The first field
+includes the portion following host boot setup. A pending VI callback can close
+this field before the first dispatch, with both independent fences at ordinal
+zero. Request two fields to include the following field. When any instructions
+are present the verifier checks the first EIB1 PC against the executable entry.
+Subsequent windows use `next_frame_boundary` and `dolphin_ppc_instruction_fence`.
+Starting the archive, a guest dispatch, reset, state load, or debugger memory edit
+consumes the entry stop.
+
+Dolphin loads the executable, initializes the guest registers and memory, and
+uses emulated IOS58 for a direct Wii executable. This profile skips the IPL.
+Optical boot executes guest apploader functions inside the boot routine before
+the debugger service starts. Use the ordinary instruction-recording profile and
+a completed VI field for optical media. Hardware reset and optical apploader
+entry have separate evidence requirements.
+
+### GameCube serial-interface publications
+
+API 11 supports the standard GameCube pad on port zero with ports one through three
+empty. In this topology the managed interpreter can record the periodic SI input
+register latch and the eight-byte direct response to SI buffer command 0x40. The
+periodic event contains the high word after the SI manager preserves ERRLATCH. The
+direct event contains the reply bytes as copied to SI communication RAM. Ordinary
+reads of those registers or RAM reuse the published value. They emit no additional event.
+
+The managed GameCube recording profile writes a generation-local GCPadNew.ini.
+It keeps port zero connected with no host device or button mappings and includes
+the exact INI bytes in the execution profile hash. The adapter checks the active
+configuration, port topology and interactive input ownership when it reports
+recording capabilities. Refresh the public status after changing any of these.
+
+Select both `dolphin_gc_si_publication` and `dolphin_gc_si_fence` alongside the CPU
+block, CPU fence and both frame events. Every VI field includes absolute periodic and
+direct counter endpoints, a native SI tick and the next PPC dispatch ordinal. Each
+publication records both original and applied response words. SI ticks use the
+device's own CoreTiming observation. The next PPC ordinal places the publication
+between CPU dispatches, including when a store to SI starts a direct transfer.
+
+An optional `gc_si_pad0_replay_v1` plan declares each publication's selector
+(0 periodic, 1 direct) and its physical digital button bits (`0x1f7f`). Playback
+changes just those bits in the high response word. The low word, analog data,
+status bits and controller-internal processing keep their native values. The limit
+is 1,024 replay entries per window and 8,192 observed publications per field. An
+unexpected selector, missing or extra publication, topology change, or native
+storage loss invalidates the window. The observer covers frame and calibrated-save
+origins on the managed GameCube interpreter.
+
+### Wii Remote 1 reports delivered to guest IOS
+
+API 12 can record Bluetooth bulk-IN writes from a single emulated Wii Remote on a
+managed Wii interpreter. The launcher creates a fresh WiimoteNew.ini with Remote 1
+enabled, an empty host device, no input bindings or extension, and the other remotes
+and balance board disabled. The execution profile hash includes those configuration
+bytes. Interactive controller ownership suspends this recording capability.
+
+Request `dolphin_wii_acl_publication` and `dolphin_wii_acl_fence` with the CPU
+block, CPU fence and both frame events. A publication records the interrupt-channel
+HID bytes copied to the actual IOS buffer, the guest buffer and request addresses,
+the handle and channel, and the next PPC dispatch ordinal. Immediate writes and
+deliveries from the native ACL queue share the delivery counter. A source ordinal
+and tick identify the original emulated HID callback. Pending reports can cross
+a VI field or survive a marked save. The per-field fences report both generated
+and delivered counts, outstanding queue size and dropped reports. A field with a
+native drop fails verification.
+
+The eligible HID data report IDs are `0x30` through `0x37`, `0x3e` and `0x3f`.
+An optional `wii_acl_remote1_replay_v1` plan selects the report ID at each delivery
+and supplies its digital bits in the native low-byte-first button word. For
+example, A is `0x0800` and all physical core buttons together use `0x9f1f`.
+Replay preserves the motion bits and remaining report bytes. One window admits
+at most 1,024 plan entries and each field admits up to 8,192 publications.
+
+When a marked Wii save advertises this profile, its v2 envelope binds the
+serialized ACL queue and ordered source tags to the original Dolphin state.
+Queue version 2 also carries the exact HID bytes for each tagged report in
+`reports_le`. The native loader and offline verifier compare those bytes with
+the matching packet in the serialized queue. Independent calibration checks
+the restored queue before capturing the first guest instruction. An ordinary raw
+state has no source tags for packets already pending at restore. Until those
+packets drain, the adapter advertises CPU recording alone.
+
+### Standalone DOL fetches
+
+`emucap lookup-dolphin-dol-fetch CAPTURE --manifest-sha256 DIGEST --dol BOOT.dol --address 0x80003300`
+uses each recorded PPC translation at the selected virtual PC. It groups observations by physical
+address and translation mode, compares big-endian instructions with the launch file, and identifies
+32-byte loader alignment padding. The reader accepts disjoint direct DOL sections in standard
+MEM1 and Wii MEM2. [Direct boot and guest code modification](../../_tests/live/dolphin/dol_fetch.py)

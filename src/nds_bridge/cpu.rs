@@ -23,6 +23,20 @@ impl<G: GdbTransport> CpuConn<G> {
         self.frozen = true;
         let mut event = stop_event(&stop);
         set_event_field(&mut event, "cpu", json!(self.id.as_str()));
+        match instruction_stop(&stop, self.id) {
+            Ok(Some((observation, Some(regs)))) => {
+                event["pc"] = observation["pc"].clone();
+                event["regs"] = regs;
+                event["instruction_observation"] = observation;
+            }
+            Ok(Some((observation, None))) => {
+                event["instruction_observation"] = observation;
+            }
+            Err(err) => {
+                event["instruction_observation_error"] = json!(err.to_string());
+            }
+            Ok(None) => {}
+        }
         self.events.push(event);
     }
 
@@ -187,7 +201,8 @@ impl<G: GdbTransport> CpuConn<G> {
         &mut self,
         count: u64,
         budget: Duration,
-    ) -> NdsResult<Value> {
+        require_dispatch: bool,
+    ) -> NdsResult<(Value, Option<Value>)> {
         if count > crate::live::temporal::MAX_SYNC_ADVANCE_COUNT {
             return Err(NdsBridgeError::BadParams(format!(
                 "instruction count {count} exceeds the synchronous cap {}; split the advance and verify each terminal response",
@@ -196,8 +211,12 @@ impl<G: GdbTransport> CpuConn<G> {
         }
         let previous_timeout = self.gdb.get_timeout()?;
         let deadline = crate::live::temporal::OperationDeadline::after(budget);
-        let outcome =
-            self.step_instructions_and_read_state_before(count, deadline, previous_timeout);
+        let outcome = self.step_instructions_and_read_state_before(
+            count,
+            deadline,
+            previous_timeout,
+            require_dispatch,
+        );
         let restore = self
             .gdb
             .set_timeout(previous_timeout)
@@ -219,7 +238,8 @@ impl<G: GdbTransport> CpuConn<G> {
         count: u64,
         deadline: crate::live::temporal::OperationDeadline,
         default_timeout: Duration,
-    ) -> NdsResult<Value> {
+        require_dispatch: bool,
+    ) -> NdsResult<(Value, Option<Value>)> {
         // Stepping halts the core, so the bridge must halt it first: otherwise send_cmd's with_frozen
         // treats each `s` as a bridge-injected pause and auto-resumes ("c") after it, re-running the
         // core while step then labels it frozen — a mismatch that desyncs the next command. Pausing
@@ -231,6 +251,7 @@ impl<G: GdbTransport> CpuConn<G> {
         }
         pause?;
 
+        let mut last_dispatch = None;
         for completed in 0..count {
             self.set_step_timeout(deadline, default_timeout, completed, count)?;
             // `s` replies with a stop, so it bypasses send_cmd's demux; clear any buffered
@@ -250,6 +271,21 @@ impl<G: GdbTransport> CpuConn<G> {
                     "GDB instruction step failed: {resp}"
                 )));
             }
+            last_dispatch = match instruction_stop(&resp, self.id)? {
+                Some((observation, None)) => Some(observation),
+                Some((_, Some(_))) => {
+                    self.note_stop(resp);
+                    return Err(NdsBridgeError::Emulator(
+                        "exec breakpoint interrupted instruction step".into(),
+                    ));
+                }
+                None if require_dispatch => {
+                    return Err(NdsBridgeError::Emulator(format!(
+                        "instruction step lacks native dispatch evidence after {completed} verified steps"
+                    )));
+                }
+                None => None,
+            };
             if !is_stop_packet(&resp) {
                 return Err(NdsBridgeError::Emulator(format!(
                     "GDB instruction step returned unexpected response: {resp}"
@@ -266,7 +302,7 @@ impl<G: GdbTransport> CpuConn<G> {
                 "while reading the terminal CPU state",
             ));
         }
-        Ok(state_from_arm_regs_hex(&registers?))
+        Ok((state_from_arm_regs_hex(&registers?), last_dispatch))
     }
 
     fn set_step_timeout(

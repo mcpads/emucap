@@ -19,6 +19,7 @@ fn bad_and_stalled_peers_do_not_own_sink_or_consume_payload() {
             &worker_stop,
             Duration::from_millis(50),
         )
+        .unwrap()
         .unwrap();
         let mut payload = String::new();
         reader.read_to_string(&mut payload).unwrap();
@@ -61,15 +62,19 @@ fn candidate_activity_cannot_extend_deadline_and_stop_is_prompt() {
         let _peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let stop = AtomicBool::new(cancel);
         let start = Instant::now();
-        assert!(accept_authenticated(
+        let result = accept_authenticated(
             &listener,
             "secret",
             "capture",
             start + Duration::from_millis(40),
             &stop,
-            Duration::from_millis(20)
-        )
-        .is_err());
+            Duration::from_millis(20),
+        );
+        if cancel {
+            assert!(result.unwrap().is_none());
+        } else {
+            assert!(result.unwrap_err().contains("deadline"));
+        }
         assert!(start.elapsed() < Duration::from_millis(500));
     }
 }

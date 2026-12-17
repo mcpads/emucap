@@ -72,3 +72,32 @@ fn alignment_progress_may_advance_but_cannot_regress() {
     value.phase = Some(WorkingProgressPhase::Aligning);
     assert!(state.validate(&value).is_err());
 }
+
+#[test]
+fn only_a_verified_saved_frame_can_rebase_dolphin_progress() {
+    use WorkingProgressPhase::{Recording, Restoring};
+    let limits = limits();
+    let mut state = ProgressState::new("capture-test", &limits, 10, true);
+    let mut p = progress(0, Some(0), 0);
+    p.phase = Some(Restoring);
+    assert!(state.validate(&p).is_err());
+    state.saved_frame = Some(4);
+    p.events = 1;
+    assert!(state.validate(&p).is_err());
+    p.events = 0;
+    assert_eq!(state.validate(&p).unwrap(), None);
+    p.sequence = 1;
+    p.phase = Some(Recording);
+    p.frame = 5;
+    assert!(state.validate(&p).is_err());
+    p.frame = 4;
+    assert_eq!(state.validate(&p).unwrap(), Some(4));
+    p.sequence = 2;
+    p.phase = Some(Restoring);
+    assert!(state.validate(&p).is_err());
+    p.phase = Some(Recording);
+    p.frames = Some(1);
+    p.events = 2;
+    p.frame = 5;
+    assert_eq!(state.validate(&p).unwrap(), None);
+}

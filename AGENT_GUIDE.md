@@ -151,9 +151,40 @@ On Windows, run `tools/register-codex-mcp.ps1` in PowerShell. The scripts use th
 installed binaries from `target/release/` and register `emucap` plus
 `emucap-track`.
 
-Tune with environment variables as needed: `EMUCAP_PORT` (Control MCP, default
-47800, auto-advances to the next port if taken), `EMUCAP_TRACK_ROOT` (the
-Tracking MCP's ledger location, default `.emucap` at the working repo's git root).
+Configure process environment variables on the indicated MCP server before restarting it:
+
+| Variable | Server | Behavior |
+| --- | --- | --- |
+| `EMUCAP_PORT` | Control | Base port 47800 by default; advances to the next available port when needed. |
+| `EMUCAP_TRACK_ROOT` | Tracking | Ledger location; defaults to `.emucap` at the working repository's Git root. |
+| `EMUCAP_EXPORT_ROOT` | Control and Tracking | Enables optional tool-result file output below this existing absolute directory. File-output options are disabled when unset. |
+| `EMUCAP_MEMORY_IMPORT_ROOT` | Control and Tracking | Enables file-backed imports below this existing absolute directory: Control `write_memory.input_file`, `launch.battery_path`, recording movie/external-save inputs, optional `snapshot_receipt.path`, and regression suite/case directories; Tracking `log_artifact.path`. Those path options are disabled when unset. |
+
+`EMUCAP_EXPORT_ROOT` has no working-directory fallback. When it is configured, direct file or
+directory destinations accept only a fresh leaf below the root whose parent already exists; the
+server neither creates missing parents nor replaces caller data. Recording and audio `output_root`
+values name an existing real directory below the same root, where the producer creates a fresh
+child. Parent traversal below the root is no-follow. Omitting optional `output_path` or `save_path`
+keeps the existing inline JSON or image response.
+
+`EMUCAP_MEMORY_IMPORT_ROOT` applies to the file-backed options listed above. Each direct file must
+be an existing single-link regular file below the root; symbolic links, linked parent components,
+and hard-linked files are rejected. The admitted open handle supplies the consumed or hashed
+bytes. Regression directories are pinned and their bounded case, movie and state members are
+copied into private per-request staging before emulator contact; suite aggregate limits apply
+during staging. Omitting `write_memory.input_file` and using `hex`, or omitting the optional
+snapshot copy, keeps the ordinary path-free behavior.
+
+Use a dedicated export directory that does not contain source code, Git metadata, credentials,
+runtime-managed state, or the Tracking ledger. These roots constrain MCP clients; they are not an
+isolation boundary against another local process running as the same OS user and concurrently
+renaming directories used by path-only emulator producers. Offloads, screenshots, and instruction
+snapshot publication use retained handles; other adapter-native file operations retain the
+admission check but still cross that local same-user boundary by pathname.
+
+When either root variable is set before running the registration script, the script persists it in
+both Codex MCP entries. Control and Tracking receive both roots because each exposes a bounded
+file-import or file-export option.
 
 After registering, reconnect the agent session (`/mcp`). Since **each MCP exposes
 its own `bootstrap`**, success means both the Control MCP's `bootstrap` (emulator
@@ -350,6 +381,9 @@ The emucap patches provide native control while the guest is halted.
   Z80 for Game Gear / Master System, SM83 for Game Boy / GBC, ARM7 for GBA, 6502 for
   NES). An unmodified Mesen build is rejected for live control because it lacks the patched native
   halt service and safe savestate event.
+  For automation, use `launch(..., display:false)` and check `status.launch_start.headless`.
+  Omit `display` or set it to true for local input and the GUI. Headless sessions support MCP
+  input and screenshots. Host sound is independent of display.
   GBA needs a real BIOS (`gba_bios.bin`, not committed); SNES / Game Gear / GB /
   GBC / NES need none. → `adapters/mesen2/README.md`
 - **Mednafen (Saturn · PSX · PCE · PC-FX · MD · WonderSwan/WSC · Neo Geo Pocket/Color)** — build the fork with

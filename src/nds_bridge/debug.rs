@@ -150,6 +150,9 @@ impl<G: GdbTransport> NdsBridge<G> {
         if event.get("_enriched").and_then(Value::as_bool) == Some(true) {
             return;
         }
+        if let Some(observation) = event.get_mut("instruction_observation") {
+            observation["runtime_generation"] = json!(self.env.launch_id);
+        }
         let cpu_name = event
             .get("cpu")
             .and_then(Value::as_str)

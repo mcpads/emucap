@@ -320,6 +320,8 @@ $env:EMUCAP_PORT = "$Port"
 $env:EMUCAP_CONTENT = $Rom
 $env:EMUCAP_MESEN_UPSTREAM_COMMIT = [string]$metadata.commit
 $env:EMUCAP_MESEN_PATCHSET_SHA256 = [string]$metadata.patchset_sha256
+# The manual wrapper does not perform the managed post-extraction verification.
+Remove-Item Env:EMUCAP_MESEN_EXTRACTION_CHECK -ErrorAction SilentlyContinue
 $env:EMUCAP_MESEN_BINARY_SHA256 = [string]$metadata.binary_sha256
 if ($Name) { $env:EMUCAP_NAME = $Name }
 $buildHash = "unknown"
@@ -334,7 +336,7 @@ try {
     $buildHash = "$buildHash-dirty"
   } else {
     $entryName = Split-Path -Leaf $lua
-    $dirtyFiles = @(& git -C $here status --porcelain -- emucap-core.lua emucap_auth.lua emucap_front_auth.lua emucap_deferred.lua emucap_dump.lua emucap_freeze_state.lua emucap_native_callstack.lua emucap_memory.lua emucap_step.lua emucap_json.lua emucap_input.lua emucap_owner.lua emucap_control_wire.lua emucap_control.lua emucap_control_advance.lua emucap_rx.lua emucap_tx.lua emucap_state_io.lua emucap_snapshot.lua emucap_recording.lua $entryName 2>$null)
+    $dirtyFiles = @(& git -C $here status --porcelain -- emucap-core.lua emucap_cpu_targets.lua emucap_dispatch.lua emucap_gb_fetch.lua emucap_gb_irq.lua emucap_gba_irq.lua emucap_gba_save.lua emucap_gb_save.lua emucap_sms_save.lua emucap_nes_save.lua emucap_nes_irq.lua emucap_irq_frame.lua emucap_snes_joint.lua emucap_snes_wram.lua emucap_snes_obj.lua emucap_gb_wram.lua emucap_gba_ewram.lua emucap_nes_wram.lua emucap_ram_writer.lua emucap_execution_mapping.lua emucap_processor_clock.lua emucap_controller_polls.lua emucap_snes_poll_recording.lua emucap_portable_input.lua emucap_auth.lua emucap_front_auth.lua emucap_deferred.lua emucap_dump.lua emucap_freeze_state.lua emucap_native_callstack.lua emucap_memory.lua emucap_step.lua emucap_json.lua emucap_input.lua emucap_owner.lua emucap_control_wire.lua emucap_control.lua emucap_control_advance.lua emucap_rx.lua emucap_tx.lua emucap_state_io.lua emucap_snapshot.lua emucap_recording.lua $entryName 2>$null)
     if ($LASTEXITCODE -ne 0 -or $dirtyFiles.Count -gt 0) {
       $buildHash = "$buildHash-dirty"
     }

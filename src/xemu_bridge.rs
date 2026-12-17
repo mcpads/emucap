@@ -17,6 +17,9 @@ use crate::live::protocol::{ProtocolError, Request, Response};
 use crate::qmp::{QmpError, QmpTransport};
 
 mod clock_profile;
+mod device_events;
+mod recording;
+mod xid;
 pub use clock_profile::{qualification_shift, XemuClockProfile};
 
 pub const REQUIRED_HOST_API: u64 = 4;
@@ -285,7 +288,26 @@ pub struct XemuBridge<Q, G> {
     /// Bumped by every request outside the observation set, since those can change memory or
     /// the stop without changing the frame counter.
     boundary_seq: u64,
+    clock_epoch: u64,
     control_unverified: bool,
+    trace_requested: bool,
+    launch_proof: Option<String>,
+    launch_ready: bool,
+    recording_launch: bool,
+    first_launch_pending: bool,
+    recording_enabled: bool,
+    recording_runtime_images: Option<String>,
+    recording_progress: crate::live::reconnect::owned::RecordingProgress,
+    recording_cancel: crate::live::link::RequestCancellation,
+    recording_deadline: Option<std::time::Instant>,
+    recording_blocks: u64,
+    snapshot_selected: bool,
+    xid_available: bool,
+    xid: Option<xid::Capture>,
+    recording_save_sha: Option<String>,
+    expected_first_dispatch: Option<crate::bundle::xbox_save_boundary::Boundary>,
+    recording_start_ordinal: u64,
+    last_recording: Option<Value>,
 }
 
 impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
@@ -320,7 +342,26 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
             state_media_identity_cache: None,
             hello_completed: false,
             boundary_seq: 0,
+            clock_epoch: 0,
             control_unverified: false,
+            trace_requested: false,
+            launch_proof: None,
+            launch_ready: false,
+            recording_launch: false,
+            first_launch_pending: false,
+            recording_enabled: false,
+            recording_runtime_images: None,
+            recording_progress: Default::default(),
+            recording_cancel: Default::default(),
+            recording_deadline: None,
+            recording_blocks: 0,
+            snapshot_selected: false,
+            xid_available: false,
+            xid: None,
+            recording_save_sha: None,
+            expected_first_dispatch: None,
+            recording_start_ordinal: 0,
+            last_recording: None,
         }
     }
 
@@ -328,6 +369,23 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
         let id = request.id;
         if !observation::OBSERVATION_METHODS.contains(&request.method.as_str()) {
             self.boundary_seq += 1;
+        }
+        let cold_read = matches!(
+            request.method.as_str(),
+            "hello"
+                | "status"
+                | "get_rom_info"
+                | "get_state"
+                | "get_trace"
+                | "list_breakpoints"
+                | "poll_events"
+                | "record_window"
+        );
+        if self.launch_ready && !cold_read {
+            self.launch_ready = false;
+            if !matches!(self.trace_cmd("launch-revoke", 0, 0).as_deref(), Ok("ok")) {
+                self.control_unverified = true;
+            }
         }
         let result = if self.control_unverified {
             Err(XemuBridgeError::BadState(
@@ -369,6 +427,8 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
                 "save_state" => self.save_state(&request.params),
                 "load_state" => self.load_state(&request.params),
                 "probe" => self.probe(&request.params),
+                "get_trace" if self.recording_enabled => self.dispatch_ring(&request.params),
+                "record_window" if self.recording_enabled => self.record_window(&request.params),
                 "read_memory_batch" => self.read_memory_batch(&request.params),
                 "execution_speed" => self.execution_speed(&request.params),
                 other if KNOWN_UNAVAILABLE_WIRE_METHODS.contains(&other) => {
@@ -412,6 +472,8 @@ mod memory;
 mod observation;
 mod service;
 mod state;
+pub(crate) use state::image_save_boundary;
+pub use state::seal_image_state;
 mod support;
 mod video;
 

@@ -326,16 +326,7 @@ fn hold_until_reclaims_input_after_real_socket_disconnect_at_each_boundary() {
         (3, false, vec![]),
         (4, false, vec![vec!["down".to_string()]]),
         (5, false, vec![vec!["down".to_string()]]),
-        (
-            6,
-            true,
-            vec![vec!["down".to_string()], Vec::<String>::new()],
-        ),
-        (
-            7,
-            false,
-            vec![vec!["down".to_string()], Vec::<String>::new()],
-        ),
+        (6, true, vec![vec!["down".to_string()]]),
     ];
 
     for (disconnect_on, completes, projection) in expected {

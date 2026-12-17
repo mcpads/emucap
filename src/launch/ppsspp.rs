@@ -4,6 +4,8 @@
 //! processes: headless PPSSPP and the bridge, mirroring `adapters/ppsspp/launch.sh` (same shape as
 //! DeSmuME NDS: an emulator + a bridge).
 
+mod recording;
+
 use super::{
     find_on_path, is_runnable_file, process_alive, spawn_detached, terminate_detached, LaunchSpec,
 };
@@ -11,6 +13,10 @@ use std::io;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+pub const REPEATABLE_PROFILE_ID: &str = "ppsspp_psp_repeatable";
+pub const REPEATABLE_CONDITIONS_SHA256: &str =
+    "2ca67fa1929e1b6cb359bd714565161540dea91a41ab06b619b9dc8568e99856";
 
 /// Resolve the headless PPSSPPHeadless binary: `EMUCAP_PPSSPP_BIN` override, else the repo-local
 /// build-headless output from `adapters/ppsspp/build.sh`. An explicit override that is not a
@@ -83,6 +89,8 @@ pub fn resolve_bridge(repo_root: &Path) -> Option<PathBuf> {
 }
 
 pub struct Launch<'a> {
+    pub start_frozen: bool,
+    pub repeatable: bool,
     /// The headless PPSSPPHeadless binary.
     pub binary: &'a Path,
     /// The `emucap-ppsspp-bridge` binary that relays the debugger WebSocket to emucap.
@@ -342,12 +350,16 @@ fn emu_spec(
     profile_home: &Path,
     ws_port: u16,
     native_debug_token: &str,
+    guest_dispatch: bool,
 ) -> io::Result<LaunchSpec> {
     let mut spec = LaunchSpec::new(l.binary, l.log_path)
         .arg(format!("--debugger={ws_port}"))
         .env("EMUCAP_NATIVE_DEBUG_TOKEN", native_debug_token);
     for (k, v) in isolation_env(profile_home) {
         spec = spec.env(k, v);
+    }
+    if guest_dispatch {
+        spec = spec.arg("--cpu=interpreter");
     }
     Ok(if l.display {
         spec.arg(l.content)
@@ -399,7 +411,53 @@ pub fn launch(l: &Launch) -> io::Result<Launched> {
     // Free the reserved port for PPSSPP to bind before spawning it.
     drop(ws_res);
 
-    let ppsspp_pid = spawn_detached(&emu_spec(l, &profile_home, ws_port, &native_debug_token)?)?;
+    let recording = recording::prepare(l, &profile_home)?;
+    if (l.start_frozen || l.repeatable) && recording.is_none() {
+        return Err(io::Error::other(
+            "controlled PSP launch requires a pinned headless recording build",
+        ));
+    }
+    let boot = recording
+        .as_ref()
+        .map(|files| {
+            files
+                .boot
+                .to_str()
+                .ok_or_else(|| io::Error::other("invalid staged PSP boot path"))
+        })
+        .transpose()?;
+    let guest = Launch {
+        content: boot.unwrap_or(l.content),
+        ..*l
+    };
+    let assets = recording
+        .as_ref()
+        .map(|files| files.assets.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let emulator = emu_spec(
+        &guest,
+        &profile_home,
+        ws_port,
+        &native_debug_token,
+        recording.is_some(),
+    )?
+    .env(
+        "EMUCAP_PPSSPP_GUEST_DISPATCH",
+        if recording.is_some() { "1" } else { "0" },
+    )
+    .env(
+        "EMUCAP_PPSSPP_RTC_MODE",
+        if l.repeatable { "fixed" } else { "" },
+    )
+    .env(
+        "EMUCAP_PPSSPP_CONTENT_SHA256",
+        recording
+            .as_ref()
+            .map_or("", |files| files.content_sha256.as_str()),
+    )
+    .env("EMUCAP_PPSSPP_ASSET_ROOT", assets)
+    .env("EMUCAP_PPSSPP_BOOT_PATH", boot.unwrap_or(""));
+    let ppsspp_pid = spawn_detached(&emulator)?;
     // PPSSPP PID를 spawn 직후 즉시 기록한다 — 이후 단계(WS 대기·bridge spawn)가 실패해 종료 처리로
     // 넘어가도, terminate가 혹시 놓친 프로세스를 status.owned_instance가 이 pidfile로 찾아 정리할 수
     // 있게 한다. 성공 시 bridge.pid는 아래에서 추가 기록한다.
@@ -421,7 +479,27 @@ pub fn launch(l: &Launch) -> io::Result<Launched> {
         let _ = terminate_detached(ppsspp_pid);
         return Err(e);
     }
-    let bridge = match bridge_spec(l, ws_port, &native_debug_token).emulator_dependency(ppsspp_pid)
+    let bridge = match bridge_spec(l, ws_port, &native_debug_token)
+        .env(
+            "EMUCAP_PPSSPP_RECORDING_IDENTITY",
+            recording
+                .as_ref()
+                .map_or("", |files| files.identity.as_str()),
+        )
+        .env("EMUCAP_PPSSPP_BOOT_PATH", boot.unwrap_or(""))
+        .env(
+            "EMUCAP_PPSSPP_RTC_MODE",
+            if l.repeatable { "fixed" } else { "" },
+        )
+        .env(
+            "EMUCAP_PPSSPP_CONTROLLED_START",
+            if l.start_frozen || l.repeatable {
+                "1"
+            } else {
+                "0"
+            },
+        )
+        .emulator_dependency(ppsspp_pid)
     {
         Ok(spec) => spec,
         Err(e) => {

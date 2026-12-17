@@ -1,13 +1,104 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::recording::RecordingError;
+use super::capture_capsule::{CaptureCapsuleRepository, CaptureState, CaptureTerminalSummary};
+use super::recording::{terminal_summary, RecordWindowResult, RecordingError};
+use crate::bundle::error::PublishError;
+use crate::bundle::publish::PublishedRecording;
 use crate::bundle::recording::{ProducerTerminalReport, RecordingValidationInput};
 use crate::bundle::recording_manifest::{
     CleanupFacts, EventClassTerminalFacts, EventStopFacts, ExecutionOutcome, FinalExecutionState,
-    Integrity, LossFacts, ObservationStartFacts, OperationOutcome, RecordingCounters,
-    RecordingOrigin, RecordingRequest,
+    Integrity, LossFacts, ObservationStartFacts, OperationOutcome, PublicationOutcome,
+    RecordingCounters, RecordingOrigin, RecordingRequest,
 };
+
+/// A failed sink can leave fewer events than the producer counted. Keep the
+/// original failure alongside the validation error without changing either count.
+pub(super) fn failed_publication(
+    report: &ProducerTerminalReport,
+    source: PublishError,
+) -> (CaptureTerminalSummary, RecordingError) {
+    let (detail, error) = match report.reason.as_deref().map(str::trim) {
+        Some(reason)
+            if report.operation_outcome != OperationOutcome::Completed && !reason.is_empty() =>
+        {
+            let error = RecordingError::PublishAfterFailure {
+                reason: reason.to_owned(),
+                source,
+            };
+            (error.to_string(), error)
+        }
+        _ => (source.to_string(), RecordingError::Publish(source)),
+    };
+    let mut terminal =
+        terminal_summary(report, PublicationOutcome::Failed, None, None, Some(detail));
+    terminal.integrity = Integrity::Unverifiable;
+    (terminal, error)
+}
+
+/// A status observation can establish cleanup for an abandoned capture. Class
+/// counts and anchors belong to stream validation, so check their wire types
+/// without turning them into evidence for a stream we have not verified.
+pub(super) fn recovery_summary(
+    mut last: serde_json::Map<String, Value>,
+) -> serde_json::Result<CaptureTerminalSummary> {
+    last.remove("capture_id"); // Already matched to the current capsule.
+    if let Some(classes) = last.remove("event_classes") {
+        serde_json::from_value::<Vec<EventClassTerminalFacts>>(classes)?;
+    }
+    if let Some(start) = last.remove("observation_start") {
+        serde_json::from_value::<Option<ObservationStartFacts>>(start)?;
+    }
+    // Only Core can supply a verified destination and publication result.
+    last.remove("bundle_path");
+    last.remove("manifest_sha256");
+    last.insert("publication".into(), serde_json::json!("failed"));
+    serde_json::from_value(Value::Object(last))
+}
+
+pub(super) fn finish_published(
+    repository: &CaptureCapsuleRepository,
+    capture_id: &str,
+    published: PublishedRecording,
+    obj_transport: Option<super::snes_obj::ObjTransport>,
+) -> Result<RecordWindowResult, RecordingError> {
+    let manifest = &published.manifest;
+    let terminal = CaptureTerminalSummary {
+        operation_outcome: manifest.terminal.operation_outcome,
+        execution_outcome: manifest.terminal.execution_outcome,
+        integrity: manifest.terminal.integrity,
+        publication: PublicationOutcome::Published,
+        final_execution_state: manifest.terminal.final_execution_state,
+        final_frame: manifest.terminal.final_frame,
+        counters: manifest.counters.clone(),
+        cleanup: manifest.cleanup.clone(),
+        stop_event: manifest.terminal.stop_event.clone(),
+        bundle_path: Some(published.bundle_path.display().to_string()),
+        manifest_sha256: Some(published.manifest_sha256.clone()),
+        reason: manifest.terminal.reason.clone(),
+    };
+    repository.transition(
+        capture_id,
+        CaptureState::Finalizing,
+        CaptureState::Published,
+        Some(terminal),
+    )?;
+    Ok(RecordWindowResult {
+        obj_transport,
+        capture_id: capture_id.into(),
+        operation_outcome: manifest.terminal.operation_outcome,
+        execution_outcome: manifest.terminal.execution_outcome,
+        integrity: manifest.terminal.integrity,
+        bundle_path: published.bundle_path.display().to_string(),
+        manifest_sha256: published.manifest_sha256,
+        frames: manifest.counters.frames,
+        events: manifest.counters.events,
+        bytes: manifest.counters.bytes,
+        dropped: manifest.loss.dropped,
+        final_execution_state: manifest.terminal.final_execution_state,
+        cleanup: manifest.cleanup.clone(),
+    })
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -128,4 +219,32 @@ pub(crate) fn terminal_validation(
             event_classes: terminal.event_classes,
         },
     })
+}
+
+/// A failed recording never enters readout. Keep the transport or producer
+/// failure when quarantining its staging directory.
+pub(super) fn terminal_readout_error(
+    wire_error: Option<crate::live::link::LinkError>,
+    validation: &RecordingValidationInput,
+    saw_frame: bool,
+) -> Option<RecordingError> {
+    if let Some(error) = wire_error {
+        return Some(RecordingError::Link(error));
+    }
+    let terminal = &validation.terminal;
+    if validation.f_start < validation.f_end
+        && saw_frame
+        && terminal.operation_outcome == OperationOutcome::Completed
+        && terminal.claimed_integrity == Integrity::Complete
+        && terminal.final_execution_state == FinalExecutionState::Frozen
+    {
+        return None;
+    }
+    let boundary = "recording did not reach a complete frozen terminal boundary";
+    Some(RecordingError::Snapshot(
+        match terminal.reason.as_deref().filter(|s| !s.is_empty()) {
+            Some(reason) => format!("{boundary}: {reason}"),
+            None => boundary.into(),
+        },
+    ))
 }

@@ -86,12 +86,18 @@ pub trait WsTransport {
     /// Return, without blocking, any spontaneous events queued since the last drain (from `call`'s
     /// queueing above, plus anything read off the socket right now).
     fn drain_events(&mut self) -> Vec<Value>;
+
+    /// Mark the start of an archive-owned step. Only its verified closing fence
+    /// may consume the matching spontaneous copy of this operation's stop.
+    fn mark_recording_step(&mut self) {}
+    fn consume_recording_stop(&mut self, _frame: u64, _tick: u64) {}
 }
 
 /// Real transport: a `tungstenite` WebSocket connected to PPSSPP's debugger endpoint.
 pub struct TungsteniteWs {
     socket: WebSocket<DeadlineStream>,
-    pending_events: VecDeque<Value>,
+    pending_events: VecDeque<(Value, usize)>,
+    recording_step_mark: Option<usize>,
     pending_bytes: usize,
     terminal: bool,
     /// Whole-request budget used unless a call supplies its own timeout.
@@ -159,6 +165,7 @@ impl TungsteniteWs {
         Ok(Self {
             socket,
             pending_events: VecDeque::new(),
+            recording_step_mark: None,
             pending_bytes: 0,
             terminal: false,
             default_timeout: timeout,
@@ -275,7 +282,7 @@ impl TungsteniteWs {
             ));
         }
         self.pending_bytes += bytes;
-        self.pending_events.push_back(value);
+        self.pending_events.push_back((value, bytes));
         Ok(())
     }
 
@@ -543,10 +550,38 @@ impl WsTransport for TungsteniteWs {
         self.finish_transport(outcome)
     }
 
+    fn mark_recording_step(&mut self) {
+        self.recording_step_mark = Some(self.pending_events.len());
+    }
+
+    fn consume_recording_stop(&mut self, frame: u64, tick: u64) {
+        let Some(mark) = self.recording_step_mark.take() else {
+            return;
+        };
+        // Core_EmucapFrameBoundary passes the low 32 bits of the completed VBlank
+        // to Core_Break. Keep older stops, any ticketed response and every breakpoint.
+        let matches = |(event, _): &(Value, usize)| {
+            event["event"] == "cpu.stepping"
+                && event["reason"] == "ui.frameAdvance"
+                && event.get("hit").is_none()
+                && event.get("ticket").is_none()
+                && event["relatedAddress"].as_u64() == Some(u64::from(frame as u32))
+                && event["ticks"].as_u64() == Some(tick)
+        };
+        if let Some(offset) = self.pending_events.iter().skip(mark).position(matches) {
+            let (_, bytes) = self.pending_events.remove(mark + offset).unwrap();
+            self.pending_bytes -= bytes;
+        }
+    }
+
     fn drain_events(&mut self) -> Vec<Value> {
         let mut bytes = self.pending_bytes;
         self.pending_bytes = 0;
-        let mut out: Vec<Value> = self.pending_events.drain(..).collect();
+        let mut out: Vec<Value> = self
+            .pending_events
+            .drain(..)
+            .map(|(value, _)| value)
+            .collect();
         if self.terminal {
             return out;
         }

@@ -53,7 +53,7 @@ def record_window_call(status: dict, output_root: Path, movie: Path, frames: int
     }
 
 
-def require_repeatable_status(status: dict) -> None:
+def require_repeatable_status(status: dict, conditions: str) -> None:
     if status.get("state") != "frozen":
         raise RuntimeError(f"controlled launch did not return frozen: {status}")
     start = status.get("launch_start", {})
@@ -62,8 +62,8 @@ def require_repeatable_status(status: dict) -> None:
     repeatability = status.get("recording_capability", {}).get("repeatability", {})
     expected = {
         "profile": PROFILE,
-        "conditions_sha256": PROFILE_CONDITIONS,
-        "origins": ["reset_release"],
+        "conditions_sha256": conditions,
+        "origins": ["reset_release"] if conditions == PROFILE_CONDITIONS else ["reset_release", "external_save_alignment"],
         "requires_input_movie": True,
     }
     if repeatability != expected:
@@ -174,12 +174,13 @@ def main() -> int:
                 raise RuntimeError(f"repeatable launch failed: {launched}")
             launch_id = launched["launch_id"]
             identity = launched.get("runtime_instance", {}).get("execution_profile", {})
-            if identity != {"id": PROFILE, "conditions_sha256": PROFILE_CONDITIONS}:
+            conditions = launched["host_build"].get("md_repeatable_conditions_sha256", PROFILE_CONDITIONS)
+            if identity != {"id": PROFILE, "conditions_sha256": conditions}:
                 raise RuntimeError(f"runtime execution identity differs: {identity}")
 
             try:
                 status = mcp.tool("status", {})
-                require_repeatable_status(status)
+                require_repeatable_status(status, conditions)
                 (home / "identity.json").write_text(json.dumps({
                     "launch": launched, "status": status,
                     "sha256": {str(p): hashlib.sha256(p.read_bytes()).hexdigest()
@@ -270,7 +271,7 @@ def main() -> int:
                         "ok": True,
                         "server_build": bootstrap.get("server_build"),
                         "profile": PROFILE,
-                        "conditions_sha256": PROFILE_CONDITIONS,
+                        "conditions_sha256": conditions,
                         "normalized_events_sha256": first_event_hash,
                         "event_hashes_equal": first_event_hash == second_event_hash,
                         "post_window_ram_sha256": hashlib.sha256(bytes.fromhex(first_ram)).hexdigest(),

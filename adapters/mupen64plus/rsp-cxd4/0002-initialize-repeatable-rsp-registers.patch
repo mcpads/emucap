@@ -1,0 +1,127 @@
+--- a/module.c
++++ b/module.c
+@@ -237,11 +237,26 @@
+ void emucap_rsp_task(unsigned route);
+ void emucap_rsp_close(void);
+ 
++static int repeatable_power_on(void)
++{
++    const char *mode = getenv("EMUCAP_N64_RSP_LLE");
++    return mode != NULL && strcmp(mode, "repeatable") == 0;
++}
++
+ EXPORT int CALL RomOpen(void)
+ {
+     if (!l_PluginInit)
+         return 0;
+ 
++    if (repeatable_power_on()) {
++        m64p_handle core;
++        m64p_rom_settings rom;
++        if (ConfigOpenSection("Core", &core) != M64ERR_SUCCESS ||
++            CoreDoCommand(M64CMD_ROM_GET_SETTINGS, sizeof(rom), &rom) != M64ERR_SUCCESS)
++            return 0;
++        su_max_address = (rom.disableextramem || ConfigGetParamBool(core, "DisableExtraMem"))
++                       ? 0x003ffffful : 0x007ffffful;
++    }
+     update_conf(CFG_FILE);
+     return 1;
+ }
+@@ -255,14 +270,25 @@
+ 
+ #endif
+ 
++/* A managed cold process can request a known register image without seeding libc. */
++static u32 initial_reg_word(int fixed)
++{
++    return fixed ? 0 : (u32)rand();
++}
++
+ static void init_regs(void)
+ {
+     register size_t i, j;
++#ifdef M64P_PLUGIN_API
++    const int fixed = repeatable_power_on();
++#else
++    const int fixed = 0;
++#endif
+ 
+     for (i = 0; i < 16; i++)
+         if (CR[i] == NULL)
+             raise(SIGTERM); /* Don't proceed if plugin hasn't initialized. */
+-    srand(time(NULL));
++    if (!fixed) srand(time(NULL));
+ 
+     for (i = 0; i < N; i++) {
+         VACC_H[i] = ((u64)0xFFFF00000000 >> 32) & 0x0000;
+@@ -283,20 +309,20 @@
+  * decaying bits, we'll just make them 0 to hush krom's RSP test FAIL yells.
+  */
+     for (i = 0; i < N; i++) {
+-        cf_ne[i]   = (rand() & (1 << 15)) ? 0*TRUE : FALSE;
+-        cf_co[i]   = (rand() & (1 << 12)) ? 0*TRUE : FALSE;
+-        cf_clip[i] = (rand() & (1 <<  9)) ? 0*TRUE : FALSE;
+-        cf_comp[i] = (rand() & (1 <<  6)) ? 0*TRUE : FALSE;
+-
+-        cf_vce[i]  = (rand() & (1 <<  0)) ? 0*TRUE : FALSE;
++        cf_ne[i]   = (initial_reg_word(fixed) & (1 << 15)) ? 0*TRUE : FALSE;
++        cf_co[i]   = (initial_reg_word(fixed) & (1 << 12)) ? 0*TRUE : FALSE;
++        cf_clip[i] = (initial_reg_word(fixed) & (1 <<  9)) ? 0*TRUE : FALSE;
++        cf_comp[i] = (initial_reg_word(fixed) & (1 <<  6)) ? 0*TRUE : FALSE;
++
++        cf_vce[i]  = (initial_reg_word(fixed) & (1 <<  0)) ? 0*TRUE : FALSE;
+     }
+ 
+     for (i = 0; i < 32; i++)
+-        SR[i] = (u32)rand();
++        SR[i] = (u32)initial_reg_word(fixed);
+     SR[0] = 0x00000000;
+     for (i = 0; i < 32; i++)
+         for (j = 0; j < N; j++)
+-            VR[i][j] = (u16)((u32)rand() & 0xFFFFu);
++            VR[i][j] = (u16)((u32)initial_reg_word(fixed) & 0xFFFFu);
+ 
+     *(RSP_INFO_NAME.SP_PC_REG) = 0x04001000;
+ 
+@@ -310,10 +336,10 @@
+     *CR[0x6] = 0x00000000; /* read-only DMA busy indicator */
+     *CR[0x7] = 0x00000000; /* CPU-RSP synchronicity semaphore */
+ 
+-    *CR[0x8] = (u32)rand(); /* start address of RDP command buffer */
+-    *CR[0x9] = (u32)rand(); /* end address of RDP command buffer */
++    *CR[0x8] = (u32)initial_reg_word(fixed); /* start address of RDP command buffer */
++    *CR[0x9] = (u32)initial_reg_word(fixed); /* end address of RDP command buffer */
+     *CR[0xA] = 0x00000000; /* read-only current RDP command buffer address */
+-    *CR[0xB] &=     0x100; /* DP status flags:  DMA_BUSY flag is undefined. */
++    *CR[0xB] = fixed ? 0 : (*CR[0xB] & 0x100); /* DP status flags:  DMA_BUSY flag is undefined. */
+ 
+     *CR[0xC] = 0x0000FFFF; /* RDP clock cycle counter */
+ /*
+@@ -321,10 +347,11 @@
+  * fail to ever clear these locks if randomly set, causing constant warnings.
+  */
+ #if 0
+-    *CR[0xD] = (u32)rand(); /* read-only RDP contiguous busy buffer cycles */
+-    *CR[0xE] = (u32)rand(); /* read-only RDP contiguous busy pipe cycles */
+-#endif
+-    *CR[0xF] = (u32)rand(); /* read-only RDP contiguous TMEM import cycles */
++    *CR[0xD] = (u32)initial_reg_word(fixed); /* read-only RDP contiguous busy buffer cycles */
++    *CR[0xE] = (u32)initial_reg_word(fixed); /* read-only RDP contiguous busy pipe cycles */
++#endif
++    if (fixed) { *CR[0xD] = 0; *CR[0xE] = 0; }
++    *CR[0xF] = (u32)initial_reg_word(fixed); /* read-only RDP contiguous TMEM import cycles */
+ 
+     *CR[0xB] |= 0x000000A8; /* GCLK, PIPE_BUSY and CMD_BUF_READY always set */
+ #if 0
+@@ -574,6 +601,11 @@
+         GBI_phase = no_LLE;
+ 
+     signal(SIGILL, ISA_op_illegal);
++#ifdef M64P_PLUGIN_API
++    /* RomOpen uses the core's effective RDRAM configuration. Avoid borrowing
++     * architectural registers or inspecting host memory to infer guest size. */
++    if (repeatable_power_on()) return;
++#endif
+ #ifndef _WIN32
+     signal(SIGSEGV, seg_av_handler);
+     for (SR[ra] = 0; SR[ra] < 0x80000000ul; SR[ra] += 0x200000) {

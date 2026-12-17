@@ -20,13 +20,22 @@ def verify_np2kai_exports(binary):
     # DLL that links successfully but cannot serve the adapter.
     import ctypes
     source = Path(__file__).resolve().parents[2] / 'src/np2kai_adapter/ffi.rs'
-    names = re.findall(r'symbol!\(\s*"([^"]+)"', source.read_text())
+    declarations = source.read_text()
+    names = re.findall(r'symbol!\(\s*"([^"]+)"', declarations)
     if not names:
         raise ValueError('NP2kai host entrypoints were not found')
     library = ctypes.CDLL(str(binary.resolve()))
     missing = [name for name in names if not hasattr(library, name)]
     if missing:
         raise ValueError(f'NP2kai DLL is missing host entrypoints: {missing}')
+    version = re.search(r'\bconst DEBUG_API_VERSION: u32 = (\d+);', declarations)
+    if version is None:
+        raise ValueError('NP2kai host debug ABI declaration was not found')
+    library.emucap_np2_debug_api_version.restype = ctypes.c_uint32
+    actual = library.emucap_np2_debug_api_version()
+    expected = int(version.group(1))
+    if actual != expected:
+        raise ValueError(f'NP2kai debug ABI mismatch: expected {expected}, got {actual}')
 
 
 def find_file(directory, name):
@@ -64,7 +73,7 @@ def collect_imports(payload, search_dirs, system_dirs, inspect=imports):
                 raise ValueError(f'unresolved import {name} in {binary}')
 
 
-def stage(binary, directory, tree=False, includes=()):
+def stage(binary, directory, tree=False, includes=(), *, adapter=None):
     if not binary.is_file():
         raise ValueError(f'missing native binary: {binary}')
     if directory.exists():
@@ -80,6 +89,15 @@ def stage(binary, directory, tree=False, includes=()):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, target)
 
+    # Standalone MSYS2 hosts need their pinned recording identity alongside the executable.
+    sidecar = {
+        'flycast': 'emucap-flycast-build.json',
+        'desmume-nds': 'emucap-desmume-build.json',
+        'mame-pc98': 'emucap-mame-build.json',
+        'mame-neogeo': 'emucap-mame-build.json',
+    }.get(adapter)
+    if sidecar and not tree:
+        includes = (*includes, binary.with_name(sidecar))
     for source in includes:
         if source.is_symlink() or not source.exists():
             raise ValueError(f'missing or symlink runtime input: {source}')
@@ -92,6 +110,10 @@ def stage(binary, directory, tree=False, includes=()):
             shutil.copytree(source, destination)
         else:
             shutil.copy2(source, destination)
+    if sidecar:
+        metadata = json.loads((directory / sidecar).read_text(encoding='utf-8'))
+        if metadata['binary_sha256'] != sha(directory / binary.name):
+            raise ValueError(f'build metadata does not match the staged {adapter} executable')
 
 
 def main():
@@ -104,7 +126,7 @@ def main():
     parser.add_argument('--directory', type=Path, default=Path('native-payload'))
     parser.add_argument('--dll-directory', type=Path, action='append', default=[])
     args = parser.parse_args()
-    stage(args.binary, args.directory, args.tree, args.include)
+    stage(args.binary, args.directory, args.tree, args.include, adapter=args.adapter)
     system = Path(os.environ['SystemRoot']) / 'System32'
     collect_imports(args.directory, [args.binary.parent, *args.dll_directory], [system])
     if args.adapter == 'np2kai':

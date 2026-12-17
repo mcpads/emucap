@@ -75,6 +75,7 @@ fn test_state_identity() -> StateIdentity {
         patchset_sha256: "p".into(),
         build_profile: "license-clean-libretro".into(),
         frontend_build: "b".into(),
+        rtc_conditions_sha256: None,
         state_sha256: "s".into(),
     }
 }
@@ -175,10 +176,10 @@ fn np2kai_contract_advertisement_is_validated() {
 
 #[test]
 fn debug_abi_matches_the_pinned_c_layout() {
-    assert_eq!(std::mem::size_of::<NativeRegisters>(), 60);
+    assert_eq!(std::mem::size_of::<NativeRegisters>(), 88);
     assert_eq!(std::mem::size_of::<NativeBreakpoint>(), 72);
-    assert_eq!(std::mem::size_of::<NativeEvent>(), 96);
-    assert_eq!(std::mem::size_of::<NativeTrace>(), 328);
+    assert_eq!(std::mem::size_of::<NativeEvent>(), 128);
+    assert_eq!(std::mem::size_of::<NativeTrace>(), 352);
 }
 
 #[test]
@@ -393,7 +394,14 @@ fn live_batch_epochs_separate_same_clock_replacement() {
             host.reset().unwrap();
         }
         let current = host.read_memory_batch(&params).unwrap()["boundary"].clone();
-        assert_eq!(current["clocks"], previous["clocks"]);
+        assert_eq!(current["clocks"][0], previous["clocks"][0]);
+        let cpu_clock = &current["clocks"][1];
+        assert_eq!(cpu_clock["domain"], "np2kai.ia32_work");
+        assert_eq!(cpu_clock["value"], 0);
+        assert_ne!(
+            cpu_clock["clock_epoch"],
+            previous["clocks"][1]["clock_epoch"]
+        );
         assert_ne!(current["stop_epoch"], previous["stop_epoch"]);
         assert_ne!(
             current["memory_mapping_epoch"],
@@ -500,4 +508,53 @@ fn atomic_state_output_does_not_follow_predictable_partial_or_destination_links(
     assert!(atomic_write(&destination, b"bad").is_err());
     assert_eq!(fs::read(&victim).unwrap(), b"keep");
     assert!(atomic_write(root.path(), b"bad").is_err());
+}
+
+#[test]
+fn fresh_state_sidecar_publication_never_replaces_an_existing_file() {
+    let root = tempfile::tempdir().unwrap();
+    let destination = root.path().join("state.bin.emucap.json");
+    write_new(&destination, b"first").unwrap();
+    assert!(write_new(&destination, b"replacement").is_err());
+    assert_eq!(fs::read(destination).unwrap(), b"first");
+}
+
+#[test]
+fn fixed_calendar_requires_owned_controlled_start_and_stamps_state_identity() {
+    use std::ffi::OsStr;
+    assert!(!rtc::requested(None, false, None).unwrap());
+    assert!(!rtc::requested(Some(OsStr::new("")), true, Some("session")).unwrap());
+    assert!(rtc::requested(Some(OsStr::new("fixed")), true, Some("session")).unwrap());
+    assert!(rtc::requested(Some(OsStr::new("fixed")), false, Some("session")).is_err());
+    assert!(rtc::requested(Some(OsStr::new("fixed")), true, None).is_err());
+    assert!(rtc::requested(Some(OsStr::new("custom")), true, Some("session")).is_err());
+
+    let legacy = test_state_identity();
+    let json = serde_json::to_value(&legacy).unwrap();
+    assert!(json.get("rtc_conditions_sha256").is_none());
+    assert_eq!(
+        serde_json::from_value::<StateIdentity>(json).unwrap(),
+        legacy
+    );
+    let mut fixed = legacy.clone();
+    fixed.rtc_conditions_sha256 = Some(crate::launch::np2kai::REPEATABLE_CONDITIONS_SHA256.into());
+    assert_ne!(fixed, legacy);
+}
+
+#[test]
+fn repeatable_capability_is_limited_to_fixed_frame_launches() {
+    let default = recording::capability(false, false, false, false).unwrap();
+    let fixed = recording::capability(true, false, false, false).unwrap();
+    assert!(default.repeatability.is_none());
+    assert_ne!(default.revision, fixed.revision);
+    let profile = fixed.repeatability.unwrap();
+    assert_eq!(
+        profile.profile,
+        crate::launch::np2kai::REPEATABLE_PROFILE_ID
+    );
+    assert_eq!(
+        profile.origins,
+        vec![crate::live::recording_capability::RecordingCapabilityOrigin::NextFrameBoundary]
+    );
+    assert!(!profile.requires_input_movie);
 }

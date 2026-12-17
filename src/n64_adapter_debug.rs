@@ -377,7 +377,86 @@ pub(super) fn disassembly_range(params: &Value, count: u64) -> N64Result<(u64, u
     Ok((address, length))
 }
 
+pub(super) fn clock_capability(cartridge_identity: bool) -> Value {
+    let mut capability = json!({"cpu":"r4300","domain":"mupen64plus.interpreter_count","unit":"modeled_count_tick",
+        "boundaries":["opcode_dispatch"],"observation":"latest_dispatch_at_park"});
+    if cartridge_identity {
+        capability["cartridge_fetch"] = json!({"source":"rom_open_bytes","physical_base":0x1000_0000,
+            "byte_orders":["z64","v64","n64"],"file_byte_offset_order":"opcode_msb_first"});
+    }
+    capability
+}
+
 impl Mupen64PlusHost {
+    fn last_dispatch(&self) -> N64Result<Value> {
+        let mut fields = [0u64; 8];
+        match unsafe { (self.api.debug_last_dispatch)(fields.as_mut_ptr(), fields.len() as u32) } {
+            0 => Ok(Value::Null),
+            1 => {
+                let [epoch, ordinal, tick, pc, physical, opcode, delay_slot, status] = fields;
+                Ok(json!({"cpu":"r4300", "boundary":"opcode_dispatch",
+                    "runtime_generation":self.launch_id,"clock_epoch":epoch,"ordinal":ordinal,
+                    "pc":pc,"physical_address":physical, "opcode":opcode,
+                    "bytes":hex::encode((opcode as u32).to_be_bytes()),
+                    "cartridge_fetch": self.recording_identity.as_ref()
+                        .and_then(|identity| identity.fetch_source(physical, opcode)),
+                    "delay_slot":delay_slot != 0,"cp0_status":status,
+                    "clock":{"valid":true,"domain":"mupen64plus.interpreter_count",
+                             "unit":"modeled_count_tick","value":tick}
+                }))
+            }
+            code => Err(N64Error::BadState(format!(
+                "invalid interpreter dispatch reply {code}"
+            ))),
+        }
+    }
+
+    pub(super) fn get_state(&self) -> N64Result<Value> {
+        self.require_frozen("get_state")?;
+        let pc_ptr = unsafe { (self.api.debug_get_cpu_data_ptr)(M64P_CPU_PC) } as *const u32;
+        let regs_ptr = unsafe { (self.api.debug_get_cpu_data_ptr)(M64P_CPU_REG_REG) } as *const u64;
+        let hi_ptr = unsafe { (self.api.debug_get_cpu_data_ptr)(M64P_CPU_REG_HI) } as *const u64;
+        let lo_ptr = unsafe { (self.api.debug_get_cpu_data_ptr)(M64P_CPU_REG_LO) } as *const u64;
+        let cp0_ptr = unsafe { (self.api.debug_get_cpu_data_ptr)(M64P_CPU_REG_COP0) } as *const u32;
+        if pc_ptr.is_null()
+            || regs_ptr.is_null()
+            || hi_ptr.is_null()
+            || lo_ptr.is_null()
+            || cp0_ptr.is_null()
+        {
+            return Err(N64Error::BadState(
+                "Mupen64Plus returned a null R4300 state pointer".into(),
+            ));
+        }
+        let mut registers = serde_json::Map::new();
+        for index in 0..32 {
+            registers.insert(format!("r{index}"), json!(unsafe { *regs_ptr.add(index) }));
+        }
+        let pc = unsafe { *pc_ptr };
+        registers.insert("pc".into(), json!(pc));
+        registers.insert("hi".into(), json!(unsafe { *hi_ptr }));
+        registers.insert("lo".into(), json!(unsafe { *lo_ptr }));
+        let mut state = json!({
+            "cpu": "r4300",
+            "state": registers,
+            "restored_first_dispatch": self.restored_dispatch()?,
+            // The debugger returns the 32-entry COP0 register bank owned by the parked core.
+            "last_dispatch": self.last_dispatch()?,
+            "execution_context": r4300_execution_context(pc, unsafe { &*cp0_ptr.cast::<[u32; 32]>() }),
+            "frame": self.public_frame(),
+            "rendered_frame": FRAME_COUNT.load(Ordering::Acquire),
+            "rendered_frame_observed": FRAME_SEEN.load(Ordering::Acquire),
+            "rendered_frame_synchronized": self.frame_clock_synchronized,
+            "vi_count": VI_COUNT.load(Ordering::Acquire)
+        });
+        if let Some(rsp) = self.rsp_profile {
+            state["rsp_position"] = rsp.frozen_position().ok_or_else(|| {
+                N64Error::BadState("cxd4 position unavailable at frozen boundary".into())
+            })?;
+        }
+        Ok(state)
+    }
+
     pub(super) fn run_frames(&mut self, params: &Value) -> N64Result<Value> {
         require_r4300(params)?;
         let count = optional_num(params, "n")?
@@ -749,6 +828,7 @@ impl Mupen64PlusHost {
             .checked_add(1)
             .ok_or_else(|| N64Error::BadState("N64 reset sequence is exhausted".into()))?;
         let hard = params.get("hard").and_then(Value::as_bool).unwrap_or(false);
+        let pc_at_request = LAST_PC.load(Ordering::Acquire);
         check_core("RESET", unsafe {
             (self.api.core_do_command)(M64CMD_RESET, i32::from(hard), ptr::null_mut())
         })?;
@@ -765,12 +845,14 @@ impl Mupen64PlusHost {
             self.resume(&json!({"cpu":"r4300"}))?;
         }
         Ok(json!({
-            "status":"completed",
-            "reset":"completed",
+            // Mupen schedules a soft NMI or hard reset job and returns before either fires.
+            "status":"scheduled",
+            "reset":"scheduled",
+            "pc_phase":"request_boundary",
             "reset_seq":reset_seq,
             "hard":hard,
             "state":if started_frozen {"frozen"} else {"running"},
-            "pc":LAST_PC.load(Ordering::Acquire),
+            "pc":pc_at_request,
         }))
     }
 
@@ -886,4 +968,21 @@ impl Mupen64PlusHost {
             "scan_bytes": CALL_STACK_SCAN_BYTES,
         }))
     }
+}
+
+/// Preserve the architectural registers needed for decoding and exception analysis.
+/// Direct segments can be translated without invoking a guest TLB-refill exception.
+pub(super) fn r4300_execution_context(pc: u32, cp0: &[u32; 32]) -> Value {
+    let status = cp0[12];
+    let source = match pc >> 29 {
+        4 => json!({"segment":"kseg0","physical_address":pc & 0x1fff_ffff}),
+        5 => json!({"segment":"kseg1","physical_address":pc & 0x1fff_ffff}),
+        _ => json!({"segment":"mapped","physical_address":null}),
+    };
+    json!({
+        "boundary":"frozen","cpu":"r4300","virtual_pc":pc,"address_translation":source,
+        "cp0":{"status":status,"cause":cp0[13],"epc":cp0[14],"error_epc":cp0[30],
+               "entry_hi":cp0[10],"bad_vaddr":cp0[8],"count":cp0[9],"compare":cp0[11]},
+        "fr":status & (1 << 26) != 0
+    })
 }

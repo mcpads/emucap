@@ -112,3 +112,60 @@ fn frame_exchange_uses_only_the_remaining_owner_budget() {
     assert!(exchange_until(&mut host, "framefinish", "child", expired).is_err());
     assert_eq!(host.budgets.len(), 1);
 }
+
+#[test]
+fn deferred_frame_poll_still_honors_owner_cancellation() {
+    struct Host {
+        cancelled: bool,
+        polls: usize,
+    }
+    impl FrameHost for Host {
+        type Error = GdbError;
+        fn exchange(&mut self, name: &str, _: &str, _: Duration) -> GdbResult<String> {
+            let reply = match name {
+                "framebegin" => "FRAME|child|running|0|2|none",
+                "framecancel" => {
+                    self.cancelled = true;
+                    "FRAME|child|interrupted|0|2|cancelled"
+                }
+                "framepoll" => {
+                    self.polls += 1;
+                    "FRAME|child|completed|2|2|none"
+                }
+                "framefinish" if self.cancelled => "FRAME|child|interrupted|0|2|cancelled",
+                "framefinish" => "FRAME|child|completed|2|2|none",
+                "frame" if self.cancelled => "0",
+                "frame" => "2",
+                _ => panic!("unexpected command {name}"),
+            };
+            Ok(reply.to_owned())
+        }
+        fn set_frozen(&mut self, _: bool) {}
+    }
+    for cancel in [false, true] {
+        let mut host = Host {
+            cancelled: false,
+            polls: 0,
+        };
+        let token = RequestCancellation::default();
+        let mut checks = 0;
+        let result = run_when_ready(
+            &mut host,
+            "child",
+            2,
+            &token,
+            Duration::from_secs(1),
+            || {
+                checks += 1;
+                if checks == 3 && cancel {
+                    token.cancel();
+                }
+                Ok(checks == 3 && !cancel)
+            },
+        )
+        .unwrap();
+        assert_eq!(checks, 3);
+        assert_eq!(host.polls, usize::from(!cancel));
+        assert_eq!(result["completed"], if cancel { 0 } else { 2 });
+    }
+}

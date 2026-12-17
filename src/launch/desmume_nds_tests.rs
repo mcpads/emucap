@@ -90,6 +90,7 @@ fn launch_for<'a>(binary: &'a Path, bridge: &'a Path, log: &'a Path) -> Launch<'
         session_token: Some("token"),
         runtime: None,
         display: false,
+        start_frozen: false,
     }
 }
 
@@ -284,4 +285,98 @@ fn resolve_bridge_honors_explicit_env() {
     make_executable(&explicit);
     std::env::set_var("EMUCAP_NDS_BRIDGE_BIN", &explicit);
     assert_eq!(resolve_bridge(dir.path()), Some(explicit));
+}
+
+#[test]
+fn managed_recording_binds_the_staged_cartridge_and_rejects_a_changed_host() {
+    use sha2::{Digest, Sha256};
+    use std::fs;
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("desmume-cli");
+    let cart = dir.path().join("Mixed.nds");
+    let log = dir.path().join("launch.log");
+    let failure = dir.path().join("adapter-failure.json");
+    fs::write(&binary, b"native").unwrap();
+    fs::write(&cart, b"cartridge").unwrap();
+    let lock = include_str!("../../adapters/desmume-nds/upstream.lock");
+    let value = |key| {
+        lock.lines()
+            .filter_map(|l| l.split_once('='))
+            .find_map(|(k, v)| (k == key).then_some(v))
+            .unwrap()
+    };
+    let meta = serde_json::json!({"upstream":value("DESMUME_REPO"),
+        "commit":value("DESMUME_COMMIT"),"patchset_sha256":value("DESMUME_PATCHSET_SHA256"),
+        "binary_sha256":hex::encode(Sha256::digest(b"native"))});
+    fs::write(
+        dir.path().join("emucap-desmume-build.json"),
+        meta.to_string(),
+    )
+    .unwrap();
+    let launch = Launch {
+        content: cart.to_str().unwrap(),
+        runtime: Some(super::super::RuntimeEnv {
+            launch_id: "nds-test",
+            adapter_failure_path: &failure,
+        }),
+        ..launch_for(&binary, &binary, &log)
+    };
+    let bind = || {
+        super::recording::bind(
+            &launch,
+            emu_spec(&launch, 1, 2, "test"),
+            bridge_spec(&launch, 1, 2, "test"),
+        )
+    };
+    let (native, bridge) = bind().unwrap();
+    let staged = dir.path().join("recording-rom/Mixed.nds");
+    assert_eq!(native.args.last().unwrap(), staged.to_str().unwrap());
+    fs::write(&cart, b"replaced source").unwrap();
+    assert_eq!(fs::read(&staged).unwrap(), b"cartridge");
+    let env = |key| {
+        bridge
+            .env
+            .iter()
+            .find(|(k, _)| k == key)
+            .unwrap()
+            .1
+            .as_str()
+    };
+    let content: serde_json::Value =
+        serde_json::from_str(env("EMUCAP_NDS_CONTENT_IDENTITY")).unwrap();
+    let host: serde_json::Value = serde_json::from_str(env("EMUCAP_NDS_HOST_BUILD")).unwrap();
+    assert_eq!(content["sha256"], hex::encode(Sha256::digest(b"cartridge")));
+    assert_eq!(
+        host["firmware_manifest_sha256"],
+        hex::encode(Sha256::digest(
+            serde_json::to_vec(&host["firmware_manifest"]).unwrap()
+        ))
+    );
+    fs::write(&binary, b"different executable").unwrap();
+    assert!(bind().unwrap_err().to_string().contains("pinned build"));
+}
+
+#[test]
+fn legacy_nds_host_suppresses_inherited_recording_provenance() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("desmume-cli");
+    let log = dir.path().join("launch.log");
+    let failure = dir.path().join("adapter-failure.json");
+    let launch = Launch {
+        runtime: Some(super::super::RuntimeEnv {
+            launch_id: "no-sidecar",
+            adapter_failure_path: &failure,
+        }),
+        ..launch_for(&binary, &binary, &log)
+    };
+    let (native, bridge) = super::recording::bind(
+        &launch,
+        emu_spec(&launch, 1, 2, "test"),
+        bridge_spec(&launch, 1, 2, "test"),
+    )
+    .unwrap();
+    assert_eq!(native.args.last().unwrap(), launch.content);
+    for key in ["EMUCAP_NDS_HOST_BUILD", "EMUCAP_NDS_CONTENT_IDENTITY"] {
+        assert!(bridge.env.iter().any(|(k, v)| k == key && v.is_empty()));
+    }
 }

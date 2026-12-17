@@ -582,3 +582,24 @@ the existing managed generation before launching its replacement.
 
 Framebuffer restore validates geometry and an opened regular file's exact size before allocation,
 with a 16 MiB ceiling. A failed read leaves the presented screen unchanged.
+
+
+## i386SX instruction recording
+
+The maintained `pc9801rs` build records `pc98_mame_i386sx_instruction` and
+its fence over parked screen-frame intervals. Each row contains the native
+decoder ordinal, device cycle, CS base and EIP, segment and general registers,
+decode widths, actual fetched bytes, and synchronous trap outcome. REP
+iterations are counted per native decode. A resumed REP can re-fetch its
+opcode. HLT idle time adds no instruction. For external IRQs the first
+instruction in the handler carries the next dispatch ordinal.
+
+The launcher stages the selected BIOS and controller firmware plus the mounted
+HDI or floppy images in the generation directory. The receipt binds the boot
+image(s), native loaded ROM region table and verified MAME build. Recording
+checks the mounted paths, content and native mount/write generations at the
+start. An eject, remount or disk write retires the initial media identity,
+including after a savestate restore. The guest can keep using that disk.
+
+[Decoder and guest disk write tests](../../_tests/live/mame/run-i386sx-dispatch.py) ·
+[Managed HDI and dual-floppy recording tests](../../_tests/live/mame/pc98_recording.py)

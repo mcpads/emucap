@@ -7,7 +7,7 @@ use crate::live::pacing;
 use crate::mame_observation as mame;
 
 impl<G: GdbTransport> NeoGeoBridge<G> {
-    fn mame_features(&mut self) -> BTreeSet<String> {
+    pub(super) fn mame_features(&mut self) -> BTreeSet<String> {
         if let Some(features) = &self.mame_features {
             return features.clone();
         }
@@ -28,8 +28,14 @@ impl<G: GdbTransport> NeoGeoBridge<G> {
     pub(super) fn advertised_methods(&mut self) -> Vec<&'static str> {
         let features = self.mame_features();
         let mut methods = METHODS.to_vec();
+        if self.recording.is_some() {
+            methods.push("record_window");
+        }
         if !features.contains("settled_state_io") || !features.contains("native_raster_state") {
             methods.retain(|method| !matches!(*method, "save_state" | "load_state"));
+        }
+        if self.recording.as_ref().is_some_and(|r| r.saved) {
+            methods.extend(["save_state_marked", "load_state_verified"]);
         }
         if mame::supports_batch(&features) {
             methods.push("read_memory_batch");
@@ -41,6 +47,9 @@ impl<G: GdbTransport> NeoGeoBridge<G> {
     }
 
     pub(super) fn feature_capabilities(&mut self, methods: &[&str], target: &mut Value) {
+        if self.mame_features().contains("neogeo_m68k_cold_v1") {
+            target["host_features"] = json!(["controlled_start"]);
+        }
         let object = target.as_object_mut().expect("capability target object");
         if methods.contains(&"read_memory_batch") {
             object.insert(

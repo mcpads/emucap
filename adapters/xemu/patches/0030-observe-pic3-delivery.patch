@@ -1,0 +1,336 @@
+diff --git i/hw/i386/x86-cpu.c w/hw/i386/x86-cpu.c
+index a26055f..b819755 100644
+--- i/hw/i386/x86-cpu.c
++++ w/hw/i386/x86-cpu.c
+@@ -29,6 +29,9 @@
+ #include "target/i386/cpu.h"
+ #include "hw/intc/i8259.h"
+ #include "hw/irq.h"
++#ifdef XBOX
++#include "ui/xemu-emucap-dispatch.h"
++#endif
+ #include "system/kvm.h"
+ 
+ /* TSC handling */
+@@ -87,7 +90,13 @@ int cpu_get_pic_interrupt(CPUX86State *env)
+         }
+     }
+ 
++#ifdef XBOX
++    if (xemu_dispatch_enabled()) xemu_pic_cpu_read(true);
++#endif
+     intno = pic_read_irq(isa_pic);
++#ifdef XBOX
++    if (xemu_dispatch_enabled()) xemu_pic_cpu_read(false);
++#endif
+     return intno;
+ }
+ 
+diff --git i/hw/intc/i8259.c w/hw/intc/i8259.c
+index 3da0685..11eed24 100644
+--- i/hw/intc/i8259.c
++++ w/hw/intc/i8259.c
+@@ -114,6 +114,10 @@ static void pic_update_irq(PICCommonState *s)
+     }
+ }
+ 
++#ifdef XBOX
++#include "ui/xemu-emucap-dispatch.h"
++#endif
++
+ /* set irq level. If an edge is detected, then the IRR is set to 1 */
+ static void pic_set_irq(void *opaque, int irq, int level)
+ {
+@@ -121,6 +125,9 @@ static void pic_set_irq(void *opaque, int irq, int level)
+     int mask = 1 << irq;
+     int irq_index = s->master ? irq : irq + 8;
+ 
++#ifdef XBOX
++    int before_irr = s->irr, before_last = s->last_irr;
++#endif
+     trace_pic_set_irq(s->master, irq, level);
+     pic_stat_update_irq(irq_index, level);
+ 
+@@ -153,12 +160,22 @@ static void pic_set_irq(void *opaque, int irq, int level)
+             s->last_irr &= ~mask;
+         }
+     }
++#ifdef XBOX
++    if (s->master && irq == 3 && xemu_dispatch_enabled()) {
++        unsigned flags = !!(s->imr & mask) | (!!(s->ltim || (s->elcr & mask)) << 1);
++        xemu_device_observe(XEMU_PIC3_INPUT, xemu_device_parent(), irq, !!level,
++                            before_irr, s->irr, before_last, flags);
++    }
++#endif
+     pic_update_irq(s);
+ }
+ 
+ /* acknowledge interrupt 'irq' */
+ static void pic_intack(PICCommonState *s, int irq)
+ {
++#ifdef XBOX
++    if (s->master && irq == 3 && xemu_dispatch_enabled()) xemu_pic3_forget();
++#endif
+     if (s->auto_eoi) {
+         if (s->rotate_on_auto_eoi) {
+             s->priority_add = (irq + 1) & 7;
+@@ -194,6 +211,11 @@ int pic_read_irq(PICCommonState *s)
+             irq = irq2 + 8;
+         } else {
+             intno = s->irq_base + irq;
++#ifdef XBOX
++            if (s->master && irq == 3 && xemu_dispatch_enabled()) {
++                xemu_device_observe(XEMU_PIC3_ACK, 0, irq, intno, s->imr, s->irr, s->isr, 0);
++            }
++#endif
+             pic_intack(s, irq);
+         }
+     } else {
+@@ -215,6 +237,9 @@ int pic_read_irq(PICCommonState *s)
+ 
+ static void pic_init_reset(PICCommonState *s)
+ {
++#ifdef XBOX
++    if (s->master && xemu_dispatch_enabled()) xemu_pic3_forget();
++#endif
+     pic_reset_common(s);
+     pic_update_irq(s);
+ }
+diff --git i/hw/xbox/nv2a/nv2a.c w/hw/xbox/nv2a/nv2a.c
+index 1a1e15f..bb7be4d 100644
+--- i/hw/xbox/nv2a/nv2a.c
++++ w/hw/xbox/nv2a/nv2a.c
+@@ -30,6 +30,8 @@
+ #define NV2A_VBLANK_HZ 60
+ #define NV2A_VBLANK_MAX_PERIOD_NS DIV_ROUND_UP(NANOSECONDS_PER_SECOND, NV2A_VBLANK_HZ)
+ 
++#include "ui/xemu-emucap-dispatch.h"
++
+ void nv2a_update_irq(NV2AState *d)
+ {
+     /* PFIFO */
+@@ -55,7 +57,18 @@ void nv2a_update_irq(NV2AState *d)
+ 
+     if (d->pmc.pending_interrupts && d->pmc.enabled_interrupts) {
+         trace_nv2a_irq(d->pmc.pending_interrupts);
+-        pci_irq_assert(PCI_DEVICE(d));
++        PCIDevice *pci = PCI_DEVICE(d);
++        if (xemu_dispatch_enabled() && !pci->irq_state && !pci_irq_disabled(pci)) {
++            uint32_t pg = d->pgraph.pending_interrupts & d->pgraph.enabled_interrupts;
++            uint64_t parent = (pg == NV_PGRAPH_INTR_ERROR &&
++                d->pmc.pending_interrupts == NV_PMC_INTR_0_PGRAPH) ? xemu_device_parent() : 0;
++            uint64_t before = xemu_device_source(xemu_device_observe(XEMU_NV2A_ASSERT, parent,
++                d->pmc.pending_interrupts, pg, pci_intx(pci), 0, 0, 0));
++            pci_irq_assert(pci);
++            xemu_device_source(before);
++        } else {
++            pci_irq_assert(pci);
++        }
+     } else {
+         pci_irq_deassert(PCI_DEVICE(d));
+     }
+diff --git i/hw/xbox/nv2a/pgraph/pgraph.c w/hw/xbox/nv2a/pgraph/pgraph.c
+index a44a367..291c0d2 100644
+--- i/hw/xbox/nv2a/pgraph/pgraph.c
++++ w/hw/xbox/nv2a/pgraph/pgraph.c
+@@ -863,7 +863,9 @@ DEF_METHOD(NV097, NO_OPERATION)
+     bql_lock();
+     PCIDevice *pci = PCI_DEVICE(d);
+     uint32_t before = observed ? pci->irq_state : 0;
++    uint64_t previous = observed ? xemu_device_source(observed) : 0;
+     nv2a_update_irq(d);
++    if (observed) xemu_device_source(previous);
+     if (observed) {
+         xemu_device_observe(XEMU_PGRAPH_PCI_IRQ, observed, d->pmc.pending_interrupts,
+             d->pmc.enabled_interrupts, before, pci->irq_state, pci_intx(pci), pci_irq_disabled(pci));
+diff --git i/hw/xbox/xbox_pci.c w/hw/xbox/xbox_pci.c
+index 833f086..de67944 100644
+--- i/hw/xbox/xbox_pci.c
++++ w/hw/xbox/xbox_pci.c
+@@ -75,10 +75,26 @@
+ #define XBOX_LPC_PIRQ_ROUT     0x68
+ #define XBOX_LPC_INT_IRQ_ROUT  0x6C
+ 
++#include "ui/xemu-emucap-dispatch.h"
++
++static void xbox_observe_pic_input(qemu_irq target, int irq, int level, unsigned route)
++{
++    if (irq != 3 || !xemu_dispatch_enabled()) {
++        qemu_set_irq(target, level);
++        return;
++    }
++    uint64_t seq = xemu_device_observe(XEMU_LPC_IRQ3_ROUTE, xemu_device_parent(),
++                                       irq, !!level, route, 0, 0, 0);
++    uint64_t before = xemu_device_source(seq);
++    qemu_set_irq(target, level);
++    xemu_device_source(before);
++}
++
+ static void xbox_lpc_set_irq(void *opaque, int pirq, int level)
+ {
+     XBOX_LPCState *lpc = opaque;
+     int pic_irq;
++    unsigned route = pirq;
+ 
+     assert(pirq >= 0);
+     assert(pirq < XBOX_NUM_INT_IRQS + XBOX_NUM_PIRQS);
+@@ -99,7 +115,7 @@ static void xbox_lpc_set_irq(void *opaque, int pirq, int level)
+     if (pic_irq >= XBOX_NUM_PIC_IRQS) {
+         return;
+     }
+-    qemu_set_irq(lpc->pic[pic_irq], level);
++    xbox_observe_pic_input(lpc->pic[pic_irq], pic_irq, level, route);
+ }
+ 
+ static int xbox_lpc_map_irq(PCIDevice *pci_dev, int intx)
+@@ -154,7 +170,7 @@ static void xbox_lpc_set_acpi_irq(void *opaque, int irq_num, int level)
+     if (irq == 0 || irq >= XBOX_NUM_PIC_IRQS) {
+         return;
+     }
+-    qemu_set_irq(lpc->pic[irq], level);
++    xbox_observe_pic_input(lpc->pic[irq], irq, level, 12 + irq_num);
+ }
+ 
+ void xbox_pci_init(qemu_irq *pic,
+diff --git i/target/i386/tcg/seg_helper.c w/target/i386/tcg/seg_helper.c
+index b63eb72..8fda4b1 100644
+--- i/target/i386/tcg/seg_helper.c
++++ w/target/i386/tcg/seg_helper.c
+@@ -1204,7 +1204,7 @@ void do_interrupt_all(X86CPU *cpu, int intno, int is_int,
+         env->emucap_kind = is_hw ? 3 : is_int ? 2 : 1;
+         env->emucap_error = error_code;
+         if (is_hw) {
+-            xemu_device_observe(XEMU_CPU_HW_INTERRUPT, 0, intno, last_pc,
++            xemu_device_observe(XEMU_CPU_HW_INTERRUPT, xemu_pic_ack_take(intno), intno, last_pc,
+                 env->emucap_interrupts, env->emucap_ordinal, icount_get_raw(),
+                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+         }
+diff --git i/target/i386/tcg/system/seg_helper.c w/target/i386/tcg/system/seg_helper.c
+index 8c7856b..ff16ddb 100644
+--- i/target/i386/tcg/system/seg_helper.c
++++ w/target/i386/tcg/system/seg_helper.c
+@@ -19,6 +19,9 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#ifdef XBOX
++#include "ui/xemu-emucap-dispatch.h"
++#endif
+ #include "qemu/log.h"
+ #include "qemu/main-loop.h"
+ #include "cpu.h"
+@@ -203,12 +206,18 @@ bool x86_cpu_exec_interrupt(CPUState *cs, int interrupt_request)
+     case CPU_INTERRUPT_HARD:
+         cpu_svm_check_intercept_param(env, SVM_EXIT_INTR, 0, 0);
+         cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD | CPU_INTERRUPT_VIRQ);
++#ifdef XBOX
++        if (xemu_dispatch_enabled()) xemu_pic_ack_reset();
++#endif
+         intno = cpu_get_pic_interrupt(env);
+         qemu_log_mask(CPU_LOG_INT,
+                       "Servicing hardware INT=0x%02x\n", intno);
+         do_interrupt_x86_hardirq(env, intno, 1);
+         break;
+     case CPU_INTERRUPT_VIRQ:
++#ifdef XBOX
++        if (xemu_dispatch_enabled()) xemu_pic_ack_reset();
++#endif
+         cpu_svm_check_intercept_param(env, SVM_EXIT_VINTR, 0, 0);
+         intno = x86_ldl_phys(cs, env->vm_vmcb
+                              + offsetof(struct vmcb, control.int_vector));
+diff --git i/ui/xemu-emucap-dispatch.cpp w/ui/xemu-emucap-dispatch.cpp
+index ba5e573..6f79e0b 100644
+--- i/ui/xemu-emucap-dispatch.cpp
++++ w/ui/xemu-emucap-dispatch.cpp
+@@ -32,6 +32,29 @@ std::array<DeviceSample, device_capacity> device_ring{};
+ uint64_t device_next = 1, device_epoch_begin = 1;
+ std::array<uint64_t, 32> last_put{};
+ thread_local uint64_t worker_pull = 0;
++thread_local uint64_t device_source = 0, cpu_ack = 0;
++thread_local int ack_vector = -1;
++thread_local bool cpu_pic_read = false;
++extern "C" void xemu_pic_cpu_read(bool active) { cpu_pic_read = active; }
++uint64_t pic3_latch = 0;
++bool pic3_overlap = false;
++extern "C" uint64_t xemu_device_source(uint64_t seq) {
++    uint64_t prev = device_source;
++    device_source = seq;
++    return prev;
++}
++extern "C" uint64_t xemu_device_parent(void) { return device_source; }
++extern "C" void xemu_pic3_forget(void) {
++    std::lock_guard<std::mutex> guard(gate);
++    pic3_latch = 0;
++    pic3_overlap = false;
++}
++extern "C" void xemu_pic_ack_reset(void) { cpu_ack = 0; ack_vector = -1; }
++extern "C" uint64_t xemu_pic_ack_take(int vector) {
++    uint64_t result = vector == ack_vector ? cpu_ack : 0;
++    xemu_pic_ack_reset();
++    return result;
++}
+ 
+ char *device_snapshot()
+ {
+@@ -159,6 +182,28 @@ extern "C" uint64_t xemu_device_observe(enum XemuDeviceEvent kind, uint64_t pare
+     if (kind == XEMU_DMA_PUT_KICK && a < last_put.size()) last_put[a] = seq;
+     if (kind == XEMU_FIFO_PULL && a < last_put.size()) parent = last_put[a];
+     if (parent < device_epoch_begin) parent = 0;
++    if (kind == XEMU_PIC3_INPUT) {
++        // c/d are the actual IRR before/after this call. Limit ownership to
++        // one observed edge-triggered request in the current execution epoch.
++        if (!(d & 8) || (f & 2)) {
++            pic3_latch = 0;
++            pic3_overlap = false;
++        } else if (!(c & 8) && b && !(e & 8)) {
++            pic3_latch = seq;
++            pic3_overlap = false;
++        } else if (pic3_latch && b && (c & 8)) {
++            pic3_overlap = true;
++        }
++    }
++    if (kind == XEMU_PIC3_ACK) {
++        f = pic3_overlap ? 2 : pic3_latch ? 1 : 0;
++        parent = f == 1 ? pic3_latch : 0;
++        if (cpu_pic_read) {
++            f |= 4;
++            cpu_ack = seq;
++            ack_vector = int(b);
++        }
++    }
+     const Row *r = ring_size ? &ring[(next_ordinal - 1) % ring.size()] : nullptr;
+     device_ring[seq % device_capacity] = {seq, uint64_t(kind), parent, frame, next_ordinal,
+         uint64_t(r != nullptr), r ? r->tick : 0, r ? uint64_t(r->cells[0]) : 0, a,b,c,d,e,f};
+@@ -173,6 +218,8 @@ extern "C" void xemu_dispatch_new_epoch(uint64_t ordinal) {
+     xid_reset_epoch();
+     device_epoch_begin = device_next;
+     last_put.fill(0);
++    pic3_latch = 0;
++    pic3_overlap = false;
+     next_ordinal = ordinal;
+     ring_size = 0;
+     exact = false;
+diff --git i/ui/xemu-emucap-dispatch.h w/ui/xemu-emucap-dispatch.h
+index 3baee15..7879aa9 100644
+--- i/ui/xemu-emucap-dispatch.h
++++ w/ui/xemu-emucap-dispatch.h
+@@ -10,10 +10,18 @@ bool xemu_dispatch_enabled(void);
+ void xemu_xid_report(unsigned transfer, unsigned length, uint64_t raw_tick, uint8_t report[20]);
+ enum XemuDeviceEvent {
+     XEMU_DMA_PUT_KICK, XEMU_FIFO_PULL, XEMU_PGRAPH_METHOD, XEMU_PGRAPH_PENDING,
+-    XEMU_PGRAPH_PCI_IRQ, XEMU_CPU_HW_INTERRUPT
++    XEMU_PGRAPH_PCI_IRQ, XEMU_CPU_HW_INTERRUPT, XEMU_NV2A_ASSERT,
++    XEMU_LPC_IRQ3_ROUTE, XEMU_PIC3_INPUT, XEMU_PIC3_ACK
+ };
+ uint64_t xemu_device_observe(enum XemuDeviceEvent kind, uint64_t parent,
+     uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f);
++/* Nest these scopes around the actual synchronous PCI/LPC/PIC GPIO calls. */
++uint64_t xemu_device_source(uint64_t seq);
++uint64_t xemu_device_parent(void);
++void xemu_pic3_forget(void);
++void xemu_pic_ack_reset(void);
++void xemu_pic_cpu_read(bool active);
++uint64_t xemu_pic_ack_take(int vector);
+ void xemu_device_set_pull(uint64_t sequence);
+ uint64_t xemu_device_current_pull(void);
+ void xemu_dispatch_new_epoch(uint64_t ordinal);

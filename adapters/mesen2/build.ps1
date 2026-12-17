@@ -1,4 +1,5 @@
 # Build the emucap-compatible MesenCE host from a pinned upstream revision.
+param([switch]$PrintPatchset)
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
@@ -27,6 +28,39 @@ $MesenHostApi = [int](Get-LockValue "MESEN_HOST_API")
 $MesenPatchsetHash = Get-LockValue "MESEN_PATCHSET_SHA256"
 if ($MesenPatchsetHash -notmatch '^[0-9a-f]{64}$') {
     throw "invalid MESEN_PATCHSET_SHA256 in $LockFile"
+}
+
+# Match the POSIX byte order for the ASCII patch names.
+$PatchDir = Join-Path $Here "patches"
+[string[]]$Patches = @(Get-ChildItem -LiteralPath $PatchDir -File -Filter "*.patch" |
+    ForEach-Object { $_.FullName })
+[Array]::Sort($Patches, [StringComparer]::Ordinal)
+if ($Patches.Count -eq 0 -or (Split-Path -Leaf $Patches[0]) -cne "0000-baseline.patch") {
+    throw "missing Mesen baseline patch"
+}
+$patchStream = [System.IO.MemoryStream]::new()
+try {
+    foreach ($Patch in $Patches) {
+        if (-not (Test-Path -LiteralPath $Patch)) { throw "missing Mesen patch: $Patch" }
+        $bytes = [System.IO.File]::ReadAllBytes($Patch)
+        $patchStream.Write($bytes, 0, $bytes.Length)
+    }
+    $patchBytes = $patchStream.ToArray()
+} finally {
+    $patchStream.Dispose()
+}
+$sha = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $ActualPatchsetHash = -join ($sha.ComputeHash($patchBytes) | ForEach-Object { $_.ToString("x2") })
+} finally {
+    $sha.Dispose()
+}
+if ($PrintPatchset) {
+    Write-Output $ActualPatchsetHash
+    return
+}
+if ($ActualPatchsetHash -ne $MesenPatchsetHash) {
+    throw "Mesen patch stack does not match upstream.lock: expected=$MesenPatchsetHash actual=$ActualPatchsetHash"
 }
 
 New-Item -ItemType Directory -Force -Path $Work | Out-Null
@@ -118,55 +152,6 @@ try {
         Invoke-Native "git" @("-C", $Source, "submodule", "update", "--init", "--recursive")
     }
 
-    $Patches = @(
-        (Join-Path $Here "patches/0001-fix-numeric-cli-settings.patch"),
-        (Join-Path $Here "patches/0002-add-code-break-idle-event.patch"),
-        (Join-Path $Here "patches/0003-enable-safe-halt-savestates.patch"),
-        (Join-Path $Here "patches/0004-restart-command-line-script-after-power-cycle.patch"),
-        (Join-Path $Here "patches/0005-add-snes-ppu-obj-boundary-events.patch"),
-        (Join-Path $Here "patches/0006-stop-video-threads-before-emulator-destruction.patch"),
-        (Join-Path $Here "patches/0007-add-snes-deep-observation-events.patch"),
-        (Join-Path $Here "patches/0008-add-controlled-repeatable-start.patch"),
-        (Join-Path $Here "patches/0009-expose-lua-power-cycle.patch"),
-        (Join-Path $Here "patches/0010-add-snes-cgram-lookup-events.patch"),
-        (Join-Path $Here "patches/0011-expose-lua-callstack.patch"),
-        (Join-Path $Here "patches/0012-add-snes-bg-chr-fetch-events.patch"),
-        (Join-Path $Here "patches/0013-fix-snes-ppu-observation-coordinates.patch"),
-        (Join-Path $Here "patches/0014-add-agent-pacing-controls.patch"),
-        (Join-Path $Here "patches/0015-preserve-completed-frame-preview.patch"),
-        (Join-Path $Here "patches/0016-preserve-sms-raster-history.patch"),
-        (Join-Path $Here "patches/0017-preserve-gamegear-lcd-frame-history.patch"),
-        (Join-Path $Here "patches/0018-preserve-agent-frame-rendering.patch"),
-        (Join-Path $Here "patches/0019-preserve-gba-raster-and-lcd-history.patch"),
-        (Join-Path $Here "patches/0020-preserve-gb-raster-and-lcd-history.patch"),
-        (Join-Path $Here "patches/0021-preserve-nes-raster-history.patch"),
-        (Join-Path $Here "patches/0022-reanchor-pacing-after-native-parks.patch"),
-        (Join-Path $Here "patches/0023-add-native-control-service-and-progress.patch"),
-        (Join-Path $Here "patches/0024-preserve-gba-input-observation.patch"),
-        (Join-Path $Here "patches/0025-fix-windows-native-build.patch"),
-        (Join-Path $Here "patches/0026-publish-windows-input-devices-before-use.patch"),
-        (Join-Path $Here "patches/0027-safe-callback-removal-during-dispatch.patch")
-    )
-    $patchStream = [System.IO.MemoryStream]::new()
-    try {
-        foreach ($Patch in $Patches) {
-            if (-not (Test-Path -LiteralPath $Patch)) { throw "missing Mesen patch: $Patch" }
-            $bytes = [System.IO.File]::ReadAllBytes($Patch)
-            $patchStream.Write($bytes, 0, $bytes.Length)
-        }
-        $patchBytes = $patchStream.ToArray()
-    } finally {
-        $patchStream.Dispose()
-    }
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $ActualPatchsetHash = -join ($sha.ComputeHash($patchBytes) | ForEach-Object { $_.ToString("x2") })
-    } finally {
-        $sha.Dispose()
-    }
-    if ($ActualPatchsetHash -ne $MesenPatchsetHash) {
-        throw "Mesen patch stack does not match upstream.lock: expected=$MesenPatchsetHash actual=$ActualPatchsetHash"
-    }
     foreach ($Patch in $Patches) {
         Write-Host "Applying $(Split-Path -Leaf $Patch)"
         Invoke-Native "git" @("-C", $Source, "apply", "--check", $Patch)
@@ -222,16 +207,8 @@ try {
     if (-not $Binary) { throw "Mesen build completed without Mesen.exe under bin/win-x64/Release" }
 
     $Metadata = Join-Path $Binary.DirectoryName "emucap-mesen-build.json"
-    $BinarySha256 = (Get-FileHash -LiteralPath $Binary.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-    $MetadataJson = @{
-        upstream = $MesenRepo
-        tag = $MesenTag
-        commit = $MesenCommit
-        host_api = $MesenHostApi
-        patchset_sha256 = $MesenPatchsetHash
-        binary_sha256 = $BinarySha256
-    } | ConvertTo-Json
-    [System.IO.File]::WriteAllText($Metadata, $MetadataJson, [System.Text.UTF8Encoding]::new($false))
+    Invoke-Native $DotNet.Source @("run", "--project", (Join-Path $Here "build-metadata/BuildMetadata.csproj"), "--configuration", "Release", "--",
+        $Binary.FullName, $MesenRepo, $MesenTag, $MesenCommit, $MesenHostApi, $MesenPatchsetHash)
 
     Write-Host "OK: $($Binary.FullName)"
     Write-Host "metadata: $Metadata"

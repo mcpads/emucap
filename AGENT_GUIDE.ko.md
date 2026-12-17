@@ -134,8 +134,36 @@ tools/register-codex-mcp.sh
 Windows에서는 PowerShell에서 `tools/register-codex-mcp.ps1`을 실행한다. 스크립트는
 `target/release/`에 설치된 바이너리를 사용해 `emucap`과 `emucap-track`을 등록한다.
 
-필요 시 환경변수로 조정한다: `EMUCAP_PORT`(제어 MCP, 기본 47800, 점유 중이면 자동으로 다음 포트),
-`EMUCAP_TRACK_ROOT`(추적 MCP의 실험 원장 위치, 기본 작업 repo git root의 `.emucap`).
+아래 환경 변수는 해당 MCP 서버 프로세스에 설정한 뒤 서버를 재시작한다.
+
+| 환경 변수 | 서버 | 동작 |
+| --- | --- | --- |
+| `EMUCAP_PORT` | 제어 | 기본 기준 포트는 47800이며, 필요하면 다음 빈 포트를 선택한다. |
+| `EMUCAP_TRACK_ROOT` | 추적 | 실험 원장 위치다. 기본값은 작업 저장소 Git root의 `.emucap`이다. |
+| `EMUCAP_EXPORT_ROOT` | 제어·추적 | 이 기존 절대 디렉터리 아래로 선택적 도구 결과 파일 출력을 연다. 미설정 시 파일 출력 옵션은 비활성이다. |
+| `EMUCAP_MEMORY_IMPORT_ROOT` | 제어·추적 | 이 기존 절대 디렉터리 아래의 파일 기반 입력을 연다. 제어의 `write_memory.input_file`, `launch.battery_path`, recording movie·외부 save 입력, 선택적 `snapshot_receipt.path`, regression suite/case 디렉터리와 추적의 `log_artifact.path`가 대상이며, 미설정 시 해당 경로 옵션은 비활성이다. |
+
+`EMUCAP_EXPORT_ROOT`에는 작업 디렉터리 fallback이 없다. 설정한 경우 직접 파일·디렉터리 목적지는
+root 아래에서 parent가 이미 존재하는 fresh leaf만 허용한다. 서버는 없는 parent를 만들거나 caller
+data를 덮어쓰지 않는다. recording·audio의 `output_root`는 같은 root 아래의 기존 real directory를
+가리키며 producer가 그 아래 fresh child를 만든다. root 아래 parent를 따라갈 때 link를 열지 않는다.
+선택적 `output_path` 또는 `save_path`를 생략하면 기존처럼 JSON이나 이미지를 inline으로 반환한다.
+
+`EMUCAP_MEMORY_IMPORT_ROOT`는 위에 열거한 파일 기반 입력에 적용한다. 직접 파일은 root 아래의 기존
+single-link regular file이어야 한다. symbolic link와 link인 parent 구성 요소뿐 아니라 hard link 파일도
+거부하며, 승인한 open handle에서 실제 소비·hash할 bytes를 읽는다. Regression 디렉터리는 handle로
+고정하고 bounded case·movie·state member를 emulator 접촉 전에 요청 전용 private staging으로 복사한다.
+이때 기존 suite aggregate limit도 staging 중 적용한다. `write_memory.input_file`을 생략하고 `hex`를
+사용하거나 snapshot copy path를 생략하면 기존 경로 없는 동작을 그대로 사용한다.
+
+export root는 소스 코드, Git metadata, credential, runtime 관리 상태, 추적 원장을 포함하지 않는 전용
+디렉터리로 둔다. 이 root는 MCP client 권한을 제한하지만, 같은 OS 사용자로 실행되는 다른 local process가
+path 기반 emulator producer의 디렉터리를 동시에 rename하는 상황까지 격리하지는 않는다. offload,
+screenshot, instruction snapshot 발행은 retained handle을 사용하고, 그 밖의 adapter-native 파일 작업은
+admission 검사를 유지하되 이 local same-user 경계를 pathname으로 통과한다.
+
+등록 스크립트를 실행하기 전에 두 root 환경 변수를 설정하면 스크립트가 해당 Codex MCP 항목에 값을
+저장한다. 두 서버 모두 제한된 파일 입력·출력 옵션을 가지므로 두 root를 모두 전달한다.
 
 등록 후 에이전트 세션을 재연결(`/mcp`)한다. **두 MCP가 각자 `bootstrap`을 노출하므로** 제어 MCP의
 `bootstrap`(에뮬 진입)과 추적 MCP의 `bootstrap`(원장 진입)이 모두 도구 목록에 보여야 한다.
@@ -287,6 +315,9 @@ emucap 패치는 guest가 정지한 상태에서도 네이티브 제어 요청�
   (SNES는 65816, Game Gear/Master System은 Z80, Game Boy/GBC는 SM83, GBA는 ARM7, NES는 6502). GBA는
   실 BIOS(`gba_bios.bin`, 비커밋)가 필요하고 SNES/Game Gear/GB/GBC/NES는 필요 없다. 수정되지 않은
   Mesen 빌드는 native halt service와 안전한 savestate event가 없어 live control에서 명시적으로 거부한다.
+  자동화할 때는 `launch(..., display:false)`로 실행하고 `status.launch_start.headless`를 확인한다.
+  헤드리스에서도 MCP 입력과 스크린샷을 지원한다. 창과 로컬 입력이 필요하면 `display`를 생략하거나
+  `true`로 지정한다. 소리 출력은 `sound`로 따로 설정한다.
   → `adapters/mesen2/README.md`
 - **Mednafen (Saturn·PSX·PCE·PC-FX·MD·WonderSwan/WSC·Neo Geo Pocket/Color)** — `adapters/mednafen/build.sh`로 포크를 빌드한다(SDL 필요:
   macOS `brew install sdl2`, Linux `libsdl2-dev`). 소스 archive와 checksum을 고정하며 한 바이너리가

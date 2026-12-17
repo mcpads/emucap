@@ -30,6 +30,64 @@ MEDNAFEN_PATCHSET_SHA256="$(lock_value MEDNAFEN_PATCHSET_SHA256)"
   echo "ERROR: invalid Mednafen upstream lock: $LOCK_FILE" >&2
   exit 1
 }
+# Upstream 소스 패치는 이름 순으로 적용한다. emucap 소유 소스는 패치하지 않고 저장소 파일을 그대로 복사한다.
+collect_patches() {
+  local LC_ALL=C patch_file
+  PATCH_PATHS=()
+  for patch_file in "$HERE"/patches/*.patch; do
+    PATCH_PATHS+=("patches/${patch_file##*/}")
+  done
+}
+collect_patches
+[ "${PATCH_PATHS[0]}" = "patches/0000-baseline.patch" ] && [ -s "$HERE/${PATCH_PATHS[0]}" ] || {
+  echo "ERROR: missing Mednafen baseline patch" >&2
+  exit 1
+}
+if grep -lE '^\+\+\+ [a-z]/src/[a-z]+/emucap' "$HERE"/patches/*.patch >&2; then
+  echo "ERROR: a Mednafen patch edits emucap-owned source; edit the repository file instead" >&2
+  exit 1
+fi
+# Hash each input in manifest order in one process before touching the work tree.
+PATCHSET_SHA256="$(
+  cd "$HERE"
+  patch_inputs=(
+    build.sh json.lock fetch-json.sh "${PATCH_PATHS[@]}"
+    emucap_saturn_sound_writer.h emucap_saturn_sound.h emucap_saturn_scu.h emucap_saturn_scu.inc
+    emucap_saturn_shared.h emucap_ngp_pad.inl emucap_pcfx_block.inc
+    ../_common/emucap_instruction_block.h
+    emucap.cpp emucap.h emucap_completed_frame.h emucap_driver_frames.h emucap_driver_video.h
+    emucap_driver_video.inc emucap_video_restore.h emucap_atomic_file.h emucap_state_file.h
+    emucap_snapshot.h emucap_md_save.inl emucap_ws_keypad.inl emucap_psx_pad.inl
+    emucap_saturn_pad.inl emucap_frame_output.h emucap_frame_call.h emucap_presentation_surface.h
+    emucap_video_format.h emucap_input.h emucap_live_input.h emucap_input_request.h emucap_rx.h
+    emucap_control_wire.h emucap_control_identity.h emucap_native_control.h emucap_md_clock.h
+    emucap_trace_position.h emucap_psx_trace.h emucap_pce_trace.h emucap_wswan_trace.h
+    emucap_ngp_trace.h emucap_ngp_operand.inc emucap_pcfx_trace.h emucap_saturn_clock.h
+    emucap_control_owner.h emucap_owned.inl emucap_owned_advance.h emucap_pcfx.h emucap_psx.h
+    emucap_ngp.h ../_common/emucap_front_auth.h
+    emucap_ngp_debug.h emucap_ngp_debug.inc emucap_json_num.h emucap_json_strings.h
+    emucap_pacing.h emucap_recording.cpp emucap_recording.h md-repeatable-profile.json ../_common/emucap_recording_sink.cpp ../_common/emucap_recording_sink.h
+    ../_common/emucap_pattern.h
+    ../_common/emucap_native_failure.cpp
+    ../_common/emucap_native_failure.h
+  )
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "${patch_inputs[@]}" | shasum -a 256
+  else
+    sha256sum "${patch_inputs[@]}" | sha256sum
+  fi | awk '{print $1}'
+)"
+if [ "${1:-}" = "--print-patchset" ]; then
+  printf '%s\n' "$PATCHSET_SHA256"
+  exit 0
+fi
+[ "$PATCHSET_SHA256" = "$MEDNAFEN_PATCHSET_SHA256" ] || {
+  echo "ERROR: Mednafen patch inputs do not match upstream.lock" >&2
+  echo "  expected=$MEDNAFEN_PATCHSET_SHA256" >&2
+  echo "  actual=$PATCHSET_SHA256" >&2
+  exit 1
+}
+
 DEFAULT_WORK="$HERE/work"
 WORK_INPUT="${EMUCAP_MEDNAFEN_WORK:-$DEFAULT_WORK}"
 CUSTOM_WORK=0
@@ -146,48 +204,14 @@ case "$(uname -s)" in
       '$ErrorActionPreference="Stop"; New-Item -ItemType Junction -Path $env:EMUCAP_MEDNAFEN_INCLUDE -Target $env:EMUCAP_MEDNAFEN_SOURCE | Out-Null'
     ;;
 esac
-patch -d "$SRC" -p1 < "$HERE/patches/0001-restore-md-clock-origins.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0002-bound-resampler-decimation-read.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0003-preserve-deinterlacer-history.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0004-preserve-temporal-blur-history.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0005-bind-native-video-processing-history.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0006-preserve-driver-surfaces-during-presentation.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0007-serialize-driver-restoration-with-presentation.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0008-expose-current-native-input-buffer.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0009-observe-native-generation-changes.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0010-separate-ws-idle-service.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0011-restore-pce-clock-origins.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0012-restore-ws-scanline-continuation.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0013-acknowledge-ws-restored-boundary.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0014-preserve-md-partial-frame-input-clocks.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0015-acknowledge-md-restored-boundary.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0016-acknowledge-pce-restored-continuation.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0017-resume-pce-completed-frame-without-empty-output.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0018-acknowledge-pcfx-restored-continuation.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0019-preserve-saturn-sound-clock-origins.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0020-restore-saturn-scheduler-continuation.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0021-preserve-saturn-cd-clock-ratio.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0022-preserve-native-frame-wrapper-phase.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0023-restore-ngp-frame-clock-origins.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0024-preserve-pcfx-device-clock-origins.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0025-observe-psx-native-callback-clock.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0026-share-driver-frame-binding.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0027-preserve-restored-saturn-frame-output.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0028-rebind-core-output-after-wrapper-restart.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0029-bind-native-format-for-restored-frame.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0030-preserve-live-input-on-external-load.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0031-preserve-native-frame-input-phase.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0032-preserve-wonderswan-sound-clock.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0033-preserve-pcfx-debug-read-state.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0034-preserve-md-debug-read-state.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0035-preserve-device-peek-latches.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0036-reject-pcfx-track-read-failure.patch"
-patch -d "$SRC" -p1 < "$HERE/patches/0037-support-current-mingw-crt.patch"
+for patch_path in "${PATCH_PATHS[@]}"; do
+  patch -d "$SRC" -p1 < "$HERE/$patch_path"
+done
 
 # 3. emucap 소켓 클라이언트
 cp "$JSON_HEADER" "$SRC/src/drivers/emucap_json.hpp"
-cp "$HERE/emucap.cpp" "$HERE/emucap.h" "$HERE/emucap_input.h" "$HERE/emucap_live_input.h" "$HERE/emucap_input_request.h" "$HERE/emucap_rx.h" "$HERE/emucap_control_wire.h" "$HERE/emucap_control_identity.h" "$HERE/emucap_native_control.h" "$HERE/emucap_control_owner.h" "$HERE/emucap_owned.inl" "$HERE/emucap_owned_advance.h" "$HERE/emucap_pcfx.h" "$HERE/emucap_psx.h" \
-  "$HERE/emucap_completed_frame.h" "$HERE/emucap_driver_frames.h" "$HERE/emucap_driver_video.h" "$HERE/emucap_driver_video.inc" "$HERE/emucap_video_restore.h" "$HERE/emucap_atomic_file.h" "$HERE/emucap_state_file.h" "$HERE/emucap_snapshot.h" "$HERE/emucap_frame_output.h" "$HERE/emucap_frame_call.h" "$HERE/emucap_presentation_surface.h" "$HERE/emucap_video_format.h" \
+cp "$HERE/emucap.cpp" "$HERE/emucap.h" "$HERE/emucap_input.h" "$HERE/emucap_live_input.h" "$HERE/emucap_input_request.h" "$HERE/emucap_rx.h" "$HERE/emucap_control_wire.h" "$HERE/emucap_control_identity.h" "$HERE/emucap_native_control.h" "$HERE/emucap_md_clock.h" "$HERE/emucap_trace_position.h" "$HERE/emucap_psx_trace.h" "$HERE/emucap_pce_trace.h" "$HERE/emucap_wswan_trace.h" "$HERE/emucap_ngp_trace.h" "$HERE/emucap_ngp_operand.inc" "$HERE/emucap_ngp_pad.inl" "$HERE/emucap_pcfx_trace.h" "$HERE/emucap_saturn_clock.h" "$HERE/emucap_saturn_shared.h" "$HERE/emucap_saturn_scu.h" "$HERE/emucap_saturn_scu.inc" "$HERE/emucap_saturn_sound_writer.h" "$HERE/emucap_saturn_sound.h" "$HERE/emucap_control_owner.h" "$HERE/emucap_owned.inl" "$HERE/emucap_owned_advance.h" "$HERE/emucap_pcfx.h" "$HERE/emucap_psx.h" \
+  "$HERE/emucap_completed_frame.h" "$HERE/emucap_driver_frames.h" "$HERE/emucap_driver_video.h" "$HERE/emucap_driver_video.inc" "$HERE/emucap_video_restore.h" "$HERE/emucap_atomic_file.h" "$HERE/emucap_state_file.h" "$HERE/emucap_snapshot.h" "$HERE/emucap_md_save.inl" "$HERE/emucap_ws_keypad.inl" "$HERE/emucap_psx_pad.inl" "$HERE/emucap_saturn_pad.inl" "$HERE/emucap_frame_output.h" "$HERE/emucap_frame_call.h" "$HERE/emucap_presentation_surface.h" "$HERE/emucap_video_format.h" \
   "$HERE/emucap_recording.cpp" "$HERE/emucap_recording.h" \
   "$HERE/emucap_ngp.h" \
   "$HERE/emucap_json_num.h" "$HERE/emucap_json_strings.h" "$HERE/emucap_pacing.h" \
@@ -195,7 +219,9 @@ cp "$HERE/emucap.cpp" "$HERE/emucap.h" "$HERE/emucap_input.h" "$HERE/emucap_live
 cp "$HERE/emucap_video_format.h" "$SRC/src/video/"
 cp "$HERE/emucap_ngp.h" "$HERE/emucap_ngp_debug.h" "$HERE/emucap_ngp_debug.inc" \
   "$SRC/src/ngp/"
+cp "$HERE/../_common/emucap_recording_sink.cpp" "$HERE/../_common/emucap_recording_sink.h" "$SRC/src/drivers/"
 cp "$HERE/../_common/emucap_pattern.h" "$SRC/src/drivers/"
+cp "$HERE/../_common/emucap_instruction_block.h" "$HERE/emucap_pcfx_block.inc" "$SRC/src/drivers/"
 cp "$HERE/../_common/emucap_front_auth.h" "$SRC/src/drivers/"
 cp "$HERE/../_common/emucap_native_failure.cpp" "$HERE/../_common/emucap_native_failure.h" "$SRC/src/drivers/"
 # 빌드 hash: 이 .app이 어느 emucap 커밋에서 빌드됐는지 hello/status.emulator_build로 알리게 한다 —
@@ -203,103 +229,15 @@ cp "$HERE/../_common/emucap_native_failure.cpp" "$HERE/../_common/emucap_native_
 # 안 하면 옛 hash 그대로다). 어댑터 production source가 HEAD와 다르면(미커밋) -dirty.
 BUILD_HASH="$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 git -C "$HERE" diff --quiet HEAD -- \
-  build.sh upstream.lock json.lock fetch-json.sh patches/0001-restore-md-clock-origins.patch patches/0002-bound-resampler-decimation-read.patch \
-  patches/0003-preserve-deinterlacer-history.patch patches/0004-preserve-temporal-blur-history.patch \
-    patches/0005-bind-native-video-processing-history.patch \
-    patches/0006-preserve-driver-surfaces-during-presentation.patch \
-    patches/0007-serialize-driver-restoration-with-presentation.patch \
-    patches/0008-expose-current-native-input-buffer.patch \
-    patches/0009-observe-native-generation-changes.patch \
-    patches/0010-separate-ws-idle-service.patch \
-    patches/0011-restore-pce-clock-origins.patch \
-    patches/0012-restore-ws-scanline-continuation.patch \
-    patches/0013-acknowledge-ws-restored-boundary.patch \
-    patches/0014-preserve-md-partial-frame-input-clocks.patch \
-    patches/0015-acknowledge-md-restored-boundary.patch \
-    patches/0016-acknowledge-pce-restored-continuation.patch \
-    patches/0017-resume-pce-completed-frame-without-empty-output.patch \
-    patches/0018-acknowledge-pcfx-restored-continuation.patch \
-    patches/0019-preserve-saturn-sound-clock-origins.patch \
-    patches/0020-restore-saturn-scheduler-continuation.patch \
-    patches/0021-preserve-saturn-cd-clock-ratio.patch \
-    patches/0022-preserve-native-frame-wrapper-phase.patch \
-    patches/0023-restore-ngp-frame-clock-origins.patch \
-    patches/0024-preserve-pcfx-device-clock-origins.patch \
-    patches/0025-observe-psx-native-callback-clock.patch \
-    patches/0026-share-driver-frame-binding.patch \
-    patches/0027-preserve-restored-saturn-frame-output.patch \
-    patches/0028-rebind-core-output-after-wrapper-restart.patch \
-    patches/0029-bind-native-format-for-restored-frame.patch \
-    patches/0030-preserve-live-input-on-external-load.patch \
-    patches/0031-preserve-native-frame-input-phase.patch \
-    patches/0032-preserve-wonderswan-sound-clock.patch \
-    patches/0033-preserve-pcfx-debug-read-state.patch \
-    patches/0034-preserve-md-debug-read-state.patch \
-    patches/0035-preserve-device-peek-latches.patch \
-    patches/0036-reject-pcfx-track-read-failure.patch \
-    patches/0037-support-current-mingw-crt.patch \
-  emucap.cpp emucap.h emucap_completed_frame.h emucap_driver_frames.h emucap_driver_video.h emucap_driver_video.inc emucap_video_restore.h emucap_atomic_file.h emucap_state_file.h emucap_snapshot.h emucap_frame_output.h emucap_frame_call.h emucap_presentation_surface.h emucap_video_format.h emucap_input.h emucap_live_input.h emucap_input_request.h emucap_rx.h emucap_control_wire.h emucap_control_identity.h emucap_native_control.h emucap_control_owner.h emucap_owned.inl emucap_owned_advance.h emucap_pcfx.h emucap_psx.h emucap_ngp.h ../_common/emucap_front_auth.h \
-  emucap_recording.cpp emucap_recording.h md-repeatable-profile.json \
+  build.sh upstream.lock json.lock fetch-json.sh patches \
+    emucap_saturn_sound_writer.h emucap_saturn_sound.h emucap_saturn_scu.h emucap_saturn_scu.inc emucap_saturn_shared.h emucap_ngp_pad.inl emucap_pcfx_block.inc ../_common/emucap_instruction_block.h \
+  emucap.cpp emucap.h emucap_completed_frame.h emucap_driver_frames.h emucap_driver_video.h emucap_driver_video.inc emucap_video_restore.h emucap_atomic_file.h emucap_state_file.h emucap_snapshot.h emucap_md_save.inl emucap_ws_keypad.inl emucap_psx_pad.inl emucap_saturn_pad.inl emucap_frame_output.h emucap_frame_call.h emucap_presentation_surface.h emucap_video_format.h emucap_input.h emucap_live_input.h emucap_input_request.h emucap_rx.h emucap_control_wire.h emucap_control_identity.h emucap_native_control.h emucap_md_clock.h emucap_trace_position.h emucap_psx_trace.h emucap_pce_trace.h emucap_wswan_trace.h emucap_ngp_trace.h emucap_ngp_operand.inc emucap_pcfx_trace.h emucap_saturn_clock.h emucap_control_owner.h emucap_owned.inl emucap_owned_advance.h emucap_pcfx.h emucap_psx.h emucap_ngp.h ../_common/emucap_front_auth.h \
+  emucap_recording.cpp emucap_recording.h md-repeatable-profile.json ../_common/emucap_recording_sink.cpp ../_common/emucap_recording_sink.h \
   emucap_ngp_debug.h emucap_ngp_debug.inc emucap_json_num.h emucap_json_strings.h \
   emucap_pacing.h ../_common/emucap_pattern.h ../_common/emucap_native_failure.cpp ../_common/emucap_native_failure.h \
   2>/dev/null || BUILD_HASH="${BUILD_HASH}-dirty"
 BUILD_HASH="${BUILD_HASH}@mednafen-$VER"
-PATCHSET_SHA256="$({
-  for path in \
-    build.sh json.lock fetch-json.sh patches/0001-restore-md-clock-origins.patch patches/0002-bound-resampler-decimation-read.patch \
-    patches/0003-preserve-deinterlacer-history.patch patches/0004-preserve-temporal-blur-history.patch \
-    patches/0005-bind-native-video-processing-history.patch \
-    patches/0006-preserve-driver-surfaces-during-presentation.patch \
-    patches/0007-serialize-driver-restoration-with-presentation.patch \
-    patches/0008-expose-current-native-input-buffer.patch \
-    patches/0009-observe-native-generation-changes.patch \
-    patches/0010-separate-ws-idle-service.patch \
-    patches/0011-restore-pce-clock-origins.patch \
-    patches/0012-restore-ws-scanline-continuation.patch \
-    patches/0013-acknowledge-ws-restored-boundary.patch \
-    patches/0014-preserve-md-partial-frame-input-clocks.patch \
-    patches/0015-acknowledge-md-restored-boundary.patch \
-    patches/0016-acknowledge-pce-restored-continuation.patch \
-    patches/0017-resume-pce-completed-frame-without-empty-output.patch \
-    patches/0018-acknowledge-pcfx-restored-continuation.patch \
-    patches/0019-preserve-saturn-sound-clock-origins.patch \
-    patches/0020-restore-saturn-scheduler-continuation.patch \
-    patches/0021-preserve-saturn-cd-clock-ratio.patch \
-    patches/0022-preserve-native-frame-wrapper-phase.patch \
-    patches/0023-restore-ngp-frame-clock-origins.patch \
-    patches/0024-preserve-pcfx-device-clock-origins.patch \
-    patches/0025-observe-psx-native-callback-clock.patch \
-    patches/0026-share-driver-frame-binding.patch \
-    patches/0027-preserve-restored-saturn-frame-output.patch \
-    patches/0028-rebind-core-output-after-wrapper-restart.patch \
-    patches/0029-bind-native-format-for-restored-frame.patch \
-    patches/0030-preserve-live-input-on-external-load.patch \
-    patches/0031-preserve-native-frame-input-phase.patch \
-    patches/0032-preserve-wonderswan-sound-clock.patch \
-    patches/0033-preserve-pcfx-debug-read-state.patch \
-    patches/0034-preserve-md-debug-read-state.patch \
-    patches/0035-preserve-device-peek-latches.patch \
-    patches/0036-reject-pcfx-track-read-failure.patch \
-    patches/0037-support-current-mingw-crt.patch \
-    emucap.cpp emucap.h emucap_completed_frame.h emucap_driver_frames.h emucap_driver_video.h emucap_driver_video.inc emucap_video_restore.h emucap_atomic_file.h emucap_state_file.h emucap_snapshot.h emucap_frame_output.h emucap_frame_call.h emucap_presentation_surface.h emucap_video_format.h emucap_input.h emucap_live_input.h emucap_input_request.h emucap_rx.h emucap_control_wire.h emucap_control_identity.h emucap_native_control.h emucap_control_owner.h emucap_owned.inl emucap_owned_advance.h emucap_pcfx.h emucap_psx.h emucap_ngp.h ../_common/emucap_front_auth.h \
-    emucap_ngp_debug.h emucap_ngp_debug.inc emucap_json_num.h emucap_json_strings.h \
-    emucap_pacing.h emucap_recording.cpp emucap_recording.h md-repeatable-profile.json; do
-    printf '%s  %s\n' "$(sha256_path "$HERE/$path")" "$path"
-  done
-  for path in \
-    ../_common/emucap_pattern.h \
-    ../_common/emucap_native_failure.cpp \
-    ../_common/emucap_native_failure.h; do
-    printf '%s  %s\n' "$(sha256_path "$HERE/$path")" "$path"
-  done
-} | { if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi; } | awk '{print $1}')"
 MD_REPEATABLE_CONDITIONS_SHA256="$(sha256_path "$HERE/md-repeatable-profile.json")"
-[ "$PATCHSET_SHA256" = "$MEDNAFEN_PATCHSET_SHA256" ] || {
-  echo "ERROR: Mednafen patch inputs do not match upstream.lock" >&2
-  echo "  expected=$MEDNAFEN_PATCHSET_SHA256" >&2
-  echo "  actual=$PATCHSET_SHA256" >&2
-  exit 1
-}
 {
   printf '#define EMUCAP_BUILD_HASH "%s"\n' "$BUILD_HASH"
   printf '#define EMUCAP_MEDNAFEN_UPSTREAM "%s"\n' "$URL"
@@ -853,7 +791,7 @@ esac
 ./configure --enable-ss --enable-psx --enable-pce --enable-pce-fast --enable-pcfx --enable-md --enable-wswan --enable-ngp --enable-debugger >/dev/null
 
 # 6. emucap sources를 빌드에 추가(automake 불필요 — 생성된 Makefile의 OBJECTS에 추가, 일반 .cpp.o 규칙이 컴파일)
-perl -0777 -pi -e 's/(am_libmdfnsdl_a_OBJECTS = main\.\$\(OBJEXT\) )/${1}emucap.\$(OBJEXT) emucap_recording.\$(OBJEXT) emucap_native_failure.\$(OBJEXT) /' \
+perl -0777 -pi -e 's/(am_libmdfnsdl_a_OBJECTS = main\.\$\(OBJEXT\) )/${1}emucap.\$(OBJEXT) emucap_recording.\$(OBJEXT) emucap_recording_sink.\$(OBJEXT) emucap_native_failure.\$(OBJEXT) /' \
   src/drivers/Makefile
 # The shared authenticated-front header uses C++17. Keep upstream Mednafen on its
 # pinned C++11 dialect and raise only the translation unit that includes it.
@@ -876,8 +814,8 @@ case "$(uname -s 2>/dev/null || echo unknown)" in
   *) BUILT_BINARY="$SRC/src/mednafen" ;;
 esac
 BINARY_SHA256="$(sha256_path "$BUILT_BINARY")"
-printf '{\n  "upstream": "%s",\n  "upstream_revision": "%s@sha256:%s",\n  "patchset_sha256": "%s",\n  "binary_sha256": "%s"\n}\n' \
-  "$URL" "$VER" "$MEDNAFEN_SHA256" "$PATCHSET_SHA256" "$BINARY_SHA256" \
+printf '{\n  "upstream": "%s",\n  "upstream_revision": "%s@sha256:%s",\n  "patchset_sha256": "%s",\n  "binary_sha256": "%s",\n  "md_repeatable_conditions_sha256": "%s"\n}\n' \
+  "$URL" "$VER" "$MEDNAFEN_SHA256" "$PATCHSET_SHA256" "$BINARY_SHA256" "$MD_REPEATABLE_CONDITIONS_SHA256" \
   > "${BUILT_BINARY}.emucap-build.json"
 
 echo ""

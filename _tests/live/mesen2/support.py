@@ -140,8 +140,22 @@ class RecordingSink:
         return self.events
 
 
+def with_file_roots(env: dict[str, str]) -> dict[str, str]:
+    """Open MCP file exports and imports on the run directory that holds EMUCAP_EMU_HOME."""
+    home = env.get("EMUCAP_EMU_HOME")
+    if not home:
+        return env
+    run_directory = str(Path(home).resolve().parent)
+    return {
+        "EMUCAP_EXPORT_ROOT": run_directory,
+        "EMUCAP_MEMORY_IMPORT_ROOT": run_directory,
+        **env,
+    }
+
+
 class McpProcess:
     def __init__(self, binary: Path, env: dict[str, str], stderr_path: Path | None = None):
+        env = with_file_roots(env)
         self.stderr_log = stderr_path.open("w+", encoding="utf-8") if stderr_path else None
         try:
             self.process = subprocess.Popen(
@@ -168,13 +182,23 @@ class McpProcess:
         for line in self.process.stdout:
             self.responses.put(line)
 
-    def request(self, method: str, params: dict, timeout: float = 90) -> dict:
+    def _send(self, message: dict) -> None:
+        assert self.process.stdin is not None
+        self.process.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
+        self.process.stdin.flush()
+
+    def notify(self, method: str, params: dict) -> None:
+        self._send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def begin_request(self, method: str, params: dict) -> int:
+        """Send without waiting so a live check can interrupt in-flight work."""
         request_id = self.next_id
         self.next_id += 1
-        wire = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
-        assert self.process.stdin is not None
-        self.process.stdin.write(json.dumps(wire, separators=(",", ":")) + "\n")
-        self.process.stdin.flush()
+        self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+        return request_id
+
+    def request(self, method: str, params: dict, timeout: float = 90) -> dict:
+        request_id = self.begin_request(method, params)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
@@ -198,13 +222,9 @@ class McpProcess:
         )
         if "error" in response:
             raise RuntimeError(f"MCP initialize failed: {response}")
-        assert self.process.stdin is not None
-        self.process.stdin.write(
-            '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}\n'
-        )
-        self.process.stdin.flush()
+        self.notify("notifications/initialized", {})
 
-    def tool(self, name: str, arguments: dict, timeout: float = 90) -> dict:
+    def tool(self, name: str, arguments: dict, timeout: float = 90) -> dict | list:
         response = self.request(
             "tools/call", {"name": name, "arguments": arguments}, timeout=timeout
         )
@@ -212,11 +232,17 @@ class McpProcess:
         if "error" in response or result.get("isError"):
             raise RuntimeError(f"MCP {name} failed: {response}")
         structured = result.get("structuredContent")
-        if not isinstance(structured, dict):
+        if not isinstance(structured, (dict, list)):
             raise RuntimeError(f"MCP {name} returned no structured content: {response}")
         return structured
 
-    def close(self) -> None:
+    def close(self, *, abrupt: bool = False) -> None:
+        """Close this controller and its streams, optionally simulating process loss."""
+        expected = 0
+        already_exited = abrupt and self.process.poll() is not None
+        if abrupt and not already_exited:
+            self.process.kill()
+            expected = -signal.SIGKILL if os.name == "posix" else 1
         if self.process.stdin is not None:
             self.process.stdin.close()
         try:
@@ -227,7 +253,7 @@ class McpProcess:
         self.reader.join(timeout=2)
         error = ""
         try:
-            if self.process.returncode not in {0, None}:
+            if self.process.returncode != expected:
                 if self.stderr_log:
                     self.stderr_log.seek(0)
                     error = self.stderr_log.read()[-8192:]
@@ -237,5 +263,7 @@ class McpProcess:
             for stream in (self.process.stdout, self.process.stderr, self.stderr_log):
                 if stream:
                     stream.close()
-        if self.process.returncode not in {0, None}:
+        if self.process.returncode != expected:
             raise RuntimeError(f"MCP process exited with {self.process.returncode}: {error}")
+        if already_exited:
+            raise RuntimeError("MCP process exited before the requested interruption")

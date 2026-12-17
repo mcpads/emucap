@@ -8,30 +8,37 @@ fi
 HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/../_common/build-lock.sh"
 . "$HERE/upstream.lock"
-WORK_INPUT="${EMUCAP_PPSSPP_WORK:-$HERE/work}"
-[ ! -L "$WORK_INPUT" ] || { echo "ERROR: PPSSPP work path must not be a symlink: $WORK_INPUT" >&2; exit 1; }
-mkdir -p "$WORK_INPUT"
-WORK="$(cd "$WORK_INPUT" && pwd -P)"
-emucap_acquire_build_lock "${EMUCAP_BUILD_LOCK:-$WORK/.build.lock}" "PPSSPP"
 PPSSPP_COMMIT="${EMUCAP_PPSSPP_COMMIT:-$PPSSPP_COMMIT}"
+ppsspp_patch_list() {
+  local LC_ALL=C
+  PATCHES=("$HERE"/patches/*.patch)
+}
+ppsspp_patch_list
+[ "${PATCHES[0]##*/}" = "0000-baseline.patch" ] && [ -s "${PATCHES[0]}" ] || {
+  echo "ERROR: missing PPSSPP baseline patch" >&2
+  exit 1
+}
 if command -v shasum >/dev/null 2>&1; then
-  ACTUAL_PATCHSET_SHA256="$(
-    for patch in "$HERE"/patches/*.patch; do cat "$patch"; done |
-      shasum -a 256 | awk '{print $1}'
-  )"
+  ACTUAL_PATCHSET_SHA256="$(cat "${PATCHES[@]}" | shasum -a 256 | awk '{print $1}')"
 elif command -v sha256sum >/dev/null 2>&1; then
-  ACTUAL_PATCHSET_SHA256="$(
-    for patch in "$HERE"/patches/*.patch; do cat "$patch"; done |
-      sha256sum | awk '{print $1}'
-  )"
+  ACTUAL_PATCHSET_SHA256="$(cat "${PATCHES[@]}" | sha256sum | awk '{print $1}')"
 else
   echo "ERROR: shasum or sha256sum is required" >&2
   exit 1
+fi
+if [ "${1:-}" = "--print-patchset" ]; then
+  printf '%s\n' "$ACTUAL_PATCHSET_SHA256"
+  exit 0
 fi
 [ "$ACTUAL_PATCHSET_SHA256" = "$PPSSPP_PATCHSET_SHA256" ] || {
   echo "ERROR: PPSSPP patch stack does not match upstream.lock" >&2
   exit 1
 }
+WORK_INPUT="${EMUCAP_PPSSPP_WORK:-$HERE/work}"
+[ ! -L "$WORK_INPUT" ] || { echo "ERROR: PPSSPP work path must not be a symlink: $WORK_INPUT" >&2; exit 1; }
+mkdir -p "$WORK_INPUT"
+WORK="$(cd "$WORK_INPUT" && pwd -P)"
+emucap_acquire_build_lock "${EMUCAP_BUILD_LOCK:-$WORK/.build.lock}" "PPSSPP"
 # macOS: force Apple clang (homebrew LLVM breaks libc++).
 if [ "$(uname)" = "Darwin" ]; then export CC=/usr/bin/clang CXX=/usr/bin/clang++; fi
 # emucap ALWAYS builds inside its own work tree ($WORK/ppsspp), never in a caller-supplied checkout.
@@ -40,6 +47,7 @@ if [ "$(uname)" = "Darwin" ]; then export CC=/usr/bin/clang CXX=/usr/bin/clang++
 # happen only in $SRC — the supplied checkout is never patched or built in.
 SRC="$WORK/ppsspp"
 ORIGIN="${EMUCAP_PPSSPP_SRC:-$PPSSPP_REPO}"
+[ ! -L "$SRC" ] || { echo "ERROR: PPSSPP source must not be a symlink: $SRC" >&2; exit 1; }
 if [ ! -d "$SRC/.git" ]; then git clone --recurse-submodules "$ORIGIN" "$SRC"; fi
 if ! git -C "$SRC" cat-file -e "$PPSSPP_COMMIT^{commit}" 2>/dev/null; then
   git -C "$SRC" fetch origin "$PPSSPP_COMMIT"
@@ -47,18 +55,13 @@ fi
 # This owned checkout is rebuilt from the lock, including when a previous pin was patched.
 git -C "$SRC" checkout --detach --force "$PPSSPP_COMMIT"
 git -C "$SRC" submodule update --init --recursive
-# Apply the repo-owned emucap patch stack (savestate.save/load + emucap.screenshot WebSocket
-# commands, and a headless run-loop that survives GE stepping). The patches also add new source
-# files, so a plain `git checkout -- .` (tracked files only) is not enough to reset: we restore
-# tracked files to the pinned commit AND drop the patch-created untracked sources under Core/ and
-# headless/ (build-headless/ artifacts live elsewhere and are kept), then re-apply forward. This is
-# idempotent by construction — every build reproduces the same patched tree from the pinned commit.
-git -C "$SRC" checkout -- .
-git -C "$SRC" clean -fdq -- Core headless
-for p in "$HERE"/patches/*.patch; do
+# Older builds left these four additions untracked. Future patch-created
+# files are indexed so checkout --force resets them without a broad clean.
+git -C "$SRC" clean -fq -- Core/Debugger/WebSocket/SaveStateSubscriber.cpp \
+  Core/Debugger/WebSocket/SaveStateSubscriber.h Core/EmucapPacing.h Core/MIPS/EmucapDispatch.h
+for p in "${PATCHES[@]}"; do
   echo "→ applying $(basename "$p")"
-  git -C "$SRC" apply --check "$p" || { echo "ERROR: patch does not apply cleanly (upstream drift?): $p" >&2; exit 1; }
-  git -C "$SRC" apply "$p"
+  git -C "$SRC" apply --index "$p"
 done
 # HEADLESS=ON adds the PPSSPPHeadless target *alongside* the default desktop GUI target
 # (PPSSPPSDL) — the two are not mutually exclusive, so one configure builds both from the same
@@ -73,6 +76,8 @@ cmake -S "$SRC" -B "$SRC/build-headless" -DHEADLESS=ON -DCMAKE_BUILD_TYPE=Releas
   -U 'Fontconfig_*' -U '*FONTCONFIG*'
 # PPSSPPHeadless is the guaranteed default target — a failure here fails the build (set -e).
 cmake --build "$SRC/build-headless" --target PPSSPPHeadless -j "${PPSSPP_JOBS:-2}"
+cmake "-DBINARY=$SRC/build-headless/PPSSPPHeadless" "-DUPSTREAM=$PPSSPP_REPO" \
+  "-DCOMMIT=$PPSSPP_COMMIT" "-DPATCHSET=$ACTUAL_PATCHSET_SHA256" -P "$HERE/build-identity.cmake"
 echo "built: $SRC/build-headless/PPSSPPHeadless"
 # PPSSPPSDL (the HITL display:true window) needs SDL3 + sdl3_ttf, which a headless-only host may not
 # have. Build it best-effort so a missing GUI toolchain never fails an otherwise-good headless build.

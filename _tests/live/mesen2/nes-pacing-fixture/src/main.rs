@@ -1,3 +1,4 @@
+mod mapper;
 use rp2a03::{AddressingMode::*, Assembler, Instruction, Mnemonic, Mnemonic::*, Operand};
 fn emit(c: &mut Assembler, op: Mnemonic, mode: rp2a03::AddressingMode, value: Operand) {
     c.emit(Instruction::new(op, mode, value).unwrap());
@@ -12,6 +13,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args_os()
         .nth(1)
         .ok_or("usage: nes-pacing-fixture OUTPUT.nes")?;
+    if std::env::args().nth(2).as_deref() == Some("--mapper-witness") {
+        return mapper::write(std::path::Path::new(&path));
+    }
     let mut c = Assembler::new();
     emit(&mut c, Sei, Implied, Operand::None);
     emit(&mut c, Cld, Implied, Operand::None);

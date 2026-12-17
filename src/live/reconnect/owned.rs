@@ -7,7 +7,14 @@ use crate::live::{
 use cancellation::{OperationKey, TemporalAdmission};
 use serde_json::Value;
 
+pub type RecordingProgress = std::sync::Arc<std::sync::Mutex<Option<Value>>>;
+
 pub trait OwnedHandler: Send {
+    /// Opt in to recording progress and the generation-bound abort wire command.
+    fn recording_progress(&mut self) -> Option<RecordingProgress> {
+        None
+    }
+
     fn active_parent_key(&self) -> Option<OperationKey> {
         None
     }
@@ -226,19 +233,46 @@ fn run<H: OwnedHandler, P: FnMut() -> Option<String>>(
             .map(|value| serde_json::from_value::<OperationKey>(value.clone()).map_err(invalid))
             .transpose()?;
         let active_key = child.or(parent).or_else(|| handler.active_parent_key());
-        if let Some(key) = active_key {
+        let recording = (active_key.is_none() && request.method == "record_window")
+            .then(|| handler.recording_progress())
+            .flatten();
+        let recording_key = recording.as_ref().and_then(|_| {
+            let capture = request.params["capture_id"].as_str()?;
+            (request.params["launch_id"].as_str() == Some(admission.runtime.as_str())
+                && !capture.is_empty()
+                && capture.len() <= 256)
+                .then(|| OperationKey {
+                    runtime: admission.runtime.clone(),
+                    owner_id: "record_window".into(),
+                    operation_id: capture.into(),
+                })
+        });
+        if let Some(key) = active_key.or(recording_key) {
             key.validate()?;
             if key.runtime != admission.runtime {
                 return Err(invalid("parent runtime mismatch"));
             }
-            let completion = cancellation::execute_cancellable_attached(
+            let interval = if recording.is_some() {
+                Duration::from_millis(
+                    request
+                        .params
+                        .pointer("/limits/progress_interval_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(250)
+                        .clamp(10, 1000),
+                )
+            } else {
+                WORKING_INTERVAL
+            };
+            let completion = cancellation::execute_with_progress(
                 &mut reader,
                 &mut writer,
                 &mut pending,
                 request,
                 &key,
                 route.broker.as_ref().map(|_| &attachment),
-                WORKING_INTERVAL,
+                interval,
+                recording,
                 |request, cancel| handler.request(&attachment, request, cancel),
             )?;
             if let Some(event) = completion.session_event {

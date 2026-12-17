@@ -1,0 +1,99 @@
+diff --git i/desmume/src/gdbstub/EmucapDispatch.h w/desmume/src/gdbstub/EmucapDispatch.h
+index 2efc177..2ad9c0d 100644
+--- i/desmume/src/gdbstub/EmucapDispatch.h
++++ w/desmume/src/gdbstub/EmucapDispatch.h
+@@ -28,6 +28,8 @@ static bool emucap_fenced, emucap_trace_lost, emucap_trace_closed;
+ static unsigned emucap_mask, emucap_trace_limit, emucap_trace_size;
+ static std::deque<std::array<u8, 220>> emucap_trace_rows[2];
+ 
++static void emucap_clear_irq_archive();
++
+ static void emucap_trace_dispatch(unsigned cpu, const armcpu_t &core) {
+   emucap_fenced = false;
+   const u64 ordinal = emucap_cpu_ordinals[cpu]++;
+@@ -108,6 +110,7 @@ static std::string emucap_trace_command(const char *command, bool parked, bool i
+   if (!strcmp(command, "Version")) return interpreter ? "NDT1" : "NONE";
+   if (!parked || !interpreter) return "OFF_FENCE";
+   if (!strcmp(command, "Clear")) {
++    emucap_clear_irq_archive();
+     for (auto &rows : emucap_trace_rows) rows.clear();
+     emucap_mask = emucap_trace_size = 0;
+     emucap_trace_lost = emucap_trace_closed = false;
+diff --git i/desmume/src/gdbstub/EmucapIrq.h w/desmume/src/gdbstub/EmucapIrq.h
+index 181dde6..826344d 100644
+--- i/desmume/src/gdbstub/EmucapIrq.h
++++ w/desmume/src/gdbstub/EmucapIrq.h
+@@ -7,6 +7,12 @@ struct EmucapIrqTransition {
+ };
+ static std::array<EmucapIrqTransition, 1024> irq_history;
+ static u64 irq_epoch, irq_count;
++static std::deque<EmucapIrqTransition> irq_archive;
++static u64 irq_archive_first, irq_archive_limit;
++static void emucap_clear_irq_archive() {
++  irq_archive_limit = 0;
++  irq_archive.clear();
++}
+ static struct {
+   bool in_irq, restored;
+   u32 pc, opcode, cpsr, spsr, lr;
+@@ -22,6 +28,12 @@ static void emucap_append_irq(const EmucapIrqTransition &row) {
+   emucap_irq_sync_epoch();
+   irq_history[irq_count % irq_history.size()] = row;
+   ++irq_count;
++  if (irq_archive_limit && !emucap_trace_closed && !emucap_trace_lost) {
++    if (irq_epoch != emucap_open.epoch || irq_archive.size() >= irq_archive_limit)
++      emucap_trace_lost = true;
++    else
++      irq_archive.push_back(row);
++  }
+ }
+ 
+ void emucap_irq_taken(unsigned cpu, unsigned pc, unsigned cpsr,
+@@ -55,21 +67,42 @@ static void emucap_irq_decode_done(unsigned cpu) {
+ 
+ static std::string emucap_irq_command(const char *cmd, bool parked, bool interpreter) {
+   if (!strcmp(cmd, "Version")) return interpreter ? "NIRQ1" : "NONE";
++  if (!strcmp(cmd, "ArchiveVersion")) return interpreter ? "NIRQ2" : "NONE";
+   if (!parked || !interpreter) return "OFF_FENCE";
+   emucap_irq_sync_epoch();
+   const u64 first = irq_count > irq_history.size() ? irq_count - irq_history.size() : 0;
+   if (!strcmp(cmd, "Cursor"))
+     return std::to_string(irq_epoch) + " " + std::to_string(first) + " " + std::to_string(irq_count);
+-  if (strncmp(cmd, "Read:", 5)) return "BAD_ARGS";
+-  const char *args = cmd + 5;
++  if (!strncmp(cmd, "Start:", 6)) {
++    const char *args = cmd + 6;
++    u64 frame, dispatch_limit, irq_limit;
++    if (!emucap_read_decimal(args, frame, ',') || !emucap_read_decimal(args, dispatch_limit, ',') ||
++        !emucap_read_decimal(args, irq_limit, 0) || !irq_limit || irq_limit > 1200000) return "BAD_ARGS";
++    const auto start = "Start:" + std::to_string(frame) + ",3," + std::to_string(dispatch_limit);
++    const auto pos = emucap_trace_command(start.c_str(), parked, interpreter);
++    if (!emucap_mask || pos != emucap_position_string()) return pos;
++    irq_archive_first = irq_count;
++    irq_archive_limit = irq_limit;
++    return pos + " " + std::to_string(irq_count);
++  }
++  const bool archived = !strncmp(cmd, "ArchiveRead:", 12);
++  if (archived || !strcmp(cmd, "ArchiveFinish")) {
++    if (!irq_archive_limit || !emucap_fenced || !emucap_trace_closed || emucap_trace_lost ||
++        irq_epoch != emucap_open.epoch || irq_count < irq_archive_first ||
++        irq_count - irq_archive_first != irq_archive.size()) return "TRACE_LOST";
++    if (!archived) return std::to_string(irq_epoch) + " " + std::to_string(irq_archive_first)
++                       + " " + std::to_string(irq_count);
++  }
++  if (!archived && strncmp(cmd, "Read:", 5)) return "BAD_ARGS";
++  const char *args = cmd + (archived ? 12 : 5);
+   u64 epoch, start, count;
+   if (!emucap_read_decimal(args, epoch, ',') || !emucap_read_decimal(args, start, ',') ||
+-      !emucap_read_decimal(args, count, 0) || !count || count > 32) return "BAD_ARGS";
+-  if (epoch != irq_epoch || start < first || start > irq_count || count > irq_count - start)
++      !emucap_read_decimal(args, count, 0) || !count || count > (archived ? 256 : 32)) return "BAD_ARGS";
++  if (epoch != irq_epoch || start < (archived ? irq_archive_first : first) || start > irq_count || count > irq_count - start)
+     return "OFF_FENCE";
+   std::string out;
+   for (u64 i = start; i < start + count; ++i) {
+-    const auto &r = irq_history[i % irq_history.size()];
++    const auto &r = archived ? irq_archive[i - irq_archive_first] : irq_history[i % irq_history.size()];
+     for (u64 value : std::array<u64,16>{{i, r.cpu,r.returning,r.global,r.local,r.tick,r.pc,r.destination,
+          r.opcode,r.old_cpsr,r.new_cpsr,r.spsr,r.lr,r.pending,r.enabled,r.ime}}) {
+       if (!out.empty()) out += ' ';

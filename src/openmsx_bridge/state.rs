@@ -7,6 +7,13 @@ use super::{
 };
 
 impl<C: OpenMsxControl> OpenMsxBridge<C> {
+    fn frozen_save_coordinate(&mut self) -> BridgeResult<Value> {
+        self.require_stop_conjunction("save_state")?;
+        let mut coordinate = self.get_state(&json!({}))?;
+        coordinate["vdp_frame"] = json!(self.native_recording_frame()?);
+        Ok(coordinate)
+    }
+
     pub(super) fn save_state(&mut self, params: &Value) -> BridgeResult<Value> {
         self.require_frozen("save_state")?;
         if self.disk_ejected {
@@ -15,10 +22,16 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
             ));
         }
         let path = state_path(params)?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let parent = path.parent().ok_or_else(|| {
+            OpenMsxBridgeError::BadParams("save destination requires a parent directory".into())
+        })?;
+        fs::create_dir_all(parent)?;
         self.require_runtime_identity("save_state")?;
+        let staged = tempfile::Builder::new()
+            .prefix(".emucap-state-")
+            .tempfile_in(parent)?
+            .into_temp_path();
+        let before = self.frozen_save_coordinate()?;
         if self.session.media.kind == super::MediaKind::Disk {
             let scratch = super::disk_state::StateScratch::new(&self.runtime_home)?;
             let machine = tcl_utf8_value(&scratch.machine())?;
@@ -26,29 +39,99 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
             self.control.command(&format!(
                 "store_machine [machine] {machine}; diskmanipulator savedsk diska {disk}"
             ))?;
-            super::disk_state::publish(&path, &self.session, &scratch)?;
+            super::disk_state::publish(&staged, &self.session, &scratch)?;
         } else {
-            let path_var = tcl_utf8_value(&path)?;
+            let path_var = tcl_utf8_value(&staged)?;
             self.control.command(&format!(
                 "set emucap_path {path_var}; store_machine [machine] $emucap_path"
             ))?;
-            if !path.is_file() {
-                return Err(OpenMsxBridgeError::Emulator(format!(
-                    "openMSX did not create savestate {}",
-                    path.display()
-                )));
-            }
         }
+        let after = self.frozen_save_coordinate()?;
+        if after != before {
+            return Err(OpenMsxBridgeError::BadState(
+                "Z80 or VDP coordinate changed during serialization".into(),
+            ));
+        }
+        let (_, sha256, bytes) = crate::content_identity::hash_regular_file(&staged, u64::MAX)?;
+        if bytes == 0 {
+            return Err(OpenMsxBridgeError::Emulator(
+                "openMSX produced an empty savestate".into(),
+            ));
+        }
+        crate::path_safety::atomic_copy_file(&staged, &path)?;
         Ok(json!({
             "status": "completed",
             "saved": path.display().to_string(),
+            "serialization_observation": {"before":before, "after":after, "bytes":bytes, "sha256":sha256},
             "state": "frozen",
         }))
     }
 
+    pub(super) fn load_state_verified(&mut self, params: &Value) -> BridgeResult<Value> {
+        use sha2::{Digest, Sha256};
+
+        self.require_frozen("load_state_verified")?;
+        let source = state_path(params)?;
+        let expected = params["expected_sha256"]
+            .as_str()
+            .and_then(|s| hex::decode(s).ok())
+            .filter(|digest| digest.len() == 32)
+            .ok_or_else(|| {
+                OpenMsxBridgeError::BadParams("expected_sha256 must be a SHA-256 digest".into())
+            })?;
+        let bytes = crate::path_safety::read_bounded_regular_file_no_follow(
+            &source,
+            super::disk_state::MAX_ARCHIVE,
+        )?;
+        let digest = Sha256::digest(&bytes);
+        if bytes.is_empty()
+            || digest[..] != expected
+            || params
+                .get("expected_bytes")
+                .is_some_and(|n| n.as_u64() != Some(bytes.len() as u64))
+        {
+            return Err(OpenMsxBridgeError::BadParams(
+                "openMSX save bytes differ from the declared identity".into(),
+            ));
+        }
+        let staged = self.stage_verified_state(&bytes)?;
+        let (mut receipt, ()) =
+            self.restore_state_file(&staged, self.can_restore_cartridge(), |_| Ok(()))?;
+        receipt["loaded"] = json!(source);
+        receipt["sha256"] = json!(hex::encode(digest));
+        receipt["bytes"] = json!(bytes.len());
+        Ok(receipt)
+    }
+
     pub(super) fn load_state(&mut self, params: &Value) -> BridgeResult<Value> {
         self.require_frozen("load_state")?;
-        let path = state_path(params)?;
+        Ok(self
+            .restore_state_file(&state_path(params)?, false, |_| Ok(()))?
+            .0)
+    }
+
+    pub(super) fn can_restore_cartridge(&self) -> bool {
+        self.recording.as_ref().is_some_and(|cap| {
+            cap.origins.contains(
+            &crate::live::recording_capability::RecordingCapabilityOrigin::ExternalSaveAlignment
+        )
+        })
+    }
+
+    pub(super) fn stage_verified_state(&self, bytes: &[u8]) -> BridgeResult<tempfile::TempPath> {
+        use std::io::Write;
+        // restore_machine opens a path. Only the private copy passed admission.
+        let mut staged = tempfile::NamedTempFile::new_in(&self.runtime_home)?;
+        staged.write_all(bytes)?;
+        Ok(staged.into_temp_path())
+    }
+
+    pub(super) fn restore_state_file<T>(
+        &mut self,
+        path: &std::path::Path,
+        relocate_cart: bool,
+        check: impl FnOnce(&mut Self) -> BridgeResult<T>,
+    ) -> BridgeResult<(Value, T)> {
         if !path.is_file() {
             return Err(OpenMsxBridgeError::BadParams(format!(
                 "savestate does not exist: {}",
@@ -58,7 +141,7 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
         // Validate payloads before changing anything in the native machine.
         let mut scratch = if self.session.media.kind == super::MediaKind::Disk {
             Some(super::disk_state::prepare(
-                &path,
+                path,
                 &self.session,
                 &self.runtime_home,
             )?)
@@ -75,26 +158,28 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
         let native_path = scratch
             .as_ref()
             .map(|s| s.machine())
-            .unwrap_or_else(|| path.clone());
+            .unwrap_or_else(|| path.to_owned());
         let path_var = tcl_utf8_value(&native_path)?;
-        let disk_arg = scratch
-            .as_ref()
-            .map(|s| tcl_utf8_value(&s.disk()))
-            .transpose()?;
+        let restore_mode = if let Some(scratch) = &scratch {
+            format!("-emucap {}", tcl_utf8_value(&scratch.disk())?)
+        } else if relocate_cart {
+            format!(
+                "-emucap-cart {}",
+                tcl_utf8_value(&self.session.media.mounted_path)?
+            )
+        } else {
+            "-emucap".to_owned()
+        };
         let original_media = self.session.media.mounted_path.clone();
         let original_probe = self.frame_probe_native_id.clone();
         self.control.command(&format!(
-            "set emucap_path {path_var}; set oldID [machine]; \
-             set newID [restore_machine $emucap_path -emucap{}]",
-            disk_arg
-                .map(|value| format!(" {value}"))
-                .unwrap_or_default()
+            "set emucap_path {path_var}; set oldID [machine]; set newID [restore_machine $emucap_path {restore_mode}]"
         ))?;
         if let Some(scratch) = &scratch {
             self.session.media.mounted_path = scratch.disk();
             self.disk_ejected = false;
         }
-        let restored = (|| {
+        let restored: BridgeResult<(_, T)> = (|| {
             self.control
                 .command("activate_machine $newID; set pause on")?;
             self.control.command("debug break")?;
@@ -103,10 +188,10 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
             self.restore_input_owners()?;
             self.reconcile_breakpoints("load_state")?;
             self.rebind_frame_monitor_after_machine_load()?;
-            self.current_frame()
+            Ok((self.current_frame()?, check(self)?))
         })();
-        let frame = match restored {
-            Ok(frame) => frame,
+        let (frame, checked) = match restored {
+            Ok(pair) => pair,
             Err(primary) => {
                 self.session.media.mounted_path = original_media;
                 self.disk_ejected = original_ejected;
@@ -148,11 +233,15 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
         self.restored_state = scratch;
         self.boundary_seq += 1;
         self.capture_epoch = ulid::Ulid::generate().to_string();
-        Ok(json!({
-            "status": "completed", "loaded": path.display().to_string(),
-            "state": "frozen", "frame": frame,
-            "previous_media": previous_media,
-        }))
+        self.bind_clock_epoch()?;
+        Ok((
+            json!({
+                "status": "completed", "loaded": path.display().to_string(),
+                "state": "frozen", "frame": frame,
+                "previous_media": previous_media,
+            }),
+            checked,
+        ))
     }
 
     fn restore_input_owners(&mut self) -> BridgeResult<()> {
@@ -164,6 +253,7 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
 
     pub(super) fn reset(&mut self) -> BridgeResult<Value> {
         self.capture_epoch = ulid::Ulid::generate().to_string();
+        self.bind_clock_epoch()?;
         self.boundary_seq += 1;
         let held = self.held_buttons.clone();
         self.release_supported_keys()?;

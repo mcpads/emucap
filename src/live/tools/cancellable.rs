@@ -5,6 +5,9 @@ use crate::live::link::{AbortRequest, Capabilities, ProgressCallControl, Request
 use crate::live::reconnect::cancellation::OperationKey;
 use crate::live::temporal::{CancellationCapability, MAX_SYNC_OPERATION_MS};
 
+mod observation;
+pub use observation::{observe_breakpoint_with_cancellation, BreakpointObservationRequest};
+
 // Parent cleanup must run even when the originating tool was cancelled.
 fn parent_control(
     key: &OperationKey,
@@ -106,10 +109,14 @@ impl<'a> ControlledTool<'a> {
                 Ok(())
             });
         if let Err(error) = admitted {
-            // A lost admission reply may leave a live producer owner. Persist uncertainty.
+            // Only a local cancellation before the first write proves no producer owner
+            // exists. Lost replies and producer rejections still require quarantine.
+            let unsent = matches!(error, LinkError::Cancelled)
+                && cancellation.is_cancelled()
+                && inner.capabilities().identity.launch_id.as_deref() == Some(&runtime);
             return super::finish_with_cleanup(
                 Err(error),
-                inner.finish_temporal_control(&parent, false),
+                inner.finish_temporal_control(&parent, unsent),
                 super::combine_temporal_cleanup_error,
             );
         }
@@ -140,6 +147,8 @@ impl<'a> ControlledTool<'a> {
         self.check_generation()?;
         let (field, unit) = if method == "step_input_polls" {
             ("count", "input_polls")
+        } else if method == "step_vertical_interrupts" {
+            ("count", "vertical_interrupts")
         } else if method == "step" {
             ("frames", "frames")
         } else {
@@ -341,7 +350,10 @@ impl EmulatorLink for ControlledTool<'_> {
         self.inner.capabilities()
     }
     fn call(&mut self, method: &str, params: Value) -> Result<Value, LinkError> {
-        if matches!(method, "step" | "step_instructions" | "step_input_polls") {
+        if matches!(
+            method,
+            "step" | "step_instructions" | "step_input_polls" | "step_vertical_interrupts"
+        ) {
             return self.advance(method, params);
         }
         if method == "set_input" {
@@ -351,12 +363,7 @@ impl EmulatorLink for ControlledTool<'_> {
             if params["_input_scope"] == "validate" {
                 return self.parent_request(method, params, false);
             }
-            let release = params["_input_scope"] == "release"
-                || (params.get("_input_scope").is_none()
-                    && params["buttons"].as_array().is_some_and(Vec::is_empty)
-                    && params
-                        .get("axes")
-                        .is_none_or(|a| a.as_object().is_some_and(serde_json::Map::is_empty)));
+            let release = crate::live::link::is_input_release(&params);
             if release && !self.input_issued {
                 return Ok(json!({"status":"completed"}));
             }
@@ -383,6 +390,9 @@ impl EmulatorLink for ControlledTool<'_> {
         }
         let old_effects = self.effects_started;
         let old_stop = self.stop_verified;
+        if method == "capture_audio" && params["action"] == "begin" {
+            self.effects_started = true;
+        }
         if method == "pause" {
             self.effects_started = true;
             self.stop_verified = false;
@@ -404,6 +414,44 @@ impl EmulatorLink for ControlledTool<'_> {
     fn supports_session_reconnect(&self) -> bool {
         false // Parent cleanup is bound to its original attachment.
     }
+}
+
+pub fn record_audio_with_cancellation(
+    link: &mut dyn EmulatorLink,
+    request: &crate::live::audio::RecordAudioRequest,
+    cancellation: RequestCancellation,
+    owner: &str,
+) -> Result<ToolOutput, LinkError> {
+    if !link
+        .capabilities()
+        .methods
+        .iter()
+        .any(|m| m == "capture_audio")
+    {
+        return Err(LinkError::Protocol(
+            "native audio capture is unavailable".into(),
+        ));
+    }
+    let staging = crate::live::audio::AudioStaging::prepare(request)?;
+    let mut scope = ControlledTool::admit(link, "step", cancellation.clone(), owner)?;
+    let result = staging
+        .capture(&mut scope, request, &cancellation)
+        .map(ToolOutput::Json);
+    let result = if scope.effects_started {
+        let runtime = scope.runtime.clone();
+        super::finish_frozen(&mut scope, Some(&runtime), result)
+    } else {
+        result
+    };
+    // Publication follows producer discard and persisted temporal cleanup, even on failure.
+    let output = scope.finish(result)?;
+    if cancellation.is_cancelled() {
+        return Err(LinkError::Cancelled);
+    }
+    let ToolOutput::Json(manifest) = output else {
+        unreachable!()
+    };
+    staging.publish(manifest).map(ToolOutput::Json)
 }
 
 pub fn step_with_cancellation(

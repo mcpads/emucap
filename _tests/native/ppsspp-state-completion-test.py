@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Exercise the native WebSocket state handler's completion postcondition.
 
-Pass SaveStateSubscriber.cpp from the pinned, extracted tree. The fake queue
-completes on invocation; this tests completion policy, not EmuThread scheduling.
+Pass SaveStateSubscriber.cpp from the patched tree. The fake queue can also
+hold a callback beyond the native deadline to check a late completion.
 """
 
 import argparse
@@ -46,7 +46,8 @@ struct JsonWriter {
 struct DebuggerRequest {
   bool failed = false, responded = false;
   JsonWriter json;
-  void Fail(const std::string &) { failed = true; }
+  std::string error;
+  void Fail(const std::string &message) { failed = true; error = message; }
   bool ParamString(const char *, std::string *out) { *out = "checkpoint.ppst"; return true; }
   JsonWriter &Respond() { responded = true; return json; }
 };
@@ -54,8 +55,15 @@ namespace SaveState {
 enum class Status { FAILURE, SUCCESS };
 using Callback = std::function<void(Status, std::string_view, std::string_view)>;
 static Status result = Status::SUCCESS;
-static void Save(const Path &, int, Callback callback) { ++operations; callback(result, "", ""); }
-static void Load(const Path &, int, Callback callback) { ++operations; callback(result, "", ""); }
+static std::string message;
+static bool delay = false;
+static Callback pending;
+static void Save(const Path &, int, Callback callback) {
+  ++operations;
+  if (delay) pending = callback;
+  else callback(result, message, "");
+}
+static void Load(const Path &, int, Callback callback) { ++operations; callback(result, message, ""); }
 }
 '''
     checks = r'''
@@ -85,6 +93,32 @@ int main() {
   DebuggerRequest failure;
   RunSaveStateOperation(failure, false, BreakReason::SavestateLoad);
   assert(failure.failed && !failure.responded && resumes == 0);
+  SaveState::message = "emucap state preflight rejected";
+  parkChecks = 0;
+  DebuggerRequest rejected;
+  RunSaveStateOperation(rejected, false, BreakReason::SavestateLoad);
+  assert(rejected.failed && !rejected.responded && rejected.error == SaveState::message);
+  assert(parkChecks > 0 && coreState == CORE_STEPPING_CPU);
+
+  // A partial apply must keep the stronger error even if the guest cannot park.
+  SaveState::message = "emucap renderer apply unverified";
+  parkChecks = 0; parked = false;
+  DebuggerRequest partial;
+  RunSaveStateOperation(partial, false, BreakReason::SavestateLoad);
+  assert(partial.failed && !partial.responded && partial.error == SaveState::message);
+  assert(parkChecks == 0 && resumes == 0);
+
+  // The pending queue still owns a callback after the 15 second timeout.
+  // Finishing it must never publish a success or resume the running guest.
+  parked = true; coreState = CORE_RUNNING_CPU;
+  SaveState::delay = true;
+  DebuggerRequest timeout;
+  RunSaveStateOperation(timeout, true, BreakReason::SavestateSave);
+  assert(timeout.failed && !timeout.responded && timeout.error == "Timed out saving state");
+  assert(coreState == CORE_STEPPING_CPU && resumes == 0 && SaveState::pending);
+  SaveState::pending(SaveState::Status::SUCCESS, "", "");
+  SaveState::pending = {};
+  assert(coreState == CORE_STEPPING_CPU && resumes == 0 && !timeout.responded);
   coreState = CORE_STEPPING_GE; operations = 0;
   DebuggerRequest unsupported;
   RunSaveStateOperation(unsupported, false, BreakReason::SavestateLoad);
@@ -95,7 +129,7 @@ int main() {
         path = Path(directory)
         (path / "test.cpp").write_text(support + source + checks)
         subprocess.run(["c++", "-std=c++17", "-pthread", str(path / "test.cpp"), "-o", str(path / "test")], check=True)
-        subprocess.run([str(path / "test")], check=True)
+        subprocess.run([str(path / "test")], check=True, timeout=45)
     print("PPSSPP state completion cases passed")
 
 

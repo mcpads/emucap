@@ -1,3 +1,4 @@
+use std::fs::File;
 use std::io;
 use std::path::Path;
 
@@ -18,7 +19,7 @@ use super::recording_input::RecordingInputError;
 use super::recording_member_sink::{MemberSinkOutcome, MemberSinkServer};
 use super::recording_progress::ProgressState;
 use super::recording_request::{
-    canonical_output_root, effective_request, request_digest, runtime_identity,
+    canonical_output_root, effective_request_with_import_files, request_digest, runtime_identity,
 };
 pub use super::recording_request::{
     RecordWindowRequest, RecordingStateInput, RequestedRecordingLimits,
@@ -31,9 +32,11 @@ use super::recording_snapshot::{
 };
 use super::recording_state::RecordingStateError;
 pub(crate) use super::recording_terminal::terminal_validation;
+use super::recording_terminal::{failed_publication, finish_published, terminal_readout_error};
 use super::runtime::{LeaseState, ProcessState, RuntimeStore};
+pub use super::snes_obj::ObjTransport;
 use crate::bundle::publish::{
-    verify_published_recording_checked, PublishedRecording, RecordingBundleInput, RecordingStaging,
+    verify_published_recording_checked, RecordingBundleInput, RecordingStaging,
 };
 use crate::bundle::recording::{ProducerTerminalReport, RecordingValidationInput};
 use crate::bundle::recording_manifest::{
@@ -60,6 +63,17 @@ pub struct RecordWindowResult {
     pub dropped: u64,
     pub final_execution_state: FinalExecutionState,
     pub cleanup: CleanupFacts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub obj_transport: Option<ObjTransport>,
+}
+
+/// Already-opened authority for MCP-selected recording inputs. Ordinary library callers keep the
+/// path-based `record_window` API; MCP uses this additive form so acquisition never reopens a
+/// client-selected pathname after import-root admission.
+#[derive(Debug, Default)]
+pub struct RecordWindowImportFiles {
+    pub input_movie: Option<File>,
+    pub save_start: Option<File>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -74,6 +88,12 @@ pub enum RecordingError {
     Capsule(#[from] CaptureCapsuleError),
     #[error("recording publication failed: {0}")]
     Publish(#[from] crate::bundle::error::PublishError),
+    #[error("recording publication failed: {source} (preceded by {reason})")]
+    PublishAfterFailure {
+        reason: String,
+        #[source]
+        source: crate::bundle::error::PublishError,
+    },
     #[error("recording capability failed: {0}")]
     Capability(#[from] RecordingCapabilityError),
     #[error("recording event contract failed: {0}")]
@@ -99,13 +119,29 @@ pub fn record_window(
     cancellation: RequestCancellation,
     progress_observer: &mut (dyn FnMut(&WorkingProgress) + Send),
 ) -> Result<RecordWindowResult, RecordingError> {
+    record_window_with_import_files(
+        link,
+        store,
+        request,
+        RecordWindowImportFiles::default(),
+        cancellation,
+        progress_observer,
+    )
+}
+
+pub fn record_window_with_import_files(
+    link: &mut dyn EmulatorLink,
+    store: RuntimeStore,
+    request: RecordWindowRequest,
+    import_files: RecordWindowImportFiles,
+    cancellation: RequestCancellation,
+    progress_observer: &mut (dyn FnMut(&WorkingProgress) + Send),
+) -> Result<RecordWindowResult, RecordingError> {
     if cancellation.is_cancelled() {
         return Err(RecordingError::Link(LinkError::Cancelled));
     }
-    let capability =
-        link.capabilities().recording.clone().ok_or_else(|| {
-            RecordingError::Unavailable("adapter did not advertise recording".into())
-        })?;
+    let capability = super::effective_recording::observe(link)?
+        .ok_or_else(|| RecordingError::Unavailable("adapter did not advertise recording".into()))?;
     if !link
         .capabilities()
         .methods
@@ -140,6 +176,16 @@ pub fn record_window(
         ));
     }
     let runtime = runtime_identity(&identity, &current, &capability)?;
+    if request
+        .save_start
+        .as_ref()
+        .is_some_and(|s| !s.declaration.matches_runtime(&runtime))
+    {
+        return Err(RecordingError::Invalid(
+            "external save declaration differs from the attached system, profile or cartridge"
+                .into(),
+        ));
+    }
     let requested_origin = request.origin.unwrap_or(RecordingOrigin::NextFrameBoundary);
     match (requested_origin, request.initial_state.as_ref()) {
         (RecordingOrigin::StateLoad, None) => {
@@ -171,13 +217,16 @@ pub fn record_window(
     } else {
         None
     };
-    let effective = effective_request(
+    let effective = effective_request_with_import_files(
         &capability,
         &link.capabilities().methods,
         &link.capabilities().memory_regions,
         &request,
         acquired_state,
+        import_files.input_movie.as_ref(),
+        import_files.save_start.as_ref(),
     )?;
+    effective.validate_event_classes(&runtime)?;
     let lease = link.acquire_control_lease(&launch_id)?;
     if lease.state != LeaseState::Held {
         return Err(RecordingError::Unavailable(
@@ -203,11 +252,21 @@ pub fn record_window(
     );
     let request_digest = request_digest(&output_root, effective.origin, &effective.request)?;
     let mut staging = Some(RecordingStaging::prepare(&output_root, &capture_id)?);
-    let staged_state_path = if let Some(state) = &effective.state {
+    let state_member = effective
+        .state
+        .as_ref()
+        .map(|state| (state.bytes.as_slice(), state.receipt.snapshot.clone()))
+        .or_else(|| {
+            effective
+                .external_bytes
+                .as_deref()
+                .zip(effective.request.save_start.as_ref().map(|s| s.identity()))
+        });
+    let staged_state_path = if let Some((bytes, identity)) = state_member {
         match staging
             .as_mut()
             .expect("staging")
-            .write_initial_state(&state.bytes, &state.receipt.snapshot)
+            .write_initial_state(bytes, &identity)
         {
             Ok(path) => Some(path),
             Err(error) => {
@@ -300,12 +359,8 @@ pub fn record_window(
             return Err(error.into());
         }
     };
-    let sink = match SinkServer::spawn(
-        writer,
-        &capture_id,
-        limits.max_line_bytes,
-        limits.max_host_ms,
-    ) {
+    let obj_runs = super::snes_obj::enabled(&runtime, &effective.request);
+    let sink = match SinkServer::spawn(writer, &capture_id, limits, obj_runs) {
         Ok(sink) => sink,
         Err(error) => {
             terminalize_setup_failure(
@@ -383,6 +438,39 @@ pub fn record_window(
             "token": sink.token,
         },
     });
+    if obj_runs {
+        params["sink"]["obj_runs"] = json!(super::snes_obj::FORMAT);
+    }
+    if matches!(
+        runtime.adapter_id.as_str(),
+        "openmsx-rust-xml"
+            | "mame-neogeo-rust-gdb"
+            | "desmume-nds-rust-gdb"
+            | "mupen64plus-native"
+            | "np2kai-libretro"
+            | "mame-pc98-rust-gdb"
+            | "ppsspp-rust-ws"
+            | "pcsx2-rust-pine"
+            | "xemu-rust-qmp-gdb"
+            | "flycast-native"
+            | "dolphin-native"
+    ) || (runtime.adapter_id == "mesen2-live"
+        && effective.request.event_classes.iter().any(|class| {
+            matches!(
+                class.id.as_str(),
+                "gb_cartridge_fetch"
+                    | crate::bundle::sms_save_boundary::FENCE
+                    | crate::bundle::gb_save_boundary::FENCE
+                    | crate::bundle::nes_save_boundary::FENCE
+                    | crate::bundle::gba_save_boundary::FENCE
+            )
+        }))
+    {
+        params["content_identity"] = json!(runtime.content);
+    }
+    if let Some(plan) = &effective.request.poll_replay {
+        params["poll_replay"] = json!(plan);
+    }
     if !effective.request.event_arming.is_empty() {
         params["event_arming"] = serde_json::to_value(&effective.request.event_arming)
             .map_err(|error| RecordingError::Invalid(error.to_string()))?;
@@ -412,6 +500,14 @@ pub fn record_window(
             "frame": state.receipt.frozen.frame,
             "boundary": state.receipt.frozen.boundary,
         });
+    }
+    if let (Some(start), Some(path)) = (&effective.request.save_start, &staged_state_path) {
+        let mut declaration =
+            serde_json::to_value(start).map_err(|e| RecordingError::Invalid(e.to_string()))?;
+        declaration["path"] = json!(path
+            .to_str()
+            .ok_or_else(|| RecordingError::Invalid("staged save path must be UTF-8".into()))?);
+        params["save_start"] = declaration;
     }
     if let Some(stop_on) = &effective.request.stop_on {
         params["stop_on"] = serde_json::to_value(stop_on)
@@ -455,58 +551,48 @@ pub fn record_window(
             .saturating_add(effective.request.warmup_frames),
         require_explicit_frames,
     );
+    progress_state.saved_frame = effective
+        .request
+        .save_start
+        .as_ref()
+        .and_then(crate::bundle::save_start::SaveStart::progress_frame);
+    let mut received_progress = false;
     let mut observer = |progress: &WorkingProgress| -> Result<(), LinkError> {
-        progress_state.validate(progress)?;
-        if progress_state.first {
-            repository
-                .transition(&capture_id, CaptureState::Arming, CaptureState::Armed, None)
-                .map_err(capsule_link_error)?;
-            progress_state.first = false;
-        }
-        if repository
-            .read()
-            .map_err(capsule_link_error)?
-            .is_some_and(|capsule| capsule.state == CaptureState::Armed)
-            && (progress.phase == Some(WorkingProgressPhase::Recording)
-                || (progress.phase.is_none()
-                    && progress
-                        .frames
-                        .is_some_and(|frames| frames >= effective.request.warmup_frames)))
+        received_progress = true;
+        let restored = progress_state.validate(progress)?;
+        let phase = if progress.phase == Some(WorkingProgressPhase::Recording)
+            || (progress.phase.is_none()
+                && progress
+                    .frames
+                    .is_some_and(|frames| frames >= effective.request.warmup_frames))
         {
-            repository
-                .transition(
-                    &capture_id,
-                    CaptureState::Armed,
-                    CaptureState::Recording,
-                    None,
-                )
-                .map_err(capsule_link_error)?;
-        }
+            CaptureState::Recording
+        } else {
+            CaptureState::Armed
+        };
+        let observed = CaptureProgress {
+            sequence: progress.sequence,
+            frame: progress.frame,
+            frames: progress.frames,
+            events: progress.events,
+            bytes: progress.bytes,
+            observed_at_unix_ms: super::runtime::now_unix_ms(),
+        };
         repository
-            .update_progress(
-                &capture_id,
-                CaptureProgress {
-                    sequence: progress.sequence,
-                    frame: progress.frame,
-                    frames: progress.frames,
-                    events: progress.events,
-                    bytes: progress.bytes,
-                    observed_at_unix_ms: super::runtime::now_unix_ms(),
-                },
-            )
+            .update_progress_on_basis(&capture_id, observed, restored, Some(phase))
             .map_err(capsule_link_error)?;
         progress_observer(progress);
         Ok(())
     };
     let call_result = link.call_with_progress("record_window", params, &mut observer, &control);
-    let prearm_rejection = matches!(call_result, Err(LinkError::Emulator { .. }));
-    let sink_outcome = if prearm_rejection {
+    let adapter_error = matches!(call_result, Err(LinkError::Emulator { .. }));
+    let sink_outcome = if adapter_error {
         sink.cancel_unarmed()
     } else {
         sink.finish(limits.max_host_ms)
     };
     let member_sink_outcome = member_sink.map(|sink| {
-        if prearm_rejection {
+        if adapter_error {
             sink.cancel_unarmed()
         } else {
             sink.finish(limits.max_host_ms)
@@ -525,9 +611,21 @@ pub fn record_window(
             "capture reached unexpected state {current_state:?} before closing"
         )));
     }
-    repository.transition(&capture_id, current_state, CaptureState::Closing, None)?;
+    let rejected_before_arm = adapter_error
+        && !received_progress
+        && current_state == CaptureState::Arming
+        && sink_outcome.is_clean_and_empty()
+        && member_sink_outcome
+            .as_ref()
+            .is_none_or(MemberSinkOutcome::is_clean_and_empty);
+    let needs_readout = !effective.request.terminal_snapshots.is_empty()
+        || effective.request.terminal_state.is_some();
+    let direct_failure = rejected_before_arm && member_sink_outcome.is_none() && !needs_readout;
+    if !direct_failure {
+        repository.transition(&capture_id, current_state, CaptureState::Closing, None)?;
+    }
 
-    let (mut validation, wire_error) = match call_result {
+    let (mut validation, mut wire_error) = match call_result {
         Ok(value) => {
             match terminal_validation(
                 &capture_id,
@@ -546,6 +644,7 @@ pub fn record_window(
                             &sink_outcome,
                             link,
                             &link_error,
+                            false,
                         )?,
                         Some(link_error),
                     )
@@ -559,6 +658,7 @@ pub fn record_window(
                 &sink_outcome,
                 link,
                 &error,
+                rejected_before_arm,
             )?,
             Some(error),
         ),
@@ -589,14 +689,16 @@ pub fn record_window(
             }
         }
     }
-    if effective.request.terminal_snapshots.is_empty() && effective.request.terminal_state.is_none()
-    {
+    let failure_from = if direct_failure {
+        CaptureState::Arming
+    } else if !needs_readout {
         repository.transition(
             &capture_id,
             CaptureState::Closing,
             CaptureState::Finalizing,
             None,
         )?;
+        CaptureState::Finalizing
     } else {
         repository.transition(
             &capture_id,
@@ -604,16 +706,11 @@ pub fn record_window(
             CaptureState::FrozenReadout,
             None,
         )?;
-        if wire_error.is_some()
-            || validation.f_start == validation.f_end
-            || sink_outcome.first_frame.is_none()
-            || validation.terminal.operation_outcome != OperationOutcome::Completed
-            || validation.terminal.claimed_integrity != Integrity::Complete
-            || validation.terminal.final_execution_state != FinalExecutionState::Frozen
-        {
-            let error = RecordingError::Snapshot(
-                "recording did not reach a complete frozen terminal boundary".into(),
-            );
+        if let Some(error) = terminal_readout_error(
+            wire_error.take(),
+            &validation,
+            sink_outcome.first_frame.is_some(),
+        ) {
             terminalize_snapshot_failure(
                 &repository,
                 &capture_id,
@@ -718,7 +815,8 @@ pub fn record_window(
             CaptureState::Finalizing,
             None,
         )?;
-    }
+        CaptureState::Finalizing
+    };
 
     if validation.f_start == validation.f_end || sink_outcome.first_frame.is_none() {
         let terminal = terminal_summary(
@@ -726,14 +824,11 @@ pub fn record_window(
             PublicationOutcome::Failed,
             None,
             None,
-            wire_error
-                .as_ref()
-                .map(ToString::to_string)
-                .or(sink_outcome.error),
+            None,
         );
         repository.transition(
             &capture_id,
-            CaptureState::Finalizing,
+            failure_from,
             CaptureState::PublicationFailed,
             Some(terminal),
         )?;
@@ -741,7 +836,13 @@ pub fn record_window(
             let _ = staging.quarantine();
         }
         return Err(wire_error.map_or_else(
-            || RecordingError::Terminal("recording produced no verifiable frame origin".into()),
+            || {
+                let message = "recording produced no verifiable frame origin";
+                RecordingError::Terminal(match &validation.terminal.reason {
+                    Some(reason) => format!("{message}: {reason}"),
+                    None => message.into(),
+                })
+            },
             RecordingError::Link,
         ));
     }
@@ -766,17 +867,22 @@ pub fn record_window(
     let published = match published {
         Ok(published) => published,
         Err(error) => {
-            let terminal = failed_publication_summary(&producer_terminal, error.to_string());
+            let (terminal, error) = failed_publication(&producer_terminal, error);
             repository.transition(
                 &capture_id,
                 CaptureState::Finalizing,
                 CaptureState::PublicationFailed,
                 Some(terminal),
             )?;
-            return Err(RecordingError::Publish(error));
+            return Err(error);
         }
     };
-    finish_published(&repository, &capture_id, published)
+    finish_published(
+        &repository,
+        &capture_id,
+        published,
+        sink_outcome.obj_transport,
+    )
 }
 
 pub(super) fn apply_sink_outcome(validation: &mut RecordingValidationInput, outcome: &SinkOutcome) {
@@ -935,23 +1041,18 @@ pub(super) fn adapter_terminal_from_status(
     if last.get("capture_id").and_then(Value::as_str) != Some(capture_id) {
         return Ok(None);
     }
-    let mut terminal = last.clone();
-    terminal.remove("capture_id");
-    // Publication is Core-owned and therefore absent from the adapter's terminal observation.
-    // During abandoned-capsule reconciliation it remains unpublished until an exact bundle is
-    // independently verified.
-    terminal.insert("publication".into(), json!("failed"));
-    serde_json::from_value(Value::Object(terminal))
+    super::recording_terminal::recovery_summary(last.clone())
         .map(Some)
         .map_err(|error| RecordingError::Recovery(format!("adapter terminal is invalid: {error}")))
 }
 
-fn inferred_validation(
+pub(super) fn inferred_validation(
     origin: RecordingOrigin,
     request: &RecordingRequest,
     sink: &SinkOutcome,
     link: &dyn EmulatorLink,
     error: &LinkError,
+    rejected_before_arm: bool,
 ) -> Result<RecordingValidationInput, RecordingError> {
     let f_origin = sink.first_frame.unwrap_or(0);
     let f_start = f_origin
@@ -964,13 +1065,14 @@ fn inferred_validation(
     let terminated = snapshot.execution.state == ExecutionState::Exited;
     let generation_changed = link.capabilities().identity.launch_id.as_deref()
         != snapshot.runtime_binding.current_launch_id.as_deref();
-    let rejected_before_arm = matches!(error, LinkError::Emulator { .. })
-        && sink.events == 0
-        && sink.bytes == 0
-        && sink.first_frame.is_none()
-        && sink.last_frame.is_none()
-        && !sink.truncated
-        && sink.error.is_none();
+    let missing = if !rejected_before_arm
+        && request.event_classes.len() == 1
+        && request.event_classes[0].id == "frame_boundary"
+    {
+        request.frames.saturating_sub(sink.observed_frames)
+    } else {
+        0
+    };
     Ok(RecordingValidationInput {
         request: request.clone(),
         origin,
@@ -1001,21 +1103,13 @@ fn inferred_validation(
                 .map_or(f_start, |frame| frame.saturating_add(1)),
             f_origin: (request.warmup_frames > 0).then_some(f_origin),
             counters: RecordingCounters {
-                frames: sink.events,
+                frames: sink.observed_frames,
                 events: sink.events,
                 bytes: sink.bytes,
-                dropped: if rejected_before_arm {
-                    0
-                } else {
-                    request.frames.saturating_sub(sink.events)
-                },
+                dropped: missing,
             },
             loss: LossFacts {
-                dropped: if rejected_before_arm {
-                    0
-                } else {
-                    request.frames.saturating_sub(sink.events)
-                },
+                dropped: missing,
                 truncated: sink.truncated,
                 first_sequence_gap: None,
             },
@@ -1066,68 +1160,6 @@ pub(super) fn terminal_summary(
         manifest_sha256,
         reason: reason.or_else(|| report.reason.clone()),
     }
-}
-
-pub(super) fn failed_publication_summary(
-    report: &ProducerTerminalReport,
-    reason: String,
-) -> CaptureTerminalSummary {
-    CaptureTerminalSummary {
-        operation_outcome: report.operation_outcome,
-        execution_outcome: report.execution_outcome,
-        integrity: Integrity::Unverifiable,
-        publication: PublicationOutcome::Failed,
-        final_execution_state: report.final_execution_state,
-        final_frame: report.final_frame,
-        counters: report.counters.clone(),
-        cleanup: report.cleanup.clone(),
-        stop_event: report.stop_event.clone(),
-        bundle_path: None,
-        manifest_sha256: None,
-        reason: Some(reason),
-    }
-}
-
-fn finish_published(
-    repository: &CaptureCapsuleRepository,
-    capture_id: &str,
-    published: PublishedRecording,
-) -> Result<RecordWindowResult, RecordingError> {
-    let manifest = &published.manifest;
-    let terminal = CaptureTerminalSummary {
-        operation_outcome: manifest.terminal.operation_outcome,
-        execution_outcome: manifest.terminal.execution_outcome,
-        integrity: manifest.terminal.integrity,
-        publication: PublicationOutcome::Published,
-        final_execution_state: manifest.terminal.final_execution_state,
-        final_frame: manifest.terminal.final_frame,
-        counters: manifest.counters.clone(),
-        cleanup: manifest.cleanup.clone(),
-        stop_event: manifest.terminal.stop_event.clone(),
-        bundle_path: Some(published.bundle_path.display().to_string()),
-        manifest_sha256: Some(published.manifest_sha256.clone()),
-        reason: manifest.terminal.reason.clone(),
-    };
-    repository.transition(
-        capture_id,
-        CaptureState::Finalizing,
-        CaptureState::Published,
-        Some(terminal),
-    )?;
-    Ok(RecordWindowResult {
-        capture_id: capture_id.into(),
-        operation_outcome: manifest.terminal.operation_outcome,
-        execution_outcome: manifest.terminal.execution_outcome,
-        integrity: manifest.terminal.integrity,
-        bundle_path: published.bundle_path.display().to_string(),
-        manifest_sha256: published.manifest_sha256,
-        frames: manifest.counters.frames,
-        events: manifest.counters.events,
-        bytes: manifest.counters.bytes,
-        dropped: manifest.loss.dropped,
-        final_execution_state: manifest.terminal.final_execution_state,
-        cleanup: manifest.cleanup.clone(),
-    })
 }
 
 fn capsule_link_error(error: CaptureCapsuleError) -> LinkError {

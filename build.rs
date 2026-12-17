@@ -3,28 +3,50 @@
 // 아니라 build-time 임베드여야 옳다: 소스 재빌드 없이 재실행하면 바이너리는 옛 것이므로 옛 hash가 맞다.
 use std::process::Command;
 
-fn main() {
-    let hash = Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
+fn git(manifest_dir: &str, args: &[&str]) -> Option<String> {
+    Command::new("git")
+        .arg("-C")
+        .arg(manifest_dir)
+        .args(args)
         .output()
         .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Revision of the Git work tree whose top level is this package. A source tree unpacked inside
+/// another repository has no revision of its own, so that repository's HEAD is not reported.
+fn git_revision(manifest_dir: &str) -> Option<String> {
+    let top_level = git(manifest_dir, &["rev-parse", "--show-toplevel"])?;
+    let same_tree =
+        std::fs::canonicalize(top_level).ok()? == std::fs::canonicalize(manifest_dir).ok()?;
+    let hash = git(manifest_dir, &["rev-parse", "--short", "HEAD"]).filter(|hash| !hash.is_empty());
+    let hash = hash.filter(|_| same_tree)?;
     // dirty: tracked edits, staged changes, and untracked production files all invalidate a
     // release/runtime-proof identity. `git diff` alone misses untracked source modules.
-    let dirty = Command::new("git")
-        .args([
+    let dirty = git(
+        manifest_dir,
+        &[
             "status",
             "--porcelain",
             "--untracked-files=normal",
             "--ignore-submodules",
-        ])
-        .output()
-        .map(|output| !output.status.success() || !output.stdout.is_empty())
-        .unwrap_or(true);
-    let build = if dirty { format!("{hash}-dirty") } else { hash };
+        ],
+    )
+    .is_none_or(|status| !status.is_empty());
+    Some(if dirty { format!("{hash}-dirty") } else { hash })
+}
+
+fn main() {
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR");
+    // EMUCAP_BUILD_REVISION names the revision of a source tree that carries no Git metadata.
+    println!("cargo:rerun-if-env-changed=EMUCAP_BUILD_REVISION");
+    let build = std::env::var("EMUCAP_BUILD_REVISION")
+        .ok()
+        .map(|revision| revision.trim().to_string())
+        .filter(|revision| !revision.is_empty())
+        .or_else(|| git_revision(&manifest_dir))
+        .unwrap_or_else(|| "unknown".to_string());
     // OUT_DIR에 hash 파일을 쓰고 소스에서 include_str!로 읽는다 — env!(cargo:rustc-env)는 build-script env
     // 변경을 소스 재컴파일에 반영 못 하는 함정이 있어 갱신된 hash가 바이너리에 안 실렸다. include_str!은 cargo가
     // 파일 의존성을 추적하므로 hash 파일이 바뀌면 그 소스가 확실히 재컴파일된다.

@@ -1,0 +1,15 @@
+{
+  "profile": "ppsspp_psp_repeatable",
+  "engine": "pinned_headless_allegrex_interpreter",
+  "entry": "parked_at_boot_pc_before_first_native_dispatch",
+  "rtc": {
+    "unix_seconds": 946684800,
+    "microseconds": 0,
+    "advance": "ppsspp_core_timing_global_microseconds",
+    "local_time_zone": "UTC"
+  },
+  "media": "generation_staged_boot_file_and_assets",
+  "memory_stick": "fresh_generation_directory",
+  "host_function_replacements": false,
+  "capture_origins": ["next_frame_boundary", "launch_first_instruction"]
+}

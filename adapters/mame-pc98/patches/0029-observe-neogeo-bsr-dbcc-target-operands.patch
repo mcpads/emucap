@@ -1,0 +1,666 @@
+--- a/src/emu/emucap_m68k_trace.h
++++ b/src/emu/emucap_m68k_trace.h
+@@ -49,14 +49,15 @@
+ 	// matching ordinary full-handler row in the same sealed field.
+ 	std::string word_command(const std::string &cmd, uint64_t arg, uint64_t count, uint64_t tick)
+ 	{
+-		if (cmd == "wordavailable") return "OK";
+-		if (cmd == "wordstart") {
++		if (cmd == "wordavailable" || cmd == "wordbranchavailable") return "OK";
++		if (cmd == "wordstart" || cmd == "wordbranchstart") {
+ 			if (collecting()) return "BAD_TRACE_REQUEST";
+ 			auto opened = command("start", arg, count, tick);
+ 			if (collecting() && opened != "BAD_TRACE_REQUEST") {
+ 				m_words.clear();
+ 				m_words.reserve(count);
+ 				m_words_armed = true;
++				m_branch_words = cmd == "wordbranchstart";
+ 			}
+ 			return opened;
+ 		}
+@@ -80,6 +81,16 @@
+ 		}
+ 		return word;
+ 	}
++	// BSR may reach its target addition in a different scheduler slice.
++	// An empty vector denotes a continuation of a dispatch before this field.
++	uint16_t consume_call_db(uint16_t word, bool partial)
++	{
++		if (m_branch_words && m_words_armed && collecting() && !m_words.empty()) {
++			if (m_words.back() != 0x10000) fail();
++			else m_words.back() = uint32_t(word) | (partial ? 0x20000 : 0);
++		}
++		return word;
++	}
+ 	void dispatch(uint64_t tick, uint32_t pc, uint16_t opcode, uint16_t sr,
+ 	              const uint32_t (&regs)[17], unsigned active_sp)
+ 	{
+@@ -105,7 +116,7 @@
+ 	}
+ 
+ private:
+-	bool m_words_armed = false;
++	bool m_words_armed = false, m_branch_words = false;
+ 	std::vector<uint32_t> m_words;
+ 	bool m_restored = false;
+ 	uint64_t m_restored_frame = 0, m_restored_tick = 0;
+--- a/src/devices/cpu/m68000/m68000-sdf.cpp
++++ b/src/devices/cpu/m68000/m68000-sdf.cpp
+@@ -99107,7 +99107,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = 1;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -102992,7 +102992,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = 0;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -104193,7 +104193,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = (m_sr & (SR_C|SR_Z)) == 0;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -105394,7 +105394,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = (m_sr & (SR_C|SR_Z)) != 0;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -106595,7 +106595,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = !(m_sr & SR_C);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -107796,7 +107796,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = m_sr & SR_C;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -108997,7 +108997,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = !(m_sr & SR_Z);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -110198,7 +110198,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = m_sr & SR_Z;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -111399,7 +111399,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = !(m_sr & SR_V);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -112600,7 +112600,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = m_sr & SR_V;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -113801,7 +113801,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = !(m_sr & SR_N);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -115002,7 +115002,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = m_sr & SR_N;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -116203,7 +116203,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = ((m_sr & (SR_N|SR_V)) == (SR_N|SR_V)) || ((m_sr & (SR_N|SR_V)) == 0);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -117404,7 +117404,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = ((m_sr & (SR_N|SR_V)) == SR_N) || ((m_sr & (SR_N|SR_V)) == SR_V);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -118605,7 +118605,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = ((m_sr & (SR_N|SR_V|SR_Z)) == (SR_N|SR_V)) || ((m_sr & (SR_N|SR_V|SR_Z)) == 0);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -119806,7 +119806,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = (m_sr & SR_Z) || ((m_sr & (SR_N|SR_V)) == SR_N) || ((m_sr & (SR_N|SR_V)) == SR_V);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -121131,7 +121131,7 @@
+ 	// 0aa bsrw3
+ 	m_aob = m_au;
+ 	m_dbout = m_aluo;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	m_base_ssw = SSW_DATA;
+ 	m_program.write_interruptible(m_aob & ~1, m_dbout);
+ 	m_icount -= 4;
+--- a/src/devices/cpu/m68000/m68000-sdp.cpp
++++ b/src/devices/cpu/m68000/m68000-sdp.cpp
+@@ -112878,7 +112878,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = 1;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -117300,7 +117300,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = 0;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -118648,7 +118648,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = (m_sr & (SR_C|SR_Z)) == 0;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -119996,7 +119996,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = (m_sr & (SR_C|SR_Z)) != 0;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -121344,7 +121344,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = !(m_sr & SR_C);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -122692,7 +122692,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = m_sr & SR_C;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -124040,7 +124040,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = !(m_sr & SR_Z);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -125388,7 +125388,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = m_sr & SR_Z;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -126736,7 +126736,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = !(m_sr & SR_V);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -128084,7 +128084,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = m_sr & SR_V;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -129432,7 +129432,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = !(m_sr & SR_N);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -130780,7 +130780,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = m_sr & SR_N;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -132128,7 +132128,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = ((m_sr & (SR_N|SR_V)) == (SR_N|SR_V)) || ((m_sr & (SR_N|SR_V)) == 0);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -133476,7 +133476,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = ((m_sr & (SR_N|SR_V)) == SR_N) || ((m_sr & (SR_N|SR_V)) == SR_V);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -134824,7 +134824,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = ((m_sr & (SR_N|SR_V|SR_Z)) == (SR_N|SR_V)) || ((m_sr & (SR_N|SR_V|SR_Z)) == 0);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -136172,7 +136172,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = (m_sr & SR_Z) || ((m_sr & (SR_N|SR_V)) == SR_N) || ((m_sr & (SR_N|SR_V)) == SR_V);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -137659,7 +137659,7 @@
+ 	// 0aa bsrw3
+ 	m_aob = m_au;
+ 	m_dbout = m_aluo;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	m_base_ssw = SSW_DATA;
+ 	[[fallthrough]]; case 3:
+ 	m_program.write_interruptible(m_aob & ~1, m_dbout);
+--- a/src/devices/cpu/m68000/m68000-sif.cpp
++++ b/src/devices/cpu/m68000/m68000-sif.cpp
+@@ -99107,7 +99107,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = 1;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -102992,7 +102992,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = 0;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -104193,7 +104193,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = (m_sr & (SR_C|SR_Z)) == 0;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -105394,7 +105394,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = (m_sr & (SR_C|SR_Z)) != 0;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -106595,7 +106595,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = !(m_sr & SR_C);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -107796,7 +107796,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = m_sr & SR_C;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -108997,7 +108997,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = !(m_sr & SR_Z);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -110198,7 +110198,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = m_sr & SR_Z;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -111399,7 +111399,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = !(m_sr & SR_V);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -112600,7 +112600,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = m_sr & SR_V;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -113801,7 +113801,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = !(m_sr & SR_N);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -115002,7 +115002,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = m_sr & SR_N;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -116203,7 +116203,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = ((m_sr & (SR_N|SR_V)) == (SR_N|SR_V)) || ((m_sr & (SR_N|SR_V)) == 0);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -117404,7 +117404,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = ((m_sr & (SR_N|SR_V)) == SR_N) || ((m_sr & (SR_N|SR_V)) == SR_V);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -118605,7 +118605,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = ((m_sr & (SR_N|SR_V|SR_Z)) == (SR_N|SR_V)) || ((m_sr & (SR_N|SR_V|SR_Z)) == 0);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -119806,7 +119806,7 @@
+ 	int ry = m_irdi & 7;
+ 	// 06c dbcc1
+ 	m_t = (m_sr & SR_Z) || ((m_sr & (SR_N|SR_V)) == SR_N) || ((m_sr & (SR_N|SR_V)) == SR_V);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -121131,7 +121131,7 @@
+ 	// 0aa bsrw3
+ 	m_aob = m_au;
+ 	m_dbout = m_aluo;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, false)) + m_pc;
+ 	m_base_ssw = SSW_DATA;
+ 	m_mmu->write_data(m_aob & ~1, m_dbout, 0xffff);
+ 	m_icount -= 4;
+--- a/src/devices/cpu/m68000/m68000-sip.cpp
++++ b/src/devices/cpu/m68000/m68000-sip.cpp
+@@ -112878,7 +112878,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = 1;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -117300,7 +117300,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = 0;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -118648,7 +118648,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = (m_sr & (SR_C|SR_Z)) == 0;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -119996,7 +119996,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = (m_sr & (SR_C|SR_Z)) != 0;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -121344,7 +121344,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = !(m_sr & SR_C);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -122692,7 +122692,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = m_sr & SR_C;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -124040,7 +124040,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = !(m_sr & SR_Z);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -125388,7 +125388,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = m_sr & SR_Z;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -126736,7 +126736,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = !(m_sr & SR_V);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -128084,7 +128084,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = m_sr & SR_V;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -129432,7 +129432,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = !(m_sr & SR_N);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -130780,7 +130780,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = m_sr & SR_N;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -132128,7 +132128,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = ((m_sr & (SR_N|SR_V)) == (SR_N|SR_V)) || ((m_sr & (SR_N|SR_V)) == 0);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -133476,7 +133476,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = ((m_sr & (SR_N|SR_V)) == SR_N) || ((m_sr & (SR_N|SR_V)) == SR_V);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -134824,7 +134824,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = ((m_sr & (SR_N|SR_V|SR_Z)) == (SR_N|SR_V)) || ((m_sr & (SR_N|SR_V|SR_Z)) == 0);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -136172,7 +136172,7 @@
+ 	case 0:
+ 	// 06c dbcc1
+ 	m_t = (m_sr & SR_Z) || ((m_sr & (SR_N|SR_V)) == SR_N) || ((m_sr & (SR_N|SR_V)) == SR_V);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	// alu r=15 c=0 m=.....  i=....... ALU.or_ a=none d=R.dbin:m_dbin
+ 	m_icount -= 2;
+ 	if(m_t)
+@@ -137659,7 +137659,7 @@
+ 	// 0aa bsrw3
+ 	m_aob = m_au;
+ 	m_dbout = m_aluo;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_call_db(m_dbin, true)) + m_pc;
+ 	m_base_ssw = SSW_DATA;
+ 	[[fallthrough]]; case 3:
+ 	m_mmu->write_data(m_aob & ~1, m_dbout, 0xffff);

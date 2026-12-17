@@ -47,6 +47,9 @@ fn write_root(repo: &Path) -> PathBuf {
             patchset_sha256: "c".repeat(64),
             test_rom_sha256: "b".repeat(64),
             debugger: true,
+            core_sha256: None,
+            plugin_sha256: Default::default(),
+            data_sha256: Default::default(),
         })
         .unwrap(),
     )

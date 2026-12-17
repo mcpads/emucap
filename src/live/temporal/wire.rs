@@ -53,10 +53,10 @@ fn unverified(error: impl std::fmt::Display) -> LinkError {
     }
 }
 
-/// A drained terminal preserves stream identity, including a producer rejection.
+/// The stream is reusable after a drained terminal or cancellation before the first write.
 /// Transport, deadline, malformed-terminal and abort-drain failures remain outer errors.
 #[derive(Debug)]
-pub(crate) struct TerminalResponse {
+pub(crate) struct ExchangeOutcome {
     pub result: Result<Value, LinkError>,
 }
 
@@ -70,7 +70,7 @@ pub(crate) fn exchange(
     abort_id: u64,
     control: &ProgressCallControl,
     max_host: Duration,
-) -> Result<TerminalResponse, LinkError> {
+) -> Result<ExchangeOutcome, LinkError> {
     let timeouts = SocketTimeouts::capture(reader.get_ref(), writer)?;
     let result = exchange_inner(
         reader, writer, pending, request, abort_id, control, max_host, &timeouts,
@@ -89,7 +89,7 @@ fn exchange_inner(
     control: &ProgressCallControl,
     max_host: Duration,
     timeouts: &SocketTimeouts,
-) -> Result<TerminalResponse, LinkError> {
+) -> Result<ExchangeOutcome, LinkError> {
     let stop_ms = control
         .temporal_stop_ms
         .filter(|ms| *ms > 0 && *ms <= 300_000)
@@ -125,7 +125,11 @@ fn exchange_inner(
         ));
     }
     if control.cancellation.is_cancelled() {
-        return Err(LinkError::Cancelled);
+        // The token can change after the transport's initial check. No request or abort
+        // is outstanding, so the caller can keep the original attachment.
+        return Ok(ExchangeOutcome {
+            result: Err(LinkError::Cancelled),
+        });
     }
     let operation_budget = control
         .max_host_ms
@@ -173,7 +177,7 @@ fn exchange_inner(
                         message: error.message,
                     })
                 };
-                return Ok(TerminalResponse { result });
+                return Ok(ExchangeOutcome { result });
             }
         }
         if stop_deadline.is_none() && control.cancellation.is_cancelled() {

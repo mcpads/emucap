@@ -6,7 +6,8 @@
 param(
   [string]$Src = "",
   [ValidateRange(1, 64)]
-  [int]$Jobs = 2
+  [int]$Jobs = 2,
+  [switch]$PrintPatchset
 )
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -42,6 +43,46 @@ foreach ($key in @("DOLPHIN_REPO", "DOLPHIN_COMMIT", "DOLPHIN_HOST_API", "DOLPHI
   }
 }
 
+# Match the bytewise patch order used by the Unix recipe and lock manifest.
+[string[]]$patchNames = @(Get-ChildItem -LiteralPath (Join-Path $here "patches") -File -Filter "*.patch" | ForEach-Object { $_.Name })
+[Array]::Sort($patchNames, [StringComparer]::Ordinal)
+if ($patchNames.Count -eq 0 -or $patchNames[0] -cne "0000-baseline.patch") {
+  throw "Missing Dolphin baseline patch"
+}
+
+$recordHeaders = @("EmuCapPPCDispatch.h", "EmuCapPPCFrame.h", "EmuCapPPCWindow.inl", "EmuCapPPCSave.inl", "EmuCapRecordWindow.h", "EmuCapRecordSink.h")
+function Get-LowerSha256([string]$Path) {
+  (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+$digestInputs = @("EmuCap.cpp", "EmuCap.h", "EmuCapInput.cpp", "EmuCapInput.h", "EmuCapTemporal.h", "EmuCapPacing.h", "EmuCapAudio.h", "EmuCapOwner.h", "EmuCapWire.h", "EmuCapOwned.inl", "../_common/emucap_front_auth.h")
+$digestInputs += @($recordHeaders | Where-Object { Test-Path -LiteralPath (Join-Path $here $_) })
+$digestInputs += "../_common/emucap_instruction_block.h"
+$digestInputs += $patchNames | ForEach-Object { "patches/$_" }
+$manifestLines = foreach ($relative in $digestInputs) {
+  $nativePath = Join-Path $here ($relative -replace '/', [System.IO.Path]::DirectorySeparatorChar)
+  "$(Get-LowerSha256 $nativePath)  $relative"
+}
+$manifestBytes = [System.Text.UTF8Encoding]::new($false).GetBytes(
+  (($manifestLines -join "`n") + "`n")
+)
+$sha = [System.Security.Cryptography.SHA256]::Create()
+try {
+  $patchset = (
+    [System.BitConverter]::ToString($sha.ComputeHash($manifestBytes)) -replace '-', ''
+  ).ToLowerInvariant()
+} finally {
+  $sha.Dispose()
+}
+if ($PrintPatchset) {
+  Write-Output $patchset
+  return
+}
+if ($lock.DOLPHIN_PATCHSET_SHA256 -ne "pending" -and
+    $patchset -ne $lock.DOLPHIN_PATCHSET_SHA256) {
+  throw "patchset digest differs from upstream.lock"
+}
+
 if (-not (Test-Path -LiteralPath (Join-Path $Src ".git") -PathType Container)) {
   New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Src) | Out-Null
   Invoke-NativeChecked git @("clone", "--filter=blob:none", $lock.DOLPHIN_REPO, $Src) "failed to clone Dolphin"
@@ -54,75 +95,24 @@ Invoke-NativeChecked git @("-C", $Src, "checkout", "--detach", $lock.DOLPHIN_COM
 # changing the runner-wide Git configuration would outlive this build.
 Invoke-NativeChecked git @("-c", "core.longpaths=true", "-C", $Src, "submodule", "update", "--init", "--recursive", "--depth", "1", "--jobs", "4") "failed to update Dolphin submodules"
 
-$owned = @(
-  "Source/Core/AudioCommon/AudioCommon.cpp",
-  "Source/Core/AudioCommon/AudioCommon.h",
-  "Source/Core/AudioCommon/Mixer.cpp",
-  "Source/Core/AudioCommon/Mixer.h",
-  "Source/Core/VideoCommon/Present.cpp",
-  "Source/Core/VideoCommon/FramebufferManager.cpp",
-  "Source/Core/VideoCommon/FramebufferManager.h",
-  "Source/Core/VideoCommon/FramebufferShaderGen.cpp",
-  "Source/Core/VideoCommon/FramebufferShaderGen.h",
-  "Source/Core/VideoCommon/Present.h",
-  "Source/Core/VideoCommon/VideoBackendBase.cpp",
-  "Source/Core/VideoCommon/VideoBackendBase.h",
-  "Source/Core/VideoCommon/VideoState.cpp",
-  "Source/Core/VideoCommon/VideoConfig.cpp",
-  "Source/Core/VideoCommon/VideoState.h",
-  "Source/Core/Common/Config/ConfigInfo.h",
-  "Source/Core/Common/Config/Config.h",
-  "Source/Core/Common/Config/Layer.h",
-  "Source/Core/Common/Config/Layer.cpp",
-  "Source/Core/Common/Config/Config.cpp",
-  "Source/Core/Common/ChunkFile.h",
-  "Source/Core/Common/x64CPUDetect.cpp",
-  "Source/Core/VideoCommon/TextureCacheBase.cpp",
-  "Source/Core/VideoCommon/TextureCacheBase.h",
-  "Source/Core/VideoCommon/TextureConfig.cpp",
-  "Source/Core/VideoCommon/TextureConfig.h",
-  "Source/Core/VideoCommon/AbstractStagingTexture.cpp",
-  "Source/Core/VideoCommon/AbstractStagingTexture.h",
-  "Source/Core/DolphinQt/Config/SDLHints/SDLHintsWindow.cpp",
-  "Source/Core/Core/CMakeLists.txt",
-  "Source/Core/Core/DSPEmulator.h",
-  "Source/Core/Core/HW/DSPLLE/DSPLLE.cpp",
-  "Source/Core/VideoCommon/Fifo.cpp",
-  "Source/Core/VideoCommon/Fifo.h",
-  "Source/Core/Core/HW/DSPLLE/DSPLLE.h",
-  "Source/Core/Core/Core.cpp",
-  "Source/Core/Core/Core.h",
-  "Source/Core/Core/CoreTiming.cpp",
-  "Source/Core/Core/AchievementManager.cpp",
-  "Source/Core/DolphinQt/HotkeyScheduler.cpp",
-  "Source/Core/Core/CoreTiming.h",
-  "Source/Core/Core/Movie.cpp",
-  "Source/Core/Core/Movie.h",
-  "Source/Core/Core/HW/CPU.cpp",
-  "Source/Core/Core/HW/EXI/EXI.h",
-  "Source/Core/Core/HW/EXI/EXI.cpp",
-  "Source/Core/Core/HW/EXI/EXI_Channel.cpp",
-  "Source/Core/Core/HW/CPU.h",
-  "Source/Core/Core/HW/GCPad.cpp",
-  "Source/Core/Core/HW/ProcessorInterface.cpp",
-  "Source/Core/Core/HW/ProcessorInterface.h",
-  "Source/Core/Core/HW/WiimoteEmu/WiimoteEmu.cpp",
-  "Source/Core/Core/PowerPC/BreakPoints.cpp",
-  "Source/Core/Core/PowerPC/BreakPoints.h",
-  "Source/Core/Core/PowerPC/PowerPC.cpp",
-  "Source/Core/Core/PowerPC/PPCAnalyst.cpp",
-  "Source/Core/Core/State.cpp",
-  "Source/Core/Core/IOS/USB/Bluetooth/BTBase.h",
-  "Source/Core/Core/State.h",
-  "Source/Core/VideoCommon/FrameDumper.cpp",
-  "Source/Core/VideoCommon/FrameDumper.h",
-  "Source/Core/DolphinNoGUI/Platform.cpp",
-  "Source/Core/DolphinNoGUI/Platform.h",
-  "Source/Core/DolphinNoGUI/PlatformHeadless.cpp",
-  "Source/Core/DolphinNoGUI/MainNoGUI.cpp",
-  "Source/Core/DolphinQt/Settings.cpp"
-)
-Invoke-NativeChecked git (@("-C", $Src, "checkout", "--") + $owned) "failed to restore files owned by the patch stack"
+# Include every upstream file from the pinned series when reusing the checkout.
+# Git reports paths relative to the source root, even for newly created headers.
+$patchFiles = @($patchNames | ForEach-Object { Join-Path $here "patches/$_" })
+$stats = Invoke-NativeChecked git (@("-C", $Src, "apply", "--numstat", "--") + $patchFiles) "failed to list Dolphin patch targets"
+$targets = @($stats | ForEach-Object {
+  $path = ($_ -split "\t", 3)[2]
+  if ($path -notmatch '^(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*$' -or
+      (Test-Path -LiteralPath (Join-Path $Src $path) -PathType Container)) {
+    throw "invalid Dolphin patch target: $path"
+  }
+  $path
+} | Sort-Object -Unique)
+if (-not $targets.Count) { throw "missing Dolphin patch targets" }
+$tracked = @(Invoke-NativeChecked git (@("-C", $Src, "ls-files", "--") + $targets) "failed to identify tracked patch targets")
+if ($tracked.Count) {
+  Invoke-NativeChecked git (@("-C", $Src, "checkout", "--") + $tracked) "failed to restore tracked patch targets"
+}
+Invoke-NativeChecked git (@("-C", $Src, "clean", "-fq", "--") + $targets) "failed to remove patch-created files"
 Invoke-NativeChecked git @(
   "-C", $Src, "clean", "-fdq", "--",
   "Source/Core/Core/EmuCap.cpp", "Source/Core/Core/EmuCap.h",
@@ -133,6 +123,14 @@ Invoke-NativeChecked git @(
   "Source/Core/Core/EmuCapFrontAuth.h"
 ) "failed to clean stale adapter sources"
 
+foreach ($h in $recordHeaders) {
+  $rel = "Source/Core/Core/$h"
+  Invoke-NativeChecked git @("-C",$Src,"clean","-fdq","--",$rel) "failed to clear old recording header"
+  if (Test-Path -LiteralPath (Join-Path $here $h)) {
+    Copy-Item -LiteralPath (Join-Path $here $h) -Destination (Join-Path $Src $rel) -Force
+  }
+}
+Copy-Item -LiteralPath (Join-Path $here "../_common/emucap_instruction_block.h") -Destination (Join-Path $Src "Source/Core/Core/EmuCapInstructionBlock.h") -Force
 Copy-Item -LiteralPath (Join-Path $here "EmuCap.cpp") `
   -Destination (Join-Path $Src "Source\Core\Core\EmuCap.cpp") -Force
 Copy-Item -LiteralPath (Join-Path $here "EmuCap.h") `
@@ -154,9 +152,6 @@ Copy-Item -LiteralPath (Join-Path $here "EmuCapAudio.h") `
 Copy-Item -LiteralPath (Join-Path $here "..\_common\emucap_front_auth.h") `
   -Destination (Join-Path $Src "Source\Core\Core\EmuCapFrontAuth.h") -Force
 
-# Match the bytewise patch order used by the Unix recipe and lock manifest.
-[string[]]$patchNames = @(Get-ChildItem -LiteralPath (Join-Path $here "patches") -Filter "*.patch" | ForEach-Object { $_.Name })
-[Array]::Sort($patchNames, [StringComparer]::Ordinal)
 foreach ($patchName in $patchNames) {
   $patch = Get-Item -LiteralPath (Join-Path (Join-Path $here "patches") $patchName)
   Write-Output "[patch] applying $($patch.Name)"
@@ -197,32 +192,6 @@ try {
   Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
 }
 
-function Get-LowerSha256([string]$Path) {
-  (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
-}
-
-$digestInputs = @("EmuCap.cpp", "EmuCap.h", "EmuCapInput.cpp", "EmuCapInput.h", "EmuCapTemporal.h", "EmuCapPacing.h", "EmuCapAudio.h", "EmuCapOwner.h", "EmuCapWire.h", "EmuCapOwned.inl", "../_common/emucap_front_auth.h")
-$digestInputs += $patchNames | ForEach-Object { "patches/$_" }
-$manifestLines = foreach ($relative in $digestInputs) {
-  $nativePath = Join-Path $here ($relative -replace '/', [System.IO.Path]::DirectorySeparatorChar)
-  "$(Get-LowerSha256 $nativePath)  $relative"
-}
-$manifestBytes = [System.Text.UTF8Encoding]::new($false).GetBytes(
-  (($manifestLines -join "`n") + "`n")
-)
-$sha = [System.Security.Cryptography.SHA256]::Create()
-try {
-  $patchset = (
-    [System.BitConverter]::ToString($sha.ComputeHash($manifestBytes)) -replace '-', ''
-  ).ToLowerInvariant()
-} finally {
-  $sha.Dispose()
-}
-if ($lock.DOLPHIN_PATCHSET_SHA256 -ne "pending" -and
-    $patchset -ne $lock.DOLPHIN_PATCHSET_SHA256) {
-  throw "patchset digest differs from upstream.lock"
-}
-
 # Keep the adapter bundle layout stable while upstream builds through CMake.
 $output = Join-Path $Src "Binary\x64"
 New-Item -ItemType Directory -Force -Path $output | Out-Null
@@ -235,11 +204,24 @@ foreach ($name in @('Dolphin.exe', 'DolphinNoGUI.exe')) {
     throw "Dolphin build completed without the expected binary: $required"
   }
 }
+$sysDir = Join-Path $output "Sys"
+Invoke-NativeChecked cmake @("-E","copy_directory",(Join-Path $Src "Data/Sys"),$sysDir) "failed to stage Dolphin Sys"
+$tempDigest = [IO.Path]::GetTempFileName()
+try {
+  Invoke-NativeChecked cmake @("-DROOT=$sysDir","-DOUTPUT=$tempDigest","-P",(Join-Path $here "hash-sys.cmake")) "failed to hash Dolphin Sys"
+  $sysDigest = [IO.File]::ReadAllText($tempDigest).Trim()
+} finally { Remove-Item -LiteralPath $tempDigest -Force }
+$executables = [ordered]@{}
+foreach ($program in @("Dolphin.exe","DolphinNoGUI.exe")) {
+  $executables[$program] = Get-LowerSha256 (Join-Path $output $program)
+}
 $metadata = [ordered]@{
   upstream = $lock.DOLPHIN_REPO
   commit = $lock.DOLPHIN_COMMIT
   host_api = [int]$lock.DOLPHIN_HOST_API
   patchset_sha256 = $patchset
+  executable_sha256 = $executables
+  sys_manifest_sha256 = $sysDigest
 } | ConvertTo-Json
 $metadataPath = Join-Path (Split-Path -Parent $binary) "emucap-dolphin-build.json"
 [System.IO.File]::WriteAllText(

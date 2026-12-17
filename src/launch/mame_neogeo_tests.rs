@@ -371,3 +371,140 @@ fn cd_spec_uses_cdz_driver_cdrom_media_and_a_separate_home() {
     assert!(spec.args.iter().any(|value| Path::new(value)
         .starts_with(root.path().join("emucap/mame-neogeo-cd/47825/manual"))));
 }
+
+fn write_recording_build(root: &Path, binary: &Path) -> (PathBuf, serde_json::Value) {
+    use sha2::{Digest, Sha256};
+    std::fs::write(binary, b"pinned mame").unwrap();
+    let dir = root.join("adapters/mame-pc98");
+    std::fs::create_dir_all(&dir).unwrap();
+    let archive = "44".repeat(32);
+    let patches = "77".repeat(32);
+    let upstream = "https://example.invalid/mame.tar.gz";
+    std::fs::write(dir.join("upstream.lock"), format!(
+        "MAME_LOCK_URL={upstream}\nMAME_LOCK_TAG=mame0289\nMAME_LOCK_SHA256={archive}\nMAME_LOCK_PATCHSET_SHA256={patches}\n"
+    )).unwrap();
+    let sidecar = root.join("emucap-mame-build.json");
+    let value = serde_json::json!({"upstream":upstream,"commit":format!("mame0289@sha256:{archive}"),
+        "patchset_sha256":patches,"binary_sha256":hex::encode(Sha256::digest(b"pinned mame"))});
+    std::fs::write(&sidecar, value.to_string()).unwrap();
+    (sidecar, value)
+}
+
+#[test]
+fn recording_build_binds_the_selected_mame_executable_and_patch_set() {
+    let root = tempfile::tempdir().unwrap();
+    let binary = root.path().join("mame");
+    std::fs::write(&binary, b"pinned mame").unwrap();
+    assert!(recording::build_identity(&binary, root.path())
+        .unwrap()
+        .is_none());
+    let (sidecar, mut value) = write_recording_build(root.path(), &binary);
+    assert!(recording::build_identity(&binary, root.path())
+        .unwrap()
+        .is_some());
+    std::fs::write(&binary, b"changed mame").unwrap();
+    assert!(recording::build_identity(&binary, root.path()).is_err());
+    std::fs::write(&binary, b"pinned mame").unwrap();
+    value["patchset_sha256"] = serde_json::json!("88".repeat(32));
+    std::fs::write(sidecar, value.to_string()).unwrap();
+    assert!(recording::build_identity(&binary, root.path()).is_err());
+}
+
+#[test]
+fn installed_0022_fallback_pins_all_three_digests() {
+    use std::io::Write;
+    let root = tempfile::tempdir().unwrap();
+    let binary = root.path().join("mame");
+    let (sidecar, mut value) = write_recording_build(root.path(), &binary);
+    let wrapper_hash = "22".repeat(32);
+    let previous = "11".repeat(32);
+    let mut lock = std::fs::OpenOptions::new()
+        .append(true)
+        .open(root.path().join("adapters/mame-pc98/upstream.lock"))
+        .unwrap();
+    writeln!(lock, "MAME_LOCK_0022_PATCHSET_SHA256={previous}").unwrap();
+    writeln!(
+        lock,
+        "MAME_LOCK_0022_BINARY_SHA256={}",
+        value["binary_sha256"].as_str().unwrap()
+    )
+    .unwrap();
+    writeln!(lock, "MAME_LOCK_0022_WRAPPER_SHA256={wrapper_hash}").unwrap();
+
+    value["patchset_sha256"] = previous.into();
+    value["wrapper_sha256"] = wrapper_hash.into();
+    std::fs::write(&sidecar, value.to_string()).unwrap();
+    assert!(recording::build_identity(&binary, root.path())
+        .unwrap()
+        .is_some());
+    for field in [
+        "patchset_sha256",
+        "binary_sha256",
+        "wrapper_sha256",
+        "commit",
+        "upstream",
+    ] {
+        let mut invalid = value.clone();
+        invalid[field] = "cc".repeat(32).into();
+        std::fs::write(&sidecar, invalid.to_string()).unwrap();
+        assert!(
+            recording::build_identity(&binary, root.path()).is_err(),
+            "{field}"
+        );
+    }
+}
+
+#[test]
+fn managed_recording_prefers_exact_staged_archives_and_keeps_parent_search_paths() {
+    use sha2::{Digest, Sha256};
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("generation");
+    std::fs::create_dir(&home).unwrap();
+    let binary = root.path().join("mame");
+    let _ = write_recording_build(root.path(), &binary);
+    let bios = root.path().join("neogeo.zip");
+    let game = root.path().join("GAME.ZIP");
+    std::fs::write(&bios, b"firmware").unwrap();
+    std::fs::write(&game, b"rom set").unwrap();
+    let failure = home.join("failure.json");
+    let launch = Launch {
+        binary: &binary,
+        bios: &bios,
+        content: &game,
+        system: "neogeo_mvs",
+        repo_root: root.path(),
+        bridge: Path::new("bridge"),
+        port: 47823,
+        log_path: Path::new("log"),
+        display: false,
+        name: None,
+        session_token: None,
+        runtime: Some(RuntimeEnv {
+            launch_id: "managed",
+            adapter_failure_path: &failure,
+        }),
+    };
+    let native =
+        LaunchSpec::new(&binary, Path::new("log")).args(["game", "-rompath", "sets;parents"]);
+    let bridge = LaunchSpec::new(Path::new("bridge"), Path::new("log"));
+    let (mame, bridge) =
+        recording::bind(&launch, NeoGeoSystem::Mvs, &home, native, bridge).unwrap();
+    std::fs::write(&game, b"changed").unwrap();
+    std::fs::write(&bios, b"changed firmware").unwrap();
+    let dir = home.join("recording-roms");
+    assert_eq!(mame.args[2], format!("{};sets;parents", dir.display()));
+    assert_eq!(std::fs::read(dir.join("game.zip")).unwrap(), b"rom set");
+    assert_eq!(std::fs::read(dir.join("neogeo.zip")).unwrap(), b"firmware");
+    let identity = |key: &str| {
+        let raw = &bridge.env.iter().find(|(name, _)| name == key).unwrap().1;
+        serde_json::from_str::<serde_json::Value>(raw).unwrap()
+    };
+    assert_eq!(
+        identity("EMUCAP_NEOGEO_HOST_BUILD")["firmware_manifest_sha256"],
+        hex::encode(Sha256::digest(b"firmware"))
+    );
+    assert_eq!(
+        identity("EMUCAP_NEOGEO_CONTENT_IDENTITY")["sha256"],
+        hex::encode(Sha256::digest(b"rom set"))
+    );
+}

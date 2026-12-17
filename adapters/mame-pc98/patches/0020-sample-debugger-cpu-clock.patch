@@ -1,0 +1,75 @@
+--- a/src/emu/debug/debugcpu.h
++++ b/src/emu/debug/debugcpu.h
+@@ -57,6 +57,12 @@
+ 	int logaddrchars() const { return (m_memory != nullptr && m_memory->has_space(AS_PROGRAM)) ? m_memory->space(AS_PROGRAM).logaddrchars() : 8; }
+ 	bool is_octal() const { return (m_memory != nullptr && m_memory->has_space(AS_PROGRAM)) ? m_memory->space(AS_PROGRAM).is_octal() : false; }
+ 	device_t& device() const { return m_device; }
++	std::string emucap_clock_sample() const;
++	void emucap_invalidate_clock()
++	{
++		++m_emucap_clock_epoch;
++		m_emucap_hook_number = 0;
++	}
+ 
+ 	// hooks used by the rest of the system
+ 	void start_hook(const attotime &endtime);
+@@ -223,6 +229,10 @@
+ 	std::unique_ptr<parsed_expression> m_exception_condition;      // expression to evaluate on exception hit
+ 	attotime                m_endexectime;              // ending time of the current execution
+ 	u64                     m_total_cycles;             // current total cycles
++	u64                     m_emucap_clock_epoch = 0;
++	u64                     m_emucap_hook_number = 0;
++	offs_t                  m_emucap_hook_pc = 0;
++	bool                    m_emucap_wait_hook = false;
+ 	u64                     m_last_total_cycles;        // last total cycles
+ 	bool                    m_was_waiting;              // true if no instruction executed since last wait
+ 
+--- a/src/emu/debug/debugcpu.cpp
++++ b/src/emu/debug/debugcpu.cpp
+@@ -867,6 +867,14 @@
+ //  before executing each instruction
+ //-------------------------------------------------
+ 
++std::string device_debug::emucap_clock_sample() const
++{
++	if (!m_emucap_hook_number)
++		return "NO_SAMPLE";
++	return std::string(m_emucap_wait_hook ? "wait|" : "instruction|") + std::to_string(m_emucap_clock_epoch) + "|"
++			+ std::to_string(m_emucap_hook_number) + "|" + std::to_string(m_emucap_hook_pc) + "|" + std::to_string(m_total_cycles);
++}
++
+ void device_debug::instruction_hook(offs_t curpc)
+ {
+ 	running_machine &machine = m_device.machine();
+@@ -879,6 +887,10 @@
+ 	// explicitly enable it through the debugger API.
+ 	if (m_callstack_enabled)
+ 		update_callstack(curpc);
++
++	++m_emucap_hook_number;
++	m_emucap_hook_pc = curpc;
++	m_emucap_wait_hook = false;
+ 
+ 	// update the history
+ 	m_pc_history[m_pc_history_index] = curpc;
+@@ -1114,6 +1126,9 @@
+ 
+ void device_debug::wait_hook()
+ {
++	++m_emucap_hook_number;
++	m_emucap_hook_pc = 0;
++	m_emucap_wait_hook = true;
+ 	running_machine &machine = m_device.machine();
+ 	debugger_cpu &debugcpu = machine.debugger().cpu();
+ 
+--- a/src/frontend/mame/luaengine_debug.cpp
++++ b/src/frontend/mame/luaengine_debug.cpp
+@@ -415,6 +415,8 @@
+ 					steps = num.as<int>();
+ 				dev.single_step(steps);
+ 			});
++	device_debug_type.set_function("emucap_clock_sample", &device_debug::emucap_clock_sample);
++	device_debug_type.set_function("emucap_invalidate_clock", &device_debug::emucap_invalidate_clock);
+ 	device_debug_type.set_function("go", &device_debug::go);
+ 	device_debug_type.set_function("callstack_enable", &device_debug::callstack_enable);
+ 	device_debug_type.set_function("callstack_clear", &device_debug::callstack_clear);

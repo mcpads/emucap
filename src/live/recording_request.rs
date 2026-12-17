@@ -1,5 +1,8 @@
+mod filters;
+use filters::validate_event_filters;
+
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -7,16 +10,16 @@ use sha2::{Digest, Sha256};
 
 use super::link::{EmulatorIdentity, MemoryRegion};
 use super::recording::RecordingError;
-use super::recording_capability::{
-    RecordingCapability, RecordingCapabilityOrigin, RecordingEventFilterKind,
+use super::recording_capability::{RecordingCapability, RecordingCapabilityOrigin};
+use super::recording_input::{
+    acquire_recording_movie, acquire_recording_movie_from_file, AcquiredRecordingMovie,
 };
-use super::recording_input::{acquire_recording_movie, AcquiredRecordingMovie};
 use super::recording_state::AcquiredRecordingState;
 use super::runtime::CurrentManifest;
 use crate::bundle::recording_manifest::{
-    EventArmingScope, EventClassArming, EventClassFilter, EventFilterTerm, EventStartCondition,
-    EventStopCondition, InitialSnapshotRequest, RecordingOrigin, RecordingRequest, RuntimeIdentity,
-    TerminalSnapshotRequest, TerminalStateRequest, MAX_EVENT_FILTER_TERMS,
+    EventArmingScope, EventClassArming, EventClassFilter, EventStartCondition, EventStopCondition,
+    InitialSnapshotRequest, RecordingOrigin, RecordingRequest, RuntimeIdentity,
+    TerminalSnapshotRequest, TerminalStateRequest,
 };
 
 const DEFAULT_RECORDING_HOST_MS_MIN: u64 = 30_000;
@@ -39,7 +42,9 @@ pub struct RecordWindowRequest {
     pub event_arming_overrides: Vec<EventClassArming>,
     pub origin: Option<RecordingOrigin>,
     pub input_path: Option<PathBuf>,
+    pub poll_replay: Option<crate::bundle::recording_manifest::ControllerPollReplay>,
     pub initial_state: Option<RecordingStateInput>,
+    pub save_start: Option<crate::bundle::save_start::SaveStartInput>,
     pub stop_on: Option<EventStopCondition>,
     pub start_on: Option<EventStartCondition>,
     pub initial_snapshots: Vec<InitialSnapshotRequest>,
@@ -74,15 +79,71 @@ pub(super) struct EffectiveRequest {
     pub(super) request: RecordingRequest,
     pub(super) origin: RecordingOrigin,
     pub(super) movie: Option<AcquiredRecordingMovie>,
+    pub(super) external_bytes: Option<Vec<u8>>,
     pub(super) state: Option<AcquiredRecordingState>,
 }
 
+impl EffectiveRequest {
+    pub(super) fn validate_event_classes(
+        &self,
+        runtime: &RuntimeIdentity,
+    ) -> Result<(), RecordingError> {
+        for validate in [
+            crate::bundle::psp_controller::validate_request,
+            crate::bundle::psp_launch_module::validate_request,
+            crate::bundle::np2kai_opna::validate_request,
+            crate::bundle::pcsx2_sio2::validate_request,
+            crate::bundle::xbox_xid::validate_request,
+            crate::bundle::dc_maple::validate_request,
+            crate::bundle::gc_si::validate_request,
+            crate::bundle::neogeo_controller::validate_request,
+            crate::bundle::psx_exception::validate_request,
+            crate::bundle::psx_serial::validate_request,
+            crate::bundle::pcfx_pad::validate_request,
+            crate::bundle::saturn_sound::validate_request,
+            crate::bundle::saturn_pad::validate_request,
+            crate::bundle::saturn_shared_interval::validate_request,
+            crate::bundle::gba_irq::validate_request,
+            crate::bundle::wswan_sound_dma::validate_request,
+            crate::bundle::ngp_input::validate_request,
+            crate::bundle::nds_dma::validate_request,
+            crate::bundle::pce_irq::validate_request,
+            crate::bundle::md_irq::validate_request,
+        ] {
+            validate(runtime, &self.request, self.origin)
+                .map_err(|error| RecordingError::Invalid(error.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 pub(super) fn effective_request(
     capability: &RecordingCapability,
     methods: &[String],
     memory_regions: &[MemoryRegion],
     request: &RecordWindowRequest,
     acquired_state: Option<AcquiredRecordingState>,
+) -> Result<EffectiveRequest, RecordingError> {
+    effective_request_with_import_files(
+        capability,
+        methods,
+        memory_regions,
+        request,
+        acquired_state,
+        None,
+        None,
+    )
+}
+
+pub(super) fn effective_request_with_import_files(
+    capability: &RecordingCapability,
+    methods: &[String],
+    memory_regions: &[MemoryRegion],
+    request: &RecordWindowRequest,
+    acquired_state: Option<AcquiredRecordingState>,
+    input_file: Option<&File>,
+    save_start_file: Option<&File>,
 ) -> Result<EffectiveRequest, RecordingError> {
     let total_frames = request
         .warmup_frames
@@ -118,10 +179,203 @@ pub(super) fn effective_request(
         }
     }
     let capability_origin = match origin {
+        RecordingOrigin::ExternalSaveAlignment => RecordingCapabilityOrigin::ExternalSaveAlignment,
+        RecordingOrigin::NextVerticalInterrupt => RecordingCapabilityOrigin::NextVerticalInterrupt,
         RecordingOrigin::NextFrameBoundary => RecordingCapabilityOrigin::NextFrameBoundary,
+        RecordingOrigin::LaunchFirstInstruction => {
+            RecordingCapabilityOrigin::LaunchFirstInstruction
+        }
         RecordingOrigin::ResetRelease => RecordingCapabilityOrigin::ResetRelease,
         RecordingOrigin::StateLoad => RecordingCapabilityOrigin::StateLoad,
     };
+    if let Some(plan) = &request.poll_replay {
+        let required = match plan.format {
+            crate::bundle::recording_manifest::PollReplayFormat::NdsKeyV1 => {
+                crate::bundle::nds_key_input::CLASSES
+            }
+            crate::bundle::recording_manifest::PollReplayFormat::MsxPsgV1 => {
+                crate::bundle::msx_psg::CLASSES
+            }
+            crate::bundle::recording_manifest::PollReplayFormat::NesPort0V1 => [
+                "frame_boundary",
+                "frame_completed",
+                "nes_rp2a03_dispatch",
+                "nes_save_instruction_fence",
+                "nes_controller_latch_with_cpu",
+                "nes_controller_latch_fence",
+            ],
+            crate::bundle::recording_manifest::PollReplayFormat::SmsPortV1 => {
+                let gg = request
+                    .event_classes
+                    .iter()
+                    .any(|id| id == "gg_controller_read_with_cpu");
+                [
+                    "frame_boundary",
+                    "frame_completed",
+                    "sms_z80_dispatch",
+                    "sms_save_instruction_fence",
+                    if gg {
+                        "gg_controller_read_with_cpu"
+                    } else {
+                        "sms_controller_read_with_cpu"
+                    },
+                    if gg {
+                        "gg_controller_read_fence"
+                    } else {
+                        "sms_controller_read_fence"
+                    },
+                ]
+            }
+            crate::bundle::recording_manifest::PollReplayFormat::GbP1V1 => [
+                "frame_boundary",
+                "frame_completed",
+                "gb_sm83_dispatch",
+                "gb_save_instruction_fence",
+                "gb_p1_read_with_cpu",
+                "gb_p1_read_fence",
+            ],
+            crate::bundle::recording_manifest::PollReplayFormat::GbaKeyinputV1 => [
+                "frame_boundary",
+                "frame_completed",
+                "gba_arm7tdmi_dispatch",
+                "gba_save_instruction_fence",
+                "gba_keyinput_read_with_cpu",
+                "gba_keyinput_read_fence",
+            ],
+            crate::bundle::recording_manifest::PollReplayFormat::SnesPort0V1 => [
+                "frame_boundary",
+                "frame_completed",
+                "snes_cpu_dispatch",
+                "snes_instruction_counter_fence",
+                "snes_controller_poll_with_cpu",
+                "snes_controller_poll_fence",
+            ],
+            crate::bundle::recording_manifest::PollReplayFormat::Pcsx2Sio2V1 => {
+                crate::bundle::pcsx2_sio2::classes(origin == RecordingOrigin::ExternalSaveAlignment)
+            }
+            crate::bundle::recording_manifest::PollReplayFormat::Np2kaiOpnaV1 => {
+                crate::bundle::np2kai_opna::classes(
+                    origin == RecordingOrigin::ExternalSaveAlignment,
+                )
+            }
+            crate::bundle::recording_manifest::PollReplayFormat::DreamcastMapleV1 => {
+                crate::bundle::dc_maple::classes(origin == RecordingOrigin::ExternalSaveAlignment)
+            }
+            crate::bundle::recording_manifest::PollReplayFormat::WiiAclRemote1V1 => {
+                crate::bundle::wii_acl::classes(origin == RecordingOrigin::ExternalSaveAlignment)
+            }
+            crate::bundle::recording_manifest::PollReplayFormat::XboxXidV1 => {
+                crate::bundle::xbox_xid::classes(origin == RecordingOrigin::ExternalSaveAlignment)
+            }
+            crate::bundle::recording_manifest::PollReplayFormat::GcSiPad0V1 => {
+                crate::bundle::gc_si::classes(origin == RecordingOrigin::ExternalSaveAlignment)
+            }
+            crate::bundle::recording_manifest::PollReplayFormat::NeoGeoControllerV1 => {
+                crate::bundle::neogeo_controller::classes(
+                    origin == RecordingOrigin::ExternalSaveAlignment,
+                )
+            }
+            crate::bundle::recording_manifest::PollReplayFormat::PspControllerV1 => {
+                crate::bundle::psp_controller::classes(
+                    origin == RecordingOrigin::ExternalSaveAlignment,
+                )
+            }
+            crate::bundle::recording_manifest::PollReplayFormat::NgpControllerPortV1 => {
+                crate::bundle::ngp_port::classes(origin == RecordingOrigin::ExternalSaveAlignment)
+            }
+            crate::bundle::recording_manifest::PollReplayFormat::PcfxPadTransferV1 => {
+                crate::bundle::pcfx_pad::classes(origin == RecordingOrigin::ExternalSaveAlignment)
+            }
+            crate::bundle::recording_manifest::PollReplayFormat::SaturnIntbackV1 => {
+                crate::bundle::saturn_pad::classes(origin == RecordingOrigin::ExternalSaveAlignment)
+            }
+            crate::bundle::recording_manifest::PollReplayFormat::PsxDirectPadV1 => [
+                "frame_boundary",
+                "frame_completed",
+                "psx_cpu_instruction",
+                if origin == RecordingOrigin::ExternalSaveAlignment {
+                    crate::bundle::psx_save_boundary::FENCE
+                } else {
+                    "psx_instruction_fence"
+                },
+                "psx_direct_pad_byte",
+                "psx_direct_pad_fence",
+            ],
+            crate::bundle::recording_manifest::PollReplayFormat::WsKeypadV1 => [
+                "frame_boundary",
+                "frame_completed",
+                "wswan_cartridge_instruction",
+                if origin == RecordingOrigin::ExternalSaveAlignment {
+                    crate::bundle::wswan_save_boundary::FENCE
+                } else {
+                    "wswan_cartridge_instruction_fence"
+                },
+                "wswan_keypad_latch_with_cpu",
+                "wswan_keypad_latch_fence",
+            ],
+            crate::bundle::recording_manifest::PollReplayFormat::PcePort0V1 => [
+                "frame_boundary",
+                "frame_completed",
+                "pce_cpu_instruction",
+                if origin == RecordingOrigin::ExternalSaveAlignment {
+                    "pce_save_instruction_fence"
+                } else {
+                    "pce_instruction_fence"
+                },
+                "pce_controller_poll_with_cpu",
+                "pce_controller_poll_fence",
+            ],
+            crate::bundle::recording_manifest::PollReplayFormat::MdPort0V1 => [
+                "frame_boundary",
+                "frame_completed",
+                "md_cpu_instruction",
+                if origin == RecordingOrigin::ExternalSaveAlignment {
+                    "md_save_instruction_fence"
+                } else {
+                    "md_instruction_fence"
+                },
+                "md_port0_transaction",
+                "md_port0_transaction_fence",
+            ],
+            crate::bundle::recording_manifest::PollReplayFormat::N64Port0V1 => [
+                "frame_boundary",
+                "frame_completed",
+                "n64_r4300_instruction",
+                "n64_r4300_instruction_fence",
+                "n64_joybus_response",
+                "n64_joybus_fence",
+            ],
+        };
+        let supported_origin = if capability.poll_replay_origins.is_empty() {
+            origin == RecordingOrigin::ResetRelease
+        } else {
+            capability.poll_replay_origins.contains(&capability_origin)
+        };
+        if capability.poll_replay != Some(plan.format)
+            || !plan.valid()
+            || !supported_origin
+            || request.input_path.is_some()
+            || request.warmup_frames != 0
+            || request.start_on.is_some()
+            || request.stop_on.is_some()
+            || !request.event_filters.is_empty()
+            || request.event_classes.iter().any(|id| {
+                !required.contains(&id.as_str())
+                    && !(matches!(
+                        plan.format,
+                        crate::bundle::recording_manifest::PollReplayFormat::SnesPort0V1
+                            | crate::bundle::recording_manifest::PollReplayFormat::GbaKeyinputV1
+                            | crate::bundle::recording_manifest::PollReplayFormat::SmsPortV1
+                            | crate::bundle::recording_manifest::PollReplayFormat::GbP1V1
+                    ) && id == "mesen_controller_poll_context")
+            })
+            || !required
+                .iter()
+                .all(|id| request.event_classes.iter().any(|s| s == id))
+        {
+            return Err(RecordingError::Invalid("poll_replay needs the advertised joint recording start and at most 1024 valid controller words".into()));
+        }
+    }
     if request.require_repeatable
         && capability
             .repeatability
@@ -138,6 +392,7 @@ pub(super) fn effective_request(
             .as_ref()
             .is_some_and(|repeatability| repeatability.requires_input_movie)
         && request.input_path.is_none()
+        && request.poll_replay.is_none()
     {
         return Err(RecordingError::Invalid(
             "the selected repeatable profile requires an explicit input movie; use an all-empty movie when no buttons should be pressed".into(),
@@ -190,6 +445,27 @@ pub(super) fn effective_request(
         (_, None, None) => None,
     };
     let event_classes = capability.identities(&request.event_classes)?;
+    let vi = origin == RecordingOrigin::NextVerticalInterrupt;
+    let has_vi_fence = event_classes.iter().any(|c| {
+        matches!(
+            c.id.as_str(),
+            "n64_r4300_vi_fence" | "n64_rsp_r4300_vi_fence"
+        )
+    });
+    if vi != has_vi_fence
+        || (vi
+            && (!super::recording_limits::vertical_interrupt_classes(
+                event_classes.iter().map(|c| c.id.as_str()),
+            ) || !request.event_filters.is_empty()
+                || request.start_on.is_some()
+                || request.stop_on.is_some()
+                || request.warmup_frames != 0))
+    {
+        return Err(RecordingError::Invalid(
+            "next_vertical_interrupt requires the complete native VI fence and one R4300 instruction stream".into(),
+        ));
+    }
+
     let event_filters = validate_event_filters(capability, &event_classes, &request.event_filters)?;
     validate_start_request(capability, &event_classes, request)?;
     validate_initial_snapshot_request(capability, memory_regions, request)?;
@@ -236,6 +512,11 @@ pub(super) fn effective_request(
         }
     }
     let mut limits = capability.limits.clone();
+    let (event_bound, byte_bound) = super::recording_capability::recording_stream_bounds(
+        event_classes.iter().map(|class| class.id.as_str()),
+    );
+    limits.max_events = limits.max_events.min(event_bound);
+    limits.max_bytes = limits.max_bytes.min(byte_bound);
     if request
         .limits
         .as_ref()
@@ -293,9 +574,239 @@ pub(super) fn effective_request(
                     capability.max_frames
                 )));
             }
-            Some(acquire_recording_movie(path, total_frames, capability)?)
+            Some(match input_file {
+                Some(file) => acquire_recording_movie_from_file(file, total_frames, capability)?,
+                None => acquire_recording_movie(path, total_frames, capability)?,
+            })
         }
-        None => None,
+        None if input_file.is_none() => None,
+        None => {
+            return Err(RecordingError::Invalid(
+                "an opened input movie requires input_path metadata".into(),
+            ))
+        }
+    };
+    if (origin == RecordingOrigin::ExternalSaveAlignment) != request.save_start.is_some() {
+        return Err(RecordingError::Invalid(
+            "external_save_alignment requires a save_start declaration".into(),
+        ));
+    }
+    let external_bytes = if let Some(start) = &request.save_start {
+        let selected = |id| event_classes.iter().any(|c| c.id == id);
+        use crate::bundle::save_start::InstructionBoundary;
+        let complete_profile = match &start.declaration.alignment {
+            InstructionBoundary::Rp2a03(_) => {
+                crate::bundle::nes_save_boundary::input_profile(
+                    &event_classes,
+                    movie.is_some(),
+                    request.poll_replay.as_ref(),
+                ) && request.event_filters.is_empty()
+                    && request.event_arming_overrides.is_empty()
+            }
+            InstructionBoundary::Sms(a) => {
+                crate::bundle::sms_save_boundary::input_profile(
+                    &event_classes,
+                    movie.is_some(),
+                    request.poll_replay.as_ref(),
+                    &a.saved_z80.model,
+                ) && request.event_filters.is_empty()
+                    && request.event_arming_overrides.is_empty()
+            }
+            InstructionBoundary::Sm83(_) => {
+                crate::bundle::gb_save_boundary::input_profile(
+                    &event_classes,
+                    movie.is_some(),
+                    request.poll_replay.as_ref(),
+                ) && request.event_filters.is_empty()
+                    && request.event_arming_overrides.is_empty()
+            }
+            InstructionBoundary::Arm7(_) => {
+                crate::bundle::gba_save_boundary::input_profile(
+                    &event_classes,
+                    movie.is_some(),
+                    request.poll_replay.as_ref(),
+                ) && request.event_filters.is_empty()
+                    && request.event_arming_overrides.is_empty()
+            }
+            InstructionBoundary::Nds(_) => {
+                crate::bundle::nds_save_boundary::profile(&event_classes)
+                    && request.input_path.is_none()
+                    && crate::bundle::nds_key_input::valid_plan(
+                        request.poll_replay.as_ref(),
+                        selected(crate::bundle::nds_key_input::READ),
+                    )
+                    && request.event_filters.is_empty()
+                    && request.event_arming_overrides.is_empty()
+            }
+            InstructionBoundary::Z80(_) => {
+                crate::bundle::msx_save_boundary::profile(
+                    &event_classes,
+                    request.poll_replay.as_ref(),
+                ) && request.input_path.is_none()
+                    && request.event_filters.is_empty()
+                    && request.event_arming_overrides.is_empty()
+            }
+            InstructionBoundary::Saturn(_) => {
+                ((crate::bundle::saturn_save_boundary::profile(&event_classes)
+                    && request.poll_replay.is_none())
+                    || (crate::bundle::saturn_pad::profile(&event_classes, true)
+                        && crate::bundle::saturn_pad::valid_input(request.poll_replay.as_ref())))
+                    && request.input_path.is_none()
+                    && request.event_filters.is_empty()
+                    && request.event_arming_overrides.is_empty()
+            }
+            InstructionBoundary::Pcfx(_) => {
+                ((crate::bundle::pcfx_save_boundary::profile(&event_classes)
+                    && request.poll_replay.is_none())
+                    || (crate::bundle::pcfx_pad::profile(&event_classes, true)
+                        && crate::bundle::pcfx_pad::valid_input(request.poll_replay.as_ref())))
+                    && request.input_path.is_none()
+                    && request.event_filters.is_empty()
+                    && request.event_arming_overrides.is_empty()
+            }
+            InstructionBoundary::R3000(_) => {
+                crate::bundle::psx_serial::saved_profile(&event_classes)
+                    && request.event_filters.is_empty()
+                    && request.event_arming_overrides.is_empty()
+            }
+            InstructionBoundary::Tlcs(_) => {
+                ((crate::bundle::ngp_input::saved_profile(&event_classes)
+                    && request.input_path.is_some()
+                    && request.poll_replay.is_none())
+                    || (crate::bundle::ngp_port::profile(&event_classes, true)
+                        && request.input_path.is_none()
+                        && crate::bundle::ngp_port::valid_plan(request.poll_replay.as_ref())))
+                    && request.event_filters.is_empty()
+                    && request.event_arming_overrides.is_empty()
+            }
+            InstructionBoundary::V30(_) => {
+                crate::bundle::wswan_save_boundary::input_profile(
+                    &event_classes,
+                    request.input_path.is_some(),
+                    request.poll_replay.as_ref(),
+                ) && request.event_filters.is_empty()
+                    && request.event_arming_overrides.is_empty()
+            }
+            InstructionBoundary::HuC6280(_) => {
+                crate::bundle::pce_save_boundary::input_profile(
+                    &event_classes,
+                    request.input_path.is_some(),
+                    request.poll_replay.as_ref(),
+                ) && request.event_filters.is_empty()
+                    && request.event_arming_overrides.is_empty()
+            }
+            InstructionBoundary::M68k(_) => {
+                crate::bundle::md_save_boundary::input_profile(
+                    &event_classes,
+                    request.input_path.is_some(),
+                    request.poll_replay.as_ref(),
+                ) && request.event_filters.is_empty()
+                    && request.event_arming_overrides.is_empty()
+            }
+            InstructionBoundary::Np2kaiIa32(_) => {
+                crate::bundle::np2kai_opna::saved_profile(
+                    &event_classes,
+                    request.poll_replay.as_ref(),
+                ) && request.input_path.is_none()
+                    && request.event_filters.is_empty()
+                    && request.event_arming_overrides.is_empty()
+            }
+            InstructionBoundary::FlycastSh4(_) => {
+                crate::bundle::dc_maple::saved_profile(&event_classes, request.poll_replay.as_ref())
+                    && request.input_path.is_none()
+                    && request.event_filters.is_empty()
+                    && request.event_arming_overrides.is_empty()
+            }
+            InstructionBoundary::Xbox(_) => {
+                crate::bundle::xbox_xid::saved_profile(&event_classes, request.poll_replay.as_ref())
+                    && request.input_path.is_none()
+                    && request.event_filters.is_empty()
+                    && request.event_arming_overrides.is_empty()
+            }
+            InstructionBoundary::Ps2Ee(_) => {
+                crate::bundle::pcsx2_sio2::saved_profile(
+                    &event_classes,
+                    request.poll_replay.as_ref(),
+                ) && request.input_path.is_none()
+                    && request.event_filters.is_empty()
+                    && request.event_arming_overrides.is_empty()
+            }
+            InstructionBoundary::DolphinPpc(b) => {
+                let valid = crate::bundle::gc_si::saved_profile(
+                    &event_classes,
+                    request.poll_replay.as_ref(),
+                ) || (b.wii_acl_queue.is_some()
+                    && crate::bundle::wii_acl::saved_profile(
+                        &event_classes,
+                        request.poll_replay.as_ref(),
+                    ));
+                valid
+                    && request.input_path.is_none()
+                    && request.event_filters.is_empty()
+                    && request.event_arming_overrides.is_empty()
+            }
+            InstructionBoundary::NeoM68k(_) => {
+                crate::bundle::neogeo_controller::saved_profile(
+                    &event_classes,
+                    request.poll_replay.as_ref(),
+                ) && request.input_path.is_none()
+                    && request.event_filters.is_empty()
+                    && request.event_arming_overrides.is_empty()
+            }
+            InstructionBoundary::Allegrex(_) => {
+                crate::bundle::psp_controller::saved_profile(
+                    &event_classes,
+                    request.poll_replay.as_ref(),
+                ) && request.input_path.is_none()
+                    && request.event_filters.is_empty()
+                    && request.event_arming_overrides.is_empty()
+            }
+            InstructionBoundary::R4300(_) => {
+                (event_classes.len() == 4
+                    || (event_classes.len() == 6
+                        && capability.poll_replay
+                            == Some(
+                                crate::bundle::recording_manifest::PollReplayFormat::N64Port0V1,
+                            )
+                        && selected("n64_joybus_response")
+                        && selected("n64_joybus_fence")))
+                    && [
+                        "frame_boundary",
+                        "frame_completed",
+                        "n64_r4300_instruction",
+                        "n64_r4300_instruction_fence",
+                    ]
+                    .into_iter()
+                    .all(selected)
+                    && request.input_path.is_none()
+                    && request.event_filters.is_empty()
+                    && request.event_arming_overrides.is_empty()
+            }
+            InstructionBoundary::Snes(_) => {
+                (request.input_path.is_some() || request.poll_replay.is_some())
+                    && selected("snes_cpu_dispatch")
+                    && (selected("snes_instruction_fence")
+                        || selected("snes_instruction_counter_fence"))
+            }
+        };
+        if request.start_on.is_some()
+            || request.stop_on.is_some()
+            || request.warmup_frames != 0
+            || !complete_profile
+        {
+            return Err(RecordingError::Invalid("external save alignment requires its complete fenced instruction profile and supported input".into()));
+        }
+        let acquired = match save_start_file {
+            Some(file) => start.acquire_from_file(file),
+            None => start.acquire(),
+        };
+        Some(acquired.map_err(|e| RecordingError::Invalid(e.to_string()))?)
+    } else if save_start_file.is_none() {
+        None
+    } else {
+        return Err(RecordingError::Invalid(
+            "an opened external save requires save_start metadata".into(),
+        ));
     };
     Ok(EffectiveRequest {
         request: RecordingRequest {
@@ -305,8 +816,10 @@ pub(super) fn effective_request(
             event_filters,
             event_arming,
             limits,
+            poll_replay: request.poll_replay.clone(),
             input_movie: movie.as_ref().map(|movie| movie.identity.clone()),
             initial_state: state.as_ref().map(|state| state.receipt.clone()),
+            save_start: request.save_start.as_ref().map(|s| s.declaration.clone()),
             stop_on: request.stop_on.clone(),
             start_on: request.start_on.clone(),
             initial_snapshots: request.initial_snapshots.clone(),
@@ -315,218 +828,14 @@ pub(super) fn effective_request(
         },
         origin,
         movie,
+        external_bytes,
         state,
     })
 }
 
-fn resolve_event_arming(
-    capability: &RecordingCapability,
-    selected: &[crate::bundle::recording_manifest::EventClassIdentity],
-    request: &RecordWindowRequest,
-) -> Result<Vec<EventClassArming>, RecordingError> {
-    if request.warmup_frames == 0 && request.start_on.is_none() {
-        if !request.event_arming_overrides.is_empty() {
-            return Err(RecordingError::Invalid(
-                "event_arming_overrides require warmup_frames".into(),
-            ));
-        }
-        return Ok(Vec::new());
-    }
-    if request.start_on.is_some() && !request.event_arming_overrides.is_empty() {
-        return Err(RecordingError::Invalid(
-            "event_arming_overrides cannot be combined with start_on".into(),
-        ));
-    }
-    let warmup = capability.warmup.as_ref().ok_or_else(|| {
-        RecordingError::Unavailable(
-            "the current runtime does not advertise recording warmup".into(),
-        )
-    })?;
-    let selected_ids = selected
-        .iter()
-        .map(|identity| identity.id.as_str())
-        .collect::<BTreeSet<_>>();
-    let mut overrides = std::collections::BTreeMap::new();
-    for requested in &request.event_arming_overrides {
-        if !selected_ids.contains(requested.id.as_str()) {
-            return Err(RecordingError::Invalid(format!(
-                "event arming override {} must select a recorded class",
-                requested.id
-            )));
-        }
-        if overrides
-            .insert(requested.id.as_str(), requested.scope)
-            .is_some()
-        {
-            return Err(RecordingError::Invalid(format!(
-                "duplicate event arming override {}",
-                requested.id
-            )));
-        }
-        let advertised = warmup
-            .selectable_event_scopes
-            .iter()
-            .find(|entry| entry.id == requested.id)
-            .ok_or_else(|| {
-                RecordingError::Unavailable(format!(
-                    "event class {} does not advertise selectable warmup scopes",
-                    requested.id
-                ))
-            })?;
-        if !advertised.scopes.contains(&requested.scope) {
-            return Err(RecordingError::Unavailable(format!(
-                "event class {} does not advertise scope {:?}",
-                requested.id, requested.scope
-            )));
-        }
-    }
-    Ok(selected
-        .iter()
-        .map(|identity| EventClassArming {
-            id: identity.id.clone(),
-            scope: overrides
-                .get(identity.id.as_str())
-                .copied()
-                .unwrap_or_else(|| {
-                    if warmup.transaction_event_classes.contains(&identity.id) {
-                        EventArmingScope::Transaction
-                    } else {
-                        EventArmingScope::Observation
-                    }
-                }),
-        })
-        .collect())
-}
-
-fn validate_event_filters(
-    capability: &RecordingCapability,
-    selected: &[crate::bundle::recording_manifest::EventClassIdentity],
-    requested: &[EventClassFilter],
-) -> Result<Vec<EventClassFilter>, RecordingError> {
-    let mut classes = BTreeSet::new();
-    let mut filters = Vec::with_capacity(requested.len());
-    for filter in requested {
-        if !classes.insert(filter.event_class.as_str()) {
-            return Err(RecordingError::Invalid(format!(
-                "duplicate event filter for {}",
-                filter.event_class
-            )));
-        }
-        if !selected
-            .iter()
-            .any(|identity| identity.id == filter.event_class)
-        {
-            return Err(RecordingError::Invalid(format!(
-                "filtered event class {} must be selected",
-                filter.event_class
-            )));
-        }
-        if filter.terms.is_empty() || filter.terms.len() > MAX_EVENT_FILTER_TERMS {
-            return Err(RecordingError::Invalid(format!(
-                "event filter for {} must contain 1..={} terms",
-                filter.event_class, MAX_EVENT_FILTER_TERMS
-            )));
-        }
-        let event = capability
-            .event_classes
-            .iter()
-            .find(|event| event.id == filter.event_class)
-            .expect("selected event class was resolved from this capability");
-        let mut paths = BTreeSet::new();
-        let mut terms = filter.terms.clone();
-        for term in &terms {
-            if !paths.insert(term.path()) {
-                return Err(RecordingError::Invalid(format!(
-                    "duplicate event filter path {} for {}",
-                    term.path(),
-                    filter.event_class
-                )));
-            }
-            match term {
-                EventFilterTerm::U64Range {
-                    path,
-                    start,
-                    length,
-                } => {
-                    let field = event
-                        .filterable_fields
-                        .iter()
-                        .find(|field| {
-                            field.path == *path && field.kind == RecordingEventFilterKind::U64Range
-                        })
-                        .ok_or_else(|| {
-                            RecordingError::Unavailable(format!(
-                                "event class {} does not advertise u64_range filtering for {}",
-                                filter.event_class, path
-                            ))
-                        })?;
-                    let end = start.checked_add(*length).ok_or_else(|| {
-                        RecordingError::Invalid(format!(
-                            "event filter range for {}.{} overflows",
-                            filter.event_class, path
-                        ))
-                    })?;
-                    if *length == 0 || *start < field.min || end - 1 > field.max {
-                        return Err(RecordingError::Invalid(format!(
-                            "event filter range for {}.{} is outside {}..={}",
-                            filter.event_class, path, field.min, field.max
-                        )));
-                    }
-                }
-            }
-        }
-        terms.sort_by(|left, right| left.path().cmp(right.path()));
-        filters.push(EventClassFilter {
-            event_class: filter.event_class.clone(),
-            terms,
-        });
-    }
-    filters.sort_by(|left, right| left.event_class.cmp(&right.event_class));
-    Ok(filters)
-}
-
-fn validate_start_request(
-    capability: &RecordingCapability,
-    event_classes: &[crate::bundle::recording_manifest::EventClassIdentity],
-    request: &RecordWindowRequest,
-) -> Result<(), RecordingError> {
-    let Some(start) = &request.start_on else {
-        if !request.initial_snapshots.is_empty() {
-            return Err(RecordingError::Invalid(
-                "initial snapshots require an event-aligned start_on condition".into(),
-            ));
-        }
-        return Ok(());
-    };
-    if capability.event_order
-        != Some(super::recording_capability::RecordingEventOrder::GuestEmission)
-    {
-        return Err(RecordingError::Unavailable(
-            "event-aligned start requires guest_emission order".into(),
-        ));
-    }
-    let event = capability
-        .event_classes
-        .iter()
-        .find(|event| event.id == start.event_class)
-        .ok_or_else(|| {
-            RecordingError::Unavailable(format!(
-                "start event class {} is not advertised",
-                start.event_class
-            ))
-        })?;
-    if !event.exact
-        || !event.startable
-        || !event_classes
-            .iter()
-            .any(|identity| identity.id == start.event_class)
-    {
-        return Err(RecordingError::Invalid(
-            "start event class must be selected, exact, and startable".into(),
-        ));
-    }
-    Ok(())
-}
+#[path = "recording_arming.rs"]
+mod recording_arming;
+use recording_arming::{resolve_event_arming, validate_start_request};
 
 fn validate_initial_snapshot_request(
     capability: &RecordingCapability,

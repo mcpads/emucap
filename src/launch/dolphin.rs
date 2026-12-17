@@ -9,7 +9,14 @@ use std::path::{Path, PathBuf};
 
 use super::spec::{dolphin_spec, SpecOpts};
 
-pub const REQUIRED_HOST_API: u32 = 8;
+mod recording;
+pub use recording::{
+    gc_pad_recording_profile, instruction_recording_profile, recording_profile_for_host,
+    supports_executable_entry, wii_acl_recording_profile,
+};
+
+pub const REQUIRED_HOST_API: u32 = 12;
+const MINIMUM_HOST_API: u32 = 9;
 
 /// Admit native output evidence, or wait for an in-flight native transition. Stream evidence
 /// describes actual native call results; it does not promise physical device audibility.
@@ -83,6 +90,23 @@ pub struct BuildMetadata {
     pub commit: String,
     pub host_api: u32,
     pub patchset_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub executable_sha256: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sys_manifest_sha256: Option<String>,
+}
+
+impl BuildMetadata {
+    fn digest_for(&self, binary: &Path) -> Option<&str> {
+        if self.executable_sha256.is_empty() {
+            return self.binary_sha256.as_deref();
+        }
+        self.executable_sha256
+            .get(binary.file_name()?.to_str()?)
+            .map(String::as_str)
+    }
 }
 
 fn patch_required(message: impl Into<String>) -> std::io::Error {
@@ -93,10 +117,7 @@ fn patch_required(message: impl Into<String>) -> std::io::Error {
 }
 
 pub fn build_metadata_path(binary: &Path) -> PathBuf {
-    binary
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("emucap-dolphin-build.json")
+    super::native_build_metadata_path(binary, "emucap-dolphin-build.json")
 }
 
 pub fn read_build_metadata(binary: &Path) -> std::io::Result<BuildMetadata> {
@@ -114,10 +135,10 @@ pub fn read_build_metadata(binary: &Path) -> std::io::Result<BuildMetadata> {
             path.display()
         ))
     })?;
-    if metadata.host_api != REQUIRED_HOST_API {
+    if !(MINIMUM_HOST_API..=REQUIRED_HOST_API).contains(&metadata.host_api) {
         return Err(patch_required(format!(
-            "host API {} is incompatible; expected {}",
-            metadata.host_api, REQUIRED_HOST_API
+            "host API {} is incompatible; supported range is {} through {}",
+            metadata.host_api, MINIMUM_HOST_API, REQUIRED_HOST_API
         )));
     }
     if metadata.commit.len() != 40 || !metadata.commit.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -133,6 +154,14 @@ pub fn read_build_metadata(binary: &Path) -> std::io::Result<BuildMetadata> {
             .all(|byte| byte.is_ascii_hexdigit())
     {
         return Err(patch_required("metadata patchset_sha256 is invalid"));
+    }
+    if metadata.binary_sha256.is_some() || !metadata.executable_sha256.is_empty() {
+        let actual = crate::content_identity::hash_regular_file(binary, u64::MAX)?.1;
+        if metadata.digest_for(binary) != Some(actual.as_str()) {
+            return Err(patch_required(
+                "the selected executable differs from its build sidecar",
+            ));
+        }
     }
     Ok(metadata)
 }
@@ -155,10 +184,19 @@ pub fn require_compatible_build(root: &Path, binary: &Path) -> std::io::Result<B
         .ok_or_else(|| patch_required("DOLPHIN_HOST_API invalid in upstream.lock"))?;
     let expected_patchset = lock_value(&lock, "DOLPHIN_PATCHSET_SHA256")
         .ok_or_else(|| patch_required("DOLPHIN_PATCHSET_SHA256 missing from upstream.lock"))?;
+    let compatible_patch = if metadata.host_api == expected_api {
+        Some(expected_patchset)
+    } else if metadata.host_api < expected_api {
+        lock_value(
+            &lock,
+            &format!("DOLPHIN_API{}_PATCHSET_SHA256", metadata.host_api),
+        )
+    } else {
+        None
+    };
     if metadata.upstream != expected_repo
         || metadata.commit != expected_commit
-        || metadata.host_api != expected_api
-        || metadata.patchset_sha256 != expected_patchset
+        || compatible_patch.as_ref() != Some(&metadata.patchset_sha256)
     {
         return Err(patch_required(format!(
             "build sidecar does not match {}",
@@ -431,12 +469,80 @@ pub struct Launch<'a> {
     pub sound: bool,
 }
 
+// A managed launch starts with a new native user tree. Copy only the two
+// configuration files used to select the CPU and graphics profile.
+fn install_config_profile(profile: &Path, user_dir: &Path) -> std::io::Result<()> {
+    let destination = user_dir.join("Config");
+    if super::has_symlink_component_under(user_dir, &destination) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Dolphin profile destination contains a symlink",
+        ));
+    }
+    std::fs::create_dir_all(&destination)?;
+    for name in ["Dolphin.ini", "GFX.ini"] {
+        let source = profile.join(name);
+        if name == "GFX.ini" && !source.try_exists()? {
+            continue;
+        }
+        super::copy_file_replace(&source, &destination.join(name))?;
+    }
+    Ok(())
+}
+
 pub fn launch(launch: &Launch) -> std::io::Result<u32> {
+    launch_with_recording(launch, false)
+}
+
+pub fn launch_with_recording(launch: &Launch, instruction_recording: bool) -> std::io::Result<u32> {
+    launch_recording_at_entry(launch, instruction_recording, false)
+}
+
+pub fn launch_recording_at_entry(
+    launch: &Launch,
+    instruction_recording: bool,
+    start_frozen: bool,
+) -> std::io::Result<u32> {
+    if start_frozen
+        && (!instruction_recording
+            || !recording::supports_executable_entry(Path::new(launch.content)))
+    {
+        return Err(std::io::Error::other("Dolphin launch_first_instruction requires the instruction_recording profile and a standalone DOL/ELF; optical boot executes guest apploader before the debugger starts"));
+    }
+    let recording_requested =
+        instruction_recording || std::env::var("EMUCAP_DOLPHIN_RECORDING").as_deref() == Ok("1");
+    let profile = std::env::var_os("EMUCAP_DOLPHIN_CONFIG_DIR");
+    if recording_requested && profile.is_some() {
+        return Err(std::io::Error::other(
+            "Dolphin recording uses a fresh fixed configuration; remove EMUCAP_DOLPHIN_CONFIG_DIR",
+        ));
+    }
     let host_build = read_build_metadata(launch.binary)?;
     let portable =
         prepare_runtime_binary_for_generation(launch.binary, launch.port, launch.runtime)?;
+    let recording = if recording_requested {
+        Some(recording::Files::prepare(
+            launch,
+            &portable,
+            &host_build,
+            start_frozen,
+        )?)
+    } else {
+        None
+    };
+    if let Some(profile) = profile {
+        install_config_profile(Path::new(&profile), &portable.user_dir)?;
+    }
     let opts = SpecOpts {
-        content: launch.content,
+        content: recording
+            .as_ref()
+            .map(|f| {
+                f.boot
+                    .to_str()
+                    .ok_or_else(|| std::io::Error::other("non UTF-8 staged boot path"))
+            })
+            .transpose()?
+            .unwrap_or(launch.content),
         port: launch.port,
         name: launch.name,
         session_token: launch.session_token,
@@ -451,11 +557,15 @@ pub fn launch(launch: &Launch) -> std::io::Result<u32> {
         launch.sound,
         &opts,
     )
+    // Core binds hello to the caller-selected path. The native producer checks
+    // the actual boot parameter against the hashed private copy independently.
+    .env("EMUCAP_CONTENT", launch.content)
     .env("EMUCAP_DOLPHIN_UPSTREAM_COMMIT", &host_build.commit)
     .env(
         "EMUCAP_DOLPHIN_PATCHSET_SHA256",
         &host_build.patchset_sha256,
     );
+    let spec = recording::configure(spec, recording.as_ref());
     let pid = super::spawn_detached(&spec)?;
     if launch.display {
         super::spawn_display_caffeinate(pid);

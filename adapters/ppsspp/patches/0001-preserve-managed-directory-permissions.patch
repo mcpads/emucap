@@ -1,0 +1,26 @@
+diff --git a/Common/File/FileUtil.cpp b/Common/File/FileUtil.cpp
+index 0ef7daa5aa1edcd9d14c310cdd60e943b0064c69..1a896052937d06236178923125b78a0b09738c58 100644
+--- a/Common/File/FileUtil.cpp
++++ b/Common/File/FileUtil.cpp
+@@ -705,7 +705,9 @@ bool CreateDir(const Path &path, bool quiet) {
+ #else
+ 	if (mkdir(path.ToString().c_str(), 0775) == 0) {
+ 		// mkdir's mode is masked by the umask, chmod's isn't.
+-		chmod(path.ToString().c_str(), 0775);
++		// Managed sessions respect the launcher umask.
++		if (!getenv("EMUCAP_NATIVE_DEBUG_TOKEN"))
++			chmod(path.ToString().c_str(), 0775);
+ 		return true;
+ 	}
+ 
+@@ -731,6 +733,10 @@ bool CreateFullPath(const Path &path) {
+ 	if (File::Exists(path)) {
+ 		VERBOSE_LOG(Log::IO, "CreateFullPath: path exists %s", path.ToVisualString().c_str());
+ #if !defined(HAVE_LIBRETRO_VFS) && !defined(_WIN32)
++		// A managed guest can mount an existing input or private session
++		// directory here. Its permissions belong to the host.
++		if (getenv("EMUCAP_NATIVE_DEBUG_TOKEN"))
++			return true;
+ 		// Repair directories created with older, narrower permissions. Only the last
+ 		// component, the parents can be anything (like the user's home directory).
+ 		struct stat info;

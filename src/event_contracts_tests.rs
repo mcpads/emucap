@@ -95,3 +95,28 @@ fn registry_rejects_open_or_invalid_payload_contracts() {
         Err(EventContractError::InvalidPayloadContract { .. })
     ));
 }
+
+#[test]
+fn builtin_clock_metadata_matches_the_domain_and_order_in_each_hashed_contract() {
+    #[derive(serde::Deserialize)]
+    struct Catalog {
+        classes: Vec<crate::event_contracts::EventContract>,
+    }
+    let catalog: Catalog =
+        serde_json::from_str(include_str!("../contracts/event-classes.json")).unwrap();
+    for class in catalog.classes {
+        let order = match class.clock_order {
+            crate::event_contracts::ClockOrder::Strict => "strict",
+            crate::event_contracts::ClockOrder::Nondecreasing => "nondecreasing",
+        };
+        let expected = format!("{}:{order}", class.clock_domain);
+        // Some contracts also name the hardware unit separately, e.g. an eighth EE cycle.
+        let clocks = class
+            .contract
+            .split(';')
+            .filter_map(|field| field.strip_prefix("clock="))
+            .filter(|value| value.contains(':'))
+            .collect::<Vec<_>>();
+        assert_eq!(clocks, [expected.as_str()], "{}", class.id);
+    }
+}

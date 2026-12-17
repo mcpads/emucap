@@ -46,7 +46,8 @@ static unsigned opened,applied,completed;
 static FILE *osal_file_open(const char *p,const char *m){++opened;return fopen(p,m);}
 static gzFile osal_gzopen(const char *p,const char *m){++opened;return gzopen(p,m);}
 static void StateChanged(int kind,int result){assert(kind==M64CORE_STATE_LOADCOMPLETE && result==1);++completed;}
-struct device {int unused;} g_dev;
+struct device {unsigned r4300;} g_dev;
+static void reset_debugger_timeline(unsigned *epoch){++*epoch;}
 '''
 code=pre+struct+body('void savestates_set_job(')+body('static void savestates_clear_job(')+body('static struct prepared_native_state *read_native_state(')+body('static savestates_type savestates_detect_type(')+body('int savestates_prepare_load(')
 code+=r'''
@@ -70,7 +71,7 @@ int main(int argc,char **argv){
  assert(savestates_prepare_load(argv[2])==M64ERR_INVALID_STATE && prepared_load==admitted);
  assert(savestates_prepare_load(NULL)==M64ERR_INVALID_STATE && prepared_load==admitted);
  assert(unlink(argv[1])==0);unsigned before=opened;
- assert(savestates_load()==1 && opened==before && applied==1 && completed==1);
+ assert(savestates_load()==1 && opened==before && applied==1 && completed==1 && g_dev.r4300==1);
  assert(!prepared_load && !fname && job==savestates_job_nothing);
  // A legacy image still prepares, without inventing a restored generator record.
  assert(savestates_prepare_load(argv[5])==M64ERR_SUCCESS && !prepared_load->has_jitter);

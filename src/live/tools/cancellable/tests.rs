@@ -97,6 +97,13 @@ impl EmulatorLink for Scripted {
             }
             if method == "begin_temporal_operation" {
                 self.admitted = true;
+                if self.fault == Some("producer_cancel") {
+                    self.cancellation.cancel();
+                    return Err(LinkError::Emulator {
+                        kind: "cancelled".into(),
+                        message: "producer rejected admission".into(),
+                    });
+                }
                 let mut parent = params["parent"].clone();
                 if self.fault == Some("wrong_admission") {
                     parent["operation_id"] = json!("other");
@@ -158,6 +165,19 @@ impl EmulatorLink for Scripted {
         if method != "step" {
             self.parent_budgets
                 .push((method.into(), control.max_host_ms.unwrap()));
+            if method == "begin_temporal_operation" {
+                match self.fault {
+                    Some("cancel_before_admission" | "cancel_after_replacement") => {
+                        control.cancellation.cancel();
+                        if self.fault == Some("cancel_after_replacement") {
+                            self.caps.identity.launch_id = Some("other-runtime".into());
+                        }
+                        return Err(LinkError::Cancelled);
+                    }
+                    Some("unrequested_cancel") => return Err(LinkError::Cancelled),
+                    _ => {}
+                }
+            }
             if method == "set_input"
                 && !params["buttons"].as_array().unwrap().is_empty()
                 && self.cancel_before_input
@@ -340,6 +360,57 @@ fn invalid_standalone_step_terminal_attempts_freeze_before_returning_error() {
 }
 
 #[test]
+fn managed_step_publishes_only_admission_and_completion() {
+    use crate::live::continuity::{LinkRecord, ObservedLink, TransportState};
+    use crate::live::runtime::{ManifestSpec, RuntimeStore};
+    let _env = crate::test_env::lock_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let store = RuntimeStore::new(tmp.path().join("sessions"));
+    let prepared = store.prepare(47905).unwrap();
+    let manifest = prepared.manifest(ManifestSpec {
+        adapter: "mesen2".into(),
+        system: "nes".into(),
+        content: "fixture.nes".into(),
+        emulator_pid: std::process::id(),
+        bridge_pid: None,
+        backend_endpoint: None,
+        build: Some("test".into()),
+    });
+    prepared.commit(&manifest).unwrap();
+    let mut native = Scripted::new();
+    native.port = Some(manifest.port);
+    native.caps.identity.launch_id = Some(manifest.launch_id.clone());
+    native.caps.identity.session_token = Some("private-token".into());
+    let mut link = ObservedLink::with_store(native, store.clone());
+    let writes = || store.link_writes.load(std::sync::atomic::Ordering::Relaxed);
+    for _ in 0..2 {
+        let before = writes();
+        step_with_cancellation(
+            &mut link,
+            1,
+            StepUnit::Frames,
+            None,
+            RequestCancellation::default(),
+            "owner-a",
+        )
+        .unwrap();
+        let record = store
+            .read_link_json::<LinkRecord>(manifest.port, &manifest.launch_id)
+            .unwrap()
+            .unwrap();
+        assert!(record.temporal_operation.is_none());
+        assert_eq!(record.transport_state, TransportState::Connected);
+        assert_eq!(
+            record.last_method.as_deref(),
+            Some("finish_temporal_operation")
+        );
+        assert_eq!(record.lease.unwrap().holder.pid, std::process::id());
+        assert!(record.last_identity.unwrap().session_token.is_none());
+        assert_eq!(writes() - before, 2);
+    }
+}
+
+#[test]
 fn core_cleanup_controls_the_durable_generation_guard() {
     use crate::live::continuity::{LinkRecord, ObservedLink, TemporalState};
     use crate::live::runtime::{ManifestSpec, RuntimeStore};
@@ -348,6 +419,9 @@ fn core_cleanup_controls_the_durable_generation_guard() {
         (true, None),
         (false, Some("begin_temporal_operation")),
         (false, Some("wrong_admission")),
+        (false, Some("cancel_before_admission")),
+        (false, Some("producer_cancel")),
+        (false, Some("unrequested_cancel")),
         (false, Some("finish_temporal_operation")),
         (false, Some("missing_port")),
     ] {
@@ -379,7 +453,11 @@ fn core_cleanup_controls_the_durable_generation_guard() {
             .read_link_json::<LinkRecord>(47905, &manifest.launch_id)
             .unwrap()
             .unwrap();
-        if fail_release || fault.is_some() {
+        if fault == Some("cancel_before_admission") {
+            assert!(matches!(result, Err(LinkError::Cancelled)));
+            assert!(record.temporal_operation.is_none());
+            link.call("pause", json!({})).unwrap();
+        } else if fail_release || fault.is_some() {
             assert!(result.is_err());
             assert_eq!(
                 record.temporal_operation.unwrap().state,
@@ -444,6 +522,30 @@ fn durable_admission_write_failure_precedes_any_native_input_or_pause() {
         .read_link_json::<LinkRecord>(47907, &manifest.launch_id)
         .unwrap()
         .is_none());
+}
+
+#[test]
+fn only_confirmed_local_cancellation_can_undo_an_unsent_admission() {
+    for (fault, verified) in [
+        ("cancel_before_admission", true),
+        ("cancel_after_replacement", false),
+        ("unrequested_cancel", false),
+        ("producer_cancel", false),
+    ] {
+        let mut link = Scripted::new();
+        link.fault = Some(fault);
+        let result = tap(&mut link);
+        if fault == "producer_cancel" {
+            assert!(matches!(result, Err(LinkError::Emulator { .. })));
+            assert_eq!(link.remote, ["begin_temporal_operation"]);
+        } else {
+            assert!(matches!(result, Err(LinkError::Cancelled)));
+            assert!(link.remote.is_empty());
+        }
+        assert!(link.calls.is_empty());
+        assert!(link.ports.is_empty());
+        assert_eq!(link.finished, [verified], "{fault}");
+    }
 }
 
 #[test]

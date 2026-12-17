@@ -80,6 +80,13 @@ impl<G: GdbTransport> Bridge<G> {
             "build".into(),
             json!(self.env.build.as_deref().unwrap_or("unknown")),
         );
+        if self.mame_features().contains("cpu_hook_clock_v1") {
+            result["processor_clock_capability"] = crate::mame_observation::clock_capability();
+        }
+        if let Some(r) = &self.recording {
+            result["host_build"] = r.host.clone();
+            result["recording"] = json!(r.capability);
+        }
         Ok(result)
     }
 
@@ -106,7 +113,7 @@ impl<G: GdbTransport> Bridge<G> {
         } else {
             None
         };
-        Ok(json!({
+        let mut status = json!({
             "connected": true,
             "execution_speed": execution_speed,
             "system": "pc98",
@@ -145,7 +152,14 @@ impl<G: GdbTransport> Bridge<G> {
                     "trace_enabled": self.tracing,
                 },
             },
-        }))
+        });
+        if self.mame_features().contains("cpu_hook_clock_v1") {
+            status["processor_clock_capability"] = crate::mame_observation::clock_capability();
+        }
+        if let Some(r) = &self.recording {
+            status["recording"] = json!({"active":false,"capture_id":null,"frame":status["frame"],"frame_domain":"mame.screen_frame_number","capability_revision":r.capability.revision,"last":self.last_recording});
+        }
+        Ok(status)
     }
 
     pub(super) fn read_memory(&mut self, params: &Value) -> BridgeResult<Value> {
@@ -263,6 +277,15 @@ impl<G: GdbTransport> Bridge<G> {
     }
 
     pub(super) fn get_state(&mut self) -> BridgeResult<Value> {
+        if self.mame_features().contains("cpu_hook_clock_v1") {
+            let packet = self.send_cmd_data("qEmucap,clockregs")?;
+            let (regs, sample) = crate::mame_observation::parse_clock_registers(
+                &packet,
+                self.env.launch_id.as_deref(),
+            )
+            .map_err(BridgeError::Emulator)?;
+            return Ok(json!({"state":state_from_regs_hex(regs),"last_cpu_hook":sample}));
+        }
         let regs = self.read_regs_hex()?;
         Ok(json!({ "state": state_from_regs_hex(&regs) }))
     }

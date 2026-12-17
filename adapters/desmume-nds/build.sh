@@ -43,6 +43,19 @@ PATCH21="$HERE/patches/0021-select-windows-jit-memory.patch"
 PATCH22="$HERE/patches/0022-preserve-render-history.patch"
 PATCH23="$HERE/patches/0023-emucap-gdb-loopback-auth.patch"
 PATCH24="$HERE/patches/0024-emucap-gdb-candidate-admission.patch"
+PATCH25="$HERE/patches/0025-sample-parked-scheduler-clock.patch"
+PATCH26="$HERE/patches/0026-attach-native-instruction-stop.patch"
+PATCH27="$HERE/patches/0027-record-dual-interpreter-dispatch.patch"
+PATCH28="$HERE/patches/0028-observe-guest-key-reads.patch"
+PATCH29="$HERE/patches/0029-observe-accepted-irq-and-return.patch"
+PATCH30="$HERE/patches/0030-park-and-arm-the-direct-boot-entry.patch"
+PATCH31="$HERE/patches/0031-retain-joint-frame-irq-transitions.patch"
+PATCH32="$HERE/patches/0032-arm-both-cpus-at-the-restored-scheduler.patch"
+PATCH33="$HERE/patches/0033-bind-saved-state-to-managed-media-and-firmware.patch"
+PATCH34="$HERE/patches/0034-carry-declared-keypad-plan-across-vblank.patch"
+PATCH35="$HERE/patches/0035-record-main-ram-dma-beats-at-the-joint-dispatch-frontier.patch"
+PATCH36="$HERE/patches/0036-record-dma-completion-and-irq-attribution.patch"
+PATCH37="$HERE/patches/0037-observe-main-ram-word-writes-and-decoded-fetches.patch"
 WORK_INPUT="${EMUCAP_DESMUME_WORK:-$HERE/work}"
 [ ! -L "$WORK_INPUT" ] || { echo "ERROR: DeSmuME work path must not be a symlink: $WORK_INPUT" >&2; exit 1; }
 mkdir -p "$WORK_INPUT"
@@ -69,14 +82,14 @@ JOBS="${DESMUME_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
 if command -v shasum >/dev/null 2>&1; then
   ACTUAL_PATCHSET_SHA256="$(
     for patch in "$PATCH" "$PATCH2" "$PATCH3" "$PATCH4" "$PATCH5" \
-      "$PATCH6" "$PATCH7" "$PATCH8" "$PATCH9" "$PATCH10" "$PATCH11" "$PATCH12" "$PATCH13" "$PATCH14" "$PATCH15" "$PATCH16" "$PATCH17" "$PATCH18" "$PATCH19" "$PATCH20" "$PATCH21" "$PATCH22" "$PATCH23" "$PATCH24"; do
+      "$PATCH6" "$PATCH7" "$PATCH8" "$PATCH9" "$PATCH10" "$PATCH11" "$PATCH12" "$PATCH13" "$PATCH14" "$PATCH15" "$PATCH16" "$PATCH17" "$PATCH18" "$PATCH19" "$PATCH20" "$PATCH21" "$PATCH22" "$PATCH23" "$PATCH24" "$PATCH25" "$PATCH26" "$PATCH27" "$PATCH28" "$PATCH29" "$PATCH30" "$PATCH31" "$PATCH32" "$PATCH33" "$PATCH34" "$PATCH35" "$PATCH36" "$PATCH37"; do
       cat "$patch"
     done | shasum -a 256 | awk '{print $1}'
   )"
 elif command -v sha256sum >/dev/null 2>&1; then
   ACTUAL_PATCHSET_SHA256="$(
     for patch in "$PATCH" "$PATCH2" "$PATCH3" "$PATCH4" "$PATCH5" \
-      "$PATCH6" "$PATCH7" "$PATCH8" "$PATCH9" "$PATCH10" "$PATCH11" "$PATCH12" "$PATCH13" "$PATCH14" "$PATCH15" "$PATCH16" "$PATCH17" "$PATCH18" "$PATCH19" "$PATCH20" "$PATCH21" "$PATCH22" "$PATCH23" "$PATCH24"; do
+      "$PATCH6" "$PATCH7" "$PATCH8" "$PATCH9" "$PATCH10" "$PATCH11" "$PATCH12" "$PATCH13" "$PATCH14" "$PATCH15" "$PATCH16" "$PATCH17" "$PATCH18" "$PATCH19" "$PATCH20" "$PATCH21" "$PATCH22" "$PATCH23" "$PATCH24" "$PATCH25" "$PATCH26" "$PATCH27" "$PATCH28" "$PATCH29" "$PATCH30" "$PATCH31" "$PATCH32" "$PATCH33" "$PATCH34" "$PATCH35" "$PATCH36" "$PATCH37"; do
       cat "$patch"
     done | sha256sum | awk '{print $1}'
   )"
@@ -146,7 +159,7 @@ git checkout -- .
 for patch in "$PATCH" "$PATCH2" "$PATCH3" "$PATCH4" "$PATCH5" \
   "$PATCH6" "$PATCH7" "$PATCH8" "$PATCH9" "$PATCH10" "$PATCH11" "$PATCH12" \
   "$PATCH13" "$PATCH14" "$PATCH15" "$PATCH16" "$PATCH17" "$PATCH18" \
-  "$PATCH19" "$PATCH20" "$PATCH21" "$PATCH22" "$PATCH23" "$PATCH24"; do
+  "$PATCH19" "$PATCH20" "$PATCH21" "$PATCH22" "$PATCH23" "$PATCH24" "$PATCH25" "$PATCH26" "$PATCH27" "$PATCH28" "$PATCH29" "$PATCH30" "$PATCH31" "$PATCH32" "$PATCH33" "$PATCH34" "$PATCH35" "$PATCH36" "$PATCH37"; do
   while IFS= read -r added_file; do
     case "$added_file" in
       desmume/*) rm -f -- "$added_file" ;;
@@ -181,7 +194,20 @@ for entry in \
   "$PATCH21|Windows JIT memory selection patch (0021)" \
   "$PATCH22|Exact geometry render history patch (0022)" \
   "$PATCH23|GDB loopback authentication patch (0023)" \
-  "$PATCH24|GDB bounded candidate admission patch (0024)"; do
+  "$PATCH24|GDB bounded candidate admission patch (0024)" \
+  "$PATCH25|shared scheduler clock sample (0025)" \
+  "$PATCH26|native instruction stop (0026)" \
+  "$PATCH27|dual interpreter dispatch recording (0027)" \
+  "$PATCH28|guest keypad reads (0028)" \
+  "$PATCH29|accepted IRQ and exception return (0029)" \
+  "$PATCH30|direct executable entry (0030)" \
+  "$PATCH31|dedicated joint IRQ frame archive (0031)" \
+  "$PATCH32|restored scheduler interval (0032)" \
+  "$PATCH33|saved cartridge and firmware identity (0033)" \
+  "$PATCH34|multi-frame DS key plan (0034)" \
+  "$PATCH35|main RAM DMA service (0035)" \
+  "$PATCH36|DMA completion IRQ source and CPU acceptance (0036)" \
+  "$PATCH37|selected main RAM execution provenance (0037)"; do
   patch="${entry%%|*}"
   label="${entry#*|}"
   echo "→ applying $label"
@@ -212,4 +238,18 @@ ninja -C "$BUILD" -j"$JOBS"
 BIN="$BUILD/cli/desmume-cli"
 case "$(uname -s)" in MINGW*|MSYS*) BIN="$BIN.exe" ;; esac
 [ -x "$BIN" ] || { echo "ERROR: build did not produce $BIN" >&2; exit 1; }
+python3 - "$BIN" "$DESMUME_REPO" "$DESMUME_COMMIT" "$DESMUME_PATCHSET_SHA256" <<'PYMETA'
+import hashlib, json, os, pathlib, sys, tempfile
+binary, upstream, commit, patchset = sys.argv[1:]
+binary = pathlib.Path(binary)
+with binary.open("rb") as stream:
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(chunk)
+metadata = dict(upstream=upstream, commit=commit, patchset_sha256=patchset, binary_sha256=digest.hexdigest())
+with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=binary.parent, delete=False) as dest:
+    json.dump(metadata, dest, indent=2)
+    dest.write("\n")
+os.replace(dest.name, binary.parent / "emucap-desmume-build.json")
+PYMETA
 echo "OK: $BIN"

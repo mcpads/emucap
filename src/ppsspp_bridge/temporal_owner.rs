@@ -167,6 +167,7 @@ impl<T: WsTransport> PpssppBridge<T> {
                 "native owned frame protocol v1 with stop proof".into(),
             ));
         }
+        self.enable_recording()?;
         self.owned_control = true;
         Ok(())
     }
@@ -254,6 +255,14 @@ impl<T: WsTransport> PpssppBridge<T> {
 }
 
 impl<T: WsTransport + Send> crate::live::reconnect::owned::OwnedHandler for PpssppBridge<T> {
+    fn recording_progress(&mut self) -> Option<crate::live::reconnect::owned::RecordingProgress> {
+        self.recording.as_ref()?;
+        *self
+            .recording_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        Some(self.recording_progress.clone())
+    }
     fn active_parent_key(&self) -> Option<OperationKey> {
         self.producer_ownership
             .as_ref()

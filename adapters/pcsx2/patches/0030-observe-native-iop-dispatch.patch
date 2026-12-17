@@ -1,0 +1,354 @@
+diff --git a/pcsx2/EmuCapIOPWindow.h b/pcsx2/EmuCapIOPWindow.h
+new file mode 100644
+index 000000000..d8d64fd07
+--- /dev/null
++++ b/pcsx2/EmuCapIOPWindow.h
+@@ -0,0 +1,14 @@
++// CPU-thread-only IOP interpreter observation. Ordinals count actual table dispatches.
++#pragma once
++
++#include "common/Pcsx2Defs.h"
++
++bool EmuCapIOPEligible();
++void EmuCapIOPEpoch();
++void EmuCapIOPVSync(u64 frame);
++bool EmuCapIOPPosition(u64 frame, u64* cursor);
++bool EmuCapIOPStart(u64 frame, u32 limit, u64* cursor);
++bool EmuCapIOPFinish(u64 frame, u64* cursor);
++u32 EmuCapIOPPage(u32 index, void* output);
++void EmuCapIOPClear();
++void EmuCapIOPDisconnect();
+diff --git a/pcsx2/EmuCapIOPWindow.inl b/pcsx2/EmuCapIOPWindow.inl
+new file mode 100644
+index 000000000..00c19676f
+--- /dev/null
++++ b/pcsx2/EmuCapIOPWindow.inl
+@@ -0,0 +1,148 @@
++// Included by R3000AInterpreter.cpp so only the active interpreter can emit a row.
++#include "EmuCapIOPWindow.h"
++#include "emucap_instruction_block.h"
++#include <atomic>
++
++namespace
++{
++std::atomic<bool> s_iop_disconnected{false};
++struct IOPWindow
++{
++    u64 epoch = 0, ordinal = 0, frame = 0, field_ordinal = 0, field_tick = 0;
++    u64 opening_frame = 0;
++    u32 limit = 0, rows = 0;
++    size_t bytes = 0;
++    bool fenced = false, open = false, sealed = false, lost = false;
++    emucap::instruction_block::Encoder<133> encoder;
++    std::vector<std::vector<u8>> blocks;
++
++    bool seal_block()
++    {
++        if (!encoder.rows()) return true;
++        const auto& data = encoder.bytes();
++        constexpr size_t max_bytes = 256u * 1024u * 1024u;
++        if (data.size() > max_bytes - bytes) return false;
++        blocks.push_back(data);
++        bytes += data.size();
++        encoder.clear();
++        return true;
++    }
++} s_iop;
++}
++
++bool EmuCapIOPEligible()
++{
++    return psxCpu == &psxInt && s_iop.epoch != 0;
++}
++
++void EmuCapIOPClear()
++{
++    s_iop.open = s_iop.sealed = s_iop.lost = false;
++    s_iop.blocks.clear();
++    s_iop.encoder.clear();
++    s_iop.bytes = s_iop.rows = 0;
++}
++
++void EmuCapIOPDisconnect()
++{
++    s_iop_disconnected.store(true, std::memory_order_release);
++}
++
++static void IOPReleaseDisconnected()
++{
++    if (s_iop_disconnected.exchange(false, std::memory_order_acq_rel))
++        EmuCapIOPClear();
++}
++
++void EmuCapIOPEpoch()
++{
++    EmuCapIOPClear();
++    ++s_iop.epoch;
++    s_iop.ordinal = 0;
++    s_iop.fenced = false;
++}
++
++static void EmuCapIOPDispatch(bool native_delay)
++{
++    const u64 ordinal = s_iop.ordinal++;
++    s_iop.fenced = false;
++    if (!s_iop.open || s_iop.lost) return;
++    if (s_iop_disconnected.load(std::memory_order_acquire))
++    {
++        IOPReleaseDisconnected();
++        return;
++    }
++    if (s_iop.rows >= s_iop.limit || ordinal == UINT64_MAX)
++    {
++        s_iop.lost = true;
++        return;
++    }
++    std::array<u32, 133> cells{};
++    cells[0] = psxRegs.pc;
++    cells[1] = psxRegs.code;
++    cells[2] = native_delay;
++    std::copy_n(psxRegs.GPR.r, 34, cells.begin() + 3);
++    std::copy_n(psxRegs.CP0.r, 32, cells.begin() + 37);
++    std::copy_n(psxRegs.CP2D.r, 32, cells.begin() + 69);
++    std::copy_n(psxRegs.CP2C.r, 32, cells.begin() + 101);
++    if (!s_iop.encoder.append(ordinal, psxRegs.cycle, cells.data()) &&
++        (!s_iop.seal_block() || !s_iop.encoder.append(ordinal, psxRegs.cycle, cells.data())))
++        s_iop.lost = true;
++    else
++        ++s_iop.rows;
++}
++
++void EmuCapIOPVSync(u64 frame)
++{
++    IOPReleaseDisconnected();
++    s_iop.frame = frame;
++    s_iop.field_ordinal = s_iop.ordinal;
++    s_iop.field_tick = psxRegs.cycle;
++    s_iop.fenced = EmuCapIOPEligible();
++}
++
++bool EmuCapIOPPosition(u64 frame, u64* cursor)
++{
++    IOPReleaseDisconnected();
++    if (!s_iop.fenced || s_iop.frame != frame || s_iop.field_ordinal != s_iop.ordinal ||
++        s_iop.field_tick != psxRegs.cycle || !EmuCapIOPEligible())
++        return false;
++    cursor[0] = frame;
++    cursor[1] = s_iop.epoch;
++    cursor[2] = s_iop.ordinal;
++    cursor[3] = psxRegs.cycle;
++    return true;
++}
++
++bool EmuCapIOPStart(u64 frame, u32 limit, u64* cursor)
++{
++    IOPReleaseDisconnected();
++    if (!limit || limit > 4000000 || s_iop.open || !EmuCapIOPPosition(frame, cursor)) return false;
++    EmuCapIOPClear();
++    s_iop.limit = limit;
++    s_iop.opening_frame = frame;
++    s_iop.open = true;
++    return true;
++}
++
++bool EmuCapIOPFinish(u64 frame, u64* cursor)
++{
++    if (!s_iop.open || frame <= s_iop.opening_frame || frame - s_iop.opening_frame != 1 ||
++        !EmuCapIOPPosition(frame, cursor)) return false;
++    s_iop.open = false;
++    s_iop.lost |= !s_iop.seal_block();
++    s_iop.sealed = !s_iop.lost;
++    cursor[4] = s_iop.rows;
++    cursor[5] = s_iop.lost;
++    cursor[6] = s_iop.blocks.size();
++    return true;
++}
++
++u32 EmuCapIOPPage(u32 index, void* output)
++{
++    IOPReleaseDisconnected();
++    if (!s_iop.sealed || index >= s_iop.blocks.size()) return 0;
++    const auto& data = s_iop.blocks[index];
++    std::memcpy(output, data.data(), data.size());
++    return static_cast<u32>(data.size());
++}
+diff --git a/pcsx2/PINE.cpp b/pcsx2/PINE.cpp
+index f4714ceba..d903ed66e 100644
+--- a/pcsx2/PINE.cpp
++++ b/pcsx2/PINE.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
+ // SPDX-License-Identifier: GPL-3.0+
+ 
++#include "EmuCapIOPWindow.h"
+ #include "BuildVersion.h"
+ #include "Common.h"
+ #include "DebugTools/Breakpoints.h"
+@@ -91,7 +92,7 @@
+ #endif
+ 
+ #define PINE_EMULATOR_NAME "pcsx2"
+-#define EMUCAP_HOST_API 16
++#define EMUCAP_HOST_API 17
+ #define EMUCAP_EE_RAM_SIZE 0x02000000
+ #define EMUCAP_MAX_MEMORY_TRANSFER 0x20000
+ #define EMUCAP_MAX_FRAME_ADVANCE 5000
+@@ -237,6 +238,8 @@ namespace PINEServer
+ 		MsgPadEligible = 0xAA, MsgPadPosition = 0xAB, MsgPadStart = 0xAC,
+ 		MsgPadFinish = 0xAD, MsgPadPage = 0xAE,
+ 		MsgEEEntryPosition = 0xAF, MsgEEEntryStart = 0xB0,
++		MsgIOPEligible = 0xB1, MsgIOPPosition = 0xB2, MsgIOPStart = 0xB3,
++		MsgIOPFinish = 0xB4, MsgIOPPage = 0xB5, MsgIOPClear = 0xB6,
+ 		MsgUnimplemented = 0xFF /**< Unimplemented IPC message. */
+ 	};
+ 
+@@ -947,6 +950,7 @@ void PINEServer::MainLoop()
+ 			s_msgsock = selected;
+ 			Console.WriteLn("PINE: Authenticated client connected.");
+ 			ClientLoop();
++			EmuCapIOPDisconnect();
+ 			EmuCapSio2Cancel();
+ 			Console.WriteLn("PINE: Client disconnected.");
+ 			ClearEmuCapState();
+@@ -1379,6 +1383,48 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
+                 }
+                 break;
+             }
++            case MsgIOPEligible:
++            case MsgIOPPosition:
++            case MsgIOPStart:
++            case MsgIOPFinish:
++            case MsgIOPPage:
++            case MsgIOPClear:
++            {
++                const auto op = static_cast<IPCCommand>(buf[buf_cnt - 1]);
++                const u32 input = op == MsgIOPStart ? 12 : op == MsgIOPPage ? 4 : 0;
++                const u32 output = op == MsgIOPPage ? 24576 : op == MsgIOPFinish ? 56 :
++                    (op == MsgIOPStart || op == MsgIOPPosition) ? 32 : 0;
++                if (!SafetyChecks(buf_cnt, input, ret_cnt, 4 + output, buf_size)) goto error;
++                const u64 requested = op == MsgIOPStart ? FromSpan<u64>(buf, buf_cnt) : 0;
++                const u32 limit = op == MsgIOPStart ? FromSpan<u32>(buf, buf_cnt+8) : 0;
++                const u32 index = op == MsgIOPPage ? FromSpan<u32>(buf, buf_cnt) : 0;
++                buf_cnt += input;
++                bool ok = false;
++                u64 cursor[7]{};
++                u32 size = output;
++                Host::RunOnCPUThread([&]() {
++                    if (op == MsgIOPClear) { EmuCapIOPClear(); ok = true; return; }
++                    if (op == MsgIOPEligible) { ok = EmuCapIOPEligible(); return; }
++                    if (!VMManager::IsEmucapExecutionParkedOnCPUThread()) return;
++                    const u64 frame = VMManager::GetEmucapFrameBoundaryCount();
++                    if (op == MsgIOPPosition) ok = EmuCapIOPPosition(frame, cursor);
++                    if (op == MsgIOPStart && frame == requested) ok = EmuCapIOPStart(frame, limit, cursor);
++                    if (op == MsgIOPFinish) ok = EmuCapIOPFinish(frame, cursor);
++                    if (op == MsgIOPPage)
++                    {
++                        size = EmuCapIOPPage(index, ret_buffer.data() + ret_cnt + 4);
++                        ok = size != 0;
++                    }
++                }, true);
++                ToResultVector(ret_buffer, u32(ok), ret_cnt);
++                ret_cnt += 4;
++                if (ok)
++                {
++                    if (size && op != MsgIOPPage) std::memcpy(ret_buffer.data() + ret_cnt, cursor, size);
++                    ret_cnt += size;
++                }
++                break;
++            }
+             case MsgEEEntryPosition:
+             case MsgEEEntryStart:
+             case MsgEEBlockStart:
+diff --git a/pcsx2/R3000A.cpp b/pcsx2/R3000A.cpp
+index 331259ac0..c5d719f5e 100644
+--- a/pcsx2/R3000A.cpp
++++ b/pcsx2/R3000A.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
+ // SPDX-License-Identifier: GPL-3.0+
+ 
++#include "EmuCapIOPWindow.h"
+ #include "R3000A.h"
+ #include "Common.h"
+ 
+@@ -36,6 +37,7 @@ alignas(16) psxRegisters psxRegs;
+ 
+ void psxReset()
+ {
++	EmuCapIOPEpoch();
+ 	std::memset(&psxRegs, 0, sizeof(psxRegs));
+ 
+ 	psxRegs.pc = 0xbfc00000; // Start in bootstrap
+diff --git a/pcsx2/R3000AInterpreter.cpp b/pcsx2/R3000AInterpreter.cpp
+index fb7211f8e..ef989c313 100644
+--- a/pcsx2/R3000AInterpreter.cpp
++++ b/pcsx2/R3000AInterpreter.cpp
+@@ -16,6 +16,8 @@ using namespace R3000A;
+ // Used to flag delay slot instructions when throwig exceptions.
+ bool iopIsDelaySlot = false;
+ 
++#include "EmuCapIOPWindow.inl"
++
+ static bool branch2 = 0;
+ static u32 branchPC;
+ 
+@@ -224,6 +226,7 @@ static __fi void execI()
+ 	}
+ 
+ 	psxRegs.code = iopMemRead32(psxRegs.pc);
++	EmuCapIOPDispatch(iopIsDelaySlot);
+ 
+ 		PSXCPU_LOG("%s", disR3000AF(psxRegs.code, psxRegs.pc));
+ 
+diff --git a/pcsx2/SaveState.cpp b/pcsx2/SaveState.cpp
+index be91fb7ae..77506c4fc 100644
+--- a/pcsx2/SaveState.cpp
++++ b/pcsx2/SaveState.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
+ // SPDX-License-Identifier: GPL-3.0+
+ 
++#include "EmuCapIOPWindow.h"
+ #include "Achievements.h"
+ #include "BuildVersion.h"
+ #include "CDVD/CDVD.h"
+@@ -191,7 +192,10 @@ bool SaveStateBase::FreezeInternals(Error* error)
+ 		return false;
+ 
+ 	if (IsLoading())
++	{
+ 		EmuCapBeginEEClockEpoch();
++		EmuCapIOPEpoch();
++	}
+ 	Freeze(cpuRegs);		// cpu regs + COP0
+ 	Freeze(psxRegs);		// iop regs
+ 	Freeze(fpuRegs);
+diff --git a/pcsx2/VMManager.cpp b/pcsx2/VMManager.cpp
+index 60d342004..97bdb491a 100644
+--- a/pcsx2/VMManager.cpp
++++ b/pcsx2/VMManager.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
+ // SPDX-License-Identifier: GPL-3.0+
+ 
++#include "EmuCapIOPWindow.h"
+ #include "Achievements.h"
+ #include "BuildVersion.h"
+ #include "CDVD/CDVD.h"
+@@ -2822,6 +2823,8 @@ void VMManager::ShutdownCPUProviders()
+ 
+ void VMManager::UpdateCPUImplementations()
+ {
++	// A new interpreter provider starts a new observation epoch, even after returning from a recompiler.
++	EmuCapIOPEpoch();
+ 	if (GSDumpReplayer::IsReplayingDump())
+ 	{
+ 		Cpu = &GSDumpReplayerCpu;
+@@ -3034,6 +3037,7 @@ void VMManager::Internal::VSyncOnCPUThread()
+ {
+ 	++s_emucap_frame_boundary_count;
+ 	EmuCapEERecordVSync(s_emucap_frame_boundary_count);
++	EmuCapIOPVSync(s_emucap_frame_boundary_count);
+ 	Pad::UpdateMacroButtons();
+ 
+ 	Patch::ApplyVsyncPatches();

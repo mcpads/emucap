@@ -1,3 +1,4 @@
+use std::fs;
 use std::sync::{Arc, Mutex};
 
 use serde_json::json;
@@ -11,6 +12,7 @@ struct FakeControl {
     backend_frame: u64,
     raster_info: String,
     pc: u64,
+    clock_epoch: String,
     paused: bool,
     muted: bool,
     ignore_mute_write: bool,
@@ -41,6 +43,7 @@ struct FakeControl {
     /// Values the native setter actually keeps, modelling a silent clamp.
     pacing_clamp: Option<[String; 4]>,
     restore_failure: bool,
+    advance_during_save: bool,
     external_write_after_apply: bool,
     /// Frames reached before a frame advance hits its host deadline.
     advance_deadline_after: Option<u64>,
@@ -60,6 +63,7 @@ impl FakeControl {
             backend_frame: 10,
             raster_info: "10 0 -1 6d616368696e6531 1 16384".into(),
             pc: 0x4000,
+            clock_epoch: String::new(),
             paused: true,
             muted: true,
             ignore_mute_write: false,
@@ -87,6 +91,7 @@ impl FakeControl {
             stop_after_policy: None,
             pacing_clamp: None,
             restore_failure: false,
+            advance_during_save: false,
             external_write_after_apply: false,
             advance_deadline_after: None,
             machine: "C-BIOS_MSX2+".into(),
@@ -178,6 +183,10 @@ impl OpenMsxControl for FakeControl {
             "openmsx_info version" => "openMSX 21.0".into(),
             "machine_info config_name" => self.machine.clone(),
             "machine_info type" => self.machine_type.clone(),
+            "dict get [machine_info device [lindex [dict get [machine_info extension [lindex [carta] 1]] devices] 0]] actualSHA1" => {
+                use sha1::Digest;
+                hex::encode(sha1::Sha1::digest(fs::read(&self.media_target)?))
+            }
             "binary encode hex [encoding convertto utf-8 [dict get [machine_info media carta] target]]"
             | "binary encode hex [encoding convertto utf-8 [dict get [machine_info media diska] target]]" => {
                 hex::encode(self.media_target.to_string_lossy().as_bytes())
@@ -201,7 +210,6 @@ impl OpenMsxControl for FakeControl {
             }
             "openmsx_update enable setting"
             | "set throttle off"
-            | "set power on"
             | "set renderer SDLGL-PP"
             | "set renderer none"
             | "set emucap_raster_capture true; set deinterlace false; set deflicker false; set videosource MSX"
@@ -235,7 +243,7 @@ impl OpenMsxControl for FakeControl {
                 self.paused = false;
                 String::new()
             }
-            "set pause on" => {
+            "set pause on" | "set power on; set pause on" => {
                 self.paused = true;
                 "true".into()
             }
@@ -298,6 +306,11 @@ impl OpenMsxControl for FakeControl {
                     "0".into()
                 }
             }
+            command if command.starts_with("set ::emucap::clock_epoch ") => {
+                self.clock_epoch = command.split_whitespace().last().unwrap().to_owned();
+                self.clock_epoch.clone()
+            }
+            "::emucap::cpu_sample" => format!("0,0,0,0,0,0,0,0,0,0,{},0,0,0,0,0|{}@9600|{}", self.pc, self.clock_epoch, self.frame),
             "reg PC" => self.pc.to_string(),
             command if command.starts_with("reg ") => "0".into(),
             command if command.starts_with("namespace eval ::emucap ") => String::new(),
@@ -390,6 +403,16 @@ impl OpenMsxControl for FakeControl {
                 let index = parts[3].parse::<usize>().unwrap();
                 let encoded = parts[4].parse::<u8>().unwrap();
                 self.joystick_owners[index] = (encoded != 0xff).then_some(encoded);
+                String::new()
+            }
+            command if command.contains("store_machine [machine] $emucap_path") => {
+                let (_, tail) = command.split_once("binary decode hex ").unwrap();
+                let (encoded, _) = tail.split_once(']').unwrap();
+                let path = String::from_utf8(hex::decode(encoded).unwrap()).unwrap();
+                fs::write(path, b"native save")?;
+                if self.advance_during_save {
+                    self.pc += 1;
+                }
                 String::new()
             }
             command if command.contains("restore_machine $emucap_path") => {
@@ -693,6 +716,23 @@ fn frame_monitor_uses_one_exact_native_vsync_probe_and_fails_closed_on_drift() {
         "{message}"
     );
     assert!(bridge.backend_terminal());
+}
+
+#[test]
+fn save_only_publishes_bytes_if_the_frozen_coordinate_survives_serialization() {
+    let (mut bridge, _, temp) = fixture(false);
+    let path = temp.path().join("existing.state");
+    fs::write(&path, b"previous").unwrap();
+    bridge.control.advance_during_save = true;
+    let err = bridge.save_state(&json!({"path":path})).unwrap_err();
+    assert!(err.to_string().contains("coordinate changed"), "{err}");
+    assert_eq!(fs::read(&path).unwrap(), b"previous");
+    bridge.control.advance_during_save = false;
+    let saved = bridge.save_state(&json!({"path":path})).unwrap();
+    let observed = &saved["serialization_observation"];
+    assert_eq!(observed["before"], observed["after"]);
+    assert_eq!(observed["bytes"], 11);
+    assert_eq!(fs::read(&path).unwrap(), b"native save");
 }
 
 #[test]
@@ -1162,7 +1202,7 @@ fn breakpoint_arm_list_clear_preserves_public_and_native_identity() {
 
 #[test]
 fn breakpoint_event_is_atomic_and_drained_once() {
-    let (mut bridge, _, _) = fixture(false);
+    let (mut bridge, _, _directory) = fixture(false);
     result(bridge.handle_request(Request::new(
         1,
         "set_breakpoint",
@@ -1170,17 +1210,26 @@ fn breakpoint_event_is_atomic_and_drained_once() {
     )));
     bridge.control.breaked = true;
     bridge.control.paused = true;
-    bridge.control.debugger_drain = hex::encode(concat!(
-        "0\n",
-        "1|1|x|16384|-|-|1,2,3,4,5,6,7,8,9,10,16384,65534,11,12,1,1|",
-        "m,16,2,aabb|"
+    let hit_epoch = bridge.capture_epoch.clone();
+    bridge.control.debugger_drain = hex::encode(format!(
+        "0\n1|1|x|16384|-|-|1,2,3,4,5,6,7,8,9,10,16384,65534,11,12,1,1|m,16,2,aabb||{hit_epoch}@9007199254740993"
     ));
+    bridge.reset().unwrap();
+    assert_ne!(bridge.capture_epoch, hit_epoch);
 
     let first = result(bridge.handle_request(Request::new(2, "poll_events", json!({}))));
     assert_eq!(first["dropped"], 0);
     assert_eq!(first["events"].as_array().unwrap().len(), 1);
     assert_eq!(first["events"][0]["breakpoint_id"], 1);
     assert_eq!(first["events"][0]["pc"], 0x4000);
+    assert_eq!(
+        first["events"][0]["processor_observation"]["clock"]["value"],
+        9_007_199_254_740_993_u64
+    );
+    assert_eq!(
+        first["events"][0]["processor_observation"]["clock_epoch"],
+        hit_epoch
+    );
     assert_eq!(first["events"][0]["regs"]["SP"], 65534);
     assert_eq!(first["events"][0]["snapshot"][0]["memory_type"], "memory");
     assert_eq!(first["events"][0]["snapshot"][0]["hex"], "aabb");
@@ -1202,7 +1251,7 @@ fn temporal_request_does_not_claim_a_preexisting_hit() {
     bridge.control.paused = true;
     bridge.control.debugger_drain = hex::encode(concat!(
         "0\n",
-        "1|1|x|16384|-|-|1,2,3,4,5,6,7,8,9,10,16384,65534,11,12,1,1||"
+        "1|1|x|16384|-|-|1,2,3,4,5,6,7,8,9,10,16384,65534,11,12,1,1|||00000000000000000000000000@9600"
     ));
     let continues_before = commands
         .lock()
@@ -1311,7 +1360,7 @@ fn debugger_failure_is_preserved_before_terminal_shutdown_and_write_errors_are_v
         assert_eq!(response.id, 71);
         assert!(bridge.backend_terminal());
         let error = response.error.unwrap().message;
-        assert!(error.contains("debugger event has 1 fields instead of 9"));
+        assert!(error.contains("debugger event has 1 fields instead of 10"));
         if writable {
             let failure: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
             assert_eq!(failure["launch_id"], "launch-failure-test");
@@ -1417,11 +1466,62 @@ fn reset_and_machine_restore_allocate_distinct_raster_epochs() {
     let initial = bridge.capture_epoch.clone();
     result(bridge.handle_request(Request::new(1, "reset", json!({}))));
     let reset = bridge.capture_epoch.clone();
+    assert_eq!(
+        bridge.get_state(&json!({})).unwrap()["processor_observation"]["clock_epoch"],
+        reset
+    );
     assert_ne!(initial, reset);
     let path = directory.path().join("restore.state");
     fs::write(&path, b"fake native state").unwrap();
     result(bridge.handle_request(Request::new(2, "load_state", json!({"path":path}))));
     assert_ne!(reset, bridge.capture_epoch);
+    assert_eq!(
+        bridge.get_state(&json!({})).unwrap()["processor_observation"]["clock_epoch"],
+        bridge.capture_epoch
+    );
+}
+
+#[test]
+fn recording_admission_checks_staged_rom_and_native_disk_bytes_before_execution() {
+    use crate::bundle::recording_manifest::ContentIdentity;
+    use sha2::Digest;
+
+    let (mut bridge, commands, _temp) = fixture(false);
+    let content = |bytes: &[u8]| ContentIdentity {
+        bytes: bytes.len() as u64,
+        sha1: Some(hex::encode(sha1::Sha1::digest(bytes))),
+        sha256: Some(hex::encode(sha2::Sha256::digest(bytes))),
+        path_hint: None,
+    };
+    let rom = content(b"openmsx-test-rom");
+    bridge.require_recording_content(&rom).unwrap();
+    std::fs::write(&bridge.session.media.source_path, b"changed-content!").unwrap();
+    assert!(bridge
+        .require_recording_content(&content(b"changed-content!"))
+        .is_err());
+    let wrong_digest = ContentIdentity {
+        sha256: Some("00".repeat(32)),
+        ..rom
+    };
+    assert!(bridge.require_recording_content(&wrong_digest).is_err());
+
+    reinterpret_fixture_as_writable_disk(&mut bridge);
+    let disk = content(&[0x42; 512]);
+    bridge.session.media.source_sha1 = disk.sha1.clone().unwrap();
+    bridge.session.media.source_size = disk.bytes;
+    std::fs::write(&bridge.session.media.mounted_path, [0x42; 512]).unwrap();
+    bridge.require_recording_content(&disk).unwrap();
+    std::fs::write(&bridge.session.media.mounted_path, [0x43; 512]).unwrap();
+    assert!(bridge.require_recording_content(&disk).is_err());
+    bridge
+        .change_media(&json!({"device":"diska", "eject":true}))
+        .unwrap();
+    assert!(bridge.require_recording_content(&disk).is_err());
+    assert!(commands
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|s| s.starts_with("diskmanipulator savedsk ")));
 }
 
 #[test]
@@ -1614,3 +1714,22 @@ fn native_input_observation_requires_complete_valid_bytes_and_owner_encoding() {
 
 #[path = "openmsx_bridge/temporal_owner_tests.rs"]
 mod temporal_owner;
+
+#[test]
+fn managed_recording_hello_is_admitted_by_the_tcp_and_broker_capability_parser() {
+    let (mut bridge, _, _generation) = fixture_with_failure(false, None);
+    let capability =
+        super::recording::capability(false, false, false, false, false, false, false).unwrap();
+    bridge.recording = Some(capability.clone());
+    let hello = bridge.hello().unwrap();
+    let registry = crate::event_contracts::EventContractRegistry::builtin().unwrap();
+    let methods = bridge.methods();
+    assert!(methods.contains(&"record_window"));
+    assert!(!methods.contains(&"abort_recording"));
+    let admitted = crate::live::recording_capability::RecordingCapability::from_hello(
+        hello.get("recording"),
+        &registry,
+    )
+    .unwrap();
+    assert_eq!(admitted, Some(capability));
+}

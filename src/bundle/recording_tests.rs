@@ -25,8 +25,10 @@ fn request(frames: u64) -> RecordingRequest {
             max_host_ms: 30_000,
             progress_interval_ms: 100,
         },
+        poll_replay: None,
         input_movie: None,
         initial_state: None,
+        save_start: None,
         stop_on: None,
         start_on: None,
         initial_snapshots: vec![],
@@ -676,4 +678,59 @@ fn rejects_unbound_producer_stop_facts() {
         ),
         Err(RecordingValidationError::StopEventMismatch)
     ));
+}
+
+#[test]
+fn psp_controller_frame_requires_both_side_classes_and_the_frame_cpu_fence() {
+    use super::psp_controller::{classes, matches_profile, saved_profile, valid_scope};
+    let registry = EventContractRegistry::builtin().unwrap();
+    let mut r = request(1);
+    r.event_classes = registry.identities(classes(false)).unwrap();
+    assert!(valid_scope(&r, RecordingOrigin::NextFrameBoundary));
+    assert!(!valid_scope(&r, RecordingOrigin::ExternalSaveAlignment));
+    assert!(!valid_scope(&r, RecordingOrigin::ResetRelease));
+    for i in 0..r.event_classes.len() {
+        let mut incomplete = r.clone();
+        incomplete.event_classes.remove(i);
+        assert!(!valid_scope(
+            &incomplete,
+            RecordingOrigin::NextFrameBoundary
+        ));
+    }
+    r.warmup_frames = 1;
+    assert!(!valid_scope(&r, RecordingOrigin::NextFrameBoundary));
+    r.warmup_frames = 0;
+    r.event_classes = registry.identities(classes(true)).unwrap();
+    assert!(!valid_scope(&r, RecordingOrigin::NextFrameBoundary));
+    assert!(!valid_scope(&r, RecordingOrigin::ExternalSaveAlignment));
+    assert!(matches_profile(&r.event_classes, true));
+    assert!(saved_profile(&r.event_classes, None));
+}
+
+#[test]
+fn psp_controller_replay_accepts_digital_vblank_and_timer_samples() {
+    use super::psp_controller::{valid_plan, MASK};
+    let mut plan = ControllerPollReplay {
+        format: PollReplayFormat::PspControllerV1,
+        entries: vec![ControllerPollWord {
+            xid_controls: None,
+            selector: 0,
+            controller_word: MASK,
+        }],
+    };
+    for selector in [0, 1] {
+        plan.entries[0].selector = selector;
+        assert!(valid_plan(Some(&plan)));
+    }
+    plan.entries[0].selector = 2;
+    assert!(!valid_plan(Some(&plan)));
+    plan.entries[0].selector = 1;
+    plan.entries[0].controller_word = 1 << 16;
+    assert!(!valid_plan(Some(&plan)));
+    plan.entries[0].controller_word = 0;
+    plan.entries.resize(1025, plan.entries[0].clone());
+    assert!(!valid_plan(Some(&plan)));
+    plan.entries.clear();
+    plan.format = PollReplayFormat::NdsKeyV1;
+    assert!(!valid_plan(Some(&plan)));
 }

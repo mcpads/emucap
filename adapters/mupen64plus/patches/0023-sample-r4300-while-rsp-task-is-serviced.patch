@@ -1,0 +1,99 @@
+--- a/src/device/rcp/rsp/rsp_core.c
++++ b/src/device/rcp/rsp/rsp_core.c
+@@ -20,6 +20,8 @@
+  * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
+ 
+ #include "rsp_core.h"
++#include "api/m64p_types.h"
++#include "debugger/dbg_debugger.h"
+ 
+ #include <string.h>
+ 
+@@ -322,6 +324,50 @@
+     masked_write(&sp->regs2[reg], value, mask);
+ }
+ 
++/* The optional LLE observer queries this only on the emulation thread inside
++ * DoRspCycles. Other threads and calls outside that interval see no context. */
++#ifdef DBG
++#if defined(_MSC_VER)
++static __declspec(thread) struct rsp_core* emucap_active_rsp;
++#else
++static _Thread_local struct rsp_core* emucap_active_rsp;
++#endif
++#endif
++EXPORT int CALL DebugEmucapRspTaskContext(uint64_t* fields, unsigned count)
++{
++    if (!fields || count != 10) return -1;
++#ifdef DBG
++    if (emucap_active_rsp && g_DebuggerActive) {
++        struct r4300_core* r = emucap_active_rsp->mi->r4300;
++        if (r->emumode != EMUMODE_PURE_INTERPRETER || !r->debugger_dispatches) return 0;
++        fields[0] = r->debugger_epoch;
++        fields[1] = r->debugger_dispatches - 1;
++        fields[2] = r->debugger_dispatch_tick;
++        fields[3] = r->debugger_pc;
++        fields[4] = r->debugger_physical;
++        fields[5] = r->debugger_opcode;
++        fields[6] = r->debugger_delay_slot;
++        fields[7] = r->debugger_status;
++        fields[8] = r->debugger_count_ticks + cp0_pending_count(r);
++        fields[9] = emucap_active_rsp->mem[0xfc0 / 4];
++        return 1;
++    }
++#endif
++    return 0;
++}
++
++static void run_rsp_plugin(struct rsp_core* sp)
++{
++#ifdef DBG
++    struct rsp_core* previous = emucap_active_rsp;
++    emucap_active_rsp = sp;
++#endif
++    rsp.doRspCycles(0xffffffff);
++#ifdef DBG
++    emucap_active_rsp = previous;
++#endif
++}
++
+ void do_SP_Task(struct rsp_core* sp)
+ {
+     uint32_t save_pc = sp->regs2[SP_PC_REG] & ~0xfff;
+@@ -337,7 +383,7 @@
+ #if defined(PROFILE)
+         timed_section_start(TIMED_SECTION_GFX);
+ #endif
+-        rsp.doRspCycles(0xffffffff);
++        run_rsp_plugin(sp);
+ #if defined(PROFILE)
+         timed_section_end(TIMED_SECTION_GFX);
+ #endif
+@@ -365,7 +411,7 @@
+ #if defined(PROFILE)
+         timed_section_start(TIMED_SECTION_AUDIO);
+ #endif
+-        rsp.doRspCycles(0xffffffff);
++        run_rsp_plugin(sp);
+ #if defined(PROFILE)
+         timed_section_end(TIMED_SECTION_AUDIO);
+ #endif
+@@ -376,7 +422,7 @@
+     else
+     {
+         sp->regs2[SP_PC_REG] &= 0xfff;
+-        rsp.doRspCycles(0xffffffff);
++        run_rsp_plugin(sp);
+         sp->regs2[SP_PC_REG] |= save_pc;
+ 
+         sp_delay_time = 0;
+--- a/src/api/api_export.ver
++++ b/src/api/api_export.ver
+@@ -48,6 +48,7 @@
+ CoreEmucapPollPosition;
+ CoreEmucapSetStateBoundaryCallback;
+ DebugEmucapLastDispatch;
++DebugEmucapRspTaskContext;
+ DebugEmucapTraceLaunch;
+ DebugEmucapTraceBlockLaunch;
+ DebugEmucapTraceBlockPart;

@@ -15,7 +15,7 @@ use crate::event_contracts::{
     PayloadKind, PayloadValueType,
 };
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventEnvelope {
     pub sequence: u64,
@@ -60,6 +60,10 @@ pub struct EventStreamReport {
     pub records: u64,
     pub first_sequence: Option<u64>,
     pub last_sequence: Option<u64>,
+    pub(super) saved_block_rows: u64,
+    pub first_save_dispatch: Option<EventEnvelope>,
+    pub(super) last_mesen_save_dispatch: Option<(u64, u64)>,
+    pub(super) save_fences: Vec<EventEnvelope>,
     pub frame_boundary_records: u64,
     pub frame_completed_records: u64,
     pub class_counts: BTreeMap<String, u64>,
@@ -69,6 +73,18 @@ pub struct EventStreamReport {
 
 #[derive(Debug, thiserror::Error)]
 pub enum EventValidationError {
+    #[error("GameCube SI publication proof failed: {0}")]
+    GcSi(String),
+    #[error("invalid Xbox XID report stream: {0}")]
+    XboxXid(String),
+    #[error("invalid OPNA joystick read stream: {0}")]
+    OpnaRead(String),
+    #[error("invalid EE/SIO2 response interval: {0}")]
+    Ps2Sio2(String),
+    #[error("invalid Maple publication stream: {0}")]
+    DcMaple(String),
+    #[error("invalid Wii IOS delivery evidence: {0}")]
+    WiiAcl(String),
     #[error("event stream I/O failed: {0}")]
     Io(#[from] std::io::Error),
     #[error("event contract is invalid: {0}")]
@@ -195,6 +211,14 @@ fn validate_payload(contract: &EventContract, payload: &Value) -> bool {
                         number >= field.min.unwrap_or(0) && number <= field.max.unwrap_or(u64::MAX)
                     }),
                     PayloadValueType::Bool => value.is_boolean(),
+                    PayloadValueType::HexBytes => value.as_str().is_some_and(|s| {
+                        let bytes = (s.len() / 2) as u64;
+                        s.len().is_multiple_of(2)
+                            && bytes >= field.min.unwrap_or(0)
+                            && field.max.is_some_and(|max| bytes <= max)
+                            && s.bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    }),
                 }
             })
         }
@@ -211,7 +235,7 @@ fn update_total(total: &mut u64, amount: usize, limit: u64) -> Result<(), EventV
     Ok(())
 }
 
-fn read_bounded_line<R: BufRead>(
+pub(super) fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     line_number: u64,
     max_line_bytes: u64,
@@ -265,15 +289,17 @@ pub fn validate_event_stream(
         spec,
         None,
         &BTreeSet::new(),
+        |_| Ok(()),
     )
 }
 
 pub(crate) fn validate_event_stream_at_start(
-    file: std::fs::File,
+    events: impl std::io::Read,
     registry: &EventContractRegistry,
     spec: &EventValidationSpec,
     observation_anchor: Option<&ObservationStartFacts>,
     observation_classes: &BTreeSet<String>,
+    mut observe: impl FnMut(&EventEnvelope) -> Result<(), EventValidationError>,
 ) -> Result<EventStreamReport, EventValidationError> {
     let selected: BTreeMap<_, _> = spec
         .event_classes
@@ -356,7 +382,7 @@ pub(crate) fn validate_event_stream_at_start(
         }
     }
 
-    let mut reader = BufReader::with_capacity(8192, file);
+    let mut reader = BufReader::with_capacity(8192, events);
     let mut hasher = Sha256::new();
     let mut physical_bytes = 0_u64;
     let mut complete_bytes = 0_u64;
@@ -366,6 +392,18 @@ pub(crate) fn validate_event_stream_at_start(
     let mut last_sequence = None;
     let mut clocks = BTreeMap::<String, u64>::new();
     let mut class_clocks = BTreeMap::<String, u64>::new();
+    let mut first_save_dispatch = None;
+    let track_nes_save = selected_ids.contains(super::nes_save_boundary::FENCE);
+    let track_sms_save = selected_ids.contains(super::sms_save_boundary::FENCE);
+    let mut last_mesen_save_dispatch = None;
+    let mut save_fences = Vec::new();
+    let track_dolphin_save = spec
+        .event_classes
+        .iter()
+        .any(|c| c.id == super::dolphin_save_boundary::FENCE);
+    let track_ee_save = selected_ids.contains(super::ps2_save_boundary::FENCE);
+    let track_xbox_save = selected_ids.contains(super::xbox_save_boundary::FENCE);
+    let mut saved_block_rows = 0u64;
     let mut class_counts = BTreeMap::<String, u64>::new();
     let mut observation_class_counts = BTreeMap::<String, u64>::new();
     let frame_boundary_interval = spec.class_intervals.get("frame_boundary");
@@ -548,6 +586,76 @@ pub(crate) fn validate_event_stream_at_start(
             next_frame_completed = next_u64(next_frame_completed)?;
             frame_completed_records = next_u64(frame_completed_records)?;
         }
+        if matches!(
+            event.class.as_str(),
+            super::md_save_boundary::FENCE
+                | super::gba_save_boundary::FENCE
+                | super::gb_save_boundary::FENCE
+                | super::sms_save_boundary::FENCE
+                | super::nes_save_boundary::FENCE
+                | super::np2kai_save_boundary::NATIVE_PROFILE_FENCE
+                | super::flycast_save_boundary::FENCE
+                | super::ps2_save_boundary::FENCE
+                | super::xbox_save_boundary::FENCE
+                | super::dolphin_save_boundary::FENCE
+                | super::neogeo_save_boundary::FENCE
+                | super::psp_save_boundary::FENCE
+                | super::saturn_save_boundary::FENCE
+                | super::pcfx_save_boundary::FENCE
+                | super::psx_save_boundary::FENCE
+                | super::ngp_saved_state::FENCE
+                | super::wswan_save_boundary::FENCE
+                | super::pce_save_boundary::FENCE
+                | super::nds_save_boundary::FENCE
+                | super::msx_save_boundary::FENCE
+        ) && save_fences.len() < 2
+        {
+            save_fences.push(event.clone());
+        }
+        if matches!(
+            event.class.as_str(),
+            "snes_cpu_dispatch"
+                | "n64_r4300_instruction"
+                | super::md_save_boundary::INSTRUCTION
+                | super::gba_save_boundary::INSTRUCTION
+                | super::gb_save_boundary::INSTRUCTION
+                | super::sms_save_boundary::OP
+                | super::nes_save_boundary::INSTRUCTION
+                | super::np2kai_save_boundary::CPU
+                | super::flycast_save_boundary::CPU
+                | super::saturn_save_boundary::CPU
+                | super::pcfx_save_boundary::CPU
+                | super::neogeo_save_boundary::CPU
+                | super::psp_save_boundary::CPU
+                | "psx_cpu_instruction"
+                | "ngp_cpu_instruction"
+                | super::mednafen_fetch::WS_CLASS
+                | super::pce_save_boundary::INSTRUCTION
+                | super::nds_save_boundary::OP
+                | super::msx_save_boundary::INSTRUCTION
+        ) && first_save_dispatch.is_none()
+        {
+            first_save_dispatch = Some(event.clone());
+        }
+        if (track_nes_save && event.class == super::nes_save_boundary::INSTRUCTION)
+            || (track_sms_save && event.class == super::sms_save_boundary::OP)
+        {
+            last_mesen_save_dispatch = event.payload["pc"]
+                .as_u64()
+                .map(|pc| (pc, event.clock.tick));
+        }
+        if (track_dolphin_save && event.class == super::dolphin_save_boundary::CPU)
+            || (track_ee_save && event.class == super::ps2_save_boundary::CPU)
+            || (track_xbox_save && event.class == super::xbox_save_boundary::CPU)
+        {
+            if first_save_dispatch.is_none() {
+                first_save_dispatch = Some(event.clone());
+            }
+            saved_block_rows = saved_block_rows
+                .checked_add(event.payload["rows"].as_u64().unwrap_or_default())
+                .ok_or(EventValidationError::CounterOverflow)?;
+        }
+        observe(&event)?;
         let occurrence = class_counts.entry(event.class.clone()).or_insert(0);
         *occurrence = next_u64(*occurrence)?;
         let observation_started = observation_anchor
@@ -601,6 +709,10 @@ pub(crate) fn validate_event_stream_at_start(
     }
 
     Ok(EventStreamReport {
+        saved_block_rows,
+        first_save_dispatch,
+        last_mesen_save_dispatch,
+        save_fences,
         sha256: hex::encode(hasher.finalize()),
         physical_bytes,
         complete_bytes,

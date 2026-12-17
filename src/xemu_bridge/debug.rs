@@ -15,10 +15,13 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
 
     pub(super) fn get_state(&mut self) -> XemuResult<Value> {
         let marker = self.freeze_for_operation()?;
-        let outcome = self.read_cpu_state();
+        let outcome = (|| {
+            let state = self.read_cpu_state()?;
+            let observation = self.processor_observation(&state, "frozen_register_sample")?;
+            Ok(json!({"cpu":"i386", "state":state, "processor_observation":observation}))
+        })();
         let cleanup = self.restore_after_operation(marker);
-        let state = finish_operation(outcome, cleanup, "get_state")?;
-        Ok(json!({"cpu":"i386", "state":state}))
+        finish_operation(outcome, cleanup, "get_state")
     }
 
     pub(super) fn set_breakpoint(&mut self, params: &Value) -> XemuResult<Value> {

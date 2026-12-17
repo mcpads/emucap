@@ -47,6 +47,48 @@ impl<G: GdbTransport> NdsBridge<G> {
             "memory_batch_capability": Self::memory_batch_capability(),
             "execution_speed_capability": Self::execution_speed_capability(),
         });
+        if self.instruction_stops {
+            result["instruction_stop_capability"] = Self::instruction_stop_capability();
+        }
+        if self.processor_clock {
+            result["processor_clock_capability"] = Self::processor_clock_capability();
+        }
+        if let Some(rec) = &self.recording {
+            if let Some(entry) = rec.entry {
+                entry.advertise(&mut result);
+            }
+            result["recording"] = json!(rec.capability);
+            result["host_build"] = rec.host.clone();
+            if rec.saved_scheduler {
+                result["methods"]
+                    .as_array_mut()
+                    .expect("methods")
+                    .push(json!("load_state_verified"));
+            }
+            result["methods"]
+                .as_array_mut()
+                .expect("methods")
+                .push(json!("record_window"));
+        }
+        if self.irq_history {
+            result["methods"]
+                .as_array_mut()
+                .expect("methods")
+                .push(json!("read_irq_transitions"));
+        }
+        if self.ram_writer {
+            result["methods"]
+                .as_array_mut()
+                .expect("methods")
+                .push(json!(ram_writer::METHOD));
+        }
+        if self.keys.available {
+            result["input_poll_capability"] = key_reads::description();
+            result["methods"]
+                .as_array_mut()
+                .unwrap()
+                .extend([json!("read_input_polls"), json!("queue_input_poll_replay")]);
+        }
         let obj = result.as_object_mut().expect("hello is an object");
         if let Some(name) = &self.env.name {
             obj.insert("name".into(), json!(name));
@@ -93,7 +135,7 @@ impl<G: GdbTransport> NdsBridge<G> {
         let touch_override = override_status_json(self.optional_status_observation(touch)?);
         let pacing = self.native_pacing();
         let pacing = self.optional_status_observation(pacing)?;
-        Ok(json!({
+        let mut result = json!({
             "connected": true,
             "system": "nds",
             "adapter": "desmume-nds-rust-gdb",
@@ -124,7 +166,21 @@ impl<G: GdbTransport> NdsBridge<G> {
                 "max_sync_advance_count": crate::live::temporal::MAX_SYNC_ADVANCE_COUNT,
                 "max_sync_operation_ms": crate::live::temporal::MAX_SYNC_OPERATION_TIME.as_millis() as u64,
             },
-        }))
+        });
+        if self.instruction_stops {
+            result["instruction_stop_capability"] = Self::instruction_stop_capability();
+        }
+        if self.processor_clock {
+            result["processor_clock_capability"] = Self::processor_clock_capability();
+        }
+        if let Some(rec) = &self.recording {
+            if let Some(entry) = rec.entry {
+                entry.advertise(&mut result);
+            }
+            result["recording"] = json!({"capability_revision":rec.capability.revision,"active":false,
+                "capture_id":null,"frame":result["frame"],"frame_domain":"nds_vblank_start_complete","last":self.last_recording});
+        }
+        Ok(result)
     }
 
     pub(super) fn get_rom_info(&self) -> NdsResult<Value> {
@@ -410,8 +466,41 @@ impl<G: GdbTransport> NdsBridge<G> {
         r
     }
 
+    /// Probe both native endpoints before advertising a shared scheduler snapshot.
+    pub fn probe_processor_clock(&mut self) -> NdsResult<()> {
+        if let Some(arm7) = &mut self.arm7 {
+            self.processor_clock = self.arm9.send_cmd("qEmucap,clockVersion")? == "CLK1"
+                && arm7.send_cmd("qEmucap,clockVersion")? == "CLK1";
+            self.instruction_stops = self.processor_clock
+                && self.arm9.send_cmd("qEmucap,decodeVersion")? == "DEC1"
+                && arm7.send_cmd("qEmucap,decodeVersion")? == "DEC1";
+        }
+        Ok(())
+    }
+
+    fn instruction_stop_capability() -> Value {
+        json!({
+            "cpus": ["arm9", "arm7"],
+            "modes": ["arm", "thumb"],
+            "exec_boundary": "opcode_prefetch",
+            "step_boundary": "interpreter_dispatch",
+            "step_scope": "last_instruction"
+        })
+    }
+
+    fn processor_clock_capability() -> Value {
+        json!({"cpus":["arm9","arm7"],"domain":"desmume.scheduler","unit":"scheduler_tick",
+               "boundaries":["shared_parked"]})
+    }
+
     pub(super) fn get_state(&mut self, params: &Value) -> NdsResult<Value> {
         let cpu = cpu_from_params(params)?;
+        if self.processor_clock && self.cpu_mut(cpu)?.frozen {
+            let sample = self.cpu_mut(cpu)?.send_cmd("qEmucap,clockRegs")?;
+            if sample != "UNPARKED" {
+                return parked_cpu_sample(&sample, cpu, self.env.launch_id.as_deref());
+            }
+        }
         let hex = self.cpu_mut(cpu)?.read_regs_hex()?;
         Ok(json!({ "cpu": cpu.as_str(), "state": state_from_arm_regs_hex(&hex) }))
     }
@@ -587,17 +676,28 @@ impl<G: GdbTransport> NdsBridge<G> {
         budget: Duration,
     ) -> NdsResult<Value> {
         let cpu = cpu_from_params(params)?;
+        let require_dispatch = self.instruction_stops;
         let conn = self.cpu_mut(cpu)?;
-        let state = conn.step_instructions_and_read_state(count, budget)?;
+        let (state, observation) =
+            conn.step_instructions_and_read_state(count, budget, require_dispatch)?;
         self.set_scheduler_frozen(true);
         let pc = state.get("cpu.pc").and_then(Value::as_u64);
-        Ok(json!({
+        let mut result = json!({
             "status": "completed",
             "unit": "instructions",
             "count": count,
             "cpu": cpu.as_str(),
             "pc": pc,
             "state": state,
-        }))
+        });
+        if let Some(mut observation) = observation {
+            observation["runtime_generation"] = json!(self.env.launch_id);
+            result["instruction_observation"] = observation;
+        } else if self.instruction_stops {
+            return Err(NdsBridgeError::Emulator(
+                "instruction step lacks native dispatch evidence".into(),
+            ));
+        }
+        Ok(result)
     }
 }

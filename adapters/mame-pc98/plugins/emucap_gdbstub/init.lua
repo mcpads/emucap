@@ -267,6 +267,53 @@ function emucap_gdbstub.startplugin()
   local frame_wait_requested
   local frame_owner
   local current_frame
+  local cold = {
+    selected = is_neogeo_profile and os.getenv("EMUCAP_NEO_COLD") == "1",
+    initialized = false, pristine = false, field = 0,
+  }
+  function cold:release_pause()
+    if self.owns_pause and manager.machine.paused then
+      self.owns_pause = false
+      emu.unpause()
+    end
+  end
+  function cold:abort_batch()
+    local batch = self.batch
+    if batch and batch.file then batch.file:close() end
+    if batch and batch.ready then batch.ready:close() end
+    self.batch = nil
+  end
+
+  function cold:seal_field(debugger, field)
+    local b = self.batch
+    if not b or not b.file or b.error or field == b.frame then return end
+    local ok, message = pcall(function()
+      assert(field == b.frame + 1, "non-contiguous native screen field")
+      local close = debugger:emucap_m68k_trace("finish",0,0)
+      local count = tonumber(close:match(" (%d+)$"))
+      assert(count and count <= 131072, "native dispatch trace lost")
+      assert(b.file:write(b.open,"\n",close,"\n"))
+      for offset=0,count-1,256 do
+        local n=math.min(256,count-offset)
+        local page=debugger:emucap_m68k_trace("part",offset,n)
+        assert(#page==192*n and b.file:write(page), "incomplete native dispatch page")
+      end
+      assert(debugger:emucap_m68k_trace("clear",0,0) == "OK")
+      b.frame = field
+      b.remaining = b.remaining - 1
+      if b.remaining == 0 then
+        assert(b.file:close()); b.file = nil
+        b.last = close
+      else
+        b.open = debugger:emucap_m68k_trace("start",field,131072)
+        assert(b.open:match("^%d+ "), "unavailable native opening fence")
+      end
+    end)
+    if not ok then
+      b.error = tostring(message)
+      if b.file then b.file:close(); b.file=nil end
+    end
+  end
   local next_frame_wait_deadline_ms
   local DEFAULT_FRAME_WAIT_DEADLINE_MS = 240000
   local MAX_FRAME_WAIT_COUNT = 5000
@@ -333,6 +380,13 @@ function emucap_gdbstub.startplugin()
       frame_owner.reason = payload == "OK" and "none"
         or payload:match("^DEADLINE:") and "host_deadline"
         or payload == "CANCELLED" and "cancelled" or "native_stop"
+    end
+    -- A packed native field callback can keep the single-threaded RSP server busy.
+    -- This private wakeup only schedules an owned framepoll; it cannot certify a stop.
+    if cold.batch and cold.batch.ready then
+      cold.batch.ready:write("1")
+      cold.batch.ready:close()
+      cold.batch.ready=nil
     end
     -- Preserve native breakpoint attribution as an asynchronous stop, not a second reply.
     if payload:match("^[ST]%x%x") then packet(socket, payload) end
@@ -544,6 +598,9 @@ function emucap_gdbstub.startplugin()
       finish_pending_reset_reply("E05")
       return
     end
+    if cpu.debug and cpu.debug.emucap_invalidate_clock then
+      cpu.debug:emucap_invalidate_clock()
+    end
     if is_neogeo_profile then
       local stack_ok, stack_error = pcall(function()
         cpu.debug:callstack_enable(true)
@@ -551,6 +608,23 @@ function emucap_gdbstub.startplugin()
       end)
       if not stack_ok then
         print("emucap_gdbstub: native call stack unavailable " .. tostring(stack_error))
+      end
+    end
+    if cold.selected then
+      if not cold.initialized and cpu.debug and cpu.debug.emucap_m68k_trace then
+        cold.initialized = true
+        local screen = manager.machine.screens[":screen"]
+        if screen and screen:frame_number() == 0 and cpu.debug:emucap_m68k_trace("fence",0,0) == "OK"
+            and cpu.debug:emucap_m68k_trace("position",0,0) == "0 0 0 1" then
+          cold.sp = cpu.spaces.program:read_u32(0)
+          cold.pc = cpu.spaces.program:read_u32(4)
+          cold.qualified = true
+          cold.pristine = true
+          cold.owns_pause = true
+          emu.pause()
+        end
+      else
+        cold.pristine = false
       end
     end
     consolelog = debugger.consolelog
@@ -609,6 +683,23 @@ function emucap_gdbstub.startplugin()
     print("emucap_gdbstub: ready cpu=" .. cpu.shortname)
   end)
 
+  local function m68k_trace_available()
+    return is_neogeo_profile and cpu and cpu.shortname == "m68000" and cpu.debug
+      and cpu.debug.emucap_m68k_trace and cpu.debug:emucap_m68k_trace("available", 0, 0) == "OK"
+  end
+
+  local function sound_z80_debug()
+    local sound = is_neogeo_profile and manager.machine.devices and manager.machine.devices[":audiocpu"]
+    if sound and sound.shortname == "z80" and sound.debug and sound.debug.emucap_neoz80_trace
+        and sound.debug:emucap_neoz80_trace("available", 0, 0) == "OK" then return sound.debug end
+  end
+
+  local i386_retired_frame
+  local function i386_trace_available()
+    return mame_profile == "pc98" and cpu and cpu.shortname == "i386sx" and cpu.debug
+      and cpu.debug.emucap_i386_trace and cpu.debug:emucap_i386_trace("available", 0, 0) == "OK"
+  end
+
   stop_subscription = emu.add_machine_stop_notifier(function()
     if socket and (pending_save or pending_load or pending_settled_stop) then
       ack_packet(socket, "E17")
@@ -631,6 +722,13 @@ function emucap_gdbstub.startplugin()
   local function retire_transport(reason)
     running, hold_requested, control_unverified = false, true, true
     pcall(clear_frame_wait)
+    if m68k_trace_available() then
+      if cpu.debug.emucap_neopad_trace then cpu.debug:emucap_neopad_trace("clear", 0, 0, "") end
+      cpu.debug:emucap_m68k_trace("clear", 0, 0)
+    end
+    local sound = sound_z80_debug()
+    if sound then sound:emucap_neoz80_trace("clear", 0, 0) end
+    if i386_trace_available() then cpu.debug:emucap_i386_trace("clear", 0, 0) end
     if clear_inputs then pcall(clear_inputs) end
     if frame_owner and not frame_owner.result then
       frame_owner.result, frame_owner.reason = "interrupted", "transport_lost"
@@ -689,6 +787,9 @@ function emucap_gdbstub.startplugin()
   end)
 
   post_load_subscription = emu.add_machine_post_load_notifier(function()
+    if cpu and cpu.debug and cpu.debug.emucap_invalidate_clock then
+      cpu.debug:emucap_invalidate_clock()
+    end
     if is_neogeo_profile and cpu then
       local stack_ok, stack_error = pcall(function() cpu.debug:callstack_clear(false) end)
       if not stack_ok then
@@ -1141,6 +1242,7 @@ function emucap_gdbstub.startplugin()
   end
 
   current_frame = function()
+    if cold.selected then return cold.field end
     local screen = first_screen()
     if screen then
       local frame = screen.frame_number
@@ -1160,6 +1262,7 @@ function emucap_gdbstub.startplugin()
     -- This is a remaining callback count, not an absolute screen frame. MAME can reset the screen
     -- frame number during boot; an absolute target would then become unreachable and strand the
     -- pending request until its socket timeout.
+    cold:release_pause()
     frame_wait_target = frames
     frame_wait_requested = frames
     local deadline_ms = next_frame_wait_deadline_ms or DEFAULT_FRAME_WAIT_DEADLINE_MS
@@ -1179,6 +1282,35 @@ function emucap_gdbstub.startplugin()
   end
 
   frame_subscription = emu.add_machine_frame_notifier(function()
+    if cold.selected then
+      if not cold.initialized or not cpu then return end
+      local screen = manager.machine.screens[":screen"]
+      -- Repeated paused redraws can still report screen zero before execution.
+      if not manager.machine.paused and screen:frame_number() == cold.field
+          and cpu.debug:emucap_m68k_trace("position",0,0) == "OFF_FENCE" then
+        cold.field = cold.field + 1
+        cold.pristine = false
+      end
+    end
+    if m68k_trace_available() then
+      cpu.debug:emucap_m68k_trace("fence", current_frame(), 0)
+      cold:seal_field(cpu.debug, current_frame())
+      if cpu.debug.emucap_neopad_trace then
+        cpu.debug:emucap_neopad_trace("fence", current_frame(), 0, "")
+      end
+      local sound = sound_z80_debug()
+      if sound then sound:emucap_neoz80_trace("fence", current_frame(), 0) end
+      if sound and cpu.debug.emucap_neojoint_trace then
+        cpu.debug:emucap_neojoint_trace("fence", false, current_frame(), 0)
+        cpu.debug:emucap_neojoint_trace("fence", true, current_frame(), 0)
+        if cpu.debug.emucap_neo_transfer_trace then cpu.debug:emucap_neo_transfer_trace("fence",current_frame(),0) end
+      end
+    end
+    if i386_trace_available() then
+      local frame = current_frame()
+      cpu.debug:emucap_i386_trace("fence", frame, 0)
+      if i386_retired_frame ~= frame then i386_retired_frame = nil end
+    end
     tick_state_operation()
     if not frame_wait_target then
       return
@@ -1570,7 +1702,12 @@ function emucap_gdbstub.startplugin()
       end
     end
 
-    if name == "haltstate" then
+    if name == "m68kcoldposition" then
+      local ready = cold.pristine and manager.machine.paused and cold.field == 0
+        and cpu.debug:emucap_m68k_trace("position",0,0) == "0 0 0 1"
+      ack_packet(socket,ready and string.format("%d %d",cold.pc,cold.sp) or "OFF_FENCE")
+      return true
+    elseif name == "haltstate" then
       local frozen = manager.machine.paused and not running and not frame_wait_target
         and not frame_owner and not pending_settled_stop and not control_unverified
       ack_packet(socket, frozen and "frozen" or "running")
@@ -1632,6 +1769,192 @@ function emucap_gdbstub.startplugin()
     elseif name == "frame" then
       ack_packet(socket, tostring(current_frame()))
       return true
+    elseif name == "clocknewtimeline" then
+      if cpu and cpu.debug and cpu.debug.emucap_invalidate_clock and debugger.execution_state == "stop" then
+        cpu.debug:emucap_invalidate_clock()
+        ack_packet(socket, "CLOCK:invalidated")
+      else
+        ack_packet(socket, "E05")
+      end
+      return true
+    elseif name == "m68kpreviewidle" then
+      local idle = manager.machine.paused and not frame_wait_target and not frame_owner
+        and not release_input_frame and not next(active_input_fields)
+      ack_packet(socket, idle and "OK" or "BUSY")
+      return true
+    elseif name == "m68kburstarm" then
+      local count = tonumber(rest)
+      local path = os.getenv("EMUCAP_NEO_FRAME_TRANSFER")
+      if not cold.qualified or cold.batch or not path or not manager.machine.paused or not count
+          or math.type(count) ~= "integer" or count < 1 or count > 16 then
+        ack_packet(socket,"OFF_FENCE")
+      else
+        local open = cpu.debug:emucap_m68k_trace("position",0,0)
+        local file = open:match("^%d+ ") and io.open(path,"r+b")
+        local ready = file and io.open(path .. ".ready","r+b")
+        if ready then
+          cold.batch={file=file,ready=ready,remaining=count,frame=current_frame(),open=open}
+          ack_packet(socket,open)
+        else
+          if file then file:close() end
+          ack_packet(socket,"OFF_FENCE")
+        end
+      end
+      return true
+    elseif name == "m68kburstfinish" then
+      local batch = cold.batch
+      local ended = batch and not batch.error and batch.remaining == 0 and batch.last
+      ack_packet(socket,manager.machine.paused and ended or "TRACE_LOST")
+      return true
+    elseif name == "m68kburstrelease" then
+      cold:abort_batch()
+      ack_packet(socket,"OK")
+      return true
+    elseif name == "m68kpackedframe" then
+      -- Only the managed generation supplies this private path. Callers cannot select a file.
+      local path = os.getenv("EMUCAP_NEO_FRAME_TRANSFER")
+      if not cold.qualified or not path or path == "" or not manager.machine.paused then
+        ack_packet(socket,"OFF_FENCE")
+        return true
+      end
+      local sealed = cpu.debug:emucap_m68k_trace("finish",0,0)
+      local count = tonumber(sealed:match(" (%d+)$"))
+      if not count or count > 131072 then
+        ack_packet(socket,"TRACE_LOST")
+        return true
+      end
+      local file = io.open(path,"wb")
+      if not file then ack_packet(socket,"WRITE_FAILED");return true end
+      local ok = true
+      for offset=0,count-1,256 do
+        local n=math.min(256,count-offset)
+        local page=cpu.debug:emucap_m68k_trace("part",offset,n)
+        if #page ~= 192*n or not file:write(page) then ok=false;break end
+      end
+      local closed = file:close()
+      ack_packet(socket,ok and closed and sealed or "TRACE_LOST")
+      return true
+    elseif name == "m68kromidentity" then
+      ack_packet(socket, m68k_trace_available() and cpu.debug:emucap_m68k_trace("romidentity",0,0) or "UNAVAILABLE")
+      return true
+    elseif name:match("^neopadtrace") then
+      local command = name:match("^neopadtrace(%a+)$")
+      local first, count, plan = 0, 0, ""
+      if not (m68k_trace_available() and cpu.debug.emucap_neopad_trace) then
+        ack_packet(socket, "UNAVAILABLE")
+        return true
+      end
+      if command == "start" or command == "savedstart" then
+        local a, b, p = rest:match("^(%d+),(%d+),([0-9a-f%-]*)$")
+        first, count, plan = tonumber(a), tonumber(b), p
+        if not first or math.type(first) ~= "integer" or not count or math.type(count) ~= "integer"
+          or #plan > 5120 or (plan ~= "-" and (#plan % 5 ~= 0 or plan:find("[^0-9a-f]"))) then
+          ack_packet(socket, "BAD_TRACE_REQUEST")
+          return true
+        end
+      elseif command == "part" then
+        local a, b = rest:match("^(%d+),(%d+)$")
+        first, count = tonumber(a), tonumber(b)
+        if not first or math.type(first) ~= "integer" or not count or math.type(count) ~= "integer" then
+          ack_packet(socket, "BAD_TRACE_REQUEST")
+          return true
+        end
+      elseif not ({position=true,savedposition=true,clear=true,finish=true})[command] or rest ~= "" then
+        ack_packet(socket, "BAD_TRACE_REQUEST")
+        return true
+      end
+      if command ~= "clear" and not manager.machine.paused then
+        ack_packet(socket, "OFF_FENCE")
+      else
+        ack_packet(socket, cpu.debug:emucap_neopad_trace(command, first, count, plan))
+      end
+      return true
+    elseif name:match("^m68ktrace") or name:match("^neoz80trace") or name:match("^neojointtrace") or name:match("^neolatchtrace") or name:match("^neotransfertrace") then
+      local prefix, command = name:match("^(m68ktrace)(%a+)$")
+      if not prefix then prefix, command = name:match("^(neoz80trace)(%a+)$") end
+      if not prefix then prefix, command = name:match("^(neojointtrace)(%a+)$") end
+      if not prefix then prefix, command = name:match("^(neolatchtrace)(%a+)$") end
+      if not prefix then prefix, command = name:match("^(neotransfertrace)(%a+)$") end
+      local transfer = prefix == "neotransfertrace"
+      local joint = prefix == "neojointtrace" or prefix == "neolatchtrace"
+      local sound = prefix == "neoz80trace" and sound_z80_debug()
+      if not ({position=true, start=true, finish=true, part=true, clear=true, wordbranchstart=prefix == "m68ktrace", wordstart=prefix == "m68ktrace", wordpart=prefix == "m68ktrace", savedposition=prefix == "m68ktrace", savedstart=prefix == "m68ktrace", status=prefix == "neoz80trace"})[command] then
+        ack_packet(socket, "BAD_TRACE_REQUEST")
+        return true
+      end
+      if not m68k_trace_available() or (prefix == "neoz80trace" and not sound) or (joint and not cpu.debug.emucap_neojoint_trace) or (transfer and not cpu.debug.emucap_neo_transfer_trace) then
+        ack_packet(socket, "UNAVAILABLE")
+        return true
+      end
+      local first, count = 0, 0
+      if command == "start" or command == "savedstart" or command == "part" or command == "wordbranchstart" or command == "wordstart" or command == "wordpart" then
+        local a, b = rest:match("^(%d+),(%d+)$")
+        first, count = tonumber(a), tonumber(b)
+        if not first or not count or math.type(first) ~= "integer" or math.type(count) ~= "integer" then
+          ack_packet(socket, "BAD_TRACE_REQUEST")
+          return true
+        end
+      elseif rest ~= "" then
+        ack_packet(socket, "BAD_TRACE_REQUEST")
+        return true
+      end
+      if command ~= "clear" and not manager.machine.paused then
+        ack_packet(socket, "OFF_FENCE")
+      elseif transfer then
+        ack_packet(socket,cpu.debug:emucap_neo_transfer_trace(command,first,count))
+      elseif joint then
+        ack_packet(socket, cpu.debug:emucap_neojoint_trace(command, prefix == "neolatchtrace", first, count))
+      else
+        ack_packet(socket, sound and sound:emucap_neoz80_trace(command, first, count)
+          or cpu.debug:emucap_m68k_trace(command, first, count))
+      end
+      return true
+    elseif name == "i386harddiskstatus" then
+      ack_packet(socket, i386_trace_available() and cpu.debug:emucap_i386_trace("harddiskstatus",0,0) or "UNAVAILABLE")
+      return true
+    elseif name == "i386floppystatus" then
+      ack_packet(socket, i386_trace_available() and cpu.debug:emucap_i386_trace("floppystatus",0,0) or "UNAVAILABLE")
+      return true
+    elseif name == "i386romidentity" then
+      ack_packet(socket, i386_trace_available() and cpu.debug:emucap_i386_trace("romidentity",0,0) or "UNAVAILABLE")
+      return true
+    elseif name == "i386traceposition" or name == "i386tracestart" or name == "i386tracefinish"
+      or name == "i386tracepart" or name == "i386traceclear" then
+      if not i386_trace_available() then
+        ack_packet(socket, "UNAVAILABLE")
+        return true
+      end
+      local command = name:sub(10)
+      local first, count = 0, 0
+      if command == "start" or command == "part" then
+        local a, b = rest:match("^(%d+),(%d+)$")
+        first, count = tonumber(a), tonumber(b)
+        if not first or not count or math.type(first) ~= "integer" or math.type(count) ~= "integer" then
+          ack_packet(socket, "BAD_TRACE_REQUEST")
+          return true
+        end
+      elseif rest ~= "" then
+        ack_packet(socket, "BAD_TRACE_REQUEST")
+        return true
+      end
+      if command ~= "clear" and (not manager.machine.paused or i386_retired_frame ~= nil) then
+        ack_packet(socket, "OFF_FENCE")
+      else
+        ack_packet(socket, cpu.debug:emucap_i386_trace(command, first, count))
+      end
+      return true
+    elseif name == "clockregs" then
+      if not cpu or not cpu.debug or not cpu.debug.emucap_clock_sample then
+        ack_packet(socket, "E05")
+      elseif debugger.execution_state == "stop" then
+        ack_packet(socket, cpu.shortname .. ";" .. cpu.debug:emucap_clock_sample() .. ";" .. regs_payload(regmaps[cpu.shortname]))
+      elseif is_neogeo_profile and manager.machine.paused then
+        -- A settled screen park has stable live registers. Its last debugger hook can precede this park.
+        ack_packet(socket, cpu.shortname .. ";NO_SAMPLE;" .. regs_payload(regmaps[cpu.shortname]))
+      else
+        ack_packet(socket, "E05")
+      end
+      return true
     elseif name == "features" then
       local space = cpu and cpu.spaces["program"]
       local video = manager.machine.video
@@ -1639,6 +1962,37 @@ function emucap_gdbstub.startplugin()
       if not is_neogeo_profile or native_state_io_available() then
         features[#features + 1] = "owned_frames_v1"
         features[#features + 1] = "halt_state_v1"
+      end
+      if m68k_trace_available() then
+        features[#features + 1] = "neogeo_m68k_dispatch_v1"
+        if cpu.debug:emucap_m68k_trace("wordbranchavailable", 0, 0) == "OK" then
+          features[#features + 1] = "neogeo_m68k_branch_operands_v1"
+        end
+        if cpu.debug:emucap_m68k_trace("wordavailable", 0, 0) == "OK" then
+          features[#features + 1] = "neogeo_m68k_consumed_bcc_v1"
+        end
+        if native_state_io_available() and native_raster_state_available()
+          and cpu.debug:emucap_m68k_trace("savedavailable", 0, 0) == "OK" then
+          features[#features + 1] = "neogeo_m68k_saved_v1"
+          if cold.selected and cold.qualified then features[#features+1] = "neogeo_m68k_cold_v1"; features[#features+1] = "neogeo_m68k_burst_v1" end
+          if cpu.debug.emucap_neopad_trace and cpu.debug:emucap_neopad_trace("available", 0, 0, "") == "OK" then
+            features[#features + 1] = "neogeo_controller_read_v1"
+          end
+        end
+        if sound_z80_debug() then features[#features + 1] = "neogeo_z80_dispatch_v1" end
+        if sound_z80_debug() and cpu.debug.emucap_neojoint_trace
+          and cpu.debug:emucap_neojoint_trace("available", false, 0, 0) == "OK" then
+          features[#features + 1] = "neogeo_joint_dispatch_v1"
+          if cpu.debug.emucap_neo_transfer_trace and cpu.debug:emucap_neo_transfer_trace("available",0,0) == "OK" then
+            features[#features+1] = "neogeo_sound_transfer_v1"
+          end
+        end
+      end
+      if i386_trace_available() then
+        features[#features + 1] = "pc98_i386_dispatch_v1"
+      end
+      if cpu and cpu.debug and cpu.debug.emucap_clock_sample then
+        features[#features + 1] = "cpu_hook_clock_v1"
       end
       features[#features + 1] = "operation_deadline_v1"
       if native_state_io_available() then
@@ -2521,6 +2875,7 @@ function emucap_gdbstub.startplugin()
         -- 머신이 1명령 진행하고 debugger가 재정지 → note_stop이 is_new_stop(running=true)로 S05 응답 + 다시 emu.pause로
         -- 홀드한다. 응답을 여기서 보내지 않는다(note_stop이 step 완료 후 정확히 1회 보냄 = 사후관측 가능).
         hold_requested = true  -- step 완료(temp BP 스톱) 후 홀드 의도 → note_stop이 홀드(부팅 temp BP와 구분)
+        cold:release_pause()
         cpu.debug:step()
         running = true
       else
@@ -2529,6 +2884,7 @@ function emucap_gdbstub.startplugin()
     elseif cmd == "c" then
       if #payload == 1 then
         if not socket:ack() or not socket:flush() then return end
+        cold:release_pause()
         hold_requested = false  -- 재개 — 이후 내부/자동 스톱은 홀드 말고 넘긴다(user BP만 note_breakpoint가 홀드)
         cpu.debug:go()
         running = true
@@ -2580,8 +2936,25 @@ function emucap_gdbstub.startplugin()
     finishload = true, regload = true, reset = true, resetsync = true, mediachange = true,
   }
 
+  -- An edit can replace architectural or media state without moving the
+  -- oscillator. Peers must see another actual screen frame before rearming.
+  local i386_mutations = {
+    M=true, G=true, s=true, c=true, press=true, pointermove=true,
+    stateload=true, load=true, loadsync=true, loaditems=true, loadpixels=true,
+    finishload=true, regload=true, reset=true, resetsync=true, mediachange=true,
+    clocknewtimeline=true,
+  }
+
   handle_payload_safely = function(payload)
     local operation = request_operation(payload)
+    if cold.pristine and i386_mutations[operation] then cold.pristine = false end
+    if i386_mutations[operation] and m68k_trace_available() then
+      cpu.debug:emucap_m68k_trace("savedinvalidate", 0, 0)
+    end
+    if i386_mutations[operation] and i386_trace_available() then
+      i386_retired_frame = current_frame()
+      cpu.debug:emucap_i386_trace("clear", 0, 0)
+    end
     if boundary_operations[operation] then
       boundary_seq = boundary_seq + 1
     end

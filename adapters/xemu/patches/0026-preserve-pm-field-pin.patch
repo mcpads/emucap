@@ -1,0 +1,67 @@
+--- a/hw/xbox/acpi_xbox.h
++++ b/hw/xbox/acpi_xbox.h
+@@ -29,6 +29,7 @@
+     MemoryRegion io_gpe;
+     MemoryRegion io_gpio;
+ 
++    bool field_pin;
+     qemu_irq irq;
+ } XBOX_PMRegs;
+ 
+--- a/hw/xbox/acpi_xbox.c
++++ b/hw/xbox/acpi_xbox.c
+@@ -47,16 +47,15 @@
+ 
+ #define XBOX_PM_GPIO_ASPECT_RATIO 0x16
+ 
+-static int field_pin;
+-
+ static uint64_t xbox_pm_gpio_read(void *opaque, hwaddr addr, unsigned width)
+ {
++    XBOX_PMRegs *pm = opaque;
+     uint64_t r = 0;
+     switch (addr) {
+     case 0:
+         /* field pin from tv encoder? */
+-        field_pin = (field_pin + 1) & 1;
+-        r = field_pin << 5;
++        pm->field_pin = !pm->field_pin;
++        r = pm->field_pin << 5;
+         break;
+     default:
+         break;
+@@ -162,6 +161,7 @@
+ {
+     XBOX_PMRegs *pm = opaque;
+ 
++    pm->field_pin = false;
+     acpi_pm1_evt_reset(&pm->acpi_regs);
+     acpi_pm1_cnt_reset(&pm->acpi_regs);
+     acpi_pm_tmr_reset(&pm->acpi_regs);
+--- a/hw/xbox/xbox_pci.c
++++ b/hw/xbox/xbox_pci.c
+@@ -420,13 +420,23 @@
+     acpi_send_gpe_event(&s->pm.acpi_regs, s->pm.irq, ev);
+ }
+ 
++static int xbox_lpc_pre_load(void *opaque)
++{
++    XBOX_LPCState *s = opaque;
++    /* Version 1 did not store the pin. Use the device reset phase. */
++    s->pm.field_pin = false;
++    return 0;
++}
++
+ static const VMStateDescription vmstate_xbox_lpc = {
+     .name = "xbox-lpc",
+-    .version_id = 1,
++    .pre_load = xbox_lpc_pre_load,
++    .version_id = 2,
+     .minimum_version_id = 1,
+     .fields = (VMStateField[]) {
+         VMSTATE_PCI_DEVICE(dev, XBOX_LPCState),
+         VMSTATE_STRUCT(pm, XBOX_LPCState, 0, vmstate_xbox_pm, XBOX_PMRegs),
++        VMSTATE_BOOL_V(pm.field_pin, XBOX_LPCState, 2),
+         VMSTATE_END_OF_LIST()
+     },
+ };

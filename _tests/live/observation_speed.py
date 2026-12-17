@@ -21,7 +21,8 @@ from support import McpProcess  # noqa: E402
 class Witness:
     def __init__(self, out, env, binary=None):
         self.out = out
-        self.rows = []
+        self.log_path = out / 'requests.jsonl'
+        self._last_seconds = None
         name = 'emucap-mcp.exe' if os.name == 'nt' else 'emucap-mcp'
         self.process = McpProcess(binary or ROOT / 'target/release' / name, env, out / 'mcp-stderr.log')
         self.revision = None
@@ -30,8 +31,12 @@ class Witness:
         started = time.perf_counter()
         response = self.process.request('tools/call', {'name': name, 'arguments': arguments or {}}, timeout=300)
         elapsed = time.perf_counter() - started
-        self.rows.append({'tool': name, 'arguments': arguments, 'seconds': elapsed, 'response': response})
-        (self.out / 'requests.json').write_text(json.dumps(self.rows, indent=2))
+        row = {'tool': name, 'arguments': arguments, 'seconds': elapsed, 'response': response}
+        # Close each append before returning: evidence survives later witness/process failure
+        # without retaining responses or a file descriptor for the session lifetime.
+        with self.log_path.open('a', encoding='utf-8') as log:
+            log.write(json.dumps(row, separators=(',', ':')) + '\n')
+        self._last_seconds = elapsed
         failed = bool(response.get('error') or response.get('result', {}).get('isError'))
         if not failed and name in ('launch', 'reset', 'load_state'):
             self.revision = None
@@ -42,8 +47,29 @@ class Witness:
         assert failed == error, content
         return content
 
+    def launch_frozen(self, system, content, *, media_members=(), freeze_after_attach=False, execution_profile=None):
+        """Return frozen. Frame-origin campaigns can park after attaching to a running host."""
+        args = dict(system=system, content_path=str(content.resolve()))
+        if media_members:
+            plan = self.call("launch_plan", args)
+            assert plan["indirect_media"]["state"] == "review_required", plan
+            follow = plan["next_action"]["then_call"]
+            approved = follow["arguments"]["indirect_media_approval"]["members"]
+            assert sorted(approved) == sorted(media_members), approved
+            plan = self.call(follow["tool"], follow["arguments"])
+            assert plan["ready_to_launch"], plan
+            args = plan["preferred_launcher"]["args"]
+        if execution_profile is not None:
+            args["execution_profile"] = execution_profile
+        launch = self.call("launch", dict(args, start_frozen=not freeze_after_attach, sound=False, display=False))
+        if freeze_after_attach and self.call("status")["state"] != "frozen":
+            self.call("pause")
+        return launch
+
     def seconds(self):
-        return self.rows[-1]['seconds']
+        if self._last_seconds is None:
+            raise RuntimeError('no completed request timing is available')
+        return self._last_seconds
 
     def speed(self, arguments, error=False):
         if self.revision is None:
@@ -90,8 +116,11 @@ def derive_ranges(capability):
 
 def check_batch(w, ranges, rejected, groups):
     before = w.call('get_state', {'groups': groups})
-    single = [w.call('read_memory', r)['hex'] for r in ranges]
-    single_seconds = sum(row['seconds'] for row in w.rows[-len(ranges):])
+    single = []
+    single_seconds = 0.0
+    for r in ranges:
+        single.append(w.call('read_memory', r)['hex'])
+        single_seconds += w.seconds()
     batch = w.call('read_memory_batch', {'ranges': ranges})
     batch_seconds = w.seconds()
     assert [r['hex'] for r in batch['reads']] == single, (batch, single)

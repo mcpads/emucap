@@ -173,6 +173,34 @@ if [ -z "$raw_bin" ] || [ ! -f "$raw_bin" ] || [ ! -x "$raw_bin" ]; then
   exit 1
 fi
 
+write_build_metadata() {
+  python3 - "$WORK/emucap-mame-build.json" "$1" "${2:-}" "$URL" "$TAG" "$ACTUAL_SHA256" "$ACTUAL_PATCHSET_SHA256" <<'PYMETA'
+import hashlib
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+destination, executable, wrapper, upstream, tag, archive, patches = sys.argv[1:]
+def digest(path):
+    with open(path, "rb") as stream:
+        h = hashlib.sha256()
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            h.update(block)
+        return h.hexdigest()
+
+metadata = {"upstream": upstream, "commit": tag + "@sha256:" + archive,
+            "patchset_sha256": patches, "binary_sha256": digest(executable)}
+if wrapper:
+    metadata["wrapper_sha256"] = digest(wrapper)
+with tempfile.NamedTemporaryFile(mode="w", dir=Path(destination).parent, delete=False) as output:
+    json.dump(metadata, output, indent=2)
+    output.write("\n")
+os.replace(output.name, destination)
+PYMETA
+}
+
 case "$(uname -s)" in
   MINGW*|MSYS*)
     # The Windows managed launcher starts an executable, not the Unix wrapper.
@@ -180,6 +208,7 @@ case "$(uname -s)" in
       safe_rm_rf_under_work "$WORK/mame.exe"
     fi
     cp "$raw_bin" "$WORK/mame.exe"
+    write_build_metadata "$WORK/mame.exe"
     echo "$BUILD_LABEL build ready: $WORK/mame.exe, source=$SRC"
     exit 0
     ;;
@@ -201,4 +230,5 @@ export EMUCAP_MAME_RAW_BIN="\${EMUCAP_MAME_RAW_BIN:-\$DIR/mame.raw}"
 exec "$HERE/mame-headless.sh" "\$@"
 EOF
 chmod +x "$WRAPPER"
+write_build_metadata "$raw_bin" "$WRAPPER"
 echo "$BUILD_LABEL build ready: $WRAPPER (safe wrapper), $RAW_LINK (raw binary), source=$SRC"
