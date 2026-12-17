@@ -209,8 +209,20 @@ try {
     if (-not $Binary) { throw "Mesen build completed without Mesen.exe under bin/win-x64/Release" }
 
     $Metadata = Join-Path $Binary.DirectoryName "emucap-mesen-build.json"
-    Invoke-Native $DotNet.Source @("run", "--project", (Join-Path $Here "build-metadata/BuildMetadata.csproj"), "--configuration", "Release", "--",
-        $Binary.FullName, $MesenRepo, $MesenTag, $MesenCommit, $MesenHostApi, $MesenPatchsetHash)
+    # dotnet resolves global.json from the working directory, even for an
+    # absolute --project. Use the same .NET 8 SDK as the native solution.
+    Push-Location -LiteralPath (Join-Path $Source "UI")
+    try {
+        $SelectedSdk = & $DotNet.Source --version
+        if ($LASTEXITCODE -ne 0 -or $SelectedSdk -ne $SdkVersion) {
+            throw "Expected .NET SDK $SdkVersion for Mesen metadata, found $SelectedSdk"
+        }
+        Invoke-Native $DotNet.Source @("run", "--project", (Join-Path $Here "build-metadata/BuildMetadata.csproj"),
+            "--configuration", "Release", "--",
+            $Binary.FullName, $MesenRepo, $MesenTag, $MesenCommit, $MesenHostApi, $MesenPatchsetHash)
+    } finally {
+        Pop-Location
+    }
 
     Write-Host "OK: $($Binary.FullName)"
     Write-Host "metadata: $Metadata"

@@ -1207,13 +1207,13 @@ async fn admitted_dump_directory_reaches_adapter_with_canonical_fresh_path() {
     );
     assert_eq!(std::fs::read(output.join("main.bin")).unwrap(), b"dump");
     assert!(output.join("state.json").is_file());
-    assert!(body_text(&result).contains(
-        std::fs::canonicalize(export_dir.path())
+    let body: serde_json::Value = serde_json::from_str(&body_text(&result)).unwrap();
+    assert_eq!(
+        body["path"],
+        serde_json::json!(std::fs::canonicalize(export_dir.path())
             .unwrap()
-            .join("dump")
-            .to_string_lossy()
-            .as_ref()
-    ));
+            .join("dump"))
+    );
 }
 
 #[test]

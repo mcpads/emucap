@@ -110,6 +110,7 @@ PATCHES=(
   "$HERE/patches/0028-record-xid-port-zero-reports.patch"
   "$HERE/patches/0029-retain-controlled-cold-dispatch.patch"
   "$HERE/patches/0030-observe-pic3-delivery.patch"
+  "$HERE/patches/0031-pin-macos-arm64-dependency-downloads.patch"
 )
 ACTUAL_PATCHSET_SHA256="$(for source_patch in "${PATCHES[@]}"; do cat "$source_patch"; done |
   if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi |

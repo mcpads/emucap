@@ -206,8 +206,12 @@ case "$(uname -s)" in
       '$ErrorActionPreference="Stop"; New-Item -ItemType Junction -Path $env:EMUCAP_MEDNAFEN_INCLUDE -Target $env:EMUCAP_MEDNAFEN_SOURCE | Out-Null'
     ;;
 esac
+# Only these three patched upstream files use CRLF. MSYS2 patch can strip
+# the input CRs independently of the source files. Normalize both streams
+# after verifying the pinned bytes, leaving the original archive and patch intact.
+perl -pi -e 's/\r$//' "$SRC/src/md/genio.h" "$SRC/src/md/memvdp.cpp" "$SRC/src/md/memz80.cpp"
 for patch_path in "${PATCH_PATHS[@]}"; do
-  patch -d "$SRC" -p1 < "$HERE/$patch_path"
+  perl -pe 's/\r$//' "$HERE/$patch_path" | patch -d "$SRC" -p1
 done
 
 # 3. emucap 소켓 클라이언트
