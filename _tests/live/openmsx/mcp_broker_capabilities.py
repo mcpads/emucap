@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import queue
 import shutil
 import subprocess
 import sys
@@ -68,6 +69,16 @@ def begin_tap(witness, out, port, button, label, percent):
         record = read_runtime_record(records[0])
         if record.get('temporal_operation') and record.get('last_method') == 'set_input':
             break
+        try:
+            line = process.responses.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            response = json.loads(line)
+            if response.get('id') == request_id:
+                body = response.get('result', {}).get('structuredContent') or {}
+                reason = response.get('error') or body.get('error') or body.get('status')
+                raise AssertionError(f'{label} tap ended before cancellation: {str(reason)[:500]}')
         assert time.monotonic() < deadline, record
         time.sleep(.005)
     # At 1%, 120 frames cannot finish during this observation interval.

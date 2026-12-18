@@ -123,7 +123,9 @@ def run(a, d, frames):
         expected = set(CLASSES + ["ps2_ee_instruction_block"])
         if "external_save_alignment" in status["recording_capability"]["origins"]:
             expected.add("ps2_ee_save_fence")
-        assert classes == expected
+        if status["recording_capability"].get("poll_replay") == "pcsx2_sio2_pad0_replay_v1":
+            expected.update(("ps2_sio2_pad_response", "ps2_sio2_pad_fence"))
+        assert classes == expected, (classes, expected)
         frame = status["recording"]["frame"]
         assert isinstance(frame, int) and frame < a.start_frame, (frame, a.start_frame)
         while frame < a.start_frame:

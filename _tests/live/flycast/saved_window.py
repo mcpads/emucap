@@ -35,6 +35,9 @@ def launch(args, name, *, marked=True):
         env.pop(key, None)
     if args.native:
         env.update(FLYCAST_APP=str(args.native), EMUCAP_EMU_HOME=str(folder / "home"))
+    # The source and restore generations share only the witness output directory.
+    env.setdefault("EMUCAP_EXPORT_ROOT", str(args.output.absolute()))
+    env.setdefault("EMUCAP_MEMORY_IMPORT_ROOT", str(args.output.absolute()))
     w = Witness(folder, env, args.bin / "emucap-mcp")
     session = None
     try:

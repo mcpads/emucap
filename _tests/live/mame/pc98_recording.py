@@ -2,6 +2,7 @@
 """Qualify the pc9801rs MAME producer on a generated dual-floppy or a local raw HDI."""
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -251,6 +252,7 @@ def run(args, d, primary, second, frames):
         for drive in host["runtime_components"]["media"]:
             assert drive["sha256"] in before.values()
         loss = None
+        media_check = None
         if len(frames) > 1:
             partial = record(1, limits={"max_events": 4})
             m = json.loads((Path(partial["bundle_path"]) / "manifest.json").read_text())
@@ -273,20 +275,45 @@ def run(args, d, primary, second, frames):
             loss = m["loss"]
             if second:
                 target = mounted["flop2"]
+                assert not target.samefile(second) and sha(target) == before[str(second)]
                 original = target.read_bytes()
-                with target.open("r+b") as f:
-                    f.seek(100)
-                    f.write(bytes([original[100] ^ 1]))
-                assert "drive" in json.dumps(record(1, True)).lower()
-                target.write_bytes(original)
+                altered = bytes([original[100] ^ 1])
+                try:
+                    writable = target.open("r+b")
+                except PermissionError as error:
+                    # Windows MAME can hold the staged disk without FILE_SHARE_WRITE.
+                    if os.name != "nt" or error.errno != errno.EACCES or getattr(error, "winerror", None) not in (None, 32):
+                        raise
+                    assert sha(target) == before[str(second)]
+                    media_check = "locked_then_replaced"
+                else:
+                    media_check = "in_place"
+                    try:
+                        with writable:
+                            writable.seek(100)
+                            writable.write(altered)
+                        assert sha(target) != before[str(second)]
+                        assert "drive" in json.dumps(record(1, True)).lower()
+                    finally:
+                        target.write_bytes(original)
+                    assert sha(target) == before[str(second)]
                 w.call("change_media", dict(device="flop2", eject=True))
                 assert "media" in json.dumps(record(1, True)).lower()
+                if media_check == "locked_then_replaced":
+                    changed = d / "altered.d88"
+                    with changed.open("xb") as f:
+                        f.write(original[:100] + altered + original[101:])
+                    assert sha(changed) != before[str(second)]
+                    w.call("change_media", dict(device="flop2", path=str(changed)))
+                    assert "media" in json.dumps(record(1, True)).lower()
+                    w.call("change_media", dict(device="flop2", eject=True))
                 w.call("change_media", dict(device="flop2", path=str(second)))
                 assert "media" in json.dumps(record(1, True)).lower()
         return dict(
             campaign=proof,
             windows=windows,
             loss=loss,
+            media_check=media_check,
             attached=host["runtime_components"]["media"],
         )
     finally:

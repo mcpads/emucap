@@ -15,6 +15,9 @@ def run(args, out, media, save, create, untraced=False):
     out.mkdir()
     env = dict(os.environ, EMUCAP_EMU_HOME=str(out / "home"),
                EMUCAP_PORT=str(free_port()), FLYCAST_APP=str(args.flycast))
+    # The source and restore generations share only the witness output directory.
+    env.setdefault("EMUCAP_EXPORT_ROOT", str(save.parent.absolute()))
+    env.setdefault("EMUCAP_MEMORY_IMPORT_ROOT", str(save.parent.absolute()))
     w = Witness(out, env, args.mcp)
     launch = None
     try:

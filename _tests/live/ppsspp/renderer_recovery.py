@@ -2,7 +2,7 @@
 """Exercise PPSSPP preflight rejection and late apply failure through managed Control.
 
 Use the depth PRX from psp-dispatch-fixture.py --renderer and the dependencies
-of psp-render-restore.py. Runs the GUI in a fresh private generation.
+of psp-render-restore.py. Defaults to the GUI. A headless run still requires renderer images.
 """
 import argparse
 import hashlib
@@ -43,10 +43,10 @@ def stop_checked(session, out, name):
     return receipt
 
 
-def check(w, session, out, native):
+def check(w, session, out, native, *, display=True):
     status = session.start()
     launch_id = session.launch["launch_id"]
-    assert session.launch["display"]
+    assert session.launch["display"] is display
     w.speed({"mode": "unlimited"})
     warmup(w, status, 10)
     origin = out / "origin.ppst"
@@ -92,6 +92,7 @@ def main():
     parser.add_argument("--expected-build", required=True)
     parser.add_argument("--fixture", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--headless", action="store_true", help="exercise the packaged offscreen renderer")
     args = parser.parse_args()
     if not __debug__:
         parser.error("run without Python optimization")
@@ -114,16 +115,16 @@ def main():
         if plan.get("next_action", {}).get("kind") == "review_input":
             plan = w.call("launch_plan", plan["next_action"]["then_call"]["arguments"])
         assert plan["ready_to_launch"], plan
-        launch = dict(plan["preferred_launcher"]["args"], display=True, start_frozen=False, sound=False)
+        launch = dict(plan["preferred_launcher"]["args"], display=not args.headless, start_frozen=False, sound=False)
         session = Session(w, launch)
-        result = check(w, session, out, native)
+        result = check(w, session, out, native, display=not args.headless)
     finally:
         try:
             if session and session.launch:
                 stop_checked(session, out, "stop.json")
         finally:
             w.process.close()
-    (out / "result.json").write_text(json.dumps(dict(result, build=build, fixture=digest), indent=2))
+    (out / "result.json").write_text(json.dumps(dict(result, build=build, fixture=digest, display=not args.headless), indent=2))
 
 
 if __name__ == "__main__":
