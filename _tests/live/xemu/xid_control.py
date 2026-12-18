@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import struct
 import subprocess
+import sys
 import tempfile
 
 from instruction_count import ROOT, Witness, fixture, free_port
@@ -23,7 +24,10 @@ def run(args, work):
     observed = []
     try:
         w.process.initialize()
-        session = w.launch_frozen("xbox", disc, execution_profile="instruction_recording")
+        # The XID report is observable under ordinary control on every host.
+        # Keep exercising the recording profile where it is available.
+        profile = "instruction_recording" if sys.platform == "darwin" else None
+        session = w.launch_frozen("xbox", disc, execution_profile=profile)
         assert session["launched"]
         w.call("step", {"unit": "instructions", "count": 4})
         w.call("write_memory", {"memory_type": "main", "address": 0x700, "hex": code.read_bytes().hex()})
