@@ -18,15 +18,20 @@ from observation_speed import ROOT, Witness, free_port
 
 
 @contextmanager
-def launch(args, work):
+def launch(args, work, *, import_root=None):
     work.mkdir()
+    # Each session has its own home. The witness shares saves between those
+    # sessions inside its fresh scratch directory. Keep explicit user roots.
+    scratch = work.parent.absolute()
     env = host_environment(
         args.binary,
+        import_root=import_root or scratch,
         EMUCAP_PORT=str(free_port()),
         EMUCAP_REPO_ROOT=str(ROOT),
         EMUCAP_EMU_HOME=str(work / "home"),
         EMUCAP_MEDNAFEN_FIRMWARE=str(args.bios.parent),
     )
+    env.setdefault("EMUCAP_EXPORT_ROOT", str(scratch))
     w = Witness(work, env, args.bin / "emucap-mcp")
     try:
         w.process.initialize()

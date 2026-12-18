@@ -100,7 +100,7 @@ def run(a, t):
         refs = []
         windows = []
         off = 0
-        with saved.launch(a, folder) as (w, host):
+        with saved.launch(a, folder, import_root=mark.parent) as (w, host):
             for count in part:
                 cap = w.call("status")["capability_revision"]
                 args = dict(
