@@ -8,6 +8,8 @@ Release compatibility is defined in [COMPATIBILITY.md](COMPATIBILITY.md).
   Mednafen. The Windows packages include SDL3 when SDL2 loads it at run
   time. Mesen requests UTF-8 for paths passed to its Lua runtime. Mednafen uses the
   decoded path for saves, restores, probes and memory dumps.
+- The Windows DeSmuME CLI passes only the cartridge filename under
+  `fat:/` to the DS guest. Use matching filenames for cross-host traces.
 - Keep the Windows NP2kai runtime with its private core copy and load the
   packaged SDL3 for Mupen64Plus. Both use the package file hashes. N64
   screenshots now wait for completion on the rendered frame clock.
