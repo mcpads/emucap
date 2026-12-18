@@ -184,6 +184,21 @@ impl XmlControl {
         Ok(control)
     }
 
+    // The native reply-loss test disconnects only its own child. A Windows
+    // process ID is not an MSYS process ID. Retain the exact child handle.
+    #[cfg(all(windows, test))]
+    pub(super) fn test_disconnect(&self) -> impl FnOnce() -> bool + Send + 'static {
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+        use windows_sys::Win32::System::Threading::TerminateProcess;
+
+        let child = self.child.as_handle().try_clone_to_owned().unwrap();
+        move || {
+            // SAFETY: the owned handle duplicates this test's openMSX process
+            // handle and remains valid throughout the call, even after exit.
+            unsafe { TerminateProcess(child.as_raw_handle(), 1) != 0 }
+        }
+    }
+
     fn shutdown(&mut self) {
         if self.finished {
             return;

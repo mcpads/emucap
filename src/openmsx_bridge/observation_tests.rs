@@ -588,16 +588,24 @@ proc ::emucap::restore_policy {{args}} {{
                 .set_command_deadline(Some(Instant::now() + Duration::from_secs(1)));
             let disconnect = if fault == "disconnect" {
                 let proof = proof.clone();
-                let pid = bridge.child_pid();
+                #[cfg(windows)]
+                let disconnect_child = bridge.control.test_disconnect();
+                #[cfg(not(windows))]
+                let disconnect_child = {
+                    let pid = bridge.child_pid();
+                    move || {
+                        std::process::Command::new("kill")
+                            .args(["-KILL", &pid.to_string()])
+                            .status()
+                            .unwrap()
+                            .success()
+                    }
+                };
                 Some(std::thread::spawn(move || {
                     let deadline = Instant::now() + Duration::from_secs(3);
                     while Instant::now() < deadline {
                         if fs::read_to_string(&proof).is_ok_and(|s| s.ends_with('\n')) {
-                            return std::process::Command::new("kill")
-                                .args(["-KILL", &pid.to_string()])
-                                .status()
-                                .unwrap()
-                                .success();
+                            return disconnect_child();
                         }
                         std::thread::sleep(Duration::from_millis(2));
                     }
