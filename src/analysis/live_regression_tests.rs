@@ -1212,3 +1212,14 @@ fn parse_observe_memory_rejects_zero_length() {
     let r = parse_observe_spec(Some("memory"), Some("w".into()), Some(0), Some(0));
     assert!(r.is_err());
 }
+
+#[test]
+fn composite_regression_never_falls_back_when_live_identity_is_unavailable() {
+    let mut link = DetReplayLink::new(&[]);
+    assert!(!rom_mismatch(&mut link, "legacy", regression_deadline()));
+    assert!(rom_mismatch(
+        &mut link,
+        &format!("sha256-{}", "0".repeat(64)),
+        regression_deadline()
+    ));
+}

@@ -959,9 +959,12 @@ pub enum RegressionAction {
         /// 판정 술어: memory_type:address:length:op:value
         #[arg(long)]
         predicate: String,
-        /// 케이스 ROM SHA-1 계산용 원본 경로
+        /// Original ROM or optical media descriptor
         #[arg(long)]
         rom: PathBuf,
+        /// For multi-file media, pin the managed get_rom_info rom_sha1 (sha256-…)
+        #[arg(long)]
+        content_id: Option<String>,
         #[arg(long, default_value = "absent")]
         expect: String,
     },

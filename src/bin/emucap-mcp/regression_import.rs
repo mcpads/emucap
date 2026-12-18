@@ -210,6 +210,24 @@ fn stage_state(
         MAX_SUITE_STATE_BYTES,
         "states",
     )?;
+    // Derive the sibling from the validated state ID. Read it via the same
+    // retained import directory and count it against the same suite budget.
+    let companion = format!("{name}.emucap.json");
+    match source.read_bounded_member(&companion, emucap::np2kai_adapter::MAX_STATE_SIDECAR_BYTES) {
+        Ok(sidecar) => {
+            add_bounded_total(
+                aggregate_state_bytes,
+                sidecar.len(),
+                MAX_SUITE_STATE_BYTES,
+                "states",
+            )?;
+            emucap::np2kai_adapter::validate_state_sidecar(&sidecar, &bytes)
+                .map_err(|error| format!("regression state sidecar rejected: {error}"))?;
+            write_new(&staged.join(companion), &sidecar)?;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("regression state sidecar import rejected: {error}")),
+    }
     write_new(&staged.join(name), &bytes)
 }
 

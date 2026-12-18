@@ -101,14 +101,17 @@ def main():
             if 'snapshot_key' in save_args:
                 assert reply.get('receipt_issued') is False, reply
                 save_args['snapshot_key'] = f'roundtrip-witness-{attempt}'
-            for _ in range(64):
-                w.call('step', {'unit': 'instructions', 'count': 1})
-                facts['instruction_steps_before_save'] = facts.get('instruction_steps_before_save', 0) + 1
+            # A halted handheld CPU can wait through many idle cycles for an
+            # interrupt. Cover the same longer intervals as observation_speed.
+            for count in (1, 1, 5, 23, 101, 499, 2003):
+                step = w.call('step', {'unit': 'instructions', 'count': count})
+                assert step['status'] == 'completed' and step['count'] == count, step
+                facts['instruction_steps_before_save'] = facts.get('instruction_steps_before_save', 0) + count
                 facts['halt_savestate_safe'] = w.call('status').get('halt_savestate_safe')
                 if facts['halt_savestate_safe'] is not False:
                     break
             else:
-                raise AssertionError('no safe halt after 64 instructions')
+                raise AssertionError('no safe instruction halt before save')
             reply, failed = w.call_result('save_state', save_args)
         assert not failed, reply
         facts['save_arguments'] = sorted(save_args)
@@ -145,9 +148,16 @@ def main():
             cli = ROOT / 'target/release/emucap'
             value = probed.get('hex') or probed.get('value') or ''
             suite = out / 'suite'
+            identity = []
+            if content.suffix.lower() in {'.cue', '.toc', '.ccd', '.m3u', '.gdi'}:
+                info = w.call('get_rom_info')
+                assert info.get('content_identity_binding') == 'prelaunch', info.keys()
+                assert info['rom_sha1'] == 'sha256-' + info['content_identity']['digest']
+                identity = ['--content-id', info['rom_sha1']]
+                facts['composite_binding'] = info['content_identity']['scope']
             subprocess.run([str(cli), 'regression', 'add', str(suite), '--id', 'saved', '--desc',
                             'state round-trip witness', '--from-savestate', str(saved),
-                            '--advance', '2', '--rom', str(content), '--expect', 'present',
+                            '--advance', '2', '--rom', str(content), *identity, '--expect', 'present',
                             '--predicate', f"{target['memory_type']}:{target['address']}:1:eq:0x{value[:2]}"],
                            check=True, capture_output=True, text=True)
             result = w.call('analysis', {'operation': 'regression_run',
@@ -155,6 +165,22 @@ def main():
             verdicts = [case.get('verdict') for case in result.get('cases', [])]
             assert verdicts == ['pass'], result
             facts['regression'] = verdicts
+            if identity:
+                # A stale graph pin must be refused even for an unchanged entry file.
+                path = suite / 'saved' / 'case.json'
+                original = path.read_bytes()
+                case = json.loads(original)
+                digest = case['rom']['sha1']
+                assert digest == info['rom_sha1']
+                case['rom']['sha1'] = digest[:-1] + ('0' if digest[-1] != '0' else '1')
+                try:
+                    path.write_text(json.dumps(case))
+                    failed = w.call('analysis', {'operation': 'regression_run',
+                                                'arguments': {'suite_dir': str(suite)}})
+                    assert [c['verdict'] for c in failed['cases']] == ['rom_mismatch'], failed
+                    facts['wrong_content_rejected'] = True
+                finally:
+                    path.write_bytes(original)
         facts['result'] = 'passed'
     finally:
         try:

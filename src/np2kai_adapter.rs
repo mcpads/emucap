@@ -34,7 +34,8 @@ const MAX_SYNC_FRAMES: u64 = crate::live::temporal::MAX_SYNC_ADVANCE_COUNT;
 const MAX_INPUT_PULSE_FRAMES: u64 = 120;
 const MAX_PENDING_EVENTS: usize = 256;
 const MAX_STATE_BYTES: u64 = crate::live::recording_capability::CORE_MAX_RECORDING_STATE_BYTES;
-const MAX_STATE_SIDECAR_BYTES: u64 = 96 * 1024;
+pub const MAX_STATE_SIDECAR_BYTES: u64 = 96 * 1024;
+pub use support::state_sidecar;
 const HOST_FEATURES: &[&str] = &["controlled_start"];
 const INSTRUCTION_STEP_FAILED: i32 = 0;
 const INSTRUCTION_STEP_EXECUTED: i32 = 1;
@@ -176,6 +177,23 @@ struct StateIdentity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rtc_conditions_sha256: Option<String>,
     state_sha256: String,
+}
+
+/// Admit a companion file for transport. The running core must still verify
+/// the exact media, firmware, build and execution profile at restore time.
+pub fn validate_state_sidecar(bytes: &[u8], state: &[u8]) -> std::io::Result<()> {
+    let identity: StateIdentity = serde_json::from_slice(bytes)?;
+    if identity.format != "np2kai-libretro-state"
+        || identity.system != "pc98"
+        || state.is_empty()
+        || identity.state_sha256 != hex::encode(Sha256::digest(state))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "NP2kai state sidecar does not identify the supplied state",
+        ));
+    }
+    Ok(())
 }
 
 pub struct Np2kaiHost {

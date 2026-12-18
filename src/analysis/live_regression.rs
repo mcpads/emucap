@@ -550,9 +550,27 @@ pub fn verify_determinism_prepared_core(
 }
 
 fn rom_mismatch(link: &mut dyn EmulatorLink, expected: &str, deadline: Instant) -> bool {
-    has_method(link, "get_rom_info")
-        && call_before_deadline(link, deadline, "get_rom_info", serde_json::json!({}))
-            .is_ok_and(|info| !rom_hash_matches(&info, expected))
+    let composite = expected.starts_with("sha256-");
+    if !has_method(link, "get_rom_info") {
+        return composite;
+    }
+    let Ok(info) = call_before_deadline(link, deadline, "get_rom_info", serde_json::json!({}))
+    else {
+        return composite;
+    };
+    if !composite {
+        return !rom_hash_matches(&info, expected);
+    }
+    // An explicit composite pin must never fall back to the entry hash or a
+    // layout-only emulator ID. Require the same binding as managed get_rom_info.
+    let identity = crate::live::runtime::RuntimeStore::discover().and_then(|store| {
+        store.bound_content_identity(
+            link.endpoint_port(),
+            link.capabilities().identity.launch_id.as_deref(),
+            info.get("path").and_then(serde_json::Value::as_str),
+        )
+    });
+    !matches!(identity, Ok(Some(identity)) if identity.tracking_id() == expected)
 }
 
 fn rom_hash_matches(info: &serde_json::Value, expected: &str) -> bool {

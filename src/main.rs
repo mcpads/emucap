@@ -1003,6 +1003,7 @@ fn main() -> anyhow::Result<()> {
                 anchor,
                 predicate,
                 rom,
+                content_id,
                 expect,
             } => commands::regression::add(
                 &suite_dir,
@@ -1015,6 +1016,7 @@ fn main() -> anyhow::Result<()> {
                 anchor.as_deref(),
                 &predicate,
                 &rom,
+                content_id.as_deref(),
                 &expect,
             ),
         },

@@ -58,22 +58,10 @@ pub(crate) fn content_identity_for_rom_info_with_store(
 ) -> std::io::Result<Option<emucap::content_identity::ContentIdentity>> {
     let observed_path = value.get("path").and_then(serde_json::Value::as_str);
     let observed_adapter = value.get("adapter").and_then(serde_json::Value::as_str);
-    if let (Some(port), Some(live_launch_id)) = (endpoint_port, live_launch_id) {
-        if let Some(current) = store.read_current(port)? {
-            if current.launch_id == live_launch_id {
-                if let Some(bound) = current.content_identity {
-                    if observed_path.is_some_and(|observed| {
-                        !emucap::content_identity::same_content_path(&current.content, observed)
-                    }) {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "managed adapter content path does not match its launch generation",
-                        ));
-                    }
-                    return Ok(Some(bound));
-                }
-            }
-        }
+    if let Some(identity) =
+        store.bound_content_identity(endpoint_port, live_launch_id, observed_path)?
+    {
+        return Ok(Some(identity));
     }
     let descriptor = observed_path
         .and_then(|path| Path::new(path).extension())

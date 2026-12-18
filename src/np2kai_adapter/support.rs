@@ -432,7 +432,7 @@ pub(super) fn write_new(path: &Path, data: &[u8]) -> Np2kaiResult<()> {
     Ok(())
 }
 
-pub(super) fn state_sidecar(path: &Path) -> PathBuf {
+pub fn state_sidecar(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(".emucap.json");
     PathBuf::from(name)

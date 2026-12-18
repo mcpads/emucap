@@ -249,3 +249,47 @@ fn regression_suite_state_aggregate_accepts_the_limit_and_rejects_one_more_byte(
         .expect_err("the aggregate state limit must be enforced");
     assert!(error.contains("states exceeds"), "{error}");
 }
+
+#[test]
+fn regression_stages_np2kai_identity_only_for_the_matching_state() {
+    use sha2::{Digest, Sha256};
+    let imports = tempfile::tempdir().unwrap();
+    let source = imports.path().join("state-test");
+    let value = case(
+        "state-test",
+        Repro::Savestate {
+            state_sha1: "state-one".into(),
+            advance_frames: 2,
+        },
+    );
+    write_case(&source, &value);
+    let root = MemoryImportRoot::open(imports.path()).unwrap();
+    let file = source.join("state-one.mss");
+    let metadata = source.join("state-one.mss.emucap.json");
+    let data = serde_json::to_vec(&serde_json::json!({
+        "format": "np2kai-libretro-state", "system":"pc98", "target_os":"test",
+        "target_arch":"test", "media_sha256":"m", "firmware_sha256":"f",
+        "core_sha256":"c", "upstream_commit":"u", "patchset_sha256":"p",
+        "build_profile":"test", "frontend_build":"b",
+        "state_sha256":hex::encode(Sha256::digest(b"state")),
+    }))
+    .unwrap();
+    std::fs::write(&file, b"state").unwrap();
+    std::fs::write(&metadata, &data).unwrap();
+    let staged = stage_case(Some(&root), &source).unwrap();
+    assert_eq!(
+        std::fs::read(staged.path().join("state-one.mss.emucap.json")).unwrap(),
+        data
+    );
+    std::fs::write(&file, b"other").unwrap();
+    assert!(stage_case(Some(&root), &source).is_err());
+    std::fs::write(&file, b"state").unwrap();
+    std::fs::hard_link(&metadata, source.join("alias")).unwrap();
+    assert!(stage_case(Some(&root), &source).is_err());
+    std::fs::remove_file(source.join("alias")).unwrap();
+    std::fs::File::create(metadata)
+        .unwrap()
+        .set_len(emucap::np2kai_adapter::MAX_STATE_SIDECAR_BYTES + 1)
+        .unwrap();
+    assert!(stage_case(Some(&root), &source).is_err());
+}
