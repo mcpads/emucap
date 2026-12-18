@@ -2,6 +2,7 @@
 """Verify GameCube SI publications, saved VI replay and actual direct/periodic reply bytes."""
 
 import argparse
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import shutil
@@ -147,7 +148,15 @@ def run(a, tmp):
     summaries = {}
     for name, parts in [("baseline", [2]), ("split", [1, 1]), ("whole", [2])]:
         root = tmp / name
-        with launch(a, root) as (w, _):
+        # A sealed save can leave initial.state read-only on Windows. Let a
+        # dedicated TemporaryDirectory release the baseline after stop. The
+        # other two archives must stay available for the campaign comparison.
+        output = (
+            tempfile.TemporaryDirectory(prefix="baseline-", dir=tmp)
+            if name == "baseline"
+            else nullcontext(root)
+        )
+        with output as folder, launch(a, root) as (w, _):
             refs = []
             windows = []
             stream = []
@@ -159,7 +168,7 @@ def run(a, tmp):
                 parts_plan = list(plan_by_frame.values()) if len(parts) == 2 else [flat]
             assert len(parts_plan) == len(parts)
             for i, (fields, plan) in enumerate(zip(parts, parts_plan)):
-                ref = record(w, root, fields, save if i == 0 else None, plan)
+                ref = record(w, Path(folder), fields, save if i == 0 else None, plan)
                 rows, proof, man = read_archive(cli, ref)
                 assert proof["replayed"] == (len(rows) if plan is not None else 0)
                 if plan is not None:
@@ -217,8 +226,6 @@ def run(a, tmp):
             summaries[name] = summary
             if name == "baseline":
                 runtime = windows[0]["runtime"]
-        if name == "baseline":
-            shutil.rmtree(root)
     comparison = cli_json(cli, "compare-instruction-campaigns", *roots)
     assert (
         comparison["first"]["runtime"]["launch_id"]
