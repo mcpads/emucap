@@ -1,6 +1,6 @@
 //! Exact rendered-frame callback barrier for the N64 frontend.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,18 @@ pub(super) enum FrameGateTrigger {
     NextPoll,
     NextVi,
     ScreenshotCompleted,
+}
+
+impl FrameGateTrigger {
+    // Screenshots wait for a possibly later rendered frame. Poll and VI
+    // callbacks advance their own counters even when no frame is rendered.
+    pub(super) fn clock(self) -> (&'static str, &'static AtomicU64, bool) {
+        match self {
+            Self::NextFrame | Self::ScreenshotCompleted => ("frames", &FRAME_COUNT, true),
+            Self::NextPoll => ("input_polls", &super::poll::POLL_COUNT, false),
+            Self::NextVi => ("vertical_interrupts", &super::VI_COUNT, false),
+        }
+    }
 }
 
 #[derive(Default)]

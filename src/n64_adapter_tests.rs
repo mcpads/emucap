@@ -208,7 +208,13 @@ fn screenshot_gate_waits_for_completion_before_freezing_a_frame() {
         .unwrap_or_else(|error| error.into_inner());
     reset_frame_gate();
     SCREENSHOT_RESULT.store(-1, Ordering::Release);
-    arm_frame_gate(FrameGateTrigger::ScreenshotCompleted).unwrap();
+    let trigger = FrameGateTrigger::ScreenshotCompleted;
+    let (unit, counter, rendering) = trigger.clock();
+    assert!(rendering && unit == "frames" && std::ptr::eq(counter, &FRAME_COUNT));
+    arm_frame_gate(trigger).unwrap();
+    frame::vi_callback(1);
+    frame::poll_callback(1);
+    assert!(!frame_gate_is_blocked());
 
     let first = std::thread::spawn(|| frame::frame_callback(0));
     first.join().unwrap();

@@ -664,15 +664,7 @@ impl Mupen64PlusHost {
     ) -> N64Result<Value> {
         require_r4300(params)?;
         self.require_frozen("callback step")?;
-        let rendering = first_trigger == FrameGateTrigger::NextFrame;
-        let (unit, counter) = match first_trigger {
-            FrameGateTrigger::NextFrame => ("frames", &FRAME_COUNT),
-            FrameGateTrigger::NextPoll => ("input_polls", &poll::POLL_COUNT),
-            FrameGateTrigger::NextVi => ("vertical_interrupts", &VI_COUNT),
-            FrameGateTrigger::ScreenshotCompleted => {
-                return Err(N64Error::BadParams("invalid callback step trigger".into()));
-            }
-        };
+        let (unit, counter, rendering) = first_trigger.clock();
         let clock = || counter.load(Ordering::Acquire);
         let vi_before = VI_COUNT.load(Ordering::Acquire);
         let public_before = self.public_frame();
