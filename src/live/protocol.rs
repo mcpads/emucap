@@ -131,7 +131,15 @@ pub(crate) fn read_ndjson_chunk(
     reader: &mut io::BufReader<std::net::TcpStream>,
     pending: &mut Vec<u8>,
 ) -> io::Result<Option<String>> {
-    // Temporal exchanges poll both ends of a reusable connection. On Windows,
+    read_socket_chunk(reader, pending, MAX_NDJSON_FRAME_BYTES)
+}
+
+pub(crate) fn read_socket_chunk(
+    reader: &mut io::BufReader<std::net::TcpStream>,
+    pending: &mut Vec<u8>,
+    max_payload_bytes: usize,
+) -> io::Result<Option<String>> {
+    // Both the initial hello and subsequent exchanges use a short poll. On Windows,
     // wait for readiness instead of repeatedly timing out a synchronous recv.
     // A previous read may already contain the terminal or cancellation ACK.
     #[cfg(windows)]
@@ -141,7 +149,7 @@ pub(crate) fn read_ndjson_chunk(
             crate::windows_socket::wait_readable(stream, timeout, "NDJSON")?;
         }
     }
-    read_ndjson_chunk_with_limit(reader, pending, MAX_NDJSON_FRAME_BYTES)
+    read_ndjson_chunk_with_limit(reader, pending, max_payload_bytes)
 }
 
 pub(crate) fn read_ndjson_chunk_with_limit(

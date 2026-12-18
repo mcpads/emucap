@@ -141,6 +141,9 @@ fn handshake_stream_with_stop(
     let deadline = std::time::Instant::now() + timeout.min(Duration::from_secs(5));
     let poll = timeout.min(Duration::from_millis(25));
     let port = stream.local_addr().map_err(io_to_link)?.port();
+    // Accepted sockets can inherit a nonblocking listener's mode. Apply
+    // the per-operation timeouts from the first exchange, including auth.
+    stream.set_nonblocking(false).map_err(io_to_link)?;
     let (stream, authenticated_launch_id) = super::producer_auth::authenticate_listener_stream(
         stream,
         expected_session_token,
@@ -150,7 +153,6 @@ fn handshake_stream_with_stop(
         stop,
     )
     .map_err(io_to_link)?;
-    stream.set_nonblocking(false).map_err(io_to_link)?;
     let mut writer = stream.try_clone().map_err(io_to_link)?;
     #[cfg(windows)]
     crate::windows_socket::prevent_inheritance(&writer).map_err(io_to_link)?;
@@ -200,7 +202,7 @@ fn handshake_stream_with_stop(
             .get_ref()
             .set_read_timeout(Some(read_budget))
             .map_err(|error| socket_config_error(reader.get_ref(), error))?;
-        match super::protocol::read_ndjson_chunk_with_limit(&mut reader, &mut pending, 64 * 1024) {
+        match super::protocol::read_socket_chunk(&mut reader, &mut pending, 64 * 1024) {
             Ok(Some(line)) => break line,
             Ok(None) => return Err(LinkError::NotConnected),
             Err(error) if is_timeout(&error) => continue,

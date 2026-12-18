@@ -125,3 +125,32 @@ fn counterfeit_listener_gets_no_commit() {
     .is_err());
     fake.join().unwrap();
 }
+
+#[test]
+fn split_record_survives_multiple_poll_intervals_and_a_cancelled_read_stops() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut reader, _) = listener.accept().unwrap();
+    peer.write_all(b"a").unwrap();
+    let sender = thread::spawn(move || {
+        thread::sleep(POLL_INTERVAL * 4);
+        peer.write_all(b"bc").unwrap();
+        peer
+    });
+    let stop = AtomicBool::new(false);
+    let mut bytes = [0; 3];
+    let deadline = Instant::now() + Duration::from_secs(3);
+    read_exact_until(&mut reader, &mut bytes, deadline, Some(&stop)).unwrap();
+    assert_eq!(&bytes, b"abc");
+    let mut peer = sender.join().unwrap();
+    peer.write_all(b"def").unwrap();
+    stop.store(true, Ordering::Release);
+    assert_eq!(
+        read_exact_until(&mut reader, &mut bytes, deadline, Some(&stop))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::Interrupted
+    );
+    read_exact_until(&mut reader, &mut bytes, deadline, None).unwrap();
+    assert_eq!(&bytes, b"def");
+}
