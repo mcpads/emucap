@@ -149,7 +149,13 @@ def launch(args, d, frames):
     )
     try:
         w.process.initialize()
-        session = w.launch_frozen("n64", args.rom)
+        # Cold equality of a retail title requires the pinned interrupt
+        # schedule. A frozen launch by itself still permits PI/SI jitter.
+        profile = "rsp_lle_repeatable" if args.repeatable else None
+        session = w.launch_frozen("n64", args.rom, execution_profile=profile)
+        if profile:
+            assert session["execution_profile"]["id"] == "mupen64plus_" + profile
+
         status = w.call("status")
         assert status["runtime_instance"]["launch_id"] == session["launch_id"]
         assert status["frame"] == 0, "dispatch campaigns require the launch gate"
@@ -212,6 +218,8 @@ def launch(args, d, frames):
                 assert int(read["hex"], 16) == sample["opcode"], sample
             results.append(result)
         proof = campaign(args.bin / "emucap", d, runs)
+        if profile:
+            assert proof["runtime"]["execution_profile"] == session["execution_profile"]
         assert (
             proof["runtime"]["content"]["sha256"]
             == hashlib.sha256(args.rom.read_bytes()).hexdigest()
@@ -280,6 +288,10 @@ def main():
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--synthetic", action="store_true")
     p.add_argument("--start-frame", type=int, default=64)
+    p.add_argument(
+        "--repeatable", action="store_true",
+        help="Use the repeatable cxd4 profile for cold retail comparisons",
+    )
     p.add_argument(
         "--default-launcher",
         action="store_true",
