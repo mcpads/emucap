@@ -37,6 +37,18 @@ int main() {
   assert(!ReadKey(value, key));
 
   Request request;
+  assert(Parse(R"({"v":1,"method":"save_state","id":2,"params":{"path":"\\\\?\\C:\\게임 저장\\new\\test.state","state":"C:\\temp/f\\u0041","output_path":"/tmp/a\"b","nested":{"path":"wrong"}}})", value));
+  assert(ReadRequest(value, request));
+  assert(FilePath(request.params, "path") == R"(\\?\C:\게임 저장\new\test.state)");
+  assert(FilePath(request.params, "state") == R"(C:\temp/f\u0041)");
+  assert(FilePath(request.params, "output_path") == "/tmp/a\"b");
+  request.params.erase("path");
+  assert(FilePath(request.params, "path").empty());
+  for (const char* bad : {R"({"path":42})", R"({"path":null})", R"({"path":["a"]})",
+                          R"({"path":"file\u0000other"})"}) {
+    assert(Parse(bad, value));
+    assert(FilePath(value, "path").empty());
+  }
   assert(Parse(R"({"params":null,"method":"status","id":18446744073709551615,"v":1})", value));
   assert(ReadRequest(value, request));
   assert(request.id == std::numeric_limits<std::uint64_t>::max());

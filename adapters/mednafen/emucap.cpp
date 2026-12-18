@@ -87,7 +87,7 @@ extern "C" int emucap_ngp_disasm_safe(unsigned address, unsigned length);
 #include <winsock2.h>   // Windows 소켓(MinGW) — POSIX sys/socket.h 대체
 #include <ws2tcpip.h>   // inet_pton
 #include <windows.h>    // Sleep, GetTempPathA
-#include <direct.h>     // _mkdir
+#include <filesystem>   // UTF-8 dump directories and native Windows separators
 #include <process.h>    // getpid/_getpid
 #include <io.h>         // unlink/_unlink
 #else
@@ -117,7 +117,6 @@ static inline bool emucap_sock_wouldblock() { int e = ::WSAGetLastError(); retur
 static inline bool emucap_sock_eintr() { return ::WSAGetLastError() == WSAEINTR; }
 static inline void emucap_set_rcvtimeo_ms(int s, int ms) { DWORD t = (DWORD)ms; ::setsockopt((SOCKET)s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&t, sizeof(t)); }
 static inline void emucap_set_sndtimeo_ms(int s, int ms) { DWORD t = (DWORD)ms; ::setsockopt((SOCKET)s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&t, sizeof(t)); }
-static inline int  emucap_mkdir(const char* p) { return ::_mkdir(p); }
 static inline std::string emucap_temp_file(const std::string& name) {
   char dir[MAX_PATH]; DWORD n = ::GetTempPathA(MAX_PATH, dir);
   std::string d = (n > 0 && n < MAX_PATH) ? std::string(dir, n) : std::string(".\\");
@@ -3034,6 +3033,11 @@ void handle_write_memory(long id, const std::string& line) {
 // 무시한다. 셸을 거치지 않아 경로 인젝션이 없다(Mesen의 os.execute("mkdir -p")·PC-98 os.makedirs 대응).
 bool mkdir_p(const std::string& path) {
   if (path.empty()) return false;
+#ifdef _WIN32
+  std::error_code error;
+  std::filesystem::create_directories(std::filesystem::u8path(path), error);
+  return !error;
+#else
   std::string accum;
   size_t start = 0;
   if (path[0] == '/') { accum = "/"; start = 1; }
@@ -3048,6 +3052,15 @@ bool mkdir_p(const std::string& path) {
     }
   }
   return true;
+#endif
+}
+
+std::string dump_file(const std::string& directory, const std::string& name) {
+#ifdef _WIN32
+  return directory + "\\" + name;
+#else
+  return directory + "/" + name;
+#endif
 }
 
 // 벌크 메모리 덤프(emucap diff·교차-ROM 키-값 디프 입력). 각 debugger AddressSpace를 <dir>/<name>.bin으로
@@ -3057,12 +3070,11 @@ bool mkdir_p(const std::string& path) {
 // (Mesen/PC-98 어댑터도 안 쓴다) 여기서 쓰지 않는다. 거대 hex 와이어 전송 없이 어댑터가 파일에 직접 써서
 // 512KB+ VRAM 등 벌크를 한 번에 export한다(read_memory 인라인 hex 한계 우회). base_address는 명명 공간 내
 // 오프셋 기준이라 0(read_memory(memory_type=name, address=offset)와 같은 주소계).
-void handle_dump_memory(long id, const std::string& line) {
+void handle_dump_memory(long id, const std::string& dir) {
   if (!CurGame || !CurGame->Debugger || !CurGame->Debugger->AddressSpaces) {
     reply_err(id, "unsupported", "dump_memory requires debugger address spaces");
     return;
   }
-  std::string dir = json_str(line, "path");
   if (dir.empty()) { reply_err(id, "bad_params", "path is required"); return; }
   if (!mkdir_p(dir)) { reply_err(id, "io_error", "failed to create directory"); return; }
 
@@ -3082,7 +3094,7 @@ void handle_dump_memory(long id, const std::string& line) {
         skipped += sb;
         continue;
       }
-      FileStream fs(dir + "/" + as.name + ".bin", FileStream::MODE_WRITE);
+      FileStream fs(dump_file(dir, as.name + ".bin"), FileStream::MODE_WRITE);
       uint64 off = 0;
       while (off < as.size) {
         uint64 chunk = as.size - off;
@@ -3102,7 +3114,7 @@ void handle_dump_memory(long id, const std::string& line) {
       count++;
     }
     std::string json = "[" + metas + "]";
-    FileStream mf(dir + "/regions.json", FileStream::MODE_WRITE);
+    FileStream mf(dump_file(dir, "regions.json"), FileStream::MODE_WRITE);
     mf.write(json.data(), json.size());
     mf.close();
   } catch (std::exception& e) { reply_err(id, "io_error", e.what()); return; }
@@ -3483,9 +3495,8 @@ void handle_get_state(long id, const std::string& line) {
   reply_ok(id, out);
 }
 
-void seal_pcfx_dispatch(long id,const std::string& line) {
+void seal_pcfx_dispatch(long id, const std::string& input, const std::string& output) {
   try {
-    const auto input=json_str(line,"path"), output=json_str(line,"output_path");
     const char* launch=getenv("EMUCAP_LAUNCH_ID");
     if(!is_pcfx() || !native_parked() || !launch || !*launch || input.empty() || output.empty() || input==output)
       throw std::runtime_error("PC-FX calibration requires distinct paths and a parked managed launch");
@@ -3540,8 +3551,7 @@ void handle_save_battery(long id) {
   }
 }
 
-void handle_save_state(long id, const std::string& line) {
-  std::string path = json_str(line, "path");
+void handle_save_state(long id, const std::string& path) {
   if (path.empty()) { reply_err(id, "bad_params", "path is required"); return; }
   try {
     using Phase = EmucapSnapshot::BoundaryOrigin::Phase;
@@ -3764,9 +3774,9 @@ bool restore_state_transaction(long id, const std::string& path, bool& output_hi
   return true;
 }
 
-void handle_load_state(long id, const std::string& line) {
+void handle_load_state(long id, const std::string& path) {
   bool output_history = false;
-  if (!restore_state_transaction(id, json_str(line, "path"), output_history)) return;
+  if (!restore_state_transaction(id, path, output_history)) return;
   // The native CPU acknowledges replacement after discarding old callback locals.
   // WS also distinguishes an exhausted/idle slice from an instruction-ready park.
   if (defer_native_core_refresh(id, output_history ? CORE_REFRESH_LOAD_STATE_WITH_OUTPUT
@@ -4732,7 +4742,7 @@ void handle_break_on_reset(long id, const std::string& line) {
 #include "emucap_saturn_pad.inl"
 
 void handle_legacy(long id, const std::string& method, const std::string& line,
-                   const EmucapControl::InputRequest& input) {
+                   const EmucapControl::Json& params, const EmucapControl::InputRequest& input) {
 
   if (g_input_control_unverified) {
     reply_err(id, "emulator_error", "native input unverified: restart the managed session");
@@ -5041,7 +5051,7 @@ void handle_legacy(long id, const std::string& method, const std::string& line,
   } else if (method == "find_pattern") {
     handle_find_pattern(id, line);
   } else if (method == "dump_memory") {
-    handle_dump_memory(id, line);
+    handle_dump_memory(id, EmucapControl::FilePath(params, "path"));
   } else if (method == "write_memory") {
     handle_write_memory(id, line);
   } else if (method == "get_state") {
@@ -5058,13 +5068,14 @@ void handle_legacy(long id, const std::string& method, const std::string& line,
     else if (is_ngp()) handle_ngp_pad(id, method, line);
     else handle_ws_keypad(id, method, line);
   } else if (method == "calibrate_saved_dispatch" && is_pcfx()) {
-    seal_pcfx_dispatch(id,line);
+    seal_pcfx_dispatch(id, EmucapControl::FilePath(params, "path"),
+                       EmucapControl::FilePath(params, "output_path"));
   } else if (method == "save_battery" && is_md() && emucap_md_nv_size()) {
     handle_save_battery(id);
   } else if (method == "save_state") {
-    handle_save_state(id, line);
+    handle_save_state(id, EmucapControl::FilePath(params, "path"));
   } else if (method == "load_state") {
-    handle_load_state(id, line);
+    handle_load_state(id, EmucapControl::FilePath(params, "path"));
   } else if (method == "run_frames") {
     long n = 1;
     json_num(line, "n", n);
@@ -5182,7 +5193,7 @@ void handle_legacy(long id, const std::string& method, const std::string& line,
     // Saturn "physical"은 미구현(read=0)이라 타깃 읽기가 조용히 all-zeros를 줘 거짓 probe 결과를 낸다 —
     // read_memory와 동일하게 거부한다(상태-파괴적 savestate 로드/프레임 진행 전에).
     if (reject_ss_physical_read(id, probe_mt)) return;
-    std::string path = json_str(line, "state");
+    const auto path = EmucapControl::FilePath(params, "state");
     long frames = 0;
     json_num(line, "frame", frames);
     if (!normalize_sync_advance(id, frames, true)) return;
@@ -5797,7 +5808,7 @@ void dispatch_request(EmucapControl::Json& value, EmucapControl::Request request
     EmucapControl::InputRequest input;
     if (!preflight_input_request(request, input)) return;
     value["params"] = request.params;
-    handle_legacy(static_cast<long>(request.id), request.method, value.dump(), input);
+    handle_legacy(static_cast<long>(request.id), request.method, value.dump(), request.params, input);
   } catch (...) {
     emucap_disconnect();
   }
