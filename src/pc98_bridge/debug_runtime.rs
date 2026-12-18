@@ -276,23 +276,32 @@ impl<G: GdbTransport> Bridge<G> {
         Ok(())
     }
 
-    pub(super) fn save_lua_save_items(
-        &mut self,
-        path: &Path,
-    ) -> BridgeResult<serde_json::Map<String, Value>> {
-        fs::create_dir_all(path)?;
-        let resp = self.lua_data_cmd_reply("saveitems", Some(path.to_string_lossy().as_ref()))?;
-        parse_save_items_response(&resp, "saveitems")
+    /// Consult the feature set negotiated during hello. Loading an invalid
+    /// archive must not send any request to the emulator, including a probe.
+    pub(super) fn packed_state_items(&self) -> bool {
+        self.mame_features
+            .as_ref()
+            .is_some_and(|f| f.contains("packed_state_items_v1"))
     }
 
-    pub(super) fn load_lua_save_items(
+    pub(super) fn state_items_command(
+        &mut self,
+        command: &str,
+        path: &Path,
+        packed: bool,
+    ) -> BridgeResult<serde_json::Map<String, Value>> {
+        let encoded = hex::encode(path.to_string_lossy().as_bytes());
+        let suffix = if packed { ",packed_v1" } else { "" };
+        let reply = self.send_cmd_data(&format!("qEmucap,{command},{encoded}{suffix}"))?;
+        parse_save_items_response(&reply, command)
+    }
+
+    fn load_lua_save_items(
         &mut self,
         path: &Path,
+        packed: bool,
     ) -> BridgeResult<serde_json::Map<String, Value>> {
-        let parsed = parse_save_items_response(
-            &self.lua_data_cmd_reply("loaditems", Some(path.to_string_lossy().as_ref()))?,
-            "loaditems",
-        )?;
+        let parsed = self.state_items_command("loaditems", path, packed)?;
         let mut out = serde_json::Map::new();
         out.insert(
             "save_items_restored".into(),
@@ -358,6 +367,7 @@ impl<G: GdbTransport> Bridge<G> {
     pub(super) fn restore_state_data(
         &mut self,
         items: Option<&Path>,
+        packed: bool,
         regions: &[(String, Vec<u8>)],
     ) -> BridgeResult<serde_json::Map<String, Value>> {
         // Memory-only legacy archives do not invoke the machine post-load notifier.
@@ -371,7 +381,7 @@ impl<G: GdbTransport> Bridge<G> {
             }
         }
         let mut result = match items {
-            Some(dir) => self.load_lua_save_items(dir)?,
+            Some(dir) => self.load_lua_save_items(dir, packed)?,
             None => serde_json::Map::new(),
         };
         self.write_state_regions(regions)?;

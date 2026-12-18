@@ -2002,6 +2002,7 @@ function emucap_gdbstub.startplugin()
         features[#features + 1] = "cpu_hook_clock_v1"
       end
       features[#features + 1] = "operation_deadline_v1"
+      features[#features + 1] = "packed_state_items_v1"
       if native_state_io_available() then
         features[#features + 1] = "settled_state_io"
       end
@@ -2366,12 +2367,13 @@ function emucap_gdbstub.startplugin()
       end
       return true
     elseif name == "saveitems" then
-      local path = hex_to_string(rest or "")
+      local packed_path = rest:match("^(%x+),packed_v1$")
+      local path = hex_to_string(packed_path or rest)
       if not path or path == "" then
         ack_packet(socket, "E00")
         return true
       end
-      local ok, saved_or_err, skipped_or_err = pcall(function() return StateItems.save(path) end)
+      local ok, saved_or_err, skipped_or_err = pcall(function() return StateItems.save(path, packed_path ~= nil) end)
       if ok and saved_or_err then
         ack_packet(socket, "OK|" .. tostring(saved_or_err) .. "|" .. tostring(skipped_or_err or 0))
       else
@@ -2380,12 +2382,13 @@ function emucap_gdbstub.startplugin()
       end
       return true
     elseif name == "loaditems" then
-      local path = hex_to_string(rest or "")
+      local packed_path = rest:match("^(%x+),packed_v1$")
+      local path = hex_to_string(packed_path or rest)
       if not path or path == "" then
         ack_packet(socket, "E00")
         return true
       end
-      local ok, restored_or_err, skipped_or_err = pcall(function() return StateItems.load(path) end)
+      local ok, restored_or_err, skipped_or_err = pcall(function() return StateItems.load(path, packed_path ~= nil) end)
       if ok and restored_or_err then
         ack_packet(socket, "OK|" .. tostring(restored_or_err) .. "|" .. tostring(skipped_or_err or 0))
       else

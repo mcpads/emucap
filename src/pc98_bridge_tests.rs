@@ -741,7 +741,101 @@ fn extract_test_save_items(
         &mut archive,
         &json!({"save_items":{"dir":SAVE_ITEMS_DIR}}),
         output.path(),
+        false,
     )
+}
+
+#[test]
+fn packed_items_keep_manifest_order_and_original_state_members() {
+    let manifest = b"8|1|2|2|z.bin\n4|2|1|2|items.bin\n1|1|0|0|empty.bin\n";
+    // An item may itself be named like the private staging file.
+    let mut archive = save_items_archive(
+        manifest,
+        &[("empty.bin", b""), ("items.bin", b"cd"), ("z.bin", b"ab")],
+    );
+    let output = tempfile::tempdir().unwrap();
+    let root = extract_save_items(
+        &mut archive,
+        &json!({"save_items":{"dir":SAVE_ITEMS_DIR}}),
+        output.path(),
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(fs::read(root.join("items.bin")).unwrap(), b"abcd");
+    assert_eq!(fs::read(root.join("manifest.txt")).unwrap(), manifest);
+    let members = save_item_members(&root).unwrap();
+    assert_eq!(members.len(), 2);
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    write_packed_save_items(&mut zip, SimpleFileOptions::default(), &members, Some(3)).unwrap();
+    let mut restored = ZipArchive::new(zip.finish().unwrap()).unwrap();
+    assert_eq!(restored.len(), 4);
+    for name in archive.file_names().map(str::to_owned).collect::<Vec<_>>() {
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        archive
+            .by_name(&name)
+            .unwrap()
+            .read_to_end(&mut expected)
+            .unwrap();
+        restored
+            .by_name(&name)
+            .unwrap()
+            .read_to_end(&mut actual)
+            .unwrap();
+        assert_eq!(expected, actual, "{name}");
+    }
+}
+
+#[test]
+fn packed_items_reject_unbound_bytes_and_invalid_manifest() {
+    let root = tempfile::tempdir().unwrap();
+    let manifest = "0|1|2|2|a.bin\n";
+    for (data, text, count) in [
+        ("a", manifest, 1),
+        ("abc", manifest, 1),
+        ("ab", manifest, 2),
+        ("ab", "0|1|2|2|../outside.bin\n", 1),
+        ("ab", "0|1|1|1|a.bin\n1|1|1|1|A.bin\n", 2),
+    ] {
+        fs::write(root.path().join("items.bin"), data).unwrap();
+        fs::write(root.path().join("manifest.txt"), text).unwrap();
+        let members = save_item_members(root.path()).unwrap();
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        assert!(write_packed_save_items(
+            &mut zip,
+            SimpleFileOptions::default(),
+            &members,
+            Some(count)
+        )
+        .is_err());
+        assert!(ZipArchive::new(zip.finish().unwrap()).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn packed_items_require_negotiation_and_ignore_stale_acknowledgements() {
+    let gdb = StaleStopReadGdb {
+        stale: Some("OK".into()),
+        hex: "OK|3|0".into(),
+        reads: Vec::new(),
+    };
+    let mut bridge = Bridge::new(gdb, GdbBridgeEnv::default());
+    let root = Path::new("/a");
+    assert!(!bridge.packed_state_items());
+    bridge
+        .state_items_command("saveitems", root, bridge.packed_state_items())
+        .unwrap();
+    bridge.mame_features = Some(BTreeSet::from(["packed_state_items_v1".to_string()]));
+    assert!(bridge.packed_state_items());
+    bridge.gdb.stale = Some("OK".into());
+    bridge
+        .state_items_command("loaditems", root, bridge.packed_state_items())
+        .unwrap();
+    assert_eq!(
+        bridge.gdb.reads,
+        ["qEmucap,saveitems,2f61", "qEmucap,loaditems,2f61,packed_v1"]
+    );
 }
 
 #[test]
@@ -3242,6 +3336,7 @@ fn extracted_and_native_save_items_remain_private() {
         &mut archive,
         &json!({"save_items":{"dir":SAVE_ITEMS_DIR}}),
         output.path(),
+        false,
     )
     .unwrap()
     .unwrap();
