@@ -39,14 +39,29 @@ fn number(value: &Value, field: &str) -> Result<u64, LinkError> {
 pub(crate) struct AudioStaging {
     directory: PathBuf,
     destination: PathBuf,
+    output: Option<crate::mcp_files::McpExportDirectory>,
 }
 impl Drop for AudioStaging {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.directory);
+        if self.check_output().is_ok() {
+            let _ = fs::remove_dir_all(&self.directory);
+        }
     }
 }
 impl AudioStaging {
-    pub(crate) fn prepare(request: &RecordAudioRequest) -> Result<Self, LinkError> {
+    fn check_output(&self) -> Result<(), LinkError> {
+        if let Some(output) = &self.output {
+            output
+                .require_current(self.directory.parent().expect("staging parent"))
+                .map_err(io)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepare(
+        request: &RecordAudioRequest,
+        output: Option<crate::mcp_files::McpExportDirectory>,
+    ) -> Result<Self, LinkError> {
         if !(1..=5000).contains(&request.frames)
             || !(1..=MAX_SAMPLE_FRAMES).contains(&request.max_sample_frames)
         {
@@ -65,10 +80,14 @@ impl AudioStaging {
             ulid::Ulid::generate().to_string().to_ascii_lowercase()
         );
         let directory = root.join(format!(".{id}.staging"));
+        if let Some(output) = &output {
+            output.require_current(&root).map_err(io)?;
+        }
         crate::private_fs::create_private_dir(&directory).map_err(io)?;
         Ok(Self {
             directory,
             destination: root.join(id),
+            output,
         })
     }
 
@@ -139,6 +158,7 @@ impl AudioStaging {
             return Err(invalid("host export budget exhausted"));
         }
         let bytes = (frames * 4) as u32;
+        self.check_output()?;
         let mut wav = crate::private_fs::create_private_file(&self.directory.join("audio.wav"))
             .map_err(io)?;
         let header = wav_header(bytes, rate as u32);
@@ -203,6 +223,7 @@ impl AudioStaging {
     }
 
     pub(crate) fn publish(self, manifest: Value) -> Result<Value, LinkError> {
+        self.check_output()?;
         let mut file =
             crate::private_fs::create_private_file(&self.directory.join("manifest.json"))
                 .map_err(io)?;
@@ -214,6 +235,7 @@ impl AudioStaging {
         if self.destination.try_exists().map_err(io)? {
             return Err(invalid("destination already exists"));
         }
+        self.check_output()?;
         crate::path_safety::rename_directory(&self.directory, &self.destination).map_err(io)?;
         crate::path_safety::sync_directory(self.destination.parent().unwrap()).map_err(io)?;
         Ok(json!({"status":manifest["status"],"state":"frozen",

@@ -61,10 +61,11 @@ pub(crate) async fn run_record_window(
     args: RecordWindowArgs,
     input_file: Option<std::fs::File>,
     save_start_file: Option<std::fs::File>,
+    output: emucap::mcp_files::McpExportDirectory,
     context: RequestContext<RoleServer>,
 ) -> CallToolResult {
     let request = RecordWindowRequest {
-        output_root: PathBuf::from(args.output_root),
+        output_root: output.path().to_owned(),
         frames: args.frames,
         warmup_frames: args.warmup_frames,
         event_classes: args.event_classes,
@@ -166,7 +167,7 @@ pub(crate) async fn run_record_window(
         let mut link = worker_link
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        recording::record_window_with_import_files(
+        recording::record_window_with_files(
             &mut *link,
             RuntimeStore::discover()?,
             request,
@@ -174,6 +175,7 @@ pub(crate) async fn run_record_window(
                 input_movie: input_file,
                 save_start: save_start_file,
             },
+            Some(output),
             worker_cancellation,
             &mut |progress| {
                 progress_tx.send_replace(Some(progress.clone()));

@@ -398,14 +398,14 @@ pub(crate) async fn execute(
                 arguments.arguments,
             ) {
                 Ok(mut values) => {
-                    values.output_root =
-                        match server.authorize_export_directory(&values.output_root) {
-                            Ok(path) => path,
-                            Err(error) => return error,
-                        };
+                    let output = match server.authorize_export_directory(&values.output_root) {
+                        Ok(output) => output,
+                        Err(error) => return error,
+                    };
+                    values.output_root = output.path().to_owned();
                     crate::temporal::execute(
                         Arc::clone(&server.link),
-                        crate::temporal::Operation::RecordAudio(values),
+                        crate::temporal::Operation::RecordAudio(values, output),
                         context,
                     )
                     .await
@@ -417,11 +417,11 @@ pub(crate) async fn execute(
             &operation,
             arguments.arguments,
         ) {
-            Ok(mut values) => {
-                values.output_root = match server
+            Ok(values) => {
+                let output = match server
                     .authorize_export_directory(std::path::Path::new(&values.output_root))
                 {
-                    Ok(path) => path.display().to_string(),
+                    Ok(output) => output,
                     Err(error) => return error,
                 };
                 let input_file = match values.input_path.as_deref() {
@@ -449,6 +449,7 @@ pub(crate) async fn execute(
                     values,
                     input_file,
                     save_start_file,
+                    output,
                     context,
                 )
                 .await

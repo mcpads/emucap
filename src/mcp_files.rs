@@ -294,10 +294,16 @@ impl McpExportRoot {
         Ok((slot, canonical_parent.join(leaf)))
     }
 
-    /// Authorize an existing real directory for operations that create a managed tree beneath an
-    /// output root. Descendant components are reopened from the retained configured root without
-    /// following links, and the returned path is canonical.
+    /// Check a path for diagnostics. A writer must retain the admitted directory instead.
     pub fn authorize_existing_directory(&self, requested: impl AsRef<Path>) -> io::Result<PathBuf> {
+        Ok(self.admit_existing_directory(requested)?.path().to_owned())
+    }
+
+    /// Retain the selected directory across asynchronous admission and native execution.
+    pub fn admit_existing_directory(
+        &self,
+        requested: impl AsRef<Path>,
+    ) -> io::Result<McpExportDirectory> {
         let requested = requested.as_ref();
         let relative = self.root.requested_relative(requested, true)?;
         let authorized = self.root.directory.open_directory_member(relative)?;
@@ -322,7 +328,43 @@ impl McpExportRoot {
                 "MCP export directory is outside the configured export root",
             ));
         }
-        Ok(canonical)
+        Ok(McpExportDirectory { directory: current })
+    }
+}
+
+/// An existing output root authorized for one managed capture.
+pub struct McpExportDirectory {
+    directory: RootedDirectory,
+}
+
+impl std::fmt::Debug for McpExportDirectory {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("McpExportDirectory")
+            .field("path", &self.path())
+            .finish_non_exhaustive()
+    }
+}
+
+impl McpExportDirectory {
+    pub fn path(&self) -> &Path {
+        self.directory.canonical()
+    }
+
+    // The staging code uses native paths. Recheck both the canonical location
+    // and the directory identity at each boundary where it resumes using them.
+    pub(crate) fn require_current(&self, path: &Path) -> io::Result<()> {
+        let current = RootedDirectory::open(path)?;
+        if path != self.path()
+            || current.canonical() != self.path()
+            || !current.same_identity(&self.directory)?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the selected export directory changed during capture",
+            ));
+        }
+        Ok(())
     }
 }
 

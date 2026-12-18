@@ -17,9 +17,9 @@ pub use super::tools_state::{
 mod cancellable;
 mod controller;
 pub use cancellable::{
-    observe_breakpoint_with_cancellation, record_audio_with_cancellation, step_with_cancellation,
-    tap_axes_in_unit_with_cancellation, tap_axes_with_cancellation, tap_with_cancellation,
-    BreakpointObservationRequest,
+    observe_breakpoint_with_cancellation, record_audio_into, record_audio_with_cancellation,
+    step_with_cancellation, tap_axes_in_unit_with_cancellation, tap_axes_with_cancellation,
+    tap_with_cancellation, BreakpointObservationRequest,
 };
 pub use controller::{tap_axes, tap_axes_in_unit};
 

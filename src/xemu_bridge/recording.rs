@@ -657,6 +657,26 @@ impl<Q: QmpTransport, G: GdbTransport> Source<1> for XemuBridge<Q, G> {
     }
 }
 
+impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
+    // The owned transport delivers Detach only for the current attachment.
+    pub(super) fn input_lifecycle(
+        &mut self,
+        kind: crate::live::control_session::EventKind,
+    ) -> BridgeDirective {
+        if kind == crate::live::control_session::EventKind::Detach && self.input_release_needed {
+            self.boundary_seq = self.boundary_seq.wrapping_add(1);
+            if self.release_input_override().is_err() {
+                self.control_unverified = true;
+            }
+        }
+        if self.backend_terminal() {
+            BridgeDirective::Terminate
+        } else {
+            BridgeDirective::Continue
+        }
+    }
+}
+
 impl<Q: QmpTransport + Send, G: GdbTransport + Send> owned::OwnedHandler for XemuBridge<Q, G> {
     fn recording_progress(&mut self) -> Option<owned::RecordingProgress> {
         Some(self.recording_progress.clone())
@@ -680,8 +700,8 @@ impl<Q: QmpTransport + Send, G: GdbTransport + Send> owned::OwnedHandler for Xem
 
     fn lifecycle(
         &mut self,
-        _: crate::live::control_session::SessionEvent,
+        event: crate::live::control_session::SessionEvent,
     ) -> std::io::Result<BridgeDirective> {
-        Ok(BridgeDirective::Continue)
+        Ok(self.input_lifecycle(event.kind))
     }
 }

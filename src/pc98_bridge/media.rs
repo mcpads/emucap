@@ -82,10 +82,9 @@ impl<G: GdbTransport> Bridge<G> {
                 ));
             }
             if !path.is_file() {
-                return Err(BridgeError::BadParams(format!(
-                    "media image not found: {}",
-                    path.display()
-                )));
+                return Err(BridgeError::BadParams(
+                    "cannot open the selected media image".into(),
+                ));
             }
             let path = path.canonicalize()?;
             let path = if let Some(rec) = &self.recording {
@@ -108,9 +107,9 @@ impl<G: GdbTransport> Bridge<G> {
             let sha1 = sha1_file(&path)?;
             if let Some(expected) = params.get("expected_sha1").and_then(Value::as_str) {
                 if !expected.eq_ignore_ascii_case(&sha1) {
-                    return Err(BridgeError::BadParams(format!(
-                        "media SHA-1 mismatch: expected {expected}, got {sha1}"
-                    )));
+                    return Err(BridgeError::BadParams(
+                        "media SHA-1 mismatch. Check the selected disk and expected_sha1".into(),
+                    ));
                 }
             }
             let path_text = path

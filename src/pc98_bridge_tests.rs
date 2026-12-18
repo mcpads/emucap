@@ -1055,7 +1055,13 @@ fn change_media_rejects_running_and_invalid_requests_before_backend_mutation() {
         }),
     ));
     assert!(!mismatch.ok);
-    assert_eq!(mismatch.error.unwrap().kind, "bad_params");
+    let error = mismatch.error.unwrap();
+    assert_eq!(error.kind, "bad_params");
+    assert!(error.message.contains("media SHA-1 mismatch"));
+    assert!(!error.message.contains(&sha1_file(&requested).unwrap()));
+    assert!(!error
+        .message
+        .contains("0000000000000000000000000000000000000000"));
     assert_eq!(bridge.gdb.calls, ["?"]);
 }
 

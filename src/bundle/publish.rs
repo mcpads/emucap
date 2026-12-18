@@ -72,6 +72,7 @@ pub(crate) enum PublishFault {
 
 #[derive(Debug)]
 pub struct RecordingStaging {
+    output: Option<crate::mcp_files::McpExportDirectory>,
     output_root: PathBuf,
     staging_path: PathBuf,
     destination_path: PathBuf,
@@ -138,7 +139,22 @@ pub(super) fn regular_owned_member(path: &Path) -> Result<(), PublishError> {
 }
 
 impl RecordingStaging {
+    fn check_output(&self) -> std::io::Result<()> {
+        if let Some(output) = &self.output {
+            output.require_current(&self.output_root)?;
+        }
+        Ok(())
+    }
+
     pub fn prepare(output_root: &Path, capture_id: &str) -> Result<Self, PublishError> {
+        Self::prepare_in(output_root, capture_id, None)
+    }
+
+    pub(crate) fn prepare_in(
+        output_root: &Path,
+        capture_id: &str,
+        output: Option<crate::mcp_files::McpExportDirectory>,
+    ) -> Result<Self, PublishError> {
         if !output_root.is_absolute() {
             return Err(PublishError::InvalidOutputRoot(output_root.to_path_buf()));
         }
@@ -162,6 +178,9 @@ impl RecordingStaging {
             ".{capture_id}.staging-{}",
             ulid::Ulid::generate().to_string().to_ascii_lowercase()
         ));
+        if let Some(output) = &output {
+            output.require_current(&output_root)?;
+        }
         create_private_dir(&staging_path)?;
         let prepared = (|| -> Result<(), std::io::Error> {
             create_private_dir(&staging_path.join(EVENTS_DIR))?;
@@ -169,10 +188,16 @@ impl RecordingStaging {
             Ok(())
         })();
         if let Err(error) = prepared {
-            let _ = fs::remove_dir_all(&staging_path);
+            if output
+                .as_ref()
+                .is_none_or(|dir| dir.require_current(&output_root).is_ok())
+            {
+                let _ = fs::remove_dir_all(&staging_path);
+            }
             return Err(PublishError::Io(error));
         }
         Ok(Self {
+            output,
             output_root,
             staging_path,
             destination_path,
@@ -203,6 +228,7 @@ impl RecordingStaging {
         bytes: &[u8],
         identity: &InputMovieIdentity,
     ) -> Result<PathBuf, PublishError> {
+        self.check_output()?;
         if self.input_movie_written
             || identity.bytes != u64::try_from(bytes.len()).unwrap_or(u64::MAX)
             || identity.sha256 != hex::encode(Sha256::digest(bytes))
@@ -222,6 +248,7 @@ impl RecordingStaging {
         bytes: &[u8],
         identity: &StateArtifactIdentity,
     ) -> Result<PathBuf, PublishError> {
+        self.check_output()?;
         let path = super::publish_state::write_initial_state(
             &self.staging_path,
             self.initial_state_written,
@@ -238,6 +265,7 @@ impl RecordingStaging {
         max_bytes: u64,
         max_line_bytes: u64,
     ) -> Result<BoundedEventWriter, PublishError> {
+        self.check_output()?;
         if self.writer_opened {
             return Err(PublishError::WriterAlreadyOpened);
         }
@@ -263,6 +291,7 @@ impl RecordingStaging {
         request: &TerminalSnapshotRequest,
         bytes: &[u8],
     ) -> Result<PathBuf, PublishError> {
+        self.check_output()?;
         if request.length != u64::try_from(bytes.len()).unwrap_or(u64::MAX)
             || !valid_snapshot_label(&request.label)
             || !self.snapshot_labels_written.insert(request.label.clone())
@@ -287,6 +316,7 @@ impl RecordingStaging {
         request: &InitialSnapshotRequest,
         bytes: &[u8],
     ) -> Result<PathBuf, PublishError> {
+        self.check_output()?;
         if request.length != u64::try_from(bytes.len()).unwrap_or(u64::MAX)
             || !valid_snapshot_label(&request.label)
             || !self
@@ -313,6 +343,7 @@ impl RecordingStaging {
         request: &InitialSnapshotRequest,
         bytes: &[u8],
     ) -> Result<PathBuf, PublishError> {
+        self.check_output()?;
         if bytes.is_empty()
             || u64::try_from(bytes.len()).unwrap_or(u64::MAX) >= request.length
             || !valid_snapshot_label(&request.label)
@@ -344,6 +375,7 @@ impl RecordingStaging {
         request: &TerminalStateRequest,
         bytes: &[u8],
     ) -> Result<PathBuf, PublishError> {
+        self.check_output()?;
         if self.terminal_state_written
             || !valid_hex_digest(&request.contract_sha256, 32)
             || bytes.is_empty()
@@ -368,6 +400,7 @@ impl RecordingStaging {
     }
 
     pub fn quarantine(self) -> Result<PathBuf, PublishError> {
+        self.check_output()?;
         let quarantine = self.output_root.join(format!(
             ".{}.invalid-{}",
             self.capture_id,
@@ -379,6 +412,7 @@ impl RecordingStaging {
     }
 
     pub fn discard(self) -> Result<(), PublishError> {
+        self.check_output()?;
         fs::remove_dir_all(&self.staging_path)?;
         crate::path_safety::sync_directory(&self.output_root)?;
         Ok(())
@@ -415,6 +449,7 @@ impl RecordingStaging {
         input: RecordingBundleInput,
         fault: PublishFault,
     ) -> Result<PublishedRecording, PublishError> {
+        self.check_output()?;
         if input.capture_id != self.capture_id {
             return Err(PublishError::InvalidIdentity(
                 "capture_id does not match staging".into(),
@@ -454,6 +489,7 @@ impl RecordingStaging {
         };
         manifest_bytes.push(b'\n');
         let manifest_sha256 = hex::encode(Sha256::digest(&manifest_bytes));
+        self.check_output()?;
         let manifest_path = self.staging_path.join(MANIFEST_MEMBER);
         let mut manifest_file = match crate::private_fs::create_private_file(&manifest_path) {
             Ok(value) => value,
@@ -476,6 +512,7 @@ impl RecordingStaging {
             return Err(PublishError::Io(error));
         }
         drop(manifest_file);
+        self.check_output()?;
         match fs::remove_file(self.staging_path.join(RECOVERY_OWNER_MEMBER)) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -495,6 +532,7 @@ impl RecordingStaging {
         if fault == PublishFault::Rename {
             return Err(PublishError::Injected("rename"));
         }
+        self.check_output()?;
         if let Err(error) =
             crate::path_safety::rename_directory(&self.staging_path, &self.destination_path)
         {

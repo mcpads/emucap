@@ -163,14 +163,37 @@ fn determinism_equal_hashes_is_reproducible() {
 
 #[test]
 fn rom_identity_hash_comparison_is_case_insensitive() {
-    assert!(rom_hash_matches(
-        "08695F636F9FDF6E934E7AAE8B7BBBE4E67E100E",
-        "08695f636f9fdf6e934e7aae8b7bbbe4e67e100e"
-    ));
+    let sha1 = "08695F636F9FDF6E934E7AAE8B7BBBE4E67E100E";
+    let info = serde_json::json!({"sha1": sha1});
+    assert!(rom_hash_matches(&info, &sha1.to_ascii_lowercase()));
     assert!(!rom_hash_matches(
-        "08695F636F9FDF6E934E7AAE8B7BBBE4E67E100E",
+        &info,
         "18695f636f9fdf6e934e7aae8b7bbbe4e67e100e"
     ));
+}
+
+#[test]
+fn mednafen_cartridge_cases_compare_like_digests() {
+    let sha1 = "08695F636F9FDF6E934E7AAE8B7BBBE4E67E100E";
+    let md5 = "0f4a254db1b41abf3bd89d0560322055";
+    for media in ["md", "ngp", "ngc", "ws", "wsc", "pce"] {
+        let mut info = serde_json::json!({
+            "adapter": "mednafen", "media_type": media, "content_md5": md5, "sha1": sha1
+        });
+        assert!(rom_hash_matches(&info, &sha1.to_ascii_lowercase()));
+        assert!(rom_hash_matches(&info, md5));
+        assert!(!rom_hash_matches(&info, &"0".repeat(40)));
+        assert!(!rom_hash_matches(&info, &"0".repeat(32)));
+        info["sha1"] = "skipped:too_large".into();
+        assert!(!rom_hash_matches(&info, sha1));
+    }
+    for media in ["cue", "m3u", "ccd", "toc"] {
+        let info = serde_json::json!({
+            "adapter": "mednafen", "media_type": media, "content_md5": md5, "sha1": sha1
+        });
+        assert!(!rom_hash_matches(&info, sha1));
+        assert!(rom_hash_matches(&info, md5));
+    }
 }
 
 #[test]

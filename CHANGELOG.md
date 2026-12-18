@@ -4,6 +4,22 @@ Release compatibility is defined in [COMPATIBILITY.md](COMPATIBILITY.md).
 
 ## 1.2.0-rc.0
 
+- Rebuild Mednafen and both MAME profiles. Mednafen checks restored Mega Drive,
+  Neo Geo Pocket and WonderSwan clocks, audio offsets and Saturn display bounds.
+  MAME checks PC-98 screen geometry before resizing its buffers.
+- Retry a refused save at a safe halt using the same unused path. If a save
+  request timed out or lost its connection, inspect the session and any existing
+  file first. Trusted external saves still load without registration.
+- Replay CLI regression cases for Mednafen cartridges using the file SHA-1.
+  Cases with an existing Mednafen MD5 identifier continue to work.
+- Control finds adapter launchers relative to its executable. Set
+  `EMUCAP_REPO_ROOT` if the executable lives outside the installation.
+  Reading status preserves the previous controller’s lease after it exits.
+- Recording and audio exports recheck the selected directory before writing.
+  An incomplete recording with an invalid frame range now records a failure
+  and retains the observed counters. PC-98 disk mismatch errors omit hashes.
+- Release xemu controller input on disconnect. If xemu cannot confirm release,
+  stop that generation before continuing.
 - Rebuild Flycast and Mednafen to use the shared recording transport. Flycast
   can still read captures from the earlier fixed-clock build.
 - Verify the PPSSPP executable and asset tree with CMake on each host.

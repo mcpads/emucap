@@ -581,6 +581,13 @@ impl<L: EmulatorLink> ObservedLink<L> {
                 .edit_current_link_json::<LinkRecord, _>(port, launch_id, |record| {
                     let mut record = match (&self.admitted, success, record) {
                         (Some(active), _, record) => active.resume(port, record)?,
+                        // A status response (or a failed read) is not a handoff.
+                        // Preserve another controller's evidence even if it has exited.
+                        (None, _, Some(old))
+                            if old.lease.is_some() && !self.owns_lease(&old, launch_id) =>
+                        {
+                            return Ok(LinkEdit::Retain(old));
+                        }
                         (None, Some((reply, value)), Some(mut old))
                             if self.owns_lease(&old, launch_id) && reply.repeats(&old, value) =>
                         {

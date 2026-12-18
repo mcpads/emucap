@@ -422,6 +422,16 @@ pub fn record_audio_with_cancellation(
     cancellation: RequestCancellation,
     owner: &str,
 ) -> Result<ToolOutput, LinkError> {
+    record_audio_into(link, request, cancellation, owner, None)
+}
+
+pub fn record_audio_into(
+    link: &mut dyn EmulatorLink,
+    request: &crate::live::audio::RecordAudioRequest,
+    cancellation: RequestCancellation,
+    owner: &str,
+    output: Option<crate::mcp_files::McpExportDirectory>,
+) -> Result<ToolOutput, LinkError> {
     if !link
         .capabilities()
         .methods
@@ -432,7 +442,7 @@ pub fn record_audio_with_cancellation(
             "native audio capture is unavailable".into(),
         ));
     }
-    let staging = crate::live::audio::AudioStaging::prepare(request)?;
+    let staging = crate::live::audio::AudioStaging::prepare(request, output)?;
     let mut scope = ControlledTool::admit(link, "step", cancellation.clone(), owner)?;
     let result = staging
         .capture(&mut scope, request, &cancellation)

@@ -189,14 +189,14 @@ impl Emucap {
     fn authorize_export_directory(
         &self,
         path: &std::path::Path,
-    ) -> Result<std::path::PathBuf, CallToolResult> {
+    ) -> Result<emucap::mcp_files::McpExportDirectory, CallToolResult> {
         let root = self.export_root.as_ref().ok_or_else(|| {
             invalid_request_result(format!(
                 "file export is disabled; set {} to an existing directory and restart the MCP server",
                 emucap::mcp_files::EMUCAP_EXPORT_ROOT
             ))
         })?;
-        root.authorize_existing_directory(path)
+        root.admit_existing_directory(path)
             .map_err(|error| invalid_request_result(format!("export directory rejected: {error}")))
     }
 

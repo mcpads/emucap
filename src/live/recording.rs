@@ -31,8 +31,8 @@ use super::recording_snapshot::{
     TerminalSnapshotReadout,
 };
 use super::recording_state::RecordingStateError;
-pub(crate) use super::recording_terminal::terminal_validation;
 use super::recording_terminal::{failed_publication, finish_published, terminal_readout_error};
+pub(crate) use super::recording_terminal::{terminal_validation, terminalize_setup_failure};
 use super::runtime::{LeaseState, ProcessState, RuntimeStore};
 pub use super::snes_obj::ObjTransport;
 use crate::bundle::publish::{
@@ -134,6 +134,27 @@ pub fn record_window_with_import_files(
     store: RuntimeStore,
     request: RecordWindowRequest,
     import_files: RecordWindowImportFiles,
+    cancellation: RequestCancellation,
+    progress_observer: &mut (dyn FnMut(&WorkingProgress) + Send),
+) -> Result<RecordWindowResult, RecordingError> {
+    record_window_with_files(
+        link,
+        store,
+        request,
+        import_files,
+        None,
+        cancellation,
+        progress_observer,
+    )
+}
+
+/// Retain MCP-selected paths throughout the recording transaction.
+pub fn record_window_with_files(
+    link: &mut dyn EmulatorLink,
+    store: RuntimeStore,
+    request: RecordWindowRequest,
+    import_files: RecordWindowImportFiles,
+    output: Option<crate::mcp_files::McpExportDirectory>,
     cancellation: RequestCancellation,
     progress_observer: &mut (dyn FnMut(&WorkingProgress) + Send),
 ) -> Result<RecordWindowResult, RecordingError> {
@@ -251,7 +272,11 @@ pub fn record_window_with_import_files(
         ulid::Ulid::generate().to_string().to_ascii_lowercase()
     );
     let request_digest = request_digest(&output_root, effective.origin, &effective.request)?;
-    let mut staging = Some(RecordingStaging::prepare(&output_root, &capture_id)?);
+    let mut staging = Some(RecordingStaging::prepare_in(
+        &output_root,
+        &capture_id,
+        output,
+    )?);
     let state_member = effective
         .state
         .as_ref()
@@ -625,43 +650,46 @@ pub fn record_window_with_import_files(
         repository.transition(&capture_id, current_state, CaptureState::Closing, None)?;
     }
 
-    let (mut validation, mut wire_error) = match call_result {
-        Ok(value) => {
-            match terminal_validation(
-                &capture_id,
-                effective.origin,
-                &effective.request,
-                capability.class_accounting,
-                value,
-            ) {
-                Ok(validation) => (validation, None),
-                Err(error) => {
-                    let link_error = LinkError::Protocol(error.to_string());
-                    (
-                        inferred_validation(
-                            effective.origin,
-                            &effective.request,
-                            &sink_outcome,
-                            link,
-                            &link_error,
-                            false,
-                        )?,
-                        Some(link_error),
-                    )
+    let validated = call_result.and_then(|value| {
+        terminal_validation(
+            &capture_id,
+            effective.origin,
+            &effective.request,
+            capability.class_accounting,
+            value,
+        )
+        .map_err(|error| LinkError::Protocol(error.to_string()))
+    });
+    let (mut validation, mut wire_error) = match validated {
+        Ok(validation) => (validation, None),
+        Err(error) => match inferred_validation(
+            effective.origin,
+            &effective.request,
+            &sink_outcome,
+            link,
+            &error,
+            rejected_before_arm,
+        ) {
+            Ok(validation) => (validation, Some(error)),
+            Err((failure, terminal)) => {
+                // There is no valid interval to publish. Preserve the observed
+                // counters and cleanup uncertainty even after a lost reply.
+                repository.transition(
+                    &capture_id,
+                    if direct_failure {
+                        current_state
+                    } else {
+                        CaptureState::Closing
+                    },
+                    CaptureState::PublicationFailed,
+                    Some(*terminal),
+                )?;
+                if let Some(staging) = staging.take() {
+                    let _ = staging.quarantine();
                 }
+                return Err(failure);
             }
-        }
-        Err(error) => (
-            inferred_validation(
-                effective.origin,
-                &effective.request,
-                &sink_outcome,
-                link,
-                &error,
-                rejected_before_arm,
-            )?,
-            Some(error),
-        ),
+        },
     };
     apply_sink_outcome(&mut validation, &sink_outcome);
     if let Some(outcome) = member_sink_outcome {
@@ -924,48 +952,6 @@ fn apply_member_sink_outcome(
     }
 }
 
-pub(crate) fn terminalize_setup_failure(
-    repository: &CaptureCapsuleRepository,
-    capture_id: &str,
-    state: CaptureState,
-    staging: &mut Option<RecordingStaging>,
-    reason: String,
-) -> Result<(), RecordingError> {
-    let terminal = CaptureTerminalSummary {
-        operation_outcome: OperationOutcome::Failed,
-        execution_outcome: ExecutionOutcome::AdapterError,
-        integrity: Integrity::Unverifiable,
-        publication: PublicationOutcome::Failed,
-        final_execution_state: FinalExecutionState::Unknown,
-        final_frame: 0,
-        counters: RecordingCounters {
-            frames: 0,
-            events: 0,
-            bytes: 0,
-            dropped: 0,
-        },
-        cleanup: CleanupFacts {
-            hooks: CleanupState::NotAcquired,
-            transient_input: CleanupState::NotAcquired,
-            sink: CleanupState::NotAcquired,
-        },
-        stop_event: None,
-        bundle_path: None,
-        manifest_sha256: None,
-        reason: Some(reason),
-    };
-    repository.transition(
-        capture_id,
-        state,
-        CaptureState::PublicationFailed,
-        Some(terminal),
-    )?;
-    if let Some(staging) = staging.take() {
-        let _ = staging.quarantine();
-    }
-    Ok(())
-}
-
 pub fn reconcile_abandoned_capture(
     link: &mut dyn EmulatorLink,
     store: RuntimeStore,
@@ -1053,14 +1039,9 @@ pub(super) fn inferred_validation(
     link: &dyn EmulatorLink,
     error: &LinkError,
     rejected_before_arm: bool,
-) -> Result<RecordingValidationInput, RecordingError> {
+) -> Result<RecordingValidationInput, (RecordingError, Box<CaptureTerminalSummary>)> {
     let f_origin = sink.first_frame.unwrap_or(0);
-    let f_start = f_origin
-        .checked_add(request.warmup_frames)
-        .ok_or_else(|| RecordingError::Terminal("inferred warmup scope overflow".into()))?;
-    let f_end = f_start
-        .checked_add(request.frames)
-        .ok_or_else(|| RecordingError::Terminal("inferred frame scope overflow".into()))?;
+    let f_start = f_origin.checked_add(request.warmup_frames);
     let snapshot = link.continuity();
     let terminated = snapshot.execution.state == ExecutionState::Exited;
     let generation_changed = link.capabilities().identity.launch_id.as_deref()
@@ -1073,69 +1054,85 @@ pub(super) fn inferred_validation(
     } else {
         0
     };
+    let terminal = ProducerTerminalReport {
+        operation_outcome: if matches!(error, LinkError::Cancelled) {
+            OperationOutcome::Aborted
+        } else {
+            OperationOutcome::Failed
+        },
+        execution_outcome: if generation_changed {
+            ExecutionOutcome::GenerationChanged
+        } else if terminated {
+            ExecutionOutcome::EmulatorExited
+        } else {
+            ExecutionOutcome::AdapterError
+        },
+        claimed_integrity: Integrity::Unverifiable,
+        final_execution_state: if terminated {
+            FinalExecutionState::Terminated
+        } else {
+            FinalExecutionState::Unknown
+        },
+        final_frame: sink
+            .last_frame
+            .map_or(f_start.unwrap_or(f_origin), |frame| frame.saturating_add(1)),
+        f_origin: (request.warmup_frames > 0).then_some(f_origin),
+        counters: RecordingCounters {
+            frames: sink.observed_frames,
+            events: sink.events,
+            bytes: sink.bytes,
+            dropped: missing,
+        },
+        loss: LossFacts {
+            dropped: missing,
+            truncated: sink.truncated,
+            first_sequence_gap: None,
+        },
+        cleanup: if rejected_before_arm {
+            CleanupFacts {
+                hooks: CleanupState::NotAcquired,
+                transient_input: CleanupState::NotAcquired,
+                sink: CleanupState::NotAcquired,
+            }
+        } else if terminated {
+            CleanupFacts {
+                hooks: CleanupState::GenerationTerminated,
+                transient_input: CleanupState::GenerationTerminated,
+                sink: CleanupState::GenerationTerminated,
+            }
+        } else {
+            CleanupFacts {
+                hooks: CleanupState::Unverifiable,
+                transient_input: CleanupState::Unverifiable,
+                sink: CleanupState::Released,
+            }
+        },
+        stop_event: None,
+        reason: Some(error.to_string()),
+        event_classes: Vec::new(),
+    };
+    let overflow = |scope: &str| {
+        let failure = RecordingError::Terminal(format!("inferred {scope} scope overflow"));
+        let summary = terminal_summary(
+            &terminal,
+            PublicationOutcome::Failed,
+            None,
+            None,
+            Some(format!("{failure} after {error}")),
+        );
+        (failure, Box::new(summary))
+    };
+    let f_start = f_start.ok_or_else(|| overflow("warmup"))?;
+    let f_end = f_start
+        .checked_add(request.frames)
+        .ok_or_else(|| overflow("frame"))?;
     Ok(RecordingValidationInput {
         request: request.clone(),
         origin,
         f_start,
         f_end,
         observation_start: None,
-        terminal: ProducerTerminalReport {
-            operation_outcome: if matches!(error, LinkError::Cancelled) {
-                OperationOutcome::Aborted
-            } else {
-                OperationOutcome::Failed
-            },
-            execution_outcome: if generation_changed {
-                ExecutionOutcome::GenerationChanged
-            } else if terminated {
-                ExecutionOutcome::EmulatorExited
-            } else {
-                ExecutionOutcome::AdapterError
-            },
-            claimed_integrity: Integrity::Unverifiable,
-            final_execution_state: if terminated {
-                FinalExecutionState::Terminated
-            } else {
-                FinalExecutionState::Unknown
-            },
-            final_frame: sink
-                .last_frame
-                .map_or(f_start, |frame| frame.saturating_add(1)),
-            f_origin: (request.warmup_frames > 0).then_some(f_origin),
-            counters: RecordingCounters {
-                frames: sink.observed_frames,
-                events: sink.events,
-                bytes: sink.bytes,
-                dropped: missing,
-            },
-            loss: LossFacts {
-                dropped: missing,
-                truncated: sink.truncated,
-                first_sequence_gap: None,
-            },
-            cleanup: if rejected_before_arm {
-                CleanupFacts {
-                    hooks: CleanupState::NotAcquired,
-                    transient_input: CleanupState::NotAcquired,
-                    sink: CleanupState::NotAcquired,
-                }
-            } else if terminated {
-                CleanupFacts {
-                    hooks: CleanupState::GenerationTerminated,
-                    transient_input: CleanupState::GenerationTerminated,
-                    sink: CleanupState::GenerationTerminated,
-                }
-            } else {
-                CleanupFacts {
-                    hooks: CleanupState::Unverifiable,
-                    transient_input: CleanupState::Unverifiable,
-                    sink: CleanupState::Released,
-                }
-            },
-            stop_event: None,
-            reason: Some(error.to_string()),
-            event_classes: Vec::new(),
-        },
+        terminal,
     })
 }
 

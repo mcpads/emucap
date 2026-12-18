@@ -686,6 +686,68 @@ fn exited_anonymous_lease_is_available_without_editing_link_record() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn reading_status_does_not_take_over_an_exited_controllers_lease() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = RuntimeStore::new(tmp.path().join("sessions"));
+    let port = 47823;
+    let generation = current(&store, port);
+    let id = &generation.launch_id;
+    let mut previous = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let holder = capture_process(previous.id());
+    previous.kill().unwrap();
+    previous.wait().unwrap();
+    assert_eq!(process_state(&holder), ProcessState::Exited);
+    let mut record = LinkRecord::new(id.clone());
+    record.lease = Some(LeaseRecord {
+        control_session_key: None,
+        holder,
+        acquired_at_unix_ms: 7,
+        refreshed_at_unix_ms: 7,
+    });
+    record.last_status = Some(serde_json::json!({"state":"frozen","frame":1}));
+    store
+        .update_link_json(port, id, |_| Ok(record.clone()))
+        .unwrap();
+    let inner = SequenceLink::new(
+        port,
+        id,
+        [
+            Outcome::Ok(serde_json::json!({"state":"frozen","frame":2})),
+            Outcome::Timeout,
+        ],
+    );
+    let mut link = ObservedLink::with_store(inner, store.clone());
+    let writes = store.link_writes.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(
+        link.call("status", serde_json::json!({})).unwrap()["frame"],
+        2
+    );
+    assert_eq!(link.continuity().lease.state, LeaseState::Available);
+    assert!(matches!(
+        link.call("status", serde_json::json!({})),
+        Err(LinkError::Timeout)
+    ));
+    assert_eq!(link.continuity().lease.state, LeaseState::Available);
+    assert_eq!(
+        store.link_writes.load(std::sync::atomic::Ordering::Relaxed),
+        writes
+    );
+    assert_eq!(
+        store.read_link_json::<LinkRecord>(port, id).unwrap(),
+        Some(record)
+    );
+    // Explicit acquisition of this exact generation remains possible.
+    assert_eq!(
+        link.acquire_control_lease(id).unwrap().state,
+        LeaseState::Held
+    );
+}
+
 #[test]
 fn lease_acquisition_is_bound_to_the_expected_current_generation() {
     let tmp = tempfile::tempdir().unwrap();

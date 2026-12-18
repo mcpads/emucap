@@ -1088,7 +1088,10 @@ fn relocated_control_discovers_only_runtime_repository_paths() {
         );
     };
     mark(&cwd);
-    assert_root(inspect(None), &cwd);
+    let unconfigured = inspect(None);
+    assert!(unconfigured["repo_root"].is_null(), "{unconfigured}");
+    assert_eq!(unconfigured["repo_root_env"], "EMUCAP_REPO_ROOT");
+    assert_root(inspect(Some(&cwd)), &cwd);
     mark(&install);
     assert_root(inspect(None), &install);
     mark(&explicit);

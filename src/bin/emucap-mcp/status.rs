@@ -417,28 +417,23 @@ fn has_repo_markers(dir: &Path) -> bool {
 }
 
 pub(crate) fn find_repo_root() -> Option<PathBuf> {
-    let mut discovered = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        discovered.extend(exe.ancestors().map(Path::to_path_buf));
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        discovered.extend(cwd.ancestors().map(Path::to_path_buf));
-    }
     select_repo_root(
         std::env::var_os("EMUCAP_REPO_ROOT").map(PathBuf::from),
-        discovered,
+        std::env::current_exe().ok().as_deref(),
     )
 }
 
-/// An explicitly named root is the only candidate: when it lacks the adapter markers no root is
-/// found, so a launch never reads adapter files from a tree the caller did not name.
-fn select_repo_root(explicit: Option<PathBuf>, discovered: Vec<PathBuf>) -> Option<PathBuf> {
-    match explicit.filter(|path| !path.as_os_str().is_empty()) {
-        Some(path) => has_repo_markers(&path).then_some(path),
-        None => discovered
-            .into_iter()
-            .find(|candidate| has_repo_markers(candidate)),
+// An explicitly configured root is authoritative. Otherwise only the installed
+// executable locates the launchers, independently of the project opened by the client.
+fn select_repo_root(explicit: Option<PathBuf>, executable: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = explicit.filter(|path| !path.as_os_str().is_empty()) {
+        return has_repo_markers(&path).then_some(path);
     }
+    executable?
+        .parent()?
+        .ancestors()
+        .find(|candidate| has_repo_markers(candidate))
+        .map(Path::to_path_buf)
 }
 
 fn repo_path(root: &Path, parts: &[&str]) -> PathBuf {
@@ -469,7 +464,7 @@ pub(crate) fn runtime_paths(port: Option<u16>) -> serde_json::Value {
             "repo_root": null,
             "repo_root_env": "EMUCAP_REPO_ROOT",
             "runtime_capsule": capsule_paths,
-            "error": "emucap repo root not found: EMUCAP_REPO_ROOT, when set, must contain the adapter launchers; otherwise current_exe and cwd ancestors are searched",
+            "error": "Adapter launchers were not found. Set EMUCAP_REPO_ROOT to the emucap installation directory and restart Control.",
         });
     };
     let token_file = port.map(|p| runtime_store.compatibility_token_path(p));

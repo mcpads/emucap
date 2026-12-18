@@ -106,7 +106,7 @@ def plan(debug, page, selectors, words, error=False):
 def run(args, folder):
     rom = folder / "latches.ws"
     addresses = cartridge(rom)
-    saved = folder / "after-first-out.mcs"
+    saved = folder / "source" / "after-first-out.mcs"
 
     def step(w, count):
         w.call("step", dict(unit="instructions", count=count))

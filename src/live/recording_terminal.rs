@@ -4,12 +4,12 @@ use serde_json::Value;
 use super::capture_capsule::{CaptureCapsuleRepository, CaptureState, CaptureTerminalSummary};
 use super::recording::{terminal_summary, RecordWindowResult, RecordingError};
 use crate::bundle::error::PublishError;
-use crate::bundle::publish::PublishedRecording;
+use crate::bundle::publish::{PublishedRecording, RecordingStaging};
 use crate::bundle::recording::{ProducerTerminalReport, RecordingValidationInput};
 use crate::bundle::recording_manifest::{
-    CleanupFacts, EventClassTerminalFacts, EventStopFacts, ExecutionOutcome, FinalExecutionState,
-    Integrity, LossFacts, ObservationStartFacts, OperationOutcome, PublicationOutcome,
-    RecordingCounters, RecordingOrigin, RecordingRequest,
+    CleanupFacts, CleanupState, EventClassTerminalFacts, EventStopFacts, ExecutionOutcome,
+    FinalExecutionState, Integrity, LossFacts, ObservationStartFacts, OperationOutcome,
+    PublicationOutcome, RecordingCounters, RecordingOrigin, RecordingRequest,
 };
 
 /// A failed sink can leave fewer events than the producer counted. Keep the
@@ -247,4 +247,46 @@ pub(super) fn terminal_readout_error(
             None => boundary.into(),
         },
     ))
+}
+
+pub(crate) fn terminalize_setup_failure(
+    repository: &CaptureCapsuleRepository,
+    capture_id: &str,
+    state: CaptureState,
+    staging: &mut Option<RecordingStaging>,
+    reason: String,
+) -> Result<(), RecordingError> {
+    let terminal = CaptureTerminalSummary {
+        operation_outcome: OperationOutcome::Failed,
+        execution_outcome: ExecutionOutcome::AdapterError,
+        integrity: Integrity::Unverifiable,
+        publication: PublicationOutcome::Failed,
+        final_execution_state: FinalExecutionState::Unknown,
+        final_frame: 0,
+        counters: RecordingCounters {
+            frames: 0,
+            events: 0,
+            bytes: 0,
+            dropped: 0,
+        },
+        cleanup: CleanupFacts {
+            hooks: CleanupState::NotAcquired,
+            transient_input: CleanupState::NotAcquired,
+            sink: CleanupState::NotAcquired,
+        },
+        stop_event: None,
+        bundle_path: None,
+        manifest_sha256: None,
+        reason: Some(reason),
+    };
+    repository.transition(
+        capture_id,
+        state,
+        CaptureState::PublicationFailed,
+        Some(terminal),
+    )?;
+    if let Some(staging) = staging.take() {
+        let _ = staging.quarantine();
+    }
+    Ok(())
 }

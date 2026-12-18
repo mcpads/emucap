@@ -143,11 +143,14 @@ fn owned_audio_publishes_exact_pcm_after_cleanup() {
             frames: 1,
             max_sample_frames: 2,
         };
-        let result = record_audio_with_cancellation(
+        let exports = crate::mcp_files::McpExportRoot::open(root.path()).unwrap();
+        let output = exports.admit_existing_directory(root.path()).unwrap();
+        let result = crate::live::tools::record_audio_into(
             &mut producer,
             &request,
             Default::default(),
             "test-owner",
+            Some(output),
         )
         .unwrap();
         assert!(producer.cleaned && !producer.active);
@@ -210,7 +213,7 @@ fn publication_failure_removes_staging_without_replacing_destination() {
         frames: 1,
         max_sample_frames: 2,
     };
-    let staging = AudioStaging::prepare(&request).unwrap();
+    let staging = AudioStaging::prepare(&request, None).unwrap();
     fs::create_dir(&staging.destination).unwrap();
     fs::write(staging.destination.join("sentinel"), b"retained").unwrap();
     assert!(staging.publish(json!({"status":"completed"})).is_err());
@@ -220,4 +223,34 @@ fn publication_failure_removes_staging_without_replacing_destination() {
         fs::read(entries[0].as_ref().unwrap().path().join("sentinel")).unwrap(),
         b"retained"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn audio_rechecks_the_admitted_directory_before_staging_publication_and_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("audio");
+    let moved = root.path().join("previous");
+    fs::create_dir(&path).unwrap();
+    let exports = crate::mcp_files::McpExportRoot::open(root.path()).unwrap();
+    let first = exports.admit_existing_directory(&path).unwrap();
+    let second = exports.admit_existing_directory(&path).unwrap();
+    let request = RecordAudioRequest {
+        output_root: first.path().to_owned(),
+        frames: 1,
+        max_sample_frames: 2,
+    };
+    let staging = AudioStaging::prepare(&request, Some(first)).unwrap();
+    fs::rename(&path, &moved).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert!(AudioStaging::prepare(&request, Some(second)).is_err());
+    assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
+
+    // A later cleanup must leave the replacement directory alone.
+    let replacement = staging.directory.clone();
+    fs::create_dir(&replacement).unwrap();
+    fs::write(replacement.join("keep"), b"unrelated").unwrap();
+    assert!(staging.publish(json!({"status":"completed"})).is_err());
+    assert_eq!(fs::read(replacement.join("keep")).unwrap(), b"unrelated");
+    assert!(!replacement.join("manifest.json").exists());
 }

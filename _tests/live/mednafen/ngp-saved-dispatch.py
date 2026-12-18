@@ -16,12 +16,13 @@ SAVE = "ngp_save_instruction_fence"
 
 
 @contextmanager
-def launch(args, folder, rom):
+def launch(args, folder, rom, *, import_root=None):
     folder.mkdir()
     w = shadow.Witness(
         folder,
         host_environment(
             args.binary,
+            import_root=import_root,
             EMUCAP_PORT=str(shadow.free_port()),
             EMUCAP_EMU_HOME=str(folder / "home"),
             EMUCAP_REPO_ROOT=str(ROOT),
@@ -70,7 +71,7 @@ def check_rejected(args, path, rom, reason):
 
 
 def source(args, root, rom, phase):
-    path = root / "external.mcs"
+    path = root / "source" / "external.mcs"
     with launch(args, root / "source", rom) as (w, _):
         debug(w, "set_input", buttons=["a", "left"])
         w.call(
@@ -156,7 +157,7 @@ def campaign(args, folder, rom, start, lengths):
         "right",
     ]
     offset = 0
-    with launch(args, folder, rom) as (w, session):
+    with launch(args, folder, rom, import_root=folder.parent) as (w, session):
         for length in lengths:
             movie = folder / f"keys-{offset}.movie"
             movie.write_text(
@@ -275,8 +276,9 @@ def negatives(args, root, rom, start):
         w.call("load_state", dict(path=str(legacy)))
         w.call("step", dict(unit="instructions", count=1))
         assert "restored_first_dispatch" not in w.call("get_state")
-    with launch(args, root / "negative-recording", rom) as (w, session):
-        movie = root / "keys.movie"
+    recording = root / "negative-recording"
+    with launch(args, recording, rom, import_root=root) as (w, session):
+        movie = recording / "keys.movie"
         movie.write_text("0:a,left\n")
         movie.write_text("0:option\n")
         before = w.call("get_state")
@@ -285,7 +287,7 @@ def negatives(args, root, rom, start):
             dict(
                 known_capability_revision=w.call("status")["capability_revision"],
                 operation="record_window",
-                arguments=options(root, start, movie, 1),
+                arguments=options(recording, start, movie, 1),
             ),
         )
         assert failed and "first NGP movie row" in str(reply), reply
@@ -299,11 +301,11 @@ def negatives(args, root, rom, start):
             start,
             alignment=dict(start["alignment"], opcode=start["alignment"]["opcode"] ^ 1),
         )
-        rec = debug(w, "record_window", **options(root, wrong, movie, 1))
+        rec = debug(w, "record_window", **options(recording, wrong, movie, 1))
         assert rec["integrity"] == "unverifiable", rec
         m = json.loads((Path(rec["bundle_path"]) / "manifest.json").read_bytes())
         assert "first restored NGP opcode" in m["terminal"]["reason"], m["terminal"]
-        shadow.record(args, w, session, options(root, start, movie, 1))
+        shadow.record(args, w, session, options(recording, start, movie, 1))
 
 
 def first_from_input_ram(args, folder):
@@ -314,7 +316,7 @@ def first_from_input_ram(args, folder):
     code = bytes.fromhex("f1 826f 00 00  f1 836f 00 68  f1 846f 00 fe  1b 826f00")
     image[0x100 : 0x100 + len(code)] = code
     rom.write_bytes(image)
-    save = folder / "ram.mcs"
+    save = folder / "ram-source" / "ram.mcs"
     with launch(args, folder / "ram-source", rom) as (w, _):
         debug(w, "set_input", buttons=["a", "left"])
         w.call("step", dict(unit="instructions", count=4))
@@ -333,11 +335,12 @@ def first_from_input_ram(args, folder):
             alignment=first,
             alignment_frames=0,
         )
-    with launch(args, folder / "ram-recording", rom) as (w, session):
-        movie = folder / "ram.movie"
+    recording = folder / "ram-recording"
+    with launch(args, recording, rom, import_root=folder) as (w, session):
+        movie = recording / "ram.movie"
         movie.write_text("0:a,left\n")
         _, _, receipt = shadow.record(
-            args, w, session, options(folder, start, movie, 1)
+            args, w, session, options(recording, start, movie, 1)
         )
         close = receipt["ngp_input"]["closing"]
         assert (

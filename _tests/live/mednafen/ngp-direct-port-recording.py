@@ -26,7 +26,7 @@ def fixture(rom, color):
 
 
 def source(a, root, rom):
-    path = root / "external.mcs"
+    path = root / "source" / "external.mcs"
     with saved.launch(a, root / "source", rom) as (w, _):
         saved.debug(w, "set_input", buttons=["a", "left"])
         w.call("step", dict(unit="instructions", count=2))
@@ -62,7 +62,7 @@ def campaign(a, root, rom, start, parts, schedule=None):
     refs = []
     counts = []
     begin = start["alignment"]["source_frame"]
-    with saved.launch(a, root, rom) as (w, session):
+    with saved.launch(a, root, rom, import_root=Path(start["path"]).parent) as (w, session):
         for length in parts:
             opts = dict(
                 origin="external_save_alignment"
@@ -125,7 +125,7 @@ def campaign(a, root, rom, start, parts, schedule=None):
 
 
 def refused(a, root, rom, start, entries, interactive=False):
-    with saved.launch(a, root, rom) as (w, _):
+    with saved.launch(a, root, rom, import_root=Path(start["path"]).parent) as (w, _):
         if interactive:
             keypad = importlib.import_module("wswan-keypad")
             debug = keypad.cursor(w, "tlcs_data_operand_read_b0")

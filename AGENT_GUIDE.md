@@ -155,6 +155,7 @@ Configure process environment variables on the indicated MCP server before resta
 
 | Variable | Server | Behavior |
 | --- | --- | --- |
+| `EMUCAP_REPO_ROOT` | Control | Set this to the emucap installation directory if you move the server binary outside it. Automatic launcher discovery starts at the binary and searches its parent directories. |
 | `EMUCAP_PORT` | Control | Base port 47800 by default; advances to the next available port when needed. |
 | `EMUCAP_TRACK_ROOT` | Tracking | Ledger location; defaults to `.emucap` at the working repository's Git root. |
 | `EMUCAP_EXPORT_ROOT` | Control and Tracking | Enables optional tool-result file output below this existing absolute directory. File-output options are disabled when unset. |

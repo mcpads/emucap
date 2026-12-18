@@ -150,6 +150,9 @@ fn parse_input(params: &Value) -> XemuResult<InputState> {
 
 impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
     pub(super) fn send_input(&mut self, engaged: bool, input: &InputState) -> XemuResult<()> {
+        // A lost reply can follow a successful native write. Keep the cleanup
+        // obligation until native status confirms that ownership was released.
+        self.input_release_needed |= engaged;
         self.qmp.execute(
             "xemu-emucap-set-input",
             Some(json!({
@@ -170,6 +173,7 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
                 "xemu input ownership mismatch: requested engaged={engaged}, observed {observed}"
             )));
         }
+        self.input_release_needed = engaged;
         Ok(())
     }
 

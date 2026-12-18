@@ -35,6 +35,8 @@ enum Mode {
     Reject,
     RejectAfterProgress,
     RejectAfterMalformedEvent,
+    MissingTerminalAtFrameLimit,
+    InvalidTerminalAtFrameLimit,
     SnapshotReadFailure,
     TerminalStateReadFailure,
     SnapshotGenerationChange,
@@ -288,6 +290,29 @@ impl EmulatorLink for SyntheticLink {
             json!({"token": token, "capture_id": capture_id})
         )
         .unwrap();
+        if matches!(
+            self.mode,
+            Mode::MissingTerminalAtFrameLimit | Mode::InvalidTerminalAtFrameLimit
+        ) {
+            let boundary = EventEnvelope {
+                sequence: 0,
+                class: "frame_boundary".into(),
+                contract_sha256: contract,
+                clock: ClockPoint {
+                    domain: "frame".into(),
+                    tick: u64::MAX,
+                },
+                frame: u64::MAX,
+                payload: json!({}),
+            };
+            writeln!(sink, "{}", serde_json::to_string(&boundary).unwrap()).unwrap();
+            drop(sink);
+            return if matches!(self.mode, Mode::MissingTerminalAtFrameLimit) {
+                Err(LinkError::NotConnected)
+            } else {
+                Ok(json!({}))
+            };
+        }
         if matches!(self.mode, Mode::RejectAfterMalformedEvent) {
             use std::io::Read;
             sink.write_all(b"broken\n").unwrap();
@@ -431,6 +456,8 @@ impl EmulatorLink for SyntheticLink {
             Mode::Reject
             | Mode::RejectAfterProgress
             | Mode::RejectAfterMalformedEvent
+            | Mode::MissingTerminalAtFrameLimit
+            | Mode::InvalidTerminalAtFrameLimit
             | Mode::PartialEventStop => {
                 unreachable!("mode returns before frame streaming")
             }
@@ -1808,6 +1835,47 @@ fn interrupted_dense_stream_counts_observed_frames_independently_of_events() {
 }
 
 #[test]
+fn unrepresentable_recording_interval_closes_without_claiming_cleanup() {
+    let _env = crate::test_env::lock_env();
+    for (mode, warmup, scope) in [
+        (Mode::MissingTerminalAtFrameLimit, 0, "frame"),
+        (Mode::InvalidTerminalAtFrameLimit, 1, "warmup"),
+    ] {
+        let h = harness();
+        let mut link = SyntheticLink::new(h.port, &h.launch_id, &h.content, mode, Duration::ZERO);
+        link.enable_warmup();
+        let mut req = request(h.output.path(), 4);
+        req.warmup_frames = warmup;
+        let error = record_window(
+            &mut link,
+            h.store.clone(),
+            req,
+            RequestCancellation::default(),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        let reason = format!("inferred {scope} scope overflow");
+        assert!(error.to_string().contains(&reason), "{error}");
+        let capsule: CaptureCapsule = h
+            .store
+            .read_capture_json(h.port, &h.launch_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(capsule.state, CaptureState::PublicationFailed);
+        assert!(capsule.generation_mutation_blocker().is_some());
+        let terminal = capsule.terminal.unwrap();
+        assert_eq!(terminal.integrity, Integrity::Unverifiable);
+        assert_eq!(terminal.cleanup.hooks, CleanupState::Unverifiable);
+        assert_eq!(terminal.counters.events, 1);
+        assert_eq!(terminal.counters.frames, 1);
+        assert!(terminal.counters.bytes > 0);
+        assert!(terminal.reason.unwrap().contains(&reason));
+        assert!(terminal.bundle_path.is_none());
+        assert!(!std::path::Path::new(&capsule.destination_path).exists());
+    }
+}
+
+#[test]
 fn disconnect_preserves_only_a_valid_unverifiable_prefix() {
     let _env = crate::test_env::lock_env();
     let harness = harness();
@@ -2477,4 +2545,60 @@ fn local_setup_failure_closes_the_capsule_and_quarantines_staging() {
             .file_name()
             .to_string_lossy()
             .starts_with(".capture-setup-failure.invalid-")));
+}
+
+#[cfg(unix)]
+#[test]
+fn window_rechecks_the_admitted_directory_at_staging_and_publication() {
+    let _env = crate::test_env::lock_env();
+    for during_capture in [false, true] {
+        let h = harness();
+        let selected = h.output.path().join("captures");
+        let moved = h.output.path().join("previous");
+        std::fs::create_dir(&selected).unwrap();
+        let exports = crate::mcp_files::McpExportRoot::open(h.output.path()).unwrap();
+        let admitted = exports.admit_existing_directory(&selected).unwrap();
+        let replace = || {
+            std::fs::rename(&selected, &moved).unwrap();
+            std::fs::create_dir(&selected).unwrap();
+        };
+        if !during_capture {
+            replace();
+        }
+        let mut link = SyntheticLink::new(
+            h.port,
+            &h.launch_id,
+            &h.content,
+            Mode::Normal,
+            Duration::ZERO,
+        );
+        let result = record_window_with_files(
+            &mut link,
+            h.store.clone(),
+            request(admitted.path(), 2),
+            RecordWindowImportFiles::default(),
+            Some(admitted),
+            RequestCancellation::default(),
+            &mut |_| {
+                if during_capture && !moved.exists() {
+                    replace();
+                }
+            },
+        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("export directory changed"));
+        assert_eq!(std::fs::read_dir(&selected).unwrap().count(), 0);
+        if during_capture {
+            let capsule: CaptureCapsule = h
+                .store
+                .read_capture_json(h.port, &h.launch_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(capsule.state, CaptureState::PublicationFailed);
+        } else {
+            assert_eq!(h.capture_writes(), 0);
+        }
+    }
 }

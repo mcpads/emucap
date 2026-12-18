@@ -2014,15 +2014,14 @@ fn explicit_repo_root_without_adapter_markers_is_not_replaced_by_a_discovered_ro
     let partial = std::env::temp_dir().join(format!("emucap-partial-root-{}", std::process::id()));
     std::fs::create_dir_all(partial.join("adapters/mesen2")).unwrap();
     std::fs::write(partial.join("adapters/mesen2/launch.sh"), "").unwrap();
-    let selected = select_repo_root(Some(partial.clone()), vec![installed.clone()]);
+    let binary = installed.join("target/release/emucap-mcp");
+    let selected = select_repo_root(Some(partial.clone()), Some(&binary));
     std::fs::remove_dir_all(&partial).unwrap();
     assert_eq!(selected, None);
+    assert_eq!(select_repo_root(None, None), None);
     assert_eq!(
-        select_repo_root(Some(installed.clone()), Vec::new()),
+        select_repo_root(Some(installed.clone()), None),
         Some(installed.clone())
     );
-    assert_eq!(
-        select_repo_root(None, vec![partial, installed.clone()]),
-        Some(installed)
-    );
+    assert_eq!(select_repo_root(None, Some(&binary)), Some(installed));
 }

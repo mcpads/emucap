@@ -550,6 +550,61 @@ fn set_input_maps_buttons_and_triggers_then_returns_native_ownership() {
 }
 
 #[test]
+fn detach_releases_only_pending_xbox_input_and_checks_native_ownership() {
+    use crate::live::{control_session::EventKind, reconnect::BridgeDirective};
+    for (confirmed, released) in [(true, true), (false, true), (true, false)] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut bridge = bridge(
+            FakeQmp::new(vec![
+                ("xemu-emucap-set-input", json!({})),
+                ("xemu-emucap-status", extension(0, false, 0, confirmed)),
+                ("xemu-emucap-set-input", json!({})),
+                ("xemu-emucap-status", extension(0, false, 0, !released)),
+            ]),
+            FakeGdb::empty(),
+            temp.path(),
+        );
+        assert_eq!(
+            bridge.input_lifecycle(EventKind::Detach),
+            BridgeDirective::Continue
+        );
+        assert!(bridge.qmp.calls.is_empty());
+        let reply = bridge.handle_request(Request::new(
+            1,
+            "set_input",
+            json!({
+                "buttons": ["a"], "axes": {"left_x": 42}
+            }),
+        ));
+        assert_eq!(reply.ok, confirmed);
+        assert_eq!(
+            bridge.input_lifecycle(EventKind::Attach),
+            BridgeDirective::Continue
+        );
+        assert_eq!(bridge.qmp.calls.len(), 2);
+        let action = bridge.input_lifecycle(EventKind::Detach);
+        let release = bridge.qmp.calls[2].1.as_ref().unwrap();
+        assert_eq!(release["engaged"], false);
+        assert_eq!(release["buttons"], 0);
+        assert_eq!(release["lstick-x"], 0);
+        if released {
+            assert_eq!(action, BridgeDirective::Continue);
+            assert!(bridge.held_input.is_none());
+            assert!(!bridge.control_unverified);
+            assert_eq!(
+                bridge.input_lifecycle(EventKind::Detach),
+                BridgeDirective::Continue
+            );
+        } else {
+            assert_eq!(action, BridgeDirective::Terminate);
+            assert!(bridge.control_unverified);
+            assert!(bridge.backend_terminal());
+        }
+        bridge.qmp.assert_drained();
+    }
+}
+
+#[test]
 fn set_input_maps_axis_only_state_and_neutral_axis_still_owns_the_controller() {
     let temp = tempfile::tempdir().unwrap();
     let mut bridge = bridge(

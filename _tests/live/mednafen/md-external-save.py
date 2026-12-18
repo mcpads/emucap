@@ -108,6 +108,7 @@ def session(args, out, cart, generated, reusable=None):
         out,
         host_environment(
             args.binary,
+            import_root=out.parent if reusable else None,
             EMUCAP_REPO_ROOT=str(ROOT),
             EMUCAP_PORT=str(free_port()),
             EMUCAP_EMU_HOME=str(out / "home"),

@@ -138,6 +138,7 @@ Windows에서는 PowerShell에서 `tools/register-codex-mcp.ps1`을 실행한다
 
 | 환경 변수 | 서버 | 동작 |
 | --- | --- | --- |
+| `EMUCAP_REPO_ROOT` | 제어 | 서버 바이너리를 설치 폴더 밖으로 옮겼다면 emucap 설치 경로를 지정한다. 자동 검색은 바이너리가 있는 폴더와 그 상위 폴더에서만 실행기를 찾는다. |
 | `EMUCAP_PORT` | 제어 | 기본 기준 포트는 47800이며, 필요하면 다음 빈 포트를 선택한다. |
 | `EMUCAP_TRACK_ROOT` | 추적 | 실험 원장 위치다. 기본값은 작업 저장소 Git root의 `.emucap`이다. |
 | `EMUCAP_EXPORT_ROOT` | 제어·추적 | 이 기존 절대 디렉터리 아래로 선택적 도구 결과 파일 출력을 연다. 미설정 시 파일 출력 옵션은 비활성이다. |

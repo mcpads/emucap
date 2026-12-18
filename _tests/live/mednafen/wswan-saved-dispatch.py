@@ -117,7 +117,7 @@ def run(args, out):
     rom.write_bytes(image[:-1])
     twin = out / "padded.ws"
     twin.write_bytes(image)
-    path = out / "cpu.mcs"
+    path = out / "source" / "cpu.mcs"
     with keypad.launch(args, out / "source", rom) as w:
         step(w, count=5)
         a = save(args, w, path, rom, "cpu")
@@ -165,8 +165,8 @@ def run(args, out):
 
     rom = out / "repeat.ws"
     trace.write_cartridge(rom, True)
-    path = out / "frame.mcs"
-    idle = out / "idle.mcs"
+    path = out / "rep-source" / "frame.mcs"
+    idle = out / "rep-source" / "idle.mcs"
     with keypad.launch(args, out / "rep-source", rom) as w:
         step(w, "frames")
         f = save(args, w, path, rom, "frame")
@@ -202,7 +202,7 @@ def run(args, out):
             )
             step(w, "frames")
             w.call("clear_breakpoint", dict(id=bp["id"]))
-            path = out / f"bank-{len(origins)}.mcs"
+            path = out / "bank-source" / f"bank-{len(origins)}.mcs"
             c = save(args, w, path, rom, "cpu")
             assert c["pc"] == pc, c
             origins.append((path, c))
