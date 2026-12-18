@@ -118,3 +118,42 @@ fn windows_creation_and_append_use_the_private_descriptor() {
     verify_private_file(&log).unwrap();
     assert_eq!(fs::read(log).unwrap(), b"one\ntwo\n");
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_private_publication_waits_for_a_reader_and_preserves_the_previous_record_on_timeout() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::Duration;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    let outer = tempfile::tempdir().unwrap();
+    let root = outer.path().join("managed");
+    create_private_dir(&root).unwrap();
+    let path = root.join("link.json");
+    write_private_file(&path, b"before").unwrap();
+    let open = || {
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)
+            .unwrap()
+    };
+
+    let reader = open();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        drop(reader);
+    });
+    let result = write_private_file(&path, b"after");
+    release.join().unwrap();
+    result.unwrap();
+    verify_private_file(&path).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"after");
+
+    let held = open();
+    assert!(write_private_file(&path, b"refused").is_err());
+    drop(held);
+    verify_private_file(&path).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"after");
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1);
+}
