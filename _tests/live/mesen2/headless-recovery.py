@@ -16,6 +16,7 @@ from snes_spc_fixture import build_port_fixture
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from observation_speed import ROOT, Witness, free_port
+from support import read_runtime_record
 
 
 def wait_status(w, launch, *, exited=False):
@@ -125,14 +126,14 @@ def interrupt_step(w, launch, reconnect, *, observation=False):
                            hits=2, max_frames=2400)))
     initial = wait_status(w, launch)
     path = Path(launch["emucap_home"]) / "link.json"
-    before = json.loads(path.read_bytes())
+    before = read_runtime_record(path)
     controller = w.process.process
     assert not before.get("temporal_operation")
     assert before["lease"]["holder"]["pid"] == controller.pid
     w.process.begin_request("tools/call", tool)
     deadline = time.monotonic() + 20
     while time.monotonic() < deadline:
-        record = json.loads(path.read_bytes())
+        record = read_runtime_record(path)
         active = record.get("temporal_operation")
         if active:
             break
@@ -146,14 +147,14 @@ def interrupt_step(w, launch, reconnect, *, observation=False):
     assert controller.poll() is None
     if observation:
         time.sleep(1)
-        assert json.loads(path.read_bytes())["temporal_operation"] == active
+        assert read_runtime_record(path)["temporal_operation"] == active
     replacement = reconnect(name + "-loss", abrupt=True)
     status = wait_status(replacement, launch)
     if observation:
         assert 0 < status["frame"] - initial["frame"] < 2400
         refused = replacement.call("debug", tool["arguments"], error=True)
         assert refused["error"]["code"] == "temporal_quarantined", refused
-    recovered = json.loads(path.read_bytes())
+    recovered = read_runtime_record(path)
     assert recovered["temporal_operation"] == active
     assert recovered["lease"]["holder"]["pid"] == replacement.process.process.pid
     blocked = replacement.call("step", dict(unit="frames", count=1), error=True)
@@ -161,7 +162,7 @@ def interrupt_step(w, launch, reconnect, *, observation=False):
     after = wait_status(replacement, launch)
     assert after["frame"] == status["frame"]
     assert after["processor_observation"] == status["processor_observation"]
-    assert json.loads(path.read_bytes())["temporal_operation"] == active
+    assert read_runtime_record(path)["temporal_operation"] == active
     print(f"replacement controller retained the interrupted {name} and refused another step", flush=True)
     return dict(frame=after["frame"], blocked=blocked["error"]["code"])
 
@@ -192,7 +193,7 @@ def interrupt_recording(w, launch, output, reconnect, phase):
     deadline = time.monotonic() + 20
     while True:
         if capsule.exists():
-            active = json.loads(capsule.read_bytes())
+            active = read_runtime_record(capsule)
             assert active["launch_id"] == launch["launch_id"]
             progress = active.get("progress") or {}
             if active["state"] == expected and progress.get("frames"):
@@ -210,7 +211,7 @@ def interrupt_recording(w, launch, output, reconnect, phase):
     identity = staging.stat()
     replacement = reconnect("recording-loss", abrupt=True)
     status = wait_status(replacement, launch)
-    closed = json.loads(capsule.read_bytes())
+    closed = read_runtime_record(capsule)
     assert closed["capture_id"] == active["capture_id"]
     assert closed["state"] == "publication_failed", status.get("recording_recovery")
     assert not status.get("recording_recovery") and not status["recording"]["active"]
@@ -248,7 +249,7 @@ def interrupt_recording(w, launch, output, reconnect, phase):
         if windows:
             assert windows[-1]["f_end"] == scope["f_start"]
             assert windows[-1]["capture_id"] != retry["capture_id"]
-        published = json.loads(capsule.read_bytes())
+        published = read_runtime_record(capsule)
         assert published["state"] == "published" and published["capture_id"] == retry["capture_id"]
         windows.append(
             dict(capture_id=retry["capture_id"], manifest_sha256=retry["manifest_sha256"], **scope)

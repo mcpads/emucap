@@ -32,6 +32,45 @@ def default_binary() -> Path:
     return ROOT / "adapters/mesen2/work/mesen/bin/win-x64/Release/Mesen.exe"
 
 
+def _shared_read(path, _flags):
+    """Open a read-only Windows handle that permits atomic replacement."""
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                       wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create.restype = wintypes.HANDLE
+    generic_read, open_existing = 0x80000000, 3
+    share_read_write_delete = 1 | 2 | 4
+    handle = create(os.fspath(path), generic_read, share_read_write_delete, None, open_existing, 0, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        kernel.CloseHandle(wintypes.HANDLE(handle))
+        raise
+
+
+def read_runtime_record(path: Path) -> dict:
+    """Read one published JSON record while Control may replace it."""
+    opener = _shared_read if os.name == "nt" else None
+    deadline = time.monotonic() + 0.5
+    while True:
+        try:
+            with open(path, "rb", opener=opener) as stream:
+                return json.load(stream)
+        except OSError as error:
+            # MoveFileEx can briefly deny an open while switching generations.
+            # Never retry malformed JSON or treat an unreadable record as idle.
+            if getattr(error, "winerror", None) not in (5, 32, 33) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.005)
+
+
 class Session:
     def __init__(self, socket_: socket.socket):
         self.socket = socket_

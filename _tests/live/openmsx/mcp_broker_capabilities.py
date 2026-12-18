@@ -14,6 +14,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / '_tests/live'))
 from observation_speed import Witness, free_port
+from support import read_runtime_record
 from response_gate import ResponseGate
 
 
@@ -64,14 +65,14 @@ def begin_tap(witness, out, port, button, label, percent):
     assert len(records) == 1, records
     deadline = time.monotonic() + 3
     while True:
-        record = json.loads(records[0].read_text())
+        record = read_runtime_record(records[0])
         if record.get('temporal_operation') and record.get('last_method') == 'set_input':
             break
         assert time.monotonic() < deadline, record
         time.sleep(.005)
     # At 1%, 120 frames cannot finish during this observation interval.
     time.sleep(.25)
-    active = json.loads(records[0].read_text())
+    active = read_runtime_record(records[0])
     assert active.get('temporal_operation') == record['temporal_operation'], active
     assert active.get('last_method') == 'set_input', active
     (out / (label + '-active.json')).write_text(json.dumps(active, indent=2))
@@ -101,7 +102,7 @@ def cancel_tap(witness, out, port, button, percent):
     elapsed = time.monotonic() - started
     assert elapsed < 1, elapsed
     assert_released(status)
-    record = json.loads(record_path.read_text())
+    record = read_runtime_record(record_path)
     assert not record.get('temporal_operation'), record
     witness.speed({'mode':'unlimited'})
     assert witness.call('step', {'count':2,'unit':'frames'})['status'] == 'completed'
@@ -126,7 +127,7 @@ def lose_mcp(witness, out, env, binary, gate=None, boundary=None, percent=1):
         records = list((out / 'home').glob('sessions/*/generations/*/link.json'))
         assert len(records) == 1, records
         record_path = records[0]
-        active = json.loads(record_path.read_text())
+        active = read_runtime_record(record_path)
         assert active.get('temporal_operation'), active
         (out / 'process-loss-active.json').write_text(json.dumps(active, indent=2))
     shutil.copyfile(witness.log_path, out / 'before-process-loss-requests.jsonl')
@@ -154,7 +155,7 @@ def lose_mcp(witness, out, env, binary, gate=None, boundary=None, percent=1):
         assert_released(status)
         if before is not None:
             assert status['frame'] == before['frame'] + (boundary != 'input_pressed'), status
-        record = json.loads(record_path.read_text())
+        record = read_runtime_record(record_path)
         assert record['temporal_operation'] == active['temporal_operation'], record
         blocked = replacement.call('step', {'count':1,'unit':'frames'}, error=True)
         assert blocked['error']['code'] == 'temporal_quarantined', blocked

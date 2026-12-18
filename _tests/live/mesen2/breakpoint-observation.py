@@ -10,7 +10,7 @@ import sys
 import time
 import uuid
 
-from support import ROOT
+from support import ROOT, read_runtime_record
 sys.path.insert(0, str(ROOT / "_tests/live"))
 from observation_speed import Witness, free_port  # noqa: E402
 
@@ -95,7 +95,7 @@ def compare(link, revision, launch_id, batch):
 def check_limits(link, revision, launch_id, path):
     def verify_idle():
         assert link.call("status")["state"] == "frozen"
-        assert not json.loads(path.read_bytes()).get("temporal_operation")
+        assert not read_runtime_record(path).get("temporal_operation")
 
     def collect(bp, hits, budget=2):
         result = link.call("debug", observe(revision, launch_id, bp, hits, budget))
@@ -181,26 +181,29 @@ def cancel_observation(link, revision, launch_id, path):
     try:
         limit = time.monotonic() + 10
         while time.monotonic() < limit:
-            active = json.loads(path.read_bytes()).get("temporal_operation")
+            active = read_runtime_record(path).get("temporal_operation")
             if active and active["state"] == "active":
                 time.sleep(1)
-                assert json.loads(path.read_bytes()).get("temporal_operation") == active
+                assert read_runtime_record(path).get("temporal_operation") == active
                 break
             time.sleep(.005)
         else:
             raise AssertionError("no durable parent")
     finally:
         link.process.notify("notifications/cancelled", {"requestId": rid})
-    limit = time.monotonic() + 10
-    while True:
-        status, failed = link.call_result("status")
-        if not failed:
-            break
-        assert "busy" in str(status).lower() and time.monotonic() < limit, status
-        time.sleep(.02)
+        # A failed observation assertion still needs to drain cancellation
+        # before the outer finally can ask Control to stop this generation.
+        limit = time.monotonic() + 10
+        while True:
+            status, failed = link.call_result("status")
+            if not failed:
+                break
+            assert status.get("error", {}).get("code") == "busy", status
+            assert time.monotonic() < limit, status
+            time.sleep(.02)
     assert status["runtime_instance"]["launch_id"] == launch_id and status["state"] == "frozen"
     assert 0 < status["frame"] - before["frame"] < 1000
-    assert not json.loads(path.read_bytes()).get("temporal_operation")
+    assert not read_runtime_record(path).get("temporal_operation")
     link.speed({"mode": "unlimited"})
     assert link.call("step", {"count": 1, "unit": "frames"})["status"] == "completed"
     link.call("clear_all_breakpoints")
@@ -272,7 +275,7 @@ def run(args, output, batch, *, checks=False, system="nes"):
             summary = check_snes(link, revision, launch_id)
         else:
             summary = compare(link, revision, launch_id, batch)
-        assert not json.loads(path.read_bytes()).get("temporal_operation")
+        assert not read_runtime_record(path).get("temporal_operation")
         assert link.call("status")["state"] == "frozen"
         if checks:
             check_limits(link, revision, launch_id, path)

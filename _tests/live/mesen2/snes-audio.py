@@ -10,7 +10,7 @@ import time
 import uuid
 import wave
 
-from support import ROOT, McpProcess, default_binary
+from support import ROOT, McpProcess, default_binary, read_runtime_record
 from snes_spc_fixture import build_fixture
 
 
@@ -20,7 +20,7 @@ def cancel_recording(mcp, call, output, link, revision, phase):
     start = call('status')
     launch_id = start['runtime_instance']['launch_id']
     assert start['state'] == 'frozen' and start['launch_start']['headless']
-    initial = json.loads(link.read_bytes())
+    initial = read_runtime_record(link)
     assert initial['launch_id'] == launch_id and not initial.get('temporal_operation')
     assert initial['last_method'] == 'status'
 
@@ -31,7 +31,7 @@ def cancel_recording(mcp, call, output, link, revision, phase):
     try:
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
-            marker = json.loads(link.read_bytes())
+            marker = read_runtime_record(link)
             assert marker['launch_id'] == launch_id
             op = marker.get('temporal_operation')
             if op and op['state'] == 'active':
@@ -64,7 +64,7 @@ def cancel_recording(mcp, call, output, link, revision, phase):
     elapsed = time.monotonic() - cancelled
     assert end['runtime_instance']['launch_id'] == launch_id and end['state'] == 'frozen'
     assert start['runtime_instance']['emulator_pid'] == end['runtime_instance']['emulator_pid']
-    released = json.loads(link.read_bytes())
+    released = read_runtime_record(link)
     assert released['launch_id'] == launch_id and not released.get('temporal_operation')
     assert set(output.iterdir()) == before, 'cancelled recording published files'
     advanced = end['frame'] - start['frame']
