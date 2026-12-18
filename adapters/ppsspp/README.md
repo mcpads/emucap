@@ -275,6 +275,13 @@ reaches the native 240 s budget returns `reason: "host_deadline"`.
 
 ## Operational notes
 
+- **Headless renderer validation** uses the packaged interpreter and assets.
+  Set `EMUCAP_PPSSPP_HEADLESS_GRAPHICS=gles` for an ordinary headless launch
+  with a working OpenGL context. The [recovery check](../../_tests/live/ppsspp/renderer_recovery.py)
+  selects this mode with `--headless`. It checks the saved renderer images,
+  a rejected load, exact replay and recovery after a late failure.
+  The launcher disables guest dispatch recording in this mode. Leave the
+  variable unset for software rendering, controlled starts or repeatable runs.
 - **Hardware-renderer restore** now requires a managed revision 6
   `SaveStart` state. Use the same backend, render and window dimensions,
   shader chain and settings. Supported snapshots use buffered, single-layer,

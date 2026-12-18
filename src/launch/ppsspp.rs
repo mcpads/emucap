@@ -337,6 +337,31 @@ fn prepare_profile(l: &Launch<'_>) -> io::Result<PathBuf> {
     Ok(home)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HeadlessGraphics {
+    Software,
+    OpenGl,
+}
+
+impl HeadlessGraphics {
+    fn select(launch: &Launch, requested: Option<&std::ffi::OsStr>) -> io::Result<Self> {
+        match requested {
+            None => Ok(Self::Software),
+            Some(value) if value == "software" => Ok(Self::Software),
+            Some(value) if value == "gles" && !launch.display && !launch.start_frozen && !launch.repeatable => Ok(Self::OpenGl),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidInput,
+                "EMUCAP_PPSSPP_HEADLESS_GRAPHICS accepts software or gles. OpenGL requires an ordinary headless launch without a controlled start or repeatable profile")),
+        }
+    }
+
+    fn argument(self) -> &'static str {
+        match self {
+            Self::Software => "--graphics=software",
+            Self::OpenGl => "--graphics=gles",
+        }
+    }
+}
+
 /// Display (HITL) mode launches the `PPSSPPSDL` GUI build with the same `--debugger=<port>` and
 /// positional content, but omits `--graphics=software` so the window renders with the real GPU
 /// backend (Vulkan/GL). Upstream command-line handling honors `--debugger=<port>`:
@@ -350,7 +375,8 @@ fn emu_spec(
     profile_home: &Path,
     ws_port: u16,
     native_debug_token: &str,
-    guest_dispatch: bool,
+    interpreter: bool,
+    graphics: HeadlessGraphics,
 ) -> io::Result<LaunchSpec> {
     let mut spec = LaunchSpec::new(l.binary, l.log_path)
         .arg(format!("--debugger={ws_port}"))
@@ -358,13 +384,13 @@ fn emu_spec(
     for (k, v) in isolation_env(profile_home) {
         spec = spec.env(k, v);
     }
-    if guest_dispatch {
+    if interpreter {
         spec = spec.arg("--cpu=interpreter");
     }
     Ok(if l.display {
         spec.arg(l.content)
     } else {
-        spec.arg("--graphics=software").arg(l.content)
+        spec.arg(graphics.argument()).arg(l.content)
     })
 }
 
@@ -404,6 +430,10 @@ fn bridge_spec(l: &Launch, ws_port: u16, native_debug_token: &str) -> LaunchSpec
 /// terminates PPSSPP.
 pub fn launch(l: &Launch) -> io::Result<Launched> {
     validate_session_token(l)?;
+    let graphics = HeadlessGraphics::select(
+        l,
+        std::env::var_os("EMUCAP_PPSSPP_HEADLESS_GRAPHICS").as_deref(),
+    )?;
     let profile_home = prepare_profile(l)?;
     let native_debug_token = new_native_debug_token();
     let ws_res = resolve_ws_port()?;
@@ -412,11 +442,18 @@ pub fn launch(l: &Launch) -> io::Result<Launched> {
     drop(ws_res);
 
     let recording = recording::prepare(l, &profile_home)?;
-    if (l.start_frozen || l.repeatable) && recording.is_none() {
+    if (l.start_frozen || l.repeatable || graphics == HeadlessGraphics::OpenGl)
+        && recording.is_none()
+    {
         return Err(io::Error::other(
-            "controlled PSP launch requires a pinned headless recording build",
+            "controlled PSP launches and OpenGL validation require a pinned headless recording build",
         ));
     }
+    // Stage and verify the same interpreter and assets in both modes. The
+    // OpenGL framebuffer state uses a different contract from guest dispatch.
+    let dispatch = recording
+        .as_ref()
+        .filter(|_| graphics == HeadlessGraphics::Software);
     let boot = recording
         .as_ref()
         .map(|files| {
@@ -440,10 +477,11 @@ pub fn launch(l: &Launch) -> io::Result<Launched> {
         ws_port,
         &native_debug_token,
         recording.is_some(),
+        graphics,
     )?
     .env(
         "EMUCAP_PPSSPP_GUEST_DISPATCH",
-        if recording.is_some() { "1" } else { "0" },
+        if dispatch.is_some() { "1" } else { "0" },
     )
     .env(
         "EMUCAP_PPSSPP_RTC_MODE",
@@ -482,9 +520,7 @@ pub fn launch(l: &Launch) -> io::Result<Launched> {
     let bridge = match bridge_spec(l, ws_port, &native_debug_token)
         .env(
             "EMUCAP_PPSSPP_RECORDING_IDENTITY",
-            recording
-                .as_ref()
-                .map_or("", |files| files.identity.as_str()),
+            dispatch.map_or("", |files| files.identity.as_str()),
         )
         .env("EMUCAP_PPSSPP_BOOT_PATH", boot.unwrap_or(""))
         .env(

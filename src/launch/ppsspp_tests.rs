@@ -1,6 +1,6 @@
 use super::{
     bridge_spec, emu_spec, resolve_binary, resolve_bridge, resolve_gui_binary, resolve_ws_port,
-    Launch,
+    HeadlessGraphics, Launch,
 };
 
 #[cfg(unix)]
@@ -136,7 +136,15 @@ fn emu_spec_passes_content_positionally_not_as_mount_flag() {
     let log = dir.path().join("ppsspp.log");
     let l = launch_for(&binary, &bridge, &log);
     let profile = dir.path().join("profile");
-    let spec = emu_spec(&l, &profile, 48900, "native-debug-token", false).unwrap();
+    let spec = emu_spec(
+        &l,
+        &profile,
+        48900,
+        "native-debug-token",
+        false,
+        HeadlessGraphics::Software,
+    )
+    .unwrap();
     assert_eq!(
         spec.args,
         vec!["--debugger=48900", "--graphics=software", "/roms/game.iso"]
@@ -182,7 +190,15 @@ fn emu_spec_display_drops_software_graphics_for_a_real_window() {
     let mut l = launch_for(&binary, &bridge, &log);
     l.display = true;
     let profile = dir.path().join("profile");
-    let spec = emu_spec(&l, &profile, 48900, "native-debug-token", false).unwrap();
+    let spec = emu_spec(
+        &l,
+        &profile,
+        48900,
+        "native-debug-token",
+        false,
+        HeadlessGraphics::Software,
+    )
+    .unwrap();
     // Display (HITL) mode keeps the same --debugger=<port> and positional content, but omits
     // --graphics=software so the GUI window renders with the real GPU backend.
     assert_eq!(spec.args, vec!["--debugger=48900", "/roms/game.iso"]);
@@ -214,7 +230,15 @@ fn emu_spec_display_isolates_the_profile_from_the_real_home() {
     let expected_home = emu_home
         .path()
         .join("sessions/47850/generations/test/emulators/ppsspp");
-    let spec = emu_spec(&l, &expected_home, 48900, "native-debug-token", false).unwrap();
+    let spec = emu_spec(
+        &l,
+        &expected_home,
+        48900,
+        "native-debug-token",
+        false,
+        HeadlessGraphics::Software,
+    )
+    .unwrap();
 
     // HOME points at the emucap-owned generation dir, not the real HOME.
     let home = &spec
@@ -466,10 +490,17 @@ fn headless_recording_verifies_boot_and_private_asset_copy() {
     let identity: serde_json::Value = serde_json::from_str(&files.identity).unwrap();
     assert_eq!(identity["runtime_components_sha256"], asset_hash);
     assert_eq!(identity["primary_content_sha256"], digest(b"guest"));
-    assert!(emu_spec(&launch, session.path(), 48_900, "test", true)
-        .unwrap()
-        .args
-        .contains(&"--cpu=interpreter".to_owned()));
+    assert!(emu_spec(
+        &launch,
+        session.path(),
+        48_900,
+        "test",
+        true,
+        HeadlessGraphics::Software
+    )
+    .unwrap()
+    .args
+    .contains(&"--cpu=interpreter".to_owned()));
     std::fs::write(flash.join("font"), b"changed").unwrap();
     let rejected = tempfile::tempdir().unwrap();
     let error = recording::prepare(&launch, rejected.path()).err().unwrap();
@@ -492,4 +523,38 @@ fn fixed_conditions_match_profile_and_native_readback() {
         include_str!("../../adapters/ppsspp/patches/0000-baseline.patch")
             .contains(REPEATABLE_CONDITIONS_SHA256)
     );
+}
+
+#[test]
+fn headless_renderer_is_explicit_and_excludes_controlled_profiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("PPSSPPHeadless");
+    let bridge = dir.path().join("bridge");
+    let log = dir.path().join("ppsspp.log");
+    let mut l = launch_for(&binary, &bridge, &log);
+    let gl = Some(std::ffi::OsStr::new("gles"));
+    assert_eq!(
+        HeadlessGraphics::select(&l, None).unwrap(),
+        HeadlessGraphics::Software
+    );
+    assert!(HeadlessGraphics::select(&l, Some("--debugger=1".as_ref())).is_err());
+    let backend = HeadlessGraphics::select(&l, gl).unwrap();
+    let spec = emu_spec(&l, dir.path(), 48900, "test", true, backend).unwrap();
+    assert_eq!(
+        spec.args,
+        [
+            "--debugger=48900",
+            "--cpu=interpreter",
+            "--graphics=gles",
+            l.content
+        ]
+    );
+    l.start_frozen = true;
+    assert!(HeadlessGraphics::select(&l, gl).is_err());
+    l.start_frozen = false;
+    l.repeatable = true;
+    assert!(HeadlessGraphics::select(&l, gl).is_err());
+    l.repeatable = false;
+    l.display = true;
+    assert!(HeadlessGraphics::select(&l, gl).is_err());
 }

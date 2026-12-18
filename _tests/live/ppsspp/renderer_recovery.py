@@ -47,12 +47,16 @@ def check(w, session, out, native, *, display=True):
     status = session.start()
     launch_id = session.launch["launch_id"]
     assert session.launch["display"] is display
+    if not display:
+        assert not status.get("recording_capability")
     w.speed({"mode": "unlimited"})
     warmup(w, status, 10)
     origin = out / "origin.ppst"
     w.call("save_state", {"path": str(origin)})
     info, original = native["parse_state"](origin)
     assert info["image_count"] > 0
+    if not display:
+        assert info["backend"] == 0, info["backend"]
     initial = at_halt(w, out / "origin.png")
     step = {"unit": "frames", "count": 1}
     assert w.call("step", step)["status"] == "completed"
@@ -105,6 +109,8 @@ def main():
     env = dict(os.environ, EMUCAP_REPO_ROOT=str(ROOT), EMUCAP_PORT=str(free_port()),
                EMUCAP_EMU_HOME=str(out / "home"), EMUCAP_BROKER="0",
                EMUCAP_SESSION_ID=str(uuid.uuid4()))
+    if args.headless:
+        env["EMUCAP_PPSSPP_HEADLESS_GRAPHICS"] = "gles"
     w = Witness(out, env, args.mcp.resolve(strict=True))
     session = None
     try:
