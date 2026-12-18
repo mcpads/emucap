@@ -329,7 +329,9 @@ if __name__ == "__main__":
         # The release package ships runtime/Mesen and a sibling lib directory.
         # Write the fixture BIOS and settings only into a private copy.
         package = native.parent.parent
-        if native.parent.name == "runtime" and (package / "NATIVE-PACKAGE.json").is_file():
+        if native.name == "Mesen.exe" and (native.parent / "NATIVE-PACKAGE.json").is_file():
+            source, copy = native.parent, work / "package"
+        elif native.parent.name == "runtime" and (package / "NATIVE-PACKAGE.json").is_file():
             source, copy = package, work / "package"
         else:
             source = next((p for p in native.parents if p.suffix == ".app"), None)
