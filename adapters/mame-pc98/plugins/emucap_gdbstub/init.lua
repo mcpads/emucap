@@ -1948,6 +1948,13 @@ function emucap_gdbstub.startplugin()
         ack_packet(socket, "E05")
       elseif debugger.execution_state == "stop" then
         ack_packet(socket, cpu.shortname .. ";" .. cpu.debug:emucap_clock_sample() .. ";" .. regs_payload(regmaps[cpu.shortname]))
+      elseif mame_profile == "pc98" and cpu.shortname == "i386sx"
+          and manager.machine.paused and in_frozen_socket_service
+          and not running and not frame_wait_target and not frame_owner
+          and not pending_settled_stop and not pending_interrupt_reply and not pending_save and not pending_load
+          and not control_unverified then
+        -- PC-98 can settle at a paused frame before the next CPU debugger hook.
+        ack_packet(socket, cpu.shortname .. ";NO_SAMPLE;" .. regs_payload(regmaps[cpu.shortname]))
       elseif is_neogeo_profile and manager.machine.paused then
         -- A settled screen park has stable live registers. Its last debugger hook can precede this park.
         ack_packet(socket, cpu.shortname .. ";NO_SAMPLE;" .. regs_payload(regmaps[cpu.shortname]))

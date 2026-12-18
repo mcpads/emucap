@@ -91,6 +91,19 @@ def verify(profile, binary, out):
 
         result = dict(system=plan_args['system'], start=start, end=end, first=first, replay=replay,
                       second=second, replay_second=replay_second, elapsed=elapsed)
+        if plan_args['system'] == 'pc98':
+            # A frame halt can precede the next CPU hook. Registers must still
+            # be readable without advancing the machine or synthesizing a hook.
+            done = w.call('step', {'unit': 'frames', 'count': 1})
+            assert done['status'] == 'completed', done
+            before = w.call('status')
+            registers = w.call('get_state')
+            assert isinstance(registers['state']['cpu.pc'], int), registers
+            assert w.call('get_state') == registers
+            after = w.call('status')
+            assert before['state'] == after['state'] == 'frozen'
+            assert before['frame'] == after['frame']
+            result['frame_stop'] = {'frame': after['frame'], 'hook': registers.get('last_cpu_hook')}
     finally:
         try:
             if launch:
