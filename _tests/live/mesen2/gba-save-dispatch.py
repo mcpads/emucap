@@ -326,10 +326,18 @@ if __name__ == "__main__":
     native = (args.native or default_binary()).resolve()
     with tempfile.TemporaryDirectory(prefix="emucap-gba-save-") as tmp:
         work = Path(tmp)
-        app = next(p for p in native.parents if p.suffix == ".app")
-        copy = work / "Mesen.app"
-        shutil.copytree(app, copy, symlinks=True)
-        raw = copy / native.relative_to(app)
+        # The release package ships runtime/Mesen and a sibling lib directory.
+        # Write the fixture BIOS and settings only into a private copy.
+        package = native.parent.parent
+        if native.parent.name == "runtime" and (package / "NATIVE-PACKAGE.json").is_file():
+            source, copy = package, work / "package"
+        else:
+            source = next((p for p in native.parents if p.suffix == ".app"), None)
+            if source is None:
+                parser.error("--native must point to Mesen in a release package or macOS app")
+            copy = work / "Mesen.app"
+        shutil.copytree(source, copy, symlinks=True)
+        raw = copy / native.relative_to(source)
         (raw.parent / "Firmware").mkdir(exist_ok=True)
         shutil.copyfile(
             ROOT / "adapters/mesen2/portable-settings.json",

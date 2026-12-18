@@ -71,9 +71,11 @@ native emulator package as described below.
 
 ### Native emulator packages
 
-Download the selected adapter archive and its JSON manifest and `.sha256` file from the same
-release as the Core. Native filenames include the adapter name: `emucap-<version>-<adapter>-<target>`.
-Verify the archive hash, then extract the entire package into a stable directory. Keep its libraries,
+Download the selected adapter archive and its JSON manifest from the same release as the Core.
+Native filenames start with `emucap-<version>-<adapter>-<target>`. Compare the SHA-256 of each
+file with its entry in the same `SHA256SUMS` used for the Core. You can also use the release's
+`NATIVE-SHA256SUMS` for these two files.
+Extract the entire package into a stable directory. Keep its libraries,
 assets and build metadata together. `NATIVE-PACKAGE.json` gives the executable path relative to that directory.
 
 Set the corresponding variable in the Control MCP server's environment to the absolute executable
