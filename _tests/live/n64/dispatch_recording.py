@@ -179,6 +179,12 @@ def launch(args, d, frames):
         output.mkdir()
 
         def record(n, **options):
+            if not args.synthetic:
+                # A rendered cartridge frame can contain hundreds of thousands
+                # of scalar rows. Keep the adapter's negotiated event and byte caps.
+                options.setdefault("limits", {}).setdefault(
+                    "max_host_ms", min(120_000, status["recording_capability"]["limits"]["max_host_ms"])
+                )
             details = dict(
                 frames=n,
                 origin="next_frame_boundary",
