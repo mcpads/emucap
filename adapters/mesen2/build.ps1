@@ -158,6 +158,9 @@ try {
         Invoke-Native "git" @("-C", $Source, "apply", $Patch)
     }
 
+    # Keep Windows application resources in the Windows build identity only.
+    & (Join-Path $Here "windows-app-manifest.ps1") -Path (Join-Path $Source "UI/app.manifest")
+
     $VsWhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio/Installer/vswhere.exe"
     $MsBuild = $null
     if (Test-Path -LiteralPath $VsWhere) {

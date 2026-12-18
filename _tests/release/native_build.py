@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
 OUTPUTS = {
@@ -75,6 +76,45 @@ def verify(directory, key):
     return record
 
 
+def check_mesen_manifest(data):
+    root = ET.fromstring(data)
+    namespaces = {
+        'app': 'urn:schemas-microsoft-com:asm.v3',
+        'settings': 'http://schemas.microsoft.com/SMI/2019/WindowsSettings',
+    }
+    pages = root.findall('app:application/app:windowsSettings/settings:activeCodePage', namespaces)
+    if root.tag != '{urn:schemas-microsoft-com:asm.v1}assembly' or [p.text for p in pages] != ['UTF-8']:
+        raise ValueError('Mesen.exe requires a UTF-8 process code page for Lua paths')
+
+
+def check_mesen_apphost(path: Path):
+    """Check the actual apphost resource without executing the emulator."""
+    import ctypes as c
+    from ctypes import wintypes as w
+    kernel = c.WinDLL('kernel32', use_last_error=True)
+
+    def call(name, result_type, arg_types, *args):
+        function = getattr(kernel, name)
+        function.argtypes = arg_types
+        function.restype = result_type
+        value = function(*args)
+        if not value:
+            raise c.WinError(c.get_last_error())
+        return value
+
+    # LOAD_LIBRARY_AS_DATAFILE, RT_MANIFEST, CREATEPROCESS_MANIFEST_RESOURCE_ID.
+    module = call('LoadLibraryExW', w.HMODULE, [w.LPCWSTR, w.HANDLE, w.DWORD],
+                  str(path.resolve(strict=True)), None, 2)
+    try:
+        info = call('FindResourceW', w.HRSRC, [w.HMODULE, c.c_void_p, c.c_void_p], module, 1, 24)
+        size = call('SizeofResource', w.DWORD, [w.HMODULE, w.HRSRC], module, info)
+        data = call('LoadResource', w.HGLOBAL, [w.HMODULE, w.HRSRC], module, info)
+        ptr = call('LockResource', c.c_void_p, [w.HGLOBAL], data)
+        check_mesen_manifest(c.string_at(ptr, size))
+    finally:
+        call('FreeLibrary', w.BOOL, [w.HMODULE], module)
+
+
 def stage(adapter, directory, key, inputs):
     if directory.exists():
         raise ValueError('staging directory must be absent')
@@ -82,6 +122,8 @@ def stage(adapter, directory, key, inputs):
     source = ROOT / 'adapters' / adapter / relative
     if not (source / binary).is_file():
         raise ValueError(f'missing native executable: {binary}')
+    if adapter == 'mesen2':
+        check_mesen_apphost(source / binary)
     excluded = {'.pdb', '.lib', '.exp', '.ilk', '.obj', '.iobj', '.ipdb', '.log'}
     for path in source.rglob('*'):
         if '.git' in path.relative_to(source).parts:

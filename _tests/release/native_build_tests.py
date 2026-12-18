@@ -11,6 +11,17 @@ spec.loader.exec_module(build)
 
 
 class NativeBuildTests(unittest.TestCase):
+    def test_needs_one_active_utf8_page(self):
+        page = '<activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>'
+        wrapper = ('<assembly xmlns="urn:schemas-microsoft-com:asm.v1">'
+                   '<application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings>'
+                   '{}</windowsSettings></application></assembly>')
+        build.check_mesen_manifest(wrapper.format(page).encode('utf-8-sig'))
+        for bad in ['', '<!--' + page + '-->', page * 2, page.replace('UTF-8', 'Legacy'),
+                    page.replace('2019', '2016')]:
+            with self.subTest(page=bad), self.assertRaisesRegex(ValueError, 'UTF-8'):
+                build.check_mesen_manifest(wrapper.format(bad))
+
     def test_native_changes_invalidate_but_core_and_documentation_do_not(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
