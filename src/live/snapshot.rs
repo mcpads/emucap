@@ -196,9 +196,27 @@ fn save_with_cancellation_inner(
     let result = capture_and_publish(link, &store, &request, &export, &budget);
     let mut outcome = match result {
         Ok(value) => value,
-        Err(e) => json!({"status":"failed", "snapshot_key":key,
-            "receipt_issued":if store.acquire().is_ok() { Some(true) } else if std::fs::symlink_metadata(store.directory.join("published")).is_ok() { None } else { Some(false) }, "error":e.to_string(),
-            "next_action":"Inspect snapshot_receipt with this key; do not repeat serialization."}),
+        Err(e) => {
+            let issued = if store.acquire().is_ok() {
+                Some(true)
+            } else {
+                match std::fs::symlink_metadata(store.directory.join("published")) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(false),
+                    _ => None,
+                }
+            };
+            let code = match &e {
+                LinkError::Emulator { kind, .. } => kind.as_str(),
+                _ => e.kind(),
+            };
+            let next_action = if code == "unsafe_halt" && issued == Some(false) {
+                "If advancing is acceptable, step one main CPU instruction and check status.halt_savestate_safe. Retry only at a safe halt with a new snapshot_key and an unused path."
+            } else {
+                "Inspect snapshot_receipt with this key; do not repeat serialization."
+            };
+            json!({"status":"failed", "receipt_issued":issued, "error":e.to_string(),
+                "error_code":code, "next_action":next_action})
+        }
     };
     outcome["snapshot_key"] = json!(key);
     // Publication remains authoritative if this terminal update cannot be persisted.

@@ -10,7 +10,8 @@ use super::temporal::finish_with_cleanup;
 pub(crate) use super::tools_state::save_state_in_store;
 pub use super::tools_state::{
     save_marked_origin, save_state, save_state_for_recording,
-    save_state_for_recording_fresh_outputs, save_state_with_key, save_state_with_key_fresh_outputs,
+    save_state_for_recording_fresh_outputs, save_state_for_recording_with_reservation,
+    save_state_with_key, save_state_with_key_fresh_outputs,
 };
 
 mod cancellable;

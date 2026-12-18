@@ -27,6 +27,8 @@ require `EMUCAP_MEMORY_IMPORT_ROOT`: `write_memory`, declared battery, recording
 and optional snapshot-receipt copy files, plus regression suite/case directories. Regression members
 are bounded and privately staged from retained handles. Inline `write_memory.hex` remains available
 without the root. Check `host_file_authority` and the live constraints before selecting a path.
+The emulator's native loader receives a state file as is, so load only states from a source the
+user trusts.
 
 For collection speed or human handoff, describe `debug`, query `execution_speed`, set an advertised rate, and check the returned policy and state.
 

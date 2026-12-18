@@ -44,8 +44,10 @@ def events(ref, kind):
 def run(args, root, direct):
     game = root / "keys.nds"
     native.fixture.cartridge(game, [native.guest(i) for i in range(2)])
-    path = root / "source.dst"
-    with session(args, root / "source", game) as w:
+    source = root / "source"
+    path = source / "states" / "source.dst"
+    with session(args, source, game) as w:
+        path.parent.mkdir()
         if not direct:
             w.call("step", dict(unit="frames", count=2))
         data = w.call("save_state", dict(path=str(path)))
@@ -55,14 +57,14 @@ def run(args, root, direct):
             else CLASSES
         )
         origin = "launch_first_instruction" if direct else "next_frame_boundary"
-        original = capture(w, root, origin, 1, classes)
+        original = capture(w, source, origin, 1, classes)
         source_rows = events(original, CPU)
         row = source_rows[0]
         first = {
             k: row[k] for k in ("cpu_id", "cpu_tick", "pc", "opcode", "width", "cpsr")
         }
         first["registers"] = [row[f"r{i}"] for i in range(16)]
-        next_ref = capture(w, root, "next_frame_boundary", 1, CLASSES)
+        next_ref = capture(w, source, "next_frame_boundary", 1, CLASSES)
         keys = [events(original, READ), events(next_ref, READ)]
         plans = [
             [
@@ -86,7 +88,7 @@ def run(args, root, direct):
     indices = []
     for label, parts in (("observe", (1,)), ("split", (1, 1)), ("whole", (2,))):
         folder = root / label
-        with session(args, folder, game) as w:
+        with session(args, folder, game, import_root=path.parent) as w:
             w.call("step", dict(unit="frames", count=1))
             refs = []
             for index, count in enumerate(parts):
@@ -206,7 +208,7 @@ def run(args, root, direct):
         )
     )
     assert result["first"]["controller_polls"]["replayed"] == sum(map(len, plans))
-    with session(args, root / "reject", game) as w:
+    with session(args, root / "reject", game, import_root=path.parent) as w:
         entries = plans[0] + plans[1]
         swapped = copy.deepcopy(entries)
         swapped[0]["selector"] ^= 0x100

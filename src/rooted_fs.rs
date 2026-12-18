@@ -85,6 +85,10 @@ impl RootedDirectory {
     fn write_new(&self, leaf: &OsStr, bytes: &[u8]) -> io::Result<()> {
         self.platform.write_new(leaf, bytes)
     }
+
+    fn remove_empty_regular(&self, leaf: &OsStr) -> io::Result<bool> {
+        self.platform.remove_empty_regular(leaf)
+    }
 }
 
 pub(crate) struct OutputSlot {
@@ -169,6 +173,12 @@ impl OutputSlot {
 
     pub(crate) fn publish_new(&self, bytes: &[u8]) -> io::Result<()> {
         self.parent.write_new(&self.leaf, bytes)
+    }
+
+    /// Removes the leaf only while it is an empty regular file, and reports whether it did.
+    /// A leaf that holds bytes, is absent or is not a regular file stays as it is.
+    pub(crate) fn remove_if_empty(&self) -> io::Result<bool> {
+        self.parent.remove_empty_regular(&self.leaf)
     }
 }
 
@@ -426,6 +436,27 @@ mod platform {
             result
         }
 
+        pub(super) fn remove_empty_regular(&self, leaf: &OsStr) -> io::Result<bool> {
+            let descriptor = match openat_owned(
+                &self.file,
+                leaf,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            ) {
+                Ok(descriptor) => descriptor,
+                Err(_) => return Ok(false),
+            };
+            let metadata = File::from(descriptor).metadata()?;
+            if !metadata.is_file() || metadata.len() != 0 {
+                return Ok(false);
+            }
+            let leaf = component_name(leaf)?;
+            // SAFETY: the directory descriptor and NUL-terminated component remain live.
+            if unsafe { libc::unlinkat(self.file.as_raw_fd(), leaf.as_ptr(), 0) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(true)
+        }
+
         pub(super) fn write_new(&self, leaf: &OsStr, bytes: &[u8]) -> io::Result<()> {
             let temporary = OsString::from(format!(
                 ".emucap-output-{}.tmp",
@@ -533,6 +564,15 @@ mod platform {
     }
 
     fn relative_open(parent: &File, name: &OsStr, directory: bool) -> io::Result<File> {
+        relative_open_with(parent, name, directory, 0)
+    }
+
+    fn relative_open_with(
+        parent: &File,
+        name: &OsStr,
+        directory: bool,
+        extra_access: u32,
+    ) -> io::Result<File> {
         let mut encoded = name.encode_wide().collect::<Vec<_>>();
         let length = u16::try_from(encoded.len().saturating_mul(2)).map_err(|_| {
             io::Error::new(
@@ -574,7 +614,7 @@ mod platform {
         let result = unsafe {
             NtCreateFile(
                 &mut handle,
-                access | SYNCHRONIZE,
+                access | extra_access | SYNCHRONIZE,
                 &attributes,
                 &mut status,
                 std::ptr::null(),
@@ -813,6 +853,17 @@ mod platform {
             rename_handle(&file, &self.file, leaf, true)
         }
 
+        pub(super) fn remove_empty_regular(&self, leaf: &OsStr) -> io::Result<bool> {
+            let Ok(file) = relative_open_with(&self.file, leaf, false, DELETE) else {
+                return Ok(false);
+            };
+            if file.metadata()?.len() != 0 {
+                return Ok(false);
+            }
+            delete_handle(&file)?;
+            Ok(true)
+        }
+
         pub(super) fn write_new(&self, leaf: &OsStr, bytes: &[u8]) -> io::Result<()> {
             let temporary = OsString::from(format!(
                 ".emucap-output-{}.tmp",
@@ -900,6 +951,17 @@ mod platform {
 
         pub(super) fn write_replace(&self, leaf: &OsStr, bytes: &[u8]) -> io::Result<()> {
             crate::path_safety::atomic_write_file(&self.path.join(leaf), bytes)
+        }
+
+        pub(super) fn remove_empty_regular(&self, leaf: &OsStr) -> io::Result<bool> {
+            let path = self.path.join(leaf);
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.is_file() && metadata.len() == 0 => {
+                    fs::remove_file(path)?;
+                    Ok(true)
+                }
+                _ => Ok(false),
+            }
         }
 
         pub(super) fn write_new(&self, leaf: &OsStr, bytes: &[u8]) -> io::Result<()> {

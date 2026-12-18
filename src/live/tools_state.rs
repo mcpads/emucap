@@ -75,26 +75,35 @@ pub fn save_state_for_recording(
     link: &mut dyn EmulatorLink,
     path: &str,
 ) -> Result<ToolOutput, LinkError> {
-    save_state_for_recording_policy(link, path, false)
+    save_state_for_recording_policy(link, path, None)
 }
 
 pub fn save_state_for_recording_fresh_outputs(
     link: &mut dyn EmulatorLink,
     path: &str,
 ) -> Result<ToolOutput, LinkError> {
-    save_state_for_recording_policy(link, path, true)
+    save_state_for_recording_with_reservation(link, path, || Ok(()))
+}
+
+/// Reserve a fresh destination after checking recording eligibility, immediately before dispatch.
+pub fn save_state_for_recording_with_reservation(
+    link: &mut dyn EmulatorLink,
+    path: &str,
+    reserve: impl Fn() -> Result<(), LinkError>,
+) -> Result<ToolOutput, LinkError> {
+    save_state_for_recording_policy(link, path, Some(&reserve))
 }
 
 fn save_state_for_recording_policy(
     link: &mut dyn EmulatorLink,
     path: &str,
-    require_fresh_outputs: bool,
+    reserve: Option<&dyn Fn() -> Result<(), LinkError>>,
 ) -> Result<ToolOutput, LinkError> {
     save_state_in_store_policy(
         link,
         path,
         RuntimeStore::discover().map_err(|error| LinkError::Protocol(error.to_string()))?,
-        require_fresh_outputs,
+        reserve,
     )
 }
 
@@ -104,14 +113,14 @@ pub(crate) fn save_state_in_store(
     path: &str,
     store: RuntimeStore,
 ) -> Result<ToolOutput, LinkError> {
-    save_state_in_store_policy(link, path, store, false)
+    save_state_in_store_policy(link, path, store, None)
 }
 
 fn save_state_in_store_policy(
     link: &mut dyn EmulatorLink,
     path: &str,
     store: RuntimeStore,
-    require_fresh_outputs: bool,
+    reserve: Option<&dyn Fn() -> Result<(), LinkError>>,
 ) -> Result<ToolOutput, LinkError> {
     let recording =
         link.capabilities().recording.clone().ok_or_else(|| {
@@ -146,10 +155,15 @@ fn save_state_in_store_policy(
     let source = super::recording_request::runtime_identity(&identity, &current, &recording)
         .map_err(|error| LinkError::Protocol(format!("runtime identity failed: {error}")))?;
     let mut request = json!({ "path": path });
-    if require_fresh_outputs {
+    if let Some(reserve) = reserve {
+        // Complete all recording preconditions before occupying the caller's path.
+        reserve()?;
         request["require_fresh_outputs"] = json!(true);
     }
     let mut result = link.call("save_state", request)?;
+    if result["status"] == "failed" {
+        return Ok(ToolOutput::Json(result));
+    }
     if result.get("state").and_then(Value::as_str) != Some("frozen") {
         return Err(LinkError::Protocol(
             "save_state did not prove the frozen state required for a recording receipt".into(),

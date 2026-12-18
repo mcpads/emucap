@@ -370,6 +370,11 @@ impl McpExportSlot {
         self.slot.publish_new(bytes)
     }
 
+    /// Removes the destination only while it is an empty regular file.
+    pub fn remove_if_empty(&self) -> io::Result<bool> {
+        self.slot.remove_if_empty()
+    }
+
     pub(crate) fn reject_parent_within(&self, root: &Path) -> io::Result<()> {
         self.slot.reject_parent_within(root)
     }

@@ -248,11 +248,27 @@ fn unsafe_halt_and_uncertain_capture_do_not_replace_or_retry() {
     host.unsafe_halt = true;
     let result = value(snapshot::save_in_store(&mut host, path, "unsafe", &store).unwrap());
     assert_eq!(result["status"], "failed");
+    assert_eq!(result["error_code"], "unsafe_halt");
+    assert_eq!(result["receipt_issued"], false);
+    assert!(result["next_action"]
+        .as_str()
+        .unwrap()
+        .contains("new snapshot_key"));
     assert_eq!(host.captures, 0);
     assert_eq!(std::fs::read(&dest).unwrap(), b"old");
     host.unsafe_halt = false;
+    assert_eq!(
+        value(snapshot::save_in_store(&mut host, path, "unsafe", &store).unwrap()),
+        result
+    );
+    assert_eq!(host.captures, 0);
     host.timeout = true;
-    snapshot::save_in_store(&mut host, path, "lost", &store).unwrap();
+    let lost = value(snapshot::save_in_store(&mut host, path, "lost", &store).unwrap());
+    assert_eq!(lost["error_code"], "request_timeout");
+    assert!(lost["next_action"]
+        .as_str()
+        .unwrap()
+        .contains("snapshot_receipt"));
     host.timeout = false;
     snapshot::save_in_store(&mut host, path, "lost", &store).unwrap();
     assert_eq!(host.captures, 1);

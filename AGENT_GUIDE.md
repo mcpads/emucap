@@ -167,6 +167,16 @@ values name an existing real directory below the same root, where the producer c
 child. Parent traversal below the root is no-follow. Omitting optional `output_path` or `save_path`
 keeps the existing inline JSON or image response.
 
+Give `save_state` a fresh path under `EMUCAP_EXPORT_ROOT`. After `unsafe_halt`, if advancing
+is acceptable, step one CPU instruction and check `status.halt_savestate_safe`. Retry at a safe
+halt with the same path if it remains unused. Choose a new `snapshot_key` if required, since
+reusing a key only observes the previous attempt. After a timeout or disconnect, check runtime
+status before retrying and leave any existing file intact.
+
+Ordinary `load_state` accepts trusted external saves without registration. Use the same game
+and a compatible emulator build. When `status.verified_state_load` is present, you can also
+check the file against a known `expected_sha256`.
+
 `EMUCAP_MEMORY_IMPORT_ROOT` applies to the file-backed options listed above. Each direct file must
 be an existing single-link regular file below the root; symbolic links, linked parent components,
 and hard-linked files are rejected. The admitted open handle supplies the consumed or hashed

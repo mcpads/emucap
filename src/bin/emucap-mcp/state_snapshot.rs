@@ -2,7 +2,7 @@ use crate::{
     args::SaveStateArgs, error_result, link_error_result, tool_output_result, SharedLink,
     ToolOutput,
 };
-use emucap::live::{runtime::RuntimeStore, snapshot, tools};
+use emucap::live::{link::LinkError, runtime::RuntimeStore, snapshot, tools};
 use rmcp::{
     model::{CallToolResult, ProgressNotificationParam},
     service::{RequestContext, RoleServer},
@@ -47,6 +47,34 @@ impl AdapterSaveAuthority {
     fn reserve(&self) -> Result<(), emucap::live::link::LinkError> {
         self.main.publish_new(&[]).map_err(save_export_error)?;
         Ok(())
+    }
+
+    pub(crate) fn save_for_recording(
+        &self,
+        link: &mut dyn emucap::live::link::EmulatorLink,
+    ) -> Result<ToolOutput, LinkError> {
+        let result =
+            tools::save_state_for_recording_with_reservation(link, &self.path(), || self.reserve());
+        self.finish(result)
+    }
+
+    pub(crate) fn save(
+        &self,
+        save: impl FnOnce(&str) -> Result<ToolOutput, LinkError>,
+    ) -> Result<ToolOutput, LinkError> {
+        self.reserve()?;
+        self.finish(save(&self.path()))
+    }
+
+    fn finish(&self, result: Result<ToolOutput, LinkError>) -> Result<ToolOutput, LinkError> {
+        // Only a terminal refusal releases the path. On a lost or unreadable reply
+        // the producer may still write, even if the reservation is currently empty.
+        if matches!(&result, Err(LinkError::Emulator { .. }))
+            || matches!(&result, Ok(ToolOutput::Json(value)) if value["status"] == "failed")
+        {
+            let _ = self.main.remove_if_empty();
+        }
+        result
     }
 }
 
@@ -140,11 +168,7 @@ pub async fn save(
             result
         } else if args.preserve_for_recording {
             let export = admit_adapter_save_authority(&export_root, &args.path, np2kai_sidecar)?;
-            export.reserve()?;
-            let path = export.path();
-            let result = tools::save_state_for_recording_fresh_outputs(&mut *link, &path);
-            drop(export);
-            result
+            export.save_for_recording(&mut *link)
         } else if snapshot::supported(&*link) {
             let key = args.snapshot_key.as_deref().ok_or_else(|| {
                 emucap::live::link::LinkError::Protocol(
@@ -168,11 +192,7 @@ pub async fn save(
             // Adapter-backed saves may replace their destination. Reserve a fresh private leaf so
             // the only path they can replace is the one created for this operation.
             let export = admit_adapter_save_authority(&export_root, &args.path, np2kai_sidecar)?;
-            export.reserve()?;
-            let path = export.path();
-            let result = tools::save_state_with_key_fresh_outputs(&mut *link, &path, None);
-            drop(export);
-            result
+            export.save(|path| tools::save_state_with_key_fresh_outputs(&mut *link, path, None))
         }
     });
     let mut ticks = tokio::time::interval(Duration::from_secs(1));

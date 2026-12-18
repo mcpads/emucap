@@ -149,6 +149,15 @@ data를 덮어쓰지 않는다. recording·audio의 `output_root`는 같은 root
 가리키며 producer가 그 아래 fresh child를 만든다. root 아래 parent를 따라갈 때 link를 열지 않는다.
 선택적 `output_path` 또는 `save_path`를 생략하면 기존처럼 JSON이나 이미지를 inline으로 반환한다.
 
+`save_state`에는 `EMUCAP_EXPORT_ROOT` 아래의 새 파일 경로가 필요하다. `unsafe_halt`로 거절되면
+진행해도 되는 경우에만 CPU 명령어를 한 단계 실행하고 `status.halt_savestate_safe`를 확인한다.
+파일이 생기지 않았다면 같은 경로에 다시 저장할 수 있다. 이미 쓴 `snapshot_key`는 이전 결과만
+돌려주므로 새 키를 쓴다. 시간 초과나 연결 끊김 뒤에는 기존 파일을 지우지 말고 실행 상태부터 확인한다.
+
+일반 `load_state`는 사용자가 신뢰하는 외부 세이브를 별도 등록 없이 읽는다. 같은 게임과 호환되는
+에뮬레이터 빌드를 사용한다. `status.verified_state_load`가 있으면 `expected_sha256`으로 파일 내용도
+확인할 수 있다.
+
 `EMUCAP_MEMORY_IMPORT_ROOT`는 위에 열거한 파일 기반 입력에 적용한다. 직접 파일은 root 아래의 기존
 single-link regular file이어야 한다. symbolic link와 link인 parent 구성 요소뿐 아니라 hard link 파일도
 거부하며, 승인한 open handle에서 실제 소비·hash할 bytes를 읽는다. Regression 디렉터리는 handle로

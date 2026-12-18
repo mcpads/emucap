@@ -13,12 +13,14 @@ from processor_clock import ROOT, Witness, cartridge, free_port
 
 
 @contextmanager
-def session(args, root, cart):
+def session(args, root, cart, *, import_root=None):
     root.mkdir()
     env = dict(os.environ, EMUCAP_PORT=str(free_port()), EMUCAP_EMU_HOME=str(root / "home"),
                EMUCAP_REPO_ROOT=str(args.repo), EMUCAP_NDS_BRIDGE_BIN=str(args.bin / "emucap-desmume-nds-bridge"))
     if args.native:
         env["EMUCAP_DESMUME_BIN"] = str(args.native)
+    if import_root is not None:
+        env.setdefault("EMUCAP_MEMORY_IMPORT_ROOT", str(import_root))
     w = Witness(root, env, args.bin / "emucap-mcp")
     launch = None
     try:
@@ -59,7 +61,7 @@ def verify(args, root):
     other = bytearray(cart.read_bytes())
     other[-1] ^= 1
     header_twin.write_bytes(other)
-    path = root / "checkpoint.dst"
+    path = root / "source" / "checkpoint.dst"
     with session(args, root / "source", cart) as w:
         w.call("step", dict(unit="frames", count=2))
         before = coordinate(w)

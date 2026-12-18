@@ -377,6 +377,13 @@ fn control_mcp_consumer_metadata_is_english() {
     );
 }
 
+#[test]
+fn instructions_limit_state_loads_to_trusted_sources() {
+    assert!(SERVER_INSTRUCTIONS.contains(
+        "native loader receives a state file as is, so load only states from a source the\nuser trusts."
+    ));
+}
+
 #[tokio::test]
 async fn analysis_dispatcher_is_the_only_analysis_tool_surface() {
     let shared: SharedLink = Arc::new(Mutex::new(
@@ -1468,4 +1475,71 @@ fn first_description_refreshes_each_connected_generation_without_a_status_prereq
         false
     );
     assert_eq!(link.lock().unwrap().reads, 4);
+}
+
+#[test]
+fn adapter_save_removes_its_empty_reservation_only_after_an_answered_failure() {
+    use emucap::live::link::LinkError;
+    let export_dir = tempfile::tempdir().unwrap();
+    let export_root = emucap::mcp_files::McpExportRoot::open(export_dir.path()).unwrap();
+    let authority = |name: &str| {
+        let path = export_dir.path().join(name);
+        let authority = state_snapshot::admit_adapter_save_authority(
+            &export_root,
+            &path.display().to_string(),
+            false,
+        )
+        .unwrap();
+        (path, authority)
+    };
+
+    let (refused, export) = authority("refused.bin");
+    let refusal = || LinkError::Emulator {
+        kind: "unsafe_halt".into(),
+        message: "step to an instruction boundary".into(),
+    };
+    assert!(export.save(|_| Err(refusal())).is_err());
+    assert!(!refused.exists());
+    let (_, retry) = authority("refused.bin");
+    retry
+        .save(|path| {
+            std::fs::write(path, b"state").unwrap();
+            Ok(ToolOutput::Json(serde_json::json!({ "status": "ok" })))
+        })
+        .unwrap();
+    assert_eq!(std::fs::read(&refused).unwrap(), b"state");
+
+    let (failed, export) = authority("failed.bin");
+    export
+        .save(|_| Ok(ToolOutput::Json(serde_json::json!({ "status": "failed" }))))
+        .unwrap();
+    assert!(!failed.exists());
+
+    let (unsupported, export) = authority("recording.bin");
+    let mut link = emucap::live::link::FakeLink::ok(serde_json::json!({}));
+    assert!(export.save_for_recording(&mut link).is_err());
+    assert!(link.last_method.is_none());
+    assert!(!unsupported.exists());
+
+    let (partial, export) = authority("partial.bin");
+    assert!(export
+        .save(|path| {
+            std::fs::write(path, b"partial").unwrap();
+            Err(refusal())
+        })
+        .is_err());
+    assert_eq!(std::fs::read(&partial).unwrap(), b"partial");
+
+    for error in [
+        LinkError::Timeout,
+        LinkError::NotConnected,
+        LinkError::Cancelled,
+        LinkError::Protocol("unreadable response".into()),
+    ] {
+        let name = format!("{}.bin", error.kind());
+        let (pending, export) = authority(&name);
+        assert!(export.save(|_| Err(error)).is_err());
+        assert!(pending.exists(), "lost reservation after {name}");
+        assert!(export_root.admit_new_file(&pending).is_err());
+    }
 }
