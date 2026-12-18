@@ -1822,7 +1822,8 @@ fn interrupted_dense_stream_counts_observed_frames_independently_of_events() {
         effective.origin,
         &effective.request,
         &partial,
-        &link,
+        &h.launch_id,
+        &link.continuity(),
         &LinkError::Timeout,
         false,
     )
@@ -1832,6 +1833,79 @@ fn interrupted_dense_stream_counts_observed_frames_independently_of_events() {
     assert_eq!(terminal.counters.events, 184_691);
     assert_eq!(terminal.loss.dropped, 0);
     assert_eq!(terminal.claimed_integrity, Integrity::Unverifiable);
+}
+
+#[test]
+fn lost_reply_needs_a_positive_launch_id_change_to_report_replacement() {
+    let _env = crate::test_env::lock_env();
+    let h = harness();
+    let link = SyntheticLink::new(
+        h.port,
+        &h.launch_id,
+        &h.content,
+        Mode::Disconnect,
+        Duration::ZERO,
+    );
+    let effective =
+        effective_request(&capability(), &[], &[], &request(h.output.path(), 1), None).unwrap();
+    let sink = SinkOutcome {
+        obj_transport: None,
+        events: 0,
+        observed_frames: 0,
+        bytes: 0,
+        first_frame: None,
+        last_frame: None,
+        truncated: false,
+        error: None,
+    };
+    let infer = |snapshot: &ContinuitySnapshot| {
+        inferred_validation(
+            effective.origin,
+            &effective.request,
+            &sink,
+            &h.launch_id,
+            snapshot,
+            &LinkError::Timeout,
+            false,
+        )
+        .unwrap()
+        .terminal
+    };
+    let mut snapshot = link.continuity();
+    snapshot.runtime_binding.live_launch_id = None;
+    snapshot.runtime_binding.state = RuntimeBindingState::Unobserved;
+    let terminal = infer(&snapshot);
+    assert_eq!(terminal.execution_outcome, ExecutionOutcome::AdapterError);
+    assert_eq!(terminal.claimed_integrity, Integrity::Unverifiable);
+    assert_eq!(terminal.cleanup.hooks, CleanupState::Unverifiable);
+    assert_eq!(terminal.operation_outcome, OperationOutcome::Failed);
+
+    snapshot.execution.state = ExecutionState::Exited;
+    assert_eq!(
+        infer(&snapshot).execution_outcome,
+        ExecutionOutcome::EmulatorExited
+    );
+    snapshot.runtime_binding.current_launch_id = None;
+    assert_eq!(
+        infer(&snapshot).execution_outcome,
+        ExecutionOutcome::AdapterError
+    );
+    snapshot.runtime_binding.live_launch_id = Some("replacement".to_owned());
+    assert_eq!(
+        infer(&snapshot).execution_outcome,
+        ExecutionOutcome::GenerationChanged
+    );
+    snapshot.runtime_binding.current_launch_id = snapshot.runtime_binding.live_launch_id.clone();
+    let replacement = infer(&snapshot);
+    assert_eq!(
+        replacement.execution_outcome,
+        ExecutionOutcome::GenerationChanged
+    );
+    assert_eq!(
+        replacement.final_execution_state,
+        FinalExecutionState::Unknown
+    );
+    assert_eq!(replacement.cleanup.hooks, CleanupState::Unverifiable);
 }
 
 #[test]

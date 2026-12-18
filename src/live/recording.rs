@@ -9,7 +9,7 @@ use super::capture_capsule::{
     CaptureCapsuleError, CaptureCapsuleRepository, CaptureLeaseIdentity, CapturePreparation,
     CaptureProgress, CaptureState, CaptureTerminalSummary, ReconcileOutcome,
 };
-use super::continuity::{ExecutionState, RuntimeBindingState};
+use super::continuity::{ContinuitySnapshot, ExecutionState, RuntimeBindingState};
 use super::link::{
     AbortRequest, EmulatorLink, LinkError, ProgressCallControl, RequestCancellation,
     WorkingProgress, WorkingProgressPhase,
@@ -666,7 +666,8 @@ pub fn record_window_with_files(
             effective.origin,
             &effective.request,
             &sink_outcome,
-            link,
+            &launch_id,
+            &link.continuity(),
             &error,
             rejected_before_arm,
         ) {
@@ -1036,16 +1037,24 @@ pub(super) fn inferred_validation(
     origin: RecordingOrigin,
     request: &RecordingRequest,
     sink: &SinkOutcome,
-    link: &dyn EmulatorLink,
+    launch_id: &str,
+    snapshot: &ContinuitySnapshot,
     error: &LinkError,
     rejected_before_arm: bool,
 ) -> Result<RecordingValidationInput, (RecordingError, Box<CaptureTerminalSummary>)> {
     let f_origin = sink.first_frame.unwrap_or(0);
     let f_start = f_origin.checked_add(request.warmup_frames);
-    let snapshot = link.continuity();
-    let terminated = snapshot.execution.state == ExecutionState::Exited;
-    let generation_changed = link.capabilities().identity.launch_id.as_deref()
-        != snapshot.runtime_binding.current_launch_id.as_deref();
+    // A lost terminal reply can clear the live identity. Only a positively
+    // observed replacement establishes that the admitted generation changed.
+    let current = snapshot.runtime_binding.current_launch_id.as_deref();
+    let live = snapshot.runtime_binding.live_launch_id.as_deref();
+    let generation_changed = [current, live]
+        .into_iter()
+        .flatten()
+        .any(|id| id != launch_id);
+    let terminated = !generation_changed
+        && current == Some(launch_id)
+        && snapshot.execution.state == ExecutionState::Exited;
     let missing = if !rejected_before_arm
         && request.event_classes.len() == 1
         && request.event_classes[0].id == "frame_boundary"
