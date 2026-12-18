@@ -324,7 +324,9 @@ A block holds at most 4,096 dispatches and 24,576 encoded bytes. A rendered inte
 
 ### Optional RSP low-level instruction capture
 
-Build the pinned cxd4 plugin with `adapters/mupen64plus/rsp-cxd4/build.sh` and place its library and build sidecar under the managed native root's `rsp-cxd4/` directory. Launch N64 with `execution_profile="rsp_lle"` and `display=false`. The launch binds the selected plugin digest and disables cxd4 graphics and audio HLE forwarding. The ordinary HLE profile keeps its R4300 recording surface.
+Build the pinned cxd4 plugin with `adapters/mupen64plus/rsp-cxd4/build.sh` and place its library and build sidecar under the managed native root's `rsp-cxd4/` directory. On Windows, use an MSYS2 MinGW64 shell with the same pinned core archive as the main build. Keep `mupen64plus-rsp-cxd4.dll` and `emucap-rsp-cxd4.json` together. The plugin links the MinGW C++ runtime statically so the isolated copy can load without an MSYS2 entry in `PATH`.
+
+Launch N64 with `execution_profile="rsp_lle"` and `display=false`. The launch binds the selected plugin digest and disables cxd4 graphics and audio HLE forwarding. The ordinary HLE profile keeps its R4300 recording surface.
 
 Select `frame_boundary`, `n64_rsp_instruction`, `n64_rsp_instruction_fence` and `frame_completed` together, with origin `next_frame_boundary`. The two fences sample the plugin while the R4300 is parked at rendered-task callbacks. Each cxd4 dispatch contributes its actual IMEM byte address, fetched opcode, branch delay-slot flag, scalar registers, vector lanes, accumulator limbs and VCO/VCC/VCE. The little-endian register banks have 32 × 32-bit scalar words, 32 × 8 × 16-bit vector lanes and 3 × 8 × 16-bit accumulator limbs in native array order. Fence counters carry RSP task entries and graphics/audio bypass counts. The interval holds up to 4096 instructions per rendered callback interval. Overflow leaves the capture incomplete.
 

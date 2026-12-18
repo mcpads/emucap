@@ -35,12 +35,17 @@ cp "$here/../../_common/emucap_instruction_block.h" "$source_root/"
 core_archive="${EMUCAP_M64P_WORK:-$here/../work}/mupen64plus-bundle-src-$M64P_VERSION.tar.gz"
 check_sha "$core_archive" "$M64P_BUNDLE_SHA256"
 tar -xzf "$core_archive" -C "$tmp" "mupen64plus-bundle-src-$M64P_VERSION/source/mupen64plus-core/src/api"
-make -C "$source_root/projects/unix" -j2 all APIDIR="$tmp/mupen64plus-bundle-src-$M64P_VERSION/source/mupen64plus-core/src/api" NEON=0 SSE=none
 case "$(uname -s)" in
   Darwin) name=mupen64plus-rsp-cxd4.dylib ;;
   Linux) name=mupen64plus-rsp-cxd4.so ;;
+  MINGW*)
+    # The plugin runs in an isolated directory without the MinGW runtime DLLs.
+    name=mupen64plus-rsp-cxd4.dll
+    export LOADLIBES="-static -static-libgcc -static-libstdc++ ${LOADLIBES:-}"
+    ;;
   *) echo 'unsupported RSP host' >&2; exit 1 ;;
 esac
+make -C "$source_root/projects/unix" -j2 all APIDIR="$tmp/mupen64plus-bundle-src-$M64P_VERSION/source/mupen64plus-core/src/api" NEON=0 SSE=none
 cp "$source_root/projects/unix/$name" "$tmp/$name"
 python3 - "$tmp/$name" "$RSP_COMMIT" "$RSP_ARCHIVE_SHA256" "$RSP_PATCH_SHA256" "$RSP_POWER_ON_PATCH_SHA256" "$RSP_TASK_PATCH_SHA256" "$RSP_BLOCK_PATCH_SHA256" "$RSP_EIB_HEADER_SHA256" <<'PY'
 from pathlib import Path
