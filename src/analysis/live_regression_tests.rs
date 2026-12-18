@@ -7,6 +7,7 @@ use crate::track::observe::ObserveSpec;
 pub(crate) struct DetReplayLink {
     caps: crate::live::link::Capabilities,
     obs_queue: std::collections::VecDeque<&'static str>, // read_memory hex
+    probe_failure: Option<LinkError>,
     probe_queue: std::collections::VecDeque<&'static str>,
     poll_events: std::collections::VecDeque<serde_json::Value>,
     state_restore: Option<serde_json::Value>,
@@ -28,6 +29,7 @@ impl DetReplayLink {
                 identity: crate::live::link::EmulatorIdentity::default(),
             },
             obs_queue: std::collections::VecDeque::new(),
+            probe_failure: None,
             probe_queue: std::collections::VecDeque::new(),
             poll_events: std::collections::VecDeque::new(),
             state_restore: None,
@@ -86,6 +88,9 @@ impl EmulatorLink for DetReplayLink {
                 Ok(serde_json::json!({ "hex": hex }))
             }
             "probe" => {
+                if let Some(error) = self.probe_failure.take() {
+                    return Err(error);
+                }
                 let hex = self.probe_queue.pop_front().unwrap_or("00");
                 Ok(serde_json::json!({
                     "status":"completed",
@@ -324,8 +329,7 @@ fn savestate_broad_observe_is_unsupported() {
     );
 }
 
-#[test]
-fn savestate_memory_uses_atomic_probe() {
+fn savestate_probe_case() -> (tempfile::TempDir, PathBuf, regression::Case) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("s");
     std::fs::create_dir_all(&dir).unwrap();
@@ -351,6 +355,43 @@ fn savestate_memory_uses_atomic_probe() {
         },
         expect: regression::Expect::Absent,
     };
+    (tmp, dir, case)
+}
+
+#[test]
+fn unsafe_probe_is_a_refusal_without_advance_or_retry() {
+    let (_tmp, dir, case) = savestate_probe_case();
+    let mut link = DetReplayLink::new(&["probe"]).probes(&["1234"]);
+    let refusal = || LinkError::Emulator {
+        kind: "unsafe_halt".into(),
+        message: "private host detail".into(),
+    };
+    link.probe_failure = Some(refusal());
+    let prepared = prepare_case(&dir, &case).unwrap();
+    let verdict = run_prepared_case(&mut link, &prepared, regression_deadline());
+    assert!(matches!(verdict, regression::Verdict::ReproError(reason) if reason=="unsafe_halt"));
+    link.probe_failure = Some(refusal());
+    let observe = ObserveSpec::Memory {
+        memory_type: "w".into(),
+        address: 0,
+        length: 2,
+    };
+    let result = verify_determinism_core(&mut link, &dir, &case, &observe, 2);
+    assert_eq!(
+        result.outcome,
+        DetOutcome::MeasurementInvalid("repro_error: unsafe_halt".into())
+    );
+    assert!(result.hashes.is_empty());
+    assert_eq!(link.probe_queue.len(), 1);
+    assert_ne!(
+        probe_failure(LinkError::Protocol("unsafe_halt".into())),
+        "unsafe_halt"
+    );
+}
+
+#[test]
+fn savestate_memory_uses_atomic_probe() {
+    let (_tmp, dir, case) = savestate_probe_case();
     let mut link = DetReplayLink::new(&["probe"]).probes(&["1234", "1234"]);
     let r = verify_determinism_core(
         &mut link,

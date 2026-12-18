@@ -284,6 +284,15 @@ fn call_before_deadline(
     link.call(method, params)
 }
 
+fn probe_failure(error: LinkError) -> String {
+    match error {
+        // Keep a stable code for an explicit refusal. Do not infer one from
+        // free-form text, retry the load, or advance the caller's CPU.
+        LinkError::Emulator { kind, .. } if kind == "unsafe_halt" => kind,
+        other => other.to_string(),
+    }
+}
+
 /// 한 번의 재생 + 관측. InputReplay는 frozen observe_hash, Savestate+Memory는 원자 probe.
 fn run_repro_observe(
     link: &mut dyn EmulatorLink,
@@ -331,7 +340,10 @@ fn run_repro_observe(
                     sha256: sha256_hex(&bytes),
                     byte_len: bytes.len(),
                 }),
-                Err(e) => Err(DetOutcome::MeasurementInvalid(format!("repro_error: {e}"))),
+                Err(e) => Err(DetOutcome::MeasurementInvalid(format!(
+                    "repro_error: {}",
+                    probe_failure(e)
+                ))),
             }
         }
         regression::Repro::InputReplay { start, anchor, .. } => {
@@ -644,7 +656,7 @@ pub fn run_prepared_case(
                 &case.predicate,
             ) {
                 Ok(bytes) => regression::evaluate(&bytes, &case.predicate, case.expect),
-                Err(e) => regression::Verdict::ReproError(format!("{e}")),
+                Err(e) => regression::Verdict::ReproError(probe_failure(e)),
             }
         }
         regression::Repro::InputReplay { start, anchor, .. } => {

@@ -1,5 +1,14 @@
 use super::*;
 
+fn case_report(result: &regression::CaseResult) -> serde_json::Value {
+    use emucap::analysis::regression::Verdict;
+    let mut report = serde_json::json!({"id":result.id,"verdict":result.verdict.code()});
+    if matches!(&result.verdict, Verdict::ReproError(reason) if reason == "unsafe_halt") {
+        report["error_code"] = serde_json::json!("unsafe_halt");
+    }
+    report
+}
+
 pub(super) fn regression_run(server: &Emucap, a: RegressionRunArgs) -> CallToolResult {
     let staged = match crate::regression_import::stage_suite(
         server.memory_import_root.as_ref(),
@@ -50,7 +59,7 @@ pub(super) fn regression_run(server: &Emucap, a: RegressionRunArgs) -> CallToolR
         "ok": summary.ok(),
         "rom_check_unsupported": rom_check_unsupported,
         "cases": summary.results.iter()
-            .map(|result| serde_json::json!({"id": result.id, "verdict": result.verdict.code()}))
+            .map(case_report)
             .collect::<Vec<_>>(),
     });
     tool_output_result(ToolOutput::Json(body))
@@ -107,7 +116,7 @@ pub(super) fn verify_determinism(server: &Emucap, a: VerifyDeterminismArgs) -> C
 
     // Single-writer: return the result without writing the Tracking ledger. The agent records it
     // with Tracking MCP log_gate(determinism_replay, machine, passed).
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "outcome": result.outcome.code(),
         "reproducible": result.outcome == DetOutcome::Reproducible,
         "passed": result.outcome.passed(),
@@ -117,6 +126,10 @@ pub(super) fn verify_determinism(server: &Emucap, a: VerifyDeterminismArgs) -> C
         "case_id": case.id,
         "note": "Scope: reproducibility of this harness path, not game or engine determinism. Startup gaps and same-process entropy remain limitations. Record the result with Tracking MCP log_gate(name=determinism_replay, kind=machine, passed).",
     });
+    if matches!(&result.outcome, DetOutcome::MeasurementInvalid(reason) if reason == "repro_error: unsafe_halt")
+    {
+        body["error_code"] = serde_json::json!("unsafe_halt");
+    }
     tool_output_result(ToolOutput::Json(body))
 }
 
@@ -160,4 +173,23 @@ fn restore_analysis_execution(link: &mut dyn EmulatorLink, running: bool) -> Res
         kind: "cleanup_failed".into(),
         message: format!("restoring analysis execution mode: {error}"),
     })
+}
+
+#[test]
+fn regression_report_only_exposes_a_known_refusal_code() {
+    use emucap::analysis::regression::Verdict;
+    let report = |reason: &str| {
+        case_report(&regression::CaseResult {
+            id: "case".into(),
+            verdict: Verdict::ReproError(reason.into()),
+        })
+    };
+    assert_eq!(
+        report("unsafe_halt"),
+        serde_json::json!({"id":"case","verdict":"repro_error","error_code":"unsafe_halt"})
+    );
+    assert_eq!(
+        report("private path with unsafe_halt"),
+        serde_json::json!({"id":"case","verdict":"repro_error"})
+    );
 }
