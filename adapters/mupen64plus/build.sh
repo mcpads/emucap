@@ -68,6 +68,7 @@ fi
 }
 
 RICE_PATCH="$HERE/patches/0025-skip-empty-rice-texture-rows.patch"
+MEMPAK_PATCH="$HERE/patches/0026-use-netplay-seed-for-new-recording-controller-paks.patch"
 PATCHES=(
   "$HERE/patches/0001-fail-closed-core-worker-init.patch"
   "$HERE/patches/0002-consume-breakpoint-latch.patch"
@@ -94,6 +95,7 @@ PATCHES=(
   "$HERE/patches/0023-sample-r4300-while-rsp-task-is-serviced.patch"
   "$HERE/patches/0024-seal-dispatch-at-selected-vertical-interrupt.patch"
   "$RICE_PATCH"
+  "$MEMPAK_PATCH"
 )
 if command -v shasum >/dev/null 2>&1; then
   ACTUAL_PATCHSET_SHA256="$(for source_patch in "${PATCHES[@]}"; do cat "$source_patch"; done | shasum -a 256 | awk '{print $1}')"
