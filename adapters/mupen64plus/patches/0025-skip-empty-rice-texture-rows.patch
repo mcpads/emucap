@@ -1,0 +1,42 @@
+--- a/src/RDP_Texture.h
++++ b/src/RDP_Texture.h
+@@ -753,9 +753,12 @@
+             uint32 newheight = (dwPitch << 1 )>> tile.dwSize;
+             tile.dwWidth = gti.WidthToLoad = gti.WidthToCreate = std::min(newheight, (gti.WidthToLoad&0xFFFFFFFE));
++            if( gti.WidthToLoad == 0 ) return false;
+             tile.dwHeight = gti.HeightToCreate = gti.HeightToLoad = ((0x200 - tile.dwTMem) << (4-tile.dwSize)) / gti.WidthToLoad;
+         }
+         else
+         {
+-            tile.dwHeight = gti.HeightToCreate = gti.HeightToLoad = info->dwTotalWords / ((gti.WidthToLoad << tile.dwSize) >> 1);
++            const uint32 bytesPerLine = (gti.WidthToLoad << tile.dwSize) >> 1;
++            if( bytesPerLine == 0 ) return false;
++            tile.dwHeight = gti.HeightToCreate = gti.HeightToLoad = info->dwTotalWords / bytesPerLine;
+         }
+     }
+@@ -781,4 +784,5 @@
+     {
+         WARNING(TRACE0("Warning: texture loading tmem is over range 3"));
++        if( gti.Pitch == 0 || gti.Address >= g_dwRamSize ) return false;
+         gti.HeightToCreate = gti.HeightToLoad = tile.dwHeight = (g_dwRamSize-gti.Address)/gti.Pitch;
+     }
+@@ -1010,9 +1014,12 @@
+             uint32 newheight = (tile.dwPitch << 1 )>> tile.dwSize;
+             tile.dwWidth = gti.WidthToLoad = gti.WidthToCreate = std::min(newheight, (gti.WidthToLoad&0xFFFFFFFE));
++            if( gti.WidthToLoad == 0 ) return false;
+             tile.dwHeight = gti.HeightToCreate = gti.HeightToLoad = ((0x200 - tile.dwTMem) << (4-tile.dwSize)) / gti.WidthToLoad;
+         }
+         else
+         {
+-            tile.dwHeight = gti.HeightToCreate = gti.HeightToLoad = info->dwTotalWords / ((gti.WidthToLoad << tile.dwSize) >> 1);
++            const uint32 bytesPerLine = (gti.WidthToLoad << tile.dwSize) >> 1;
++            if( bytesPerLine == 0 ) return false;
++            tile.dwHeight = gti.HeightToCreate = gti.HeightToLoad = info->dwTotalWords / bytesPerLine;
+         }
+     }
+@@ -1038,4 +1045,5 @@
+     {
+         WARNING(TRACE0("Warning: texture loading tmem is over range 3"));
++        if( gti.Pitch == 0 || gti.Address >= g_dwRamSize ) return false;
+         gti.HeightToCreate = gti.HeightToLoad = tile.dwHeight = (g_dwRamSize-gti.Address)/gti.Pitch;
+     }

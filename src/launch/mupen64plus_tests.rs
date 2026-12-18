@@ -146,3 +146,12 @@ fn content_validation_accepts_only_n64_cartridge_extensions() {
     std::fs::write(&zip, b"rom").unwrap();
     assert!(validate_content(&zip).is_err());
 }
+
+#[test]
+fn rice_empty_row_patch_is_pinned_to_the_current_bundle() {
+    let lock = include_str!("../../adapters/mupen64plus/upstream.lock");
+    assert_eq!(
+        required_lock_value(lock, "M64P_PATCHSET_SHA256").unwrap(),
+        RICE_PATCHSET
+    );
+}

@@ -188,6 +188,8 @@ pub(crate) fn validate_build_metadata(metadata: &BuildMetadata, lock: &str) -> i
         && metadata.host_api == REQUIRED_HOST_API
         && metadata.bundle_sha256 == required_lock_value(lock, "M64P_BUNDLE_SHA256")?
         && (metadata.patchset_sha256 == required_lock_value(lock, "M64P_PATCHSET_SHA256")?
+            || lock_value(lock, "M64P_VI_PATCHSET_SHA256").as_deref()
+                == Some(metadata.patchset_sha256.as_str())
             || lock_value(lock, "M64P_RSP_TASK_PATCHSET_SHA256").as_deref()
                 == Some(metadata.patchset_sha256.as_str())
             || lock_value(lock, "M64P_RENDER_FENCE_PATCHSET_SHA256").as_deref()
@@ -295,6 +297,9 @@ pub fn launch_with_rsp_profile(
     launch_with_rsp_mode(launch, controlled_entry, rsp_lle.then_some(RspProfile::Lle))
 }
 
+pub(crate) const RICE_PATCHSET: &str =
+    "f3431fe1806262f05f90011d37396779b8ba34e21167f6012f2431a38dfde18d";
+
 pub fn launch_with_rsp_mode(
     launch: &Launch<'_>,
     controlled_entry: bool,
@@ -309,7 +314,12 @@ pub fn launch_with_rsp_mode(
         return Err(io::Error::other("controlled N64 launch is headless"));
     }
     validate_content(launch.content)?;
-    require_compatible_root(launch.repo_root, launch.root, launch.display)?;
+    let native = require_compatible_root(launch.repo_root, launch.root, launch.display)?;
+    if cfg!(windows) && rsp.is_some() && native.patchset_sha256 != RICE_PATCHSET {
+        return Err(io::Error::other(
+            "Windows RSP LLE needs the Rice empty-row fix. Rebuild adapters/mupen64plus/build.sh",
+        ));
+    }
     let runtime_home = super::emu_generation_dir("mupen64plus", launch.port, launch.runtime)?;
     let spec = launch_spec(launch, &runtime_home)
         .env(

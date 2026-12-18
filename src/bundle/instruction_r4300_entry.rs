@@ -38,7 +38,10 @@ pub(super) fn profile(manifest: &RecordingManifest) -> Result<InstructionProfile
                         &vi_profile
                     })
                 && manifest.runtime.adapter_id == "mupen64plus-native"
-                && manifest.runtime.emulator_patchset_sha256 == VI_PATCHSET
+                && matches!(
+                    manifest.runtime.emulator_patchset_sha256.as_str(),
+                    VI_PATCHSET | crate::launch::mupen64plus::RICE_PATCHSET
+                )
                 && manifest
                     .runtime
                     .runtime_components_sha256

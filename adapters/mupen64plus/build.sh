@@ -67,6 +67,7 @@ fi
   exit 1
 }
 
+RICE_PATCH="$HERE/patches/0025-skip-empty-rice-texture-rows.patch"
 PATCHES=(
   "$HERE/patches/0001-fail-closed-core-worker-init.patch"
   "$HERE/patches/0002-consume-breakpoint-latch.patch"
@@ -92,6 +93,7 @@ PATCHES=(
   "$HERE/patches/0022-encode-bounded-r4300-instruction-blocks.patch"
   "$HERE/patches/0023-sample-r4300-while-rsp-task-is-serviced.patch"
   "$HERE/patches/0024-seal-dispatch-at-selected-vertical-interrupt.patch"
+  "$RICE_PATCH"
 )
 if command -v shasum >/dev/null 2>&1; then
   ACTUAL_PATCHSET_SHA256="$(for source_patch in "${PATCHES[@]}"; do cat "$source_patch"; done | shasum -a 256 | awk '{print $1}')"
@@ -108,6 +110,7 @@ fi
 # Restore every locally patched source from the verified archive before applying the patch stack.
 # This prevents an ignored generated tree from silently contributing hand edits to a signed build.
 PATCHED_MEMBERS=(
+  "mupen64plus-bundle-src-$M64P_VERSION/source/mupen64plus-video-rice/src/RDP_Texture.h"
   "mupen64plus-bundle-src-$M64P_VERSION/source/mupen64plus-core/src/device/rcp/rsp/rsp_core.c"
   "mupen64plus-bundle-src-$M64P_VERSION/source/mupen64plus-core/src/api/vidext_sdl2_compat.h"
   "mupen64plus-bundle-src-$M64P_VERSION/source/mupen64plus-core/src/backends/plugins_compat/plugins_compat.h"
@@ -146,7 +149,11 @@ EIB_HEADER="$HERE/../_common/emucap_instruction_block.h"
 cp "$EIB_HEADER" "$CORE_SRC/src/api/emucap_instruction_block.h"
 for source_patch in "${PATCHES[@]}"; do
   echo "applying $(basename "$source_patch")"
-  patch -d "$CORE_SRC" -p1 --forward <"$source_patch"
+  patch_root="$CORE_SRC"
+  if [ "$source_patch" = "$RICE_PATCH" ]; then
+    patch_root="$SRC/source/mupen64plus-video-rice"
+  fi
+  patch -d "$patch_root" -p1 --forward <"$source_patch"
 done
 
 if [ "$(uname)" = "Darwin" ]; then
