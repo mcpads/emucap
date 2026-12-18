@@ -176,6 +176,13 @@ halt with the same path if it remains unused. Choose a new `snapshot_key` if req
 reusing a key only observes the previous attempt. After a timeout or disconnect, check runtime
 status before retrying and leave any existing file intact.
 
+A GB, GBC or GBA CPU may sleep through instruction steps. If advancing is acceptable,
+pause on an execution breakpoint on its next instruction fetch. Check the breakpoint ID,
+remove your breakpoint, then step one instruction and verify the halt again. A probe can
+end at another unsafe halt. `analysis` reports `error_code: "unsafe_halt"` on the refused
+case or determinism measurement. The [round-trip check](_tests/live/state_roundtrip.py)
+shows the sequence.
+
 Ordinary `load_state` accepts trusted external saves without registration. Use the same game
 and a compatible emulator build. When `status.verified_state_load` is present, you can also
 check the file against a known `expected_sha256`.

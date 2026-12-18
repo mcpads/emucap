@@ -4,9 +4,9 @@ Release compatibility is defined in [COMPATIBILITY.md](COMPATIBILITY.md).
 
 ## 1.2.0-rc.0
 
-- Update the Windows core and rebuild Mesen, DeSmuME and Mednafen. The
-  Windows packages include SDL3 when SDL2 loads it at run time. Mesen
-  requests UTF-8 for paths passed to its Lua runtime. Mednafen uses the
+- Update the Windows core and rebuild Mesen, DeSmuME, Mupen64Plus and
+  Mednafen. The Windows packages include SDL3 when SDL2 loads it at run
+  time. Mesen requests UTF-8 for paths passed to its Lua runtime. Mednafen uses the
   decoded path for saves, restores, probes and memory dumps.
 - Keep the Windows NP2kai runtime with its private core copy and load the
   packaged SDL3 for Mupen64Plus. Both use the package file hashes. N64
@@ -34,6 +34,16 @@ Release compatibility is defined in [COMPATIBILITY.md](COMPATIBILITY.md).
   managed `get_rom_info.rom_sha1` value. The runner checks it against the
   media identified before launch. NP2kai regression states keep their
   validated `.emucap.json` companion file.
+- For hidden launches with `start_frozen=true`, select `nds_fixed_rtc` to
+  drive the DS clock from emulated time, or `instruction_recording` on N64
+  to fix PI/SI interrupt timing with RSP HLE. The timing settings are part
+  of the recorded runtime identity. Normal launches retain their clocks.
+- Rebuild optional cxd4 with the patched Rice bundle on Windows. Rice now
+  skips empty texture rows. Existing 0024 VI captures remain readable.
+- A refused savestate probe reports `error_code=unsafe_halt` in the
+  corresponding regression case or determinism result. Check the halt
+  before retrying. The controller leaves CPU advancement to the caller.
+
 - Rebuild Mednafen and both MAME profiles. Mednafen checks restored Mega Drive,
   Neo Geo Pocket and WonderSwan clocks, audio offsets and Saturn display bounds.
   MAME checks PC-98 screen geometry before resizing its buffers.
