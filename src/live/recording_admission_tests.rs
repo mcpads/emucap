@@ -55,6 +55,39 @@ fn bad_and_stalled_peers_do_not_own_sink_or_consume_payload() {
 }
 
 #[test]
+fn a_large_socket_buffer_preserves_the_handshake_limit_and_pipelined_events() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let header = br#"{"token":"secret","capture_id":"capture"}"#;
+    let send = |n: usize, payload: &[u8]| {
+        let mut socket = TcpStream::connect(address).unwrap();
+        let mut bytes = header.to_vec();
+        bytes.resize(n - 1, b' ');
+        bytes.push(b'\n');
+        bytes.extend_from_slice(payload);
+        socket.write_all(&bytes).unwrap();
+        socket.shutdown(Shutdown::Write).unwrap();
+    };
+    send(HANDSHAKE_BYTES + 1, b"oversize\n");
+    let payload = b"event\n".repeat(2048);
+    send(HANDSHAKE_BYTES, &payload);
+    let mut reader = accept_authenticated(
+        &listener,
+        "secret",
+        "capture",
+        Instant::now() + Duration::from_secs(3),
+        &AtomicBool::new(false),
+        Duration::from_secs(1),
+    )
+    .unwrap()
+    .unwrap();
+    let mut received = Vec::new();
+    reader.read_to_end(&mut received).unwrap();
+    assert_eq!(received, payload);
+}
+
+#[test]
 fn candidate_activity_cannot_extend_deadline_and_stop_is_prompt() {
     for cancel in [false, true] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

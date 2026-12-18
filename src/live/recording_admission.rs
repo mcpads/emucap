@@ -9,6 +9,9 @@ use serde::Deserialize;
 
 const MAX_CANDIDATES: usize = 16;
 const HANDSHAKE_BYTES: usize = 1024;
+// The admitted reader also receives the event stream. Match the producer's
+// batch size without changing the handshake limit. At most 16 readers wait.
+const STREAM_BUFFER_BYTES: usize = 64 * 1024;
 const CANDIDATE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Deserialize)]
@@ -51,7 +54,7 @@ pub(super) fn accept_authenticated(
                         candidates.pop_front();
                     }
                     candidates.push_back(Candidate {
-                        reader: BufReader::with_capacity(HANDSHAKE_BYTES, stream),
+                        reader: BufReader::with_capacity(STREAM_BUFFER_BYTES, stream),
                         line: Vec::new(),
                         deadline: deadline.min(Instant::now() + CANDIDATE_TIMEOUT),
                     });
@@ -78,6 +81,9 @@ pub(super) fn accept_authenticated(
             let (consumed, complete) = match candidate.reader.fill_buf() {
                 Ok([]) => continue,
                 Ok(buf) => {
+                    // Leave any coalesced event bytes in the reader.
+                    let remaining = HANDSHAKE_BYTES - candidate.line.len();
+                    let buf = &buf[..buf.len().min(remaining + 1)];
                     let end = buf.iter().position(|b| *b == b'\n');
                     let n = end.map_or(buf.len(), |index| index + 1);
                     if candidate.line.len() + n > HANDSHAKE_BYTES {

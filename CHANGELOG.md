@@ -16,6 +16,8 @@ Release compatibility is defined in [COMPATIBILITY.md](COMPATIBILITY.md).
 - Check TCP readiness before polling for a terminal response or cancellation
   on Windows. A partial message survives the wait. The same operation and
   cancellation deadlines apply.
+- Batch socket reads and file writes for dense instruction traces. The
+  recording deadline, per-event limits and authentication size stay the same.
 - Update the PC-98 MAME plugin with the bridge. A frame halt now exposes
   stable registers even before the next instruction callback. New pairs
   stage device state in one stream while preserving the named ZIP entries.

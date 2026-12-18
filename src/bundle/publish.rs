@@ -277,7 +277,9 @@ impl RecordingStaging {
         let file = OpenOptions::new().write(true).open(path)?;
         self.writer_opened = true;
         Ok(BoundedEventWriter {
-            file: BufWriter::new(file),
+            // Batch dense scalar traces. write_record still checks each row before
+            // buffering it and finish flushes and syncs the complete stream.
+            file: BufWriter::with_capacity(128 * 1024, file),
             max_events,
             max_bytes,
             max_line_bytes,

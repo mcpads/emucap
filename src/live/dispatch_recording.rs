@@ -584,6 +584,7 @@ impl Write for SinkSocket {
 struct Stream<'a> {
     req: &'a Window,
     sink: BufWriter<SinkSocket>,
+    line: Vec<u8>,
     start: Instant,
     deadline: Instant,
     first_frame: u64,
@@ -622,20 +623,22 @@ impl Stream<'_> {
             return Ok(());
         };
         self.check()?;
-        let mut line = serde_json::to_vec(
-            &json!({"sequence":self.events,"class":id,"contract_sha256":class.contract_sha256,
-            "clock":{"domain":domain,"tick":tick},"frame":frame,"payload":payload}),
-        )
-        .map_err(protocol)?;
-        line.push(b'\n');
-        let n = line.len() as u64;
+        // Move the decoded register map directly into the envelope. Passing a
+        // Value through json! serializes it into a second in-memory tree.
+        let mut envelope = json!({"sequence":self.events,"class":id,"contract_sha256":class.contract_sha256,
+            "clock":{"domain":domain,"tick":tick},"frame":frame,"payload":null});
+        envelope["payload"] = payload;
+        self.line.clear();
+        serde_json::to_writer(&mut self.line, &envelope).map_err(protocol)?;
+        self.line.push(b'\n');
+        let n = self.line.len() as u64;
         if self.events >= self.req.limits.max_events
             || self.bytes + n > self.req.limits.max_bytes
             || n > self.req.limits.max_line_bytes
         {
             return Err(Error::Loss("recording event or byte limit reached".into()));
         }
-        self.sink.write_all(&line)?;
+        self.sink.write_all(&self.line)?;
         self.events += 1;
         self.bytes += n;
         Ok(())
@@ -1004,6 +1007,7 @@ pub(crate) fn record<const STRIDE: usize, S: Source<STRIDE>>(
     let mut s = Stream {
         req,
         sink,
+        line: Vec::new(),
         start,
         deadline,
         first_frame: frame,
