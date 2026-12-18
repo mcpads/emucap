@@ -56,10 +56,15 @@ impl Entry {
             payload[format!("{cpu}_entry_width")] = json!(width);
         }
     }
-    pub(super) fn advertise(&self, result: &mut Value) {
+    pub(super) fn advertise(&self, result: &mut Value, fixed_rtc: bool) {
         let mut start = json!({"controlled":true,"boundary":"pre_first_instruction",
             "boot":"direct_cartridge","clock_epoch":self.position.epoch,"global_ordinal":0});
         self.add_fence_fields(&mut start);
+        if fixed_rtc {
+            let clock = crate::launch::desmume_nds::fixed_rtc_profile();
+            start["execution_profile"] = json!(clock.id);
+            start["conditions_sha256"] = json!(clock.conditions_sha256);
+        }
         result["launch_start"] = start;
         result["host_features"] = json!(["controlled_start"]);
     }

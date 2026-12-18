@@ -126,6 +126,16 @@ impl<G: GdbTransport> NdsBridge<G> {
         } else {
             None
         };
+        if let Some(rtc) = host["firmware_manifest"].get("rtc") {
+            if rtc != "NRTC1"
+                || entry.is_none()
+                || self.owned_exchange("qEmucap,traceRtc")? != "NRTC1"
+            {
+                return Err(NdsBridgeError::BadState(
+                    "native DS scheduler clock did not confirm the selected RTC".into(),
+                ));
+            }
+        }
         let saved_scheduler = self.owned_exchange("qEmucap,savedVersion")? == "NDSR1";
         if saved_scheduler {
             capability.origins.push(

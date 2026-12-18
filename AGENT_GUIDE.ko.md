@@ -349,7 +349,9 @@ emucap 패치는 guest가 정지한 상태에서도 네이티브 제어 요청�
   source로만 쓴다. → `adapters/flycast/README.md`
 - **DeSmuME (Nintendo DS)** — `adapters/desmume-nds/build.sh`로 headless 포크를 빌드한다(meson/ninja/
   SDL2/glib 필요). NDS BIOS는 필요 없다(HLE direct-boot). 듀얼 CPU(ARM9/ARM7)마다 GDB 스텁이 붙는
-  PC-98 어댑터와 같은 구도다. → `adapters/desmume-nds/README.md`
+  PC-98 어댑터와 같은 구도다. 일반 실행은 호스트 시계를 읽는다. `execution_profile="nds_fixed_rtc"`,
+  `display=false`, `start_frozen=true`를 함께 지정하면 2000년 1월 1일 자정부터 기기 내부 시간이
+  흐른다. 저장 상태를 복원하면 시계도 그 시점으로 돌아간다. → `adapters/desmume-nds/README.md`
 - **PPSSPP (PSP)** — `adapters/ppsspp/build.sh`로 headless 포크를 빌드한다(CMake·C++ 툴체인 필요).
   PSP 펌웨어는 필요 없다. 어댑터는 PPSSPP 자체 디버거 프로토콜에 붙는 순수 WebSocket 클라이언트라
   GDB 스텁 없이 headless 프로세스 + 브리지 둘로만 뜬다. → `adapters/ppsspp/README.md`

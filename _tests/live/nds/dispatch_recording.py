@@ -147,15 +147,21 @@ def execute(args, directory, partitions, rom):
     try:
         w.process.initialize()
         w.call("bootstrap")
-        launch = w.call(
-            "launch", dict(system="nds", content_path=str(args.content), display=False, sound=False)
-        )
+        request = dict(system="nds", content_path=str(args.content), display=False, sound=False)
+        if args.fixed_rtc:
+            request.update(start_frozen=True, execution_profile="nds_fixed_rtc")
+        launch = w.call("launch", request)
         status = w.call("status")
         assert status["contracts"]["state"] == "validated"
         # The pinned scheduler supports both normal frames and restored saves.
-        assert set(status["recording_capability"]["origins"]) == {
-            "next_frame_boundary", "external_save_alignment"
-        }
+        origins = {"next_frame_boundary", "external_save_alignment"}
+        if args.fixed_rtc:
+            origins.add("launch_first_instruction")
+            start = status["launch_start"]
+            assert status["state"] == "frozen" and start["controlled"] and start["global_ordinal"] == 0
+            assert start["execution_profile"] == "nds_fixed_rtc"
+            assert start["conditions_sha256"] == launch["execution_profile"]["conditions_sha256"]
+        assert set(status["recording_capability"]["origins"]) == origins
         if status["state"] != "frozen":
             w.call("pause")
         if args.start_frame > 1:
@@ -216,6 +222,9 @@ def execute(args, directory, partitions, rom):
             firmware="internal_default",
             binary_sha256=host["binary_sha256"],
         )
+        if args.fixed_rtc:
+            boot["rtc"] = "NRTC1"
+        assert host["firmware_manifest"] == boot
         digest = hashlib.sha256(json.dumps(boot, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         assert runtime["firmware_manifest_sha256"] == host["firmware_manifest_sha256"] == digest
         out = dict(joint=windows, campaign=proof)
@@ -277,6 +286,10 @@ def main():
         )
         parser.add_argument("--" + key, type=Path, required=key == "output", default=default)
     parser.add_argument("--start-frame", type=int, default=1)
+    parser.add_argument(
+        "--fixed-rtc", action="store_true",
+        help="Compare cold launches with a fixed RTC origin driven by DS scheduler ticks",
+    )
     parser.add_argument(
         "--idle", action="store_true", help="generate two CPUs parked indefinitely by WFI / HALTCNT"
     )

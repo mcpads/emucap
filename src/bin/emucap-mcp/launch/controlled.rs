@@ -8,6 +8,19 @@ pub(super) fn controlled_launch_contract_error(
     execution_profile: Option<&ExecutionProfileIdentity>,
     capabilities: &emucap::live::link::Capabilities,
 ) -> Option<String> {
+    if let Some(profile) =
+        execution_profile.filter(|p| p.id == emucap::launch::desmume_nds::FIXED_RTC_PROFILE)
+    {
+        let start = &ready_status["launch_start"];
+        if !controlled_start
+            || start["boot"] != "direct_cartridge"
+            || start["execution_profile"] != profile.id
+            || start["conditions_sha256"] != profile.conditions_sha256
+            || profile != &emucap::launch::desmume_nds::fixed_rtc_profile()
+        {
+            return Some("DeSmuME did not attest the fixed scheduler RTC at direct entry".into());
+        }
+    }
     if execution_profile.is_some_and(|p| p.id == "flycast_aica_repeatable") {
         let attested = ready_status
             .pointer("/recording/execution_profile")

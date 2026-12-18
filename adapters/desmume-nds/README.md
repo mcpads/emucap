@@ -317,6 +317,14 @@ compares both vector entries and returns to independently read instruction
 rows. The managed witness `_tests/live/nds/irq_transitions.py` checks pagination,
 masked pending requests on each CPU, eviction and save restoration.
 
+### Comparing games that read the real-time clock
+
+Ordinary launches read the host clock. A cartridge can branch on a single bit of an ARM7 clock read, even when both runs have the same instruction counts. For a comparison across fresh processes use `launch(system="nds", content_path=..., display=false, start_frozen=true, execution_profile="nds_fixed_rtc")`. Rebuild the CLI and the bridge for this profile. The previous 0037 CLI can still run with the ordinary host clock.
+
+The 0038 interpreter starts the RTC at 2000-01-01 00:00:00. It advances by one second every 67,027,964 scheduler ticks, wraps after the two-digit year range, and follows the saved scheduler on restore. The bridge confirms the clock at direct entry. Check `status.launch_start.execution_profile` and `conditions_sha256` before advancing. The firmware manifest includes `rtc="NRTC1"`, so verified saves and campaigns distinguish the two clock sources. The profile controls the RTC only. Validate the actual dispatch stream for each comparison.
+
+Run `python3 _tests/live/nds/rtc_clock.py --binary DESMUME_CLI --output NEW_DIRECTORY` to check serial reads made by a generated ARM7 guest before and after restoring a save. Use `_tests/live/nds/dispatch_recording.py --fixed-rtc --content GAME.nds --binary DESMUME_CLI --output NEW_DIRECTORY` to compare two one-frame windows with an independent two-frame run.
+
 ### Direct cartridge entry on both CPUs
 
 With the 0030 POSIX interpreter, managed `launch(system="nds", start_frozen=true)` parks the scheduler after HLE cartridge loading and both native prefetches. Before either CPU dispatches, `status.launch_start` identifies each CPU's PC, opcode and width. The header entry bit selects ARM or Thumb. This origin covers direct boot with the internal firmware profile.

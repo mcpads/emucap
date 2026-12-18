@@ -326,6 +326,7 @@ fn managed_recording_binds_the_staged_cartridge_and_rejects_a_changed_host() {
             &launch,
             emu_spec(&launch, 1, 2, "test"),
             bridge_spec(&launch, 1, 2, "test"),
+            false,
         )
     };
     let (native, bridge) = bind().unwrap();
@@ -352,6 +353,57 @@ fn managed_recording_binds_the_staged_cartridge_and_rejects_a_changed_host() {
             serde_json::to_vec(&host["firmware_manifest"]).unwrap()
         ))
     );
+    assert!(host["firmware_manifest"].get("rtc").is_none());
+    let clock_dir = dir.path().join("fixed");
+    fs::create_dir(&clock_dir).unwrap();
+    let log = clock_dir.join("launch.log");
+    let mut fixed = Launch {
+        log_path: &log,
+        start_frozen: true,
+        content: cart.to_str().unwrap(),
+        runtime: Some(super::super::RuntimeEnv {
+            launch_id: "nds-test-clock",
+            adapter_failure_path: &failure,
+        }),
+        ..launch_for(&binary, &binary, &log)
+    };
+    let select = |l: &Launch| {
+        super::recording::bind(
+            l,
+            emu_spec(l, 1, 2, "test"),
+            bridge_spec(l, 1, 2, "test"),
+            true,
+        )
+    };
+    fixed.display = true;
+    assert!(select(&fixed).is_err());
+    fixed.display = false;
+    fixed.start_frozen = false;
+    assert!(select(&fixed).is_err());
+    fixed.start_frozen = true;
+    let (native, bridge) = select(&fixed).unwrap();
+    assert!(native
+        .env
+        .iter()
+        .any(|(k, v)| k == "EMUCAP_NDS_RTC" && v == "NRTC1"));
+    let encoded = &bridge
+        .env
+        .iter()
+        .find(|(k, _)| k == "EMUCAP_NDS_HOST_BUILD")
+        .unwrap()
+        .1;
+    let attested: serde_json::Value = serde_json::from_str(encoded).unwrap();
+    assert_eq!(attested["firmware_manifest"]["rtc"], "NRTC1");
+    assert_eq!(
+        attested["firmware_manifest_sha256"],
+        hex::encode(Sha256::digest(
+            serde_json::to_vec(&attested["firmware_manifest"]).unwrap()
+        ))
+    );
+    assert_ne!(
+        attested["firmware_manifest_sha256"],
+        host["firmware_manifest_sha256"]
+    );
     fs::write(&binary, b"different executable").unwrap();
     assert!(bind().unwrap_err().to_string().contains("pinned build"));
 }
@@ -373,8 +425,13 @@ fn legacy_nds_host_suppresses_inherited_recording_provenance() {
         &launch,
         emu_spec(&launch, 1, 2, "test"),
         bridge_spec(&launch, 1, 2, "test"),
+        false,
     )
     .unwrap();
+    assert!(native
+        .env
+        .iter()
+        .any(|(k, v)| k == "EMUCAP_NDS_RTC" && v.is_empty()));
     assert_eq!(native.args.last().unwrap(), launch.content);
     for key in ["EMUCAP_NDS_HOST_BUILD", "EMUCAP_NDS_CONTENT_IDENTITY"] {
         assert!(bridge.env.iter().any(|(k, v)| k == key && v.is_empty()));

@@ -4,6 +4,8 @@
 //! `adapters/desmume-nds/launch.sh` (same as MAME PC-98: an emulator + a GDB bridge).
 
 mod recording;
+pub(crate) use recording::boot_manifest;
+pub use recording::{fixed_rtc_profile, FIXED_RTC_PROFILE};
 
 use super::{
     find_on_path, is_runnable_file, process_alive, spawn_detached, terminate_detached, LaunchSpec,
@@ -335,6 +337,12 @@ fn bridge_spec(l: &Launch, arm9: u16, arm7: u16, native_debug_token: &str) -> La
 /// opens the stubs the launcher fails explicitly and cleans DeSmuME up (rather than an opaque bridge
 /// `Connection refused`). If the bridge spawn fails, the launcher terminates DeSmuME.
 pub fn launch(l: &Launch) -> io::Result<Launched> {
+    launch_with_clock(l, false)
+}
+
+/// A fixed RTC is useful for comparing split and whole dispatch windows. Other
+/// sources of guest input and the CPU scheduling policy are unchanged.
+pub fn launch_with_clock(l: &Launch, fixed_rtc: bool) -> io::Result<Launched> {
     validate_session_token(l)?;
     let native_debug_token = new_native_debug_token();
     // Reserve both ports simultaneously (both listeners alive) so ARM9 != ARM7, read the numbers,
@@ -349,6 +357,7 @@ pub fn launch(l: &Launch) -> io::Result<Launched> {
         l,
         emu_spec(l, arm9, arm7, &native_debug_token),
         bridge_spec(l, arm9, arm7, &native_debug_token),
+        fixed_rtc,
     )?;
     let desmume_pid = spawn_detached(&native)?;
     // desmume PID를 spawn 직후 즉시 기록한다 — 이후 단계(gdb 대기·bridge spawn)가 실패해 종료 처리로

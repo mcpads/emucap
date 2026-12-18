@@ -108,6 +108,11 @@ pub(crate) fn make_launch_with_import_root(
             "adapter": adapter,
         });
     }
+    if a.execution_profile == Some(LaunchExecutionProfileArgs::NdsFixedRtc)
+        && (adapter != "desmume_nds" || a.display == Some(true) || !a.start_frozen)
+    {
+        return serde_json::json!({"launched":false,"reason":"nds_fixed_rtc requires a hidden NDS launch with start_frozen=true"});
+    }
     if a.pc98_sound_board.is_some() && adapter != "mame_pc98" {
         return serde_json::json!({
             "launched": false,
@@ -988,10 +993,12 @@ pub(super) fn launch_desmume_nds(
         runtime: Some(runtime),
         display,
     };
-    match desmume_nds_launch::launch(&spec) {
+    let fixed_rtc = a.execution_profile == Some(LaunchExecutionProfileArgs::NdsFixedRtc);
+    match desmume_nds_launch::launch_with_clock(&spec, fixed_rtc) {
         Ok(launched) => serde_json::json!({
             "launched": true,
             "adapter": "desmume_nds",
+            "execution_profile": fixed_rtc.then(desmume_nds_launch::fixed_rtc_profile),
             "pid": launched.desmume_pid,
             "desmume_pid": launched.desmume_pid,
             "bridge_pid": launched.bridge_pid,

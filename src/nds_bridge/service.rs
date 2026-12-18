@@ -55,7 +55,7 @@ impl<G: GdbTransport> NdsBridge<G> {
         }
         if let Some(rec) = &self.recording {
             if let Some(entry) = rec.entry {
-                entry.advertise(&mut result);
+                entry.advertise(&mut result, rec.host["firmware_manifest"]["rtc"] == "NRTC1");
             }
             result["recording"] = json!(rec.capability);
             result["host_build"] = rec.host.clone();
@@ -175,7 +175,7 @@ impl<G: GdbTransport> NdsBridge<G> {
         }
         if let Some(rec) = &self.recording {
             if let Some(entry) = rec.entry {
-                entry.advertise(&mut result);
+                entry.advertise(&mut result, rec.host["firmware_manifest"]["rtc"] == "NRTC1");
             }
             result["recording"] = json!({"capability_revision":rec.capability.revision,"active":false,
                 "capture_id":null,"frame":result["frame"],"frame_domain":"nds_vblank_start_complete","last":self.last_recording});

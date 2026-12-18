@@ -223,10 +223,14 @@ pub fn lookup_with_typed(
                 .any(|c| c.id == "nds_scheduler_instruction"),
         "expected a joint ARM9 and ARM7 interval"
     );
-    let profile = serde_json::json!({"arm7_bios":"internal","arm9_bios":"internal","boot":"direct","firmware":"internal_default","binary_sha256":m.runtime.emulator_build});
-    let firmware = hex::encode(Sha256::digest(serde_json::to_vec(&profile)?));
+    let firmware = |fixed_rtc| -> Result<String> {
+        let boot = crate::launch::desmume_nds::boot_manifest(&m.runtime.emulator_build, fixed_rtc);
+        Ok(hex::encode(Sha256::digest(serde_json::to_vec(&boot)?)))
+    };
     ensure!(
-        m.runtime.firmware_manifest_sha256.as_deref() == Some(firmware.as_str()),
+        [firmware(false)?, firmware(true)?]
+            .iter()
+            .any(|digest| Some(digest) == m.runtime.firmware_manifest_sha256.as_ref()),
         "expected the managed direct-cartridge boot profile"
     );
     let image = Image::read(

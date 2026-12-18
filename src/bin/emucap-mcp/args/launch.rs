@@ -124,6 +124,9 @@ pub(crate) enum LaunchExecutionProfileArgs {
     /// Interpret VU0 microprograms and capture paired instructions at VSync.
     Pcsx2Vu0Micro,
     Pcsx2Vu1Micro,
+    /// Direct NDS entry with a fixed RTC origin driven by the restored scheduler.
+    /// Requires a hidden launch with start_frozen=true.
+    NdsFixedRtc,
     RspLle,
     RspLleRepeatable,
     /// Record R4300 dispatch at vertical interrupts, including intervals with no rendered output.

@@ -421,7 +421,9 @@ The emucap patches provide native control while the guest is halted.
 - **DeSmuME (Nintendo DS)** — build the headless fork with
   `adapters/desmume-nds/build.sh` (needs meson/ninja/SDL2/glib). No NDS BIOS is
   needed (HLE direct-boot). The dual CPUs (ARM9/ARM7) each get a GDB stub, like the
-  PC-98 adapter. → `adapters/desmume-nds/README.md`
+  PC-98 adapter. Use `execution_profile="nds_fixed_rtc"`, `display=false` and
+  `start_frozen=true` for a clock starting at 2000-01-01 and advancing with the
+  saved scheduler. Ordinary launches read the host clock. → `adapters/desmume-nds/README.md`
 - **PPSSPP (PSP)** — build the headless fork with `adapters/ppsspp/build.sh` (needs
   CMake and a C++ toolchain). No PSP firmware is needed. The adapter is a pure
   WebSocket client against PPSSPP's own debugger protocol, so it's a single
