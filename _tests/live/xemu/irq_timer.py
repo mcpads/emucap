@@ -14,6 +14,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / '_tests/live'))
 from observation_speed import Witness, free_port, warmup
+from xemu_producer import identify
 
 
 def main():
@@ -28,15 +29,11 @@ def main():
     # Preserve actual execution code and its source delta, including untracked harness files.
     for name in ('irq_timer.py', 'irq_timer.S'):
         shutil.copyfile(Path(__file__).with_name(name), out / name)
-    (out / 'source.diff').write_bytes(subprocess.check_output(['git', 'diff', 'HEAD'], cwd=ROOT))
-    digests = {}
-    for name in ('emucap', 'emucap-mcp', 'emucap-broker', 'emucap-xemu-bridge'):
-        with (ROOT / 'target/release' / name).open('rb') as stream:
-            digests[name] = hashlib.file_digest(stream, 'sha256').hexdigest()
+    revision, digests = identify(ROOT, out, include_diff=True)
     with args.content.open('rb') as stream:
         content_digest = hashlib.file_digest(stream, 'sha256').hexdigest()
     (out / 'producer.json').write_text(json.dumps({
-        'source_revision': subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
+        'source_revision': revision,
         'binaries': digests, 'content_sha256': content_digest}, indent=2))
     w = Witness(out, dict(os.environ, EMUCAP_REPO_ROOT=str(ROOT),
                          EMUCAP_XEMU_QUALIFICATION_SHIFT=str(args.clock_shift),

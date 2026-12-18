@@ -12,7 +12,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "_tests/live"))
-from observation_speed import Witness, free_port
+from observation_speed import Witness, core_binary, free_port
 from saved_recording_checks import sha, stage_save
 
 MAIN = 0x08800000
@@ -43,9 +43,9 @@ def launch(folder, rom, bins):
         EMUCAP_MEMORY_IMPORT_ROOT=str(folder.resolve()),
         EMUCAP_EMU_HOME=str(folder / "home"),
         EMUCAP_PORT=str(free_port()),
-        EMUCAP_PSP_BRIDGE_BIN=str(bins / "emucap-ppsspp-bridge"),
+        EMUCAP_PSP_BRIDGE_BIN=str(core_binary(bins, "emucap-ppsspp-bridge")),
     )
-    w = Witness(folder, env, bins / "emucap-mcp")
+    w = Witness(folder, env, core_binary(bins, "emucap-mcp"))
     try:
         w.process.initialize()
         w.call("bootstrap")

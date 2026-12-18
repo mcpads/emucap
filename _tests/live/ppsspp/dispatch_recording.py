@@ -10,7 +10,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "_tests/live"))
-from observation_speed import Witness, free_port
+from observation_speed import Witness, core_binary, free_port
 
 OP = "psp_allegrex_instruction"
 FENCE = OP + "_fence"
@@ -80,10 +80,10 @@ def launch(args, folder, partitions, admission=False):
     folder.mkdir()
     env = dict(os.environ, EMUCAP_REPO_ROOT=str(ROOT), EMUCAP_EMU_HOME=str(folder/"home"),
                EMUCAP_PORT=str(free_port()),
-               EMUCAP_PSP_BRIDGE_BIN=str(args.bin/"emucap-ppsspp-bridge"))
+               EMUCAP_PSP_BRIDGE_BIN=str(core_binary(args.bin, "emucap-ppsspp-bridge")))
     if args.native:
         env["EMUCAP_PPSSPP_BIN"] = str(args.native)
-    w = Witness(folder, env, args.bin/"emucap-mcp")
+    w = Witness(folder, env, core_binary(args.bin, "emucap-mcp"))
     session = None
     try:
         w.process.initialize()

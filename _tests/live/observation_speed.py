@@ -18,13 +18,17 @@ sys.path.insert(0, str(ROOT / '_tests/live/mesen2'))
 from support import McpProcess  # noqa: E402
 
 
+def core_binary(directory, name):
+    """Resolve explicit core paths, including overrides checked before process creation."""
+    return directory / (name + '.exe' if os.name == 'nt' else name)
+
+
 class Witness:
     def __init__(self, out, env, binary=None):
         self.out = out
         self.log_path = out / 'requests.jsonl'
         self._last_seconds = None
-        name = 'emucap-mcp.exe' if os.name == 'nt' else 'emucap-mcp'
-        self.process = McpProcess(binary or ROOT / 'target/release' / name, env,
+        self.process = McpProcess(binary or core_binary(ROOT / 'target/release', 'emucap-mcp'), env,
                                   out / 'mcp-stderr.log', run_directory=out)
         self.revision = None
 

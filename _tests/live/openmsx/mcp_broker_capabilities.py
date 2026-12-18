@@ -17,6 +17,17 @@ from observation_speed import Witness, free_port
 from response_gate import ResponseGate
 
 
+def process_absent(pid):
+    if os.name == 'nt':
+        # GetProcessById raises ArgumentException only when the PID no longer exists.
+        script = ("try { [void][System.Diagnostics.Process]::GetProcessById("
+                  + str(int(pid)) + "); 'running' } catch [System.ArgumentException] { 'absent' }")
+        status = subprocess.check_output(
+            ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script])
+        return status.strip() == b'absent'
+    return subprocess.run(['ps', '-p', str(pid)], stdout=subprocess.DEVNULL).returncode == 1
+
+
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
@@ -347,8 +358,7 @@ def main():
             finally:
                 owner.process.close()
             pids = [launch.get('openmsx_pid', launch.get('pid')), launch.get('bridge_pid')]
-            audit['owned_processes_absent'] = all(subprocess.run(['ps','-p',str(pid)],
-                stdout=subprocess.DEVNULL).returncode != 0 for pid in pids if pid)
+            audit['owned_processes_absent'] = all(process_absent(pid) for pid in pids if pid)
         audit['inputs_unchanged'] = all(digest(path)==value for path,value in hashes.items())
         (out / 'audit.json').write_text(json.dumps(audit,indent=2))
     assert audit['inputs_unchanged'] and audit.get('owned_processes_absent'), audit

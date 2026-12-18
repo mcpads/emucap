@@ -12,7 +12,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "_tests/live"))
-from observation_speed import Witness, free_port
+from observation_speed import Witness, core_binary, free_port
 
 OP = "n64_r4300_instruction"
 FENCE = OP + "_fence"
@@ -136,13 +136,13 @@ def launch(args, d, frames):
         EMUCAP_REPO_ROOT=str(ROOT),
         EMUCAP_EMU_HOME=str(d / "home"),
         EMUCAP_M64P_ROOT=str(args.native),
-        EMUCAP_M64P_BIN=str(args.bin / "emucap-mupen64plus"),
+        EMUCAP_M64P_BIN=str(core_binary(args.bin, "emucap-mupen64plus")),
         EMUCAP_PORT=str(free_port()),
     )
     if args.default_launcher:
         env.pop("EMUCAP_M64P_ROOT", None)
         env.pop("EMUCAP_M64P_BIN", None)
-    w = Witness(d, env, args.bin / "emucap-mcp")
+    w = Witness(d, env, core_binary(args.bin, "emucap-mcp"))
     session = None
     fixture = runpy.run_path(
         str(ROOT / "_tests/live/n64/rendered-dispatch.py")

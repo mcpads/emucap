@@ -228,6 +228,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=ROOT / "target/release")
     parser.add_argument("--game", type=Path)
+    parser.add_argument("--source", type=Path, default=ROOT / "adapters/ppsspp/work/ppsspp",
+                        help="PPSSPP fixture source for an installed build")
     args = parser.parse_args()
     bins = args.bin.resolve()
     with tempfile.TemporaryDirectory() as tmp:
@@ -237,7 +239,7 @@ if __name__ == "__main__":
             sys.executable,
             ROOT / "_tests/native/psp-dispatch-fixture.py",
             "--source",
-            ROOT / "adapters/ppsspp/work/ppsspp",
+            args.source.resolve(),
         ]
         subprocess.run([*fixture, "--output", rom], check=True)
         original = run(bins, base / "fixture", rom, False)

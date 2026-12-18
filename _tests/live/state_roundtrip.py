@@ -39,6 +39,8 @@ def disturb(w, status):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--system')
+    parser.add_argument('--pc98-backend', choices=('mame', 'np2kai'),
+                        help='select the backend when resolving a PC-98 launch plan')
     parser.add_argument('--content', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--suffix', default='.state')
@@ -60,18 +62,21 @@ def main():
     launch_id = None
     try:
         w.process.initialize()
+        w.call('bootstrap')
         request = {'content_path': str(content)}
         if args.system:
             request['system'] = args.system
+        if args.pc98_backend:
+            request['pc98_backend'] = args.pc98_backend
         plan = w.call('launch_plan', request)
         if not plan['ready_to_launch'] and plan.get('next_action', {}).get('kind') == 'review_input':
             plan = w.call('launch_plan', plan['next_action']['then_call']['arguments'])
         assert plan['ready_to_launch'], plan.get('next_action')
         launch_args = {**plan['preferred_launcher']['args'], 'display': False, 'sound': False,
                        **json.loads(args.launch)}
-        w.call('launch', launch_args)
+        launch_id = w.call('launch', launch_args)['launch_id']
         status = w.call('status')
-        launch_id = status['runtime_instance']['launch_id']
+        assert status['runtime_instance']['launch_id'] == launch_id, status
         facts['adapter'] = status['runtime_instance']['adapter']
         facts['server_build'] = status['server_build']
         if status['state'] != 'frozen':
@@ -154,7 +159,10 @@ def main():
     finally:
         try:
             if launch_id:
-                w.call_result('stop', {'launch_id': launch_id})
+                stopped = w.call('stop', {'launch_id': launch_id})
+                assert stopped['launch_id'] == launch_id and stopped['stopped'], stopped
+                assert stopped['processes']['completed'], stopped
+                facts['stopped'] = True
         finally:
             w.process.close()
             (out / 'facts.json').write_text(json.dumps(facts, indent=2))
