@@ -208,6 +208,11 @@ admission 검사를 유지하되 이 local same-user 경계를 pathname으로 �
   선택한 `regression_run`/`verify_determinism` operation을 실행한다. 제어 MCP가 에뮬을 구동해
   결과를 *반환*할 뿐 원장에 쓰지 않는다. 남기려면 그 결과를 추적 MCP의 `log_gate`(예:
   `determinism_replay`의 `kind=machine` 판정)·`log_metric`으로 기록한다.
+- **여러 파일로 구성된 미디어의 회귀 검사**에는 실행 전에 확인한 식별자를 사용한다.
+  CUE, CCD, TOC, M3U, GDI 파일 경로는 `regression add --rom`에, 관리 세션의
+  `get_rom_info.rom_sha1`에서 받은 `sha256-…` 값은 `--content-id`에 그대로 전달한다.
+  회귀 검사 시 실행 중인 미디어의 식별자와 비교한다. NP2kai 검사 묶음을 복사할 때는
+  저장 파일과 `<저장 파일>.emucap.json`을 함께 옮긴다.
 - **프레임 경계 탐색은 debug `probe` operation을 조립**: 같은 베이스 상태에서 원자적 probe를 반복해 프레임
   범위를 이분한다. 각 호출이 상태 복원·진행·판정을 한 번에 수행하므로 호출 사이 지연은 결과를 바꾸지 않는다.
   유지보수 어댑터가 native transaction을 제공하거나, Control이 generation link를 잡은 채 검증된

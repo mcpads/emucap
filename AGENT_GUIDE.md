@@ -242,6 +242,11 @@ The two MCPs never call each other — **the agent composes them**:
   operation through that same tool. Analysis drives the emulator and *returns*
   a result without writing to the ledger. To record it, log the result via the
   Tracking MCP's `log_gate` / `log_metric`.
+- **Replay multi-file media** with the managed pre-launch identity. For CUE,
+  CCD, TOC, M3U or GDI pass the entry path to `regression add --rom` and the
+  exact `sha256-…` value from `get_rom_info.rom_sha1` to `--content-id`.
+  The live runner checks the pinned identity. For NP2kai keep the save and
+  its `<save>.emucap.json` companion together when copying the suite.
 - **Frame-boundary search composes the debug `probe` operation**: binary-search
   the frame range with repeated atomic probes. Each call restores the same base state,
   advances, and reads the predicate without an externally visible gap. A maintained adapter may

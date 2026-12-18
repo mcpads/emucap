@@ -4,6 +4,36 @@ Release compatibility is defined in [COMPATIBILITY.md](COMPATIBILITY.md).
 
 ## 1.2.0-rc.0
 
+- Update the Windows core and rebuild Mesen, DeSmuME and Mednafen. The
+  Windows packages include SDL3 when SDL2 loads it at run time. Mesen
+  requests UTF-8 for paths passed to its Lua runtime. Mednafen uses the
+  decoded path for saves, restores, probes and memory dumps.
+- Keep the Windows NP2kai runtime with its private core copy and load the
+  packaged SDL3 for Mupen64Plus. Both use the package file hashes. N64
+  screenshots now wait for completion on the rendered frame clock.
+- Check TCP readiness before polling for a terminal response or cancellation
+  on Windows. A partial message survives the wait. The same operation and
+  cancellation deadlines apply.
+- Update the PC-98 MAME plugin with the bridge. A frame halt now exposes
+  stable registers even before the next instruction callback. New pairs
+  stage device state in one stream while preserving the named ZIP entries.
+  Older pairs can still exchange individual files.
+- The Control schemas name the expanded stepping and launch choices
+  `StepUnitV2` and `LaunchExecutionProfileV2`. Use `vertical_interrupts`
+  or `instruction_recording` only on hosts that advertise them. The
+  `tap` timing schema lists the two supported units, `frames` and
+  `input_polls`. Unsupported timing still returns `bad_params`.
+- Reconnect a replacement Windows controller to the existing listener.
+  The openMSX bridge bounds stdin writes and advertises cancellable stepping
+  on Windows. Use status to verify the halt and released inputs after a tap.
+- Match Dolphin's normalized boot path when checking a recording launch.
+  Flycast marked saves recheck the same export directory before using a
+  Windows drive path. PPSSPP supports headless OpenGL renderer checks with
+  `EMUCAP_PPSSPP_HEADLESS_GRAPHICS=gles`. Software remains the default.
+- Pin a multi-file regression with `regression add --content-id` and the
+  managed `get_rom_info.rom_sha1` value. The runner checks it against the
+  media identified before launch. NP2kai regression states keep their
+  validated `.emucap.json` companion file.
 - Rebuild Mednafen and both MAME profiles. Mednafen checks restored Mega Drive,
   Neo Geo Pocket and WonderSwan clocks, audio offsets and Saturn display bounds.
   MAME checks PC-98 screen geometry before resizing its buffers.
