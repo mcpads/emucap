@@ -325,10 +325,22 @@ fn add_recording_capabilities(
     Ok(())
 }
 
+// BootParameters::GenerateFromFile unifies separators before the producer
+// compares its boot parameter to this independent, verified staging path.
+// Preserve the spelling for non-Windows filenames containing backslashes.
+fn recorded_boot_name(path: &Path) -> std::borrow::Cow<'_, str> {
+    let name = path.to_string_lossy();
+    #[cfg(windows)]
+    if name.contains('\\') {
+        return name.replace('\\', "/").into();
+    }
+    name
+}
+
 pub(super) fn configure(spec: LaunchSpec, files: Option<&Files>) -> LaunchSpec {
     if let Some(f) = files {
         spec.env(ID, &f.identity)
-            .env(BOOT, f.boot.to_string_lossy())
+            .env(BOOT, recorded_boot_name(&f.boot))
             .env(SYS, f.sys.to_string_lossy())
             .args(SETTINGS)
     } else {

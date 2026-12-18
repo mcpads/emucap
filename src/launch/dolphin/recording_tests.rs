@@ -43,3 +43,13 @@ fn recording_sys_belongs_to_the_running_generation() {
     std::fs::create_dir_all(other.join("Sys")).unwrap();
     assert!(super::recording_system_directory(&other.join("DolphinNoGUI.exe"), &home).is_err());
 }
+
+#[test]
+fn recording_boot_name_follows_dolphin_boot_parameter_separators() {
+    let name = std::path::Path::new(r"\\?\C:\qa\게임 디스크\boot.iso");
+    let observed = super::recorded_boot_name(name);
+    #[cfg(windows)]
+    assert_eq!(observed, "//?/C:/qa/게임 디스크/boot.iso");
+    #[cfg(not(windows))]
+    assert_eq!(observed, name.to_str().unwrap());
+}
