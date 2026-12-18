@@ -31,10 +31,21 @@ SAVED_FENCE = "dolphin_ppc_save_fence"
 @contextmanager
 def launch(args, folder, controlled=False, recording=True):
     folder.mkdir()
+    # Dolphin protects the staged disc and private Sys files against writes.
+    # TemporaryDirectory handles those attributes on Windows. Close this
+    # generation before removing its home, leaving the shared saves and
+    # published archives in the parent available to the next interpreter.
+    with tempfile.TemporaryDirectory(prefix="home-", dir=folder) as home:
+        with _session(args, folder, home, controlled, recording) as result:
+            yield result
+
+
+@contextmanager
+def _session(args, folder, home, controlled, recording):
     env = dict(
         os.environ,
         EMUCAP_REPO_ROOT=str(args.repo),
-        EMUCAP_EMU_HOME=str(folder / "home"),
+        EMUCAP_EMU_HOME=home,
         EMUCAP_PORT=str(free_port()),
     )
     for key in (
