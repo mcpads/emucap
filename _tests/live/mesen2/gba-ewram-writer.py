@@ -41,7 +41,7 @@ def fixture(out, *, archive=False):
     )
     subprocess.run(
         [
-            "ld.lld",
+            "ld.lld.exe" if os.name == "nt" else "ld.lld",
             "-Ttext=0x08000000",
             "--oformat=binary",
             out / "guest.o",

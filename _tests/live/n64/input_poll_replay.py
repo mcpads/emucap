@@ -72,9 +72,11 @@ def guest(read_count):
     return bytes_for(code), end
 
 
-def verify(out):
+def verify(out, rom=None):
     out.mkdir(parents=True, exist_ok=False)
-    (rom,) = (ROOT / "adapters/mupen64plus/work").glob("*/test/m64p_test_rom.v64")
+    if rom is None:
+        (rom,) = (ROOT / "adapters/mupen64plus/work").glob("*/test/m64p_test_rom.v64")
+    rom = rom.resolve(strict=True)
     w = Witness(
         out,
         dict(
@@ -287,4 +289,6 @@ def verify(out):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    verify(parser.parse_args().output.resolve())
+    parser.add_argument("--test-rom", type=Path, help="Path to Mupen64Plus m64p_test_rom.v64")
+    args = parser.parse_args()
+    verify(args.output.resolve(), args.test_rom)

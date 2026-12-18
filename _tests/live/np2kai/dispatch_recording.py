@@ -142,6 +142,12 @@ def run(args, d, parts, disk, fw, code):
         if "external_save_alignment" in cap["origins"]:
             assert args.repeatable
             expected_classes.add("pc98_np2kai_ia32_save_fence")
+        if "launch_first_instruction" in cap["origins"]:
+            assert args.repeatable
+            expected_classes.add("pc98_np2kai_ia32_launch_fence")
+            # Reset dispatch is optional, but a partial pair is never valid.
+            if any(e["id"] == "pc98_np2kai_reset_dispatch_page" for e in cap["event_classes"]):
+                expected_classes.update(("pc98_np2kai_reset_dispatch_page", "pc98_np2kai_reset_frame"))
         if cap.get("poll_replay") == "np2kai_opna_joy1_replay_v1":
             assert args.repeatable
             expected_classes.update(("np2kai_opna_joy_read", "np2kai_opna_joy_fence"))

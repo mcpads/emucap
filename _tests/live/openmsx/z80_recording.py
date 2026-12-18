@@ -184,6 +184,9 @@ def execute(system, firmware, out, rom, partitions, cli, prepare_only=False):
         expected_origins = {"next_frame_boundary"}
         if "msx_z80_reset_fence" in supported:
             expected_origins.add("reset_release")
+        if cap.get("poll_replay") == "msx_psg_poll_replay_v1":
+            assert set(cap["poll_replay_origins"]) == {"external_save_alignment", "next_frame_boundary"}
+            expected_origins.add("external_save_alignment")
         assert set(cap["origins"]) == expected_origins
         bundles = out/"bundles"
         bundles.mkdir()

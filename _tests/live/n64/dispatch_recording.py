@@ -149,21 +149,18 @@ def launch(args, d, frames):
     )
     try:
         w.process.initialize()
-        session = w.call(
-            "launch",
-            dict(system="n64", content_path=str(args.rom), display=False, sound=False),
-        )
-        if w.call("status")["state"] != "frozen":
-            w.call("pause")
+        session = w.launch_frozen("n64", args.rom)
         status = w.call("status")
+        assert status["runtime_instance"]["launch_id"] == session["launch_id"]
+        assert status["frame"] == 0, "dispatch campaigns require the launch gate"
         assert (
             status["contracts"]["state"] == "validated" and status["state"] == "frozen"
         ), list(status)
         assert set(CLASSES) <= {
             c["id"] for c in status["recording_capability"]["event_classes"]
         }
-        # Pause may land between rendered callbacks. First cross one confirmed
-        # gate, then align both launches to the same absolute rendered frame.
+        # Cross the initial render gate before aligning both campaigns. A
+        # pause after startup may already have skipped different VI callbacks.
         aligned = w.call("step", {"unit": "frames", "count": 1})["frame"]
         assert aligned <= args.start_frame, aligned
         if aligned < args.start_frame:

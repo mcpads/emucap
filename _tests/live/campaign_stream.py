@@ -29,7 +29,10 @@ def begin(proc, origin, first_frame, end_frame):
 
 def release_window(proc, ref, owned_directory, campaign, window, end_frame):
     bundle = Path(ref["bundle_path"]).resolve(strict=True)
-    if owned_directory.resolve(strict=True) not in bundle.parents:
+    # Windows may return a verbatim path for the bundle and an ordinary
+    # path for its owner. Verify directory identity before releasing anything.
+    owner = owned_directory.resolve(strict=True)
+    if not any(parent.samefile(owner) for parent in bundle.parents):
         raise ValueError(f"bundle is outside the campaign directory: {bundle}")
     print(
         json.dumps(

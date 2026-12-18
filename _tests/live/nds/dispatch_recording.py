@@ -151,9 +151,11 @@ def execute(args, directory, partitions, rom):
             "launch", dict(system="nds", content_path=str(args.content), display=False, sound=False)
         )
         status = w.call("status")
-        assert status["contracts"]["state"] == "validated" and status["recording_capability"]["origins"] == [
-            "next_frame_boundary"
-        ]
+        assert status["contracts"]["state"] == "validated"
+        # The pinned scheduler supports both normal frames and restored saves.
+        assert set(status["recording_capability"]["origins"]) == {
+            "next_frame_boundary", "external_save_alignment"
+        }
         if status["state"] != "frozen":
             w.call("pause")
         if args.start_frame > 1:

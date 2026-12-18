@@ -60,10 +60,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin", type=Path, default=ROOT / "target/release")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--test-rom", type=Path, help="Path to Mupen64Plus m64p_test_rom.v64")
     args = parser.parse_args()
     lock = (ROOT / "adapters/mupen64plus/upstream.lock").read_text()
     version = next(line.split("=", 1)[1] for line in lock.splitlines() if line.startswith("M64P_VERSION="))
     media = ROOT / "adapters/mupen64plus/work" / f"mupen64plus-bundle-src-{version}/test/m64p_test_rom.v64"
+    media = (args.test_rom or media).resolve(strict=True)
     split = run(args.bin, media, [1, 7, 24, 32])
     whole = run(args.bin, media, [64])
     assert split == whole and whole[1]["vi"] == 77, (split, whole)
