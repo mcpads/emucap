@@ -40,6 +40,8 @@ pub mod rom;
 pub(crate) mod rooted_fs;
 pub mod toc;
 pub mod track;
+#[cfg(any(windows, test))]
+mod windows_package;
 #[cfg(windows)]
 pub(crate) mod windows_socket;
 pub mod xemu_bridge;

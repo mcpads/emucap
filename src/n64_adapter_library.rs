@@ -54,7 +54,7 @@ pub(super) unsafe fn symbol<T: Copy>(handle: *mut c_void, name: &'static [u8]) -
         )))
 }
 
-pub(super) fn open_library(path: &Path) -> N64Result<*mut c_void> {
+pub(super) fn load_library(path: &Path) -> N64Result<NativeLibrary> {
     #[cfg(unix)]
     let library = unsafe { NativeLibrary::open(Some(path), libc::RTLD_NOW | libc::RTLD_LOCAL) };
     #[cfg(windows)]
@@ -70,8 +70,11 @@ pub(super) fn open_library(path: &Path) -> N64Result<*mut c_void> {
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
         )
     };
-    let library =
-        library.map_err(|error| N64Error::Dynamic(format!("{}: {error:?}", path.display())))?;
+    library.map_err(|error| N64Error::Dynamic(format!("{}: {error:?}", path.display())))
+}
+
+pub(super) fn open_library(path: &Path) -> N64Result<*mut c_void> {
+    let library = load_library(path)?;
     #[cfg(unix)]
     let handle = library.into_raw();
     #[cfg(windows)]

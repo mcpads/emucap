@@ -98,6 +98,12 @@ impl Mupen64PlusHost {
             None
         };
         let core_path = platform_library(root, "libmupen64plus")?;
+        // SDL2-compat opens SDL3 by basename after static import resolution.
+        // Keep the verified library loaded until all plugins have shut down.
+        #[cfg(windows)]
+        let sdl = crate::windows_package::mupen_sdl3(root, &core_path)?
+            .map(|path| library::load_library(&path))
+            .transpose()?;
         let core_handle = open_library(&core_path)?;
         let api = match unsafe { load_api(core_handle) } {
             Ok(api) => api,
@@ -354,6 +360,8 @@ impl Mupen64PlusHost {
             last_recording: None,
             api,
             core_handle,
+            #[cfg(windows)]
+            _packaged_sdl: sdl,
             plugins,
             rom_path: rom_path.to_path_buf(),
             recording_identity,

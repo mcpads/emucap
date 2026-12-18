@@ -274,6 +274,8 @@ type N64Result<T> = Result<T, N64Error>;
 pub struct Mupen64PlusHost {
     api: Api,
     core_handle: *mut c_void,
+    #[cfg(windows)]
+    _packaged_sdl: Option<libloading::os::windows::Library>,
     plugins: Vec<Plugin>,
     rom_path: PathBuf,
     recording_identity: Option<provenance::RecordingIdentity>,

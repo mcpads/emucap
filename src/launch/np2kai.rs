@@ -382,6 +382,8 @@ fn prepare_core_copy(
     fs::set_permissions(&staged, permissions)?;
     #[cfg(unix)]
     super::packaged_libraries::stage("np2kai", source, &staged, &core_dir)?;
+    #[cfg(windows)]
+    crate::windows_package::stage_np2kai(source, &staged)?;
     Ok(staged)
 }
 
