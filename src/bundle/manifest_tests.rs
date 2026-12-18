@@ -248,6 +248,11 @@ fn r4300_native_vi_fence_requires_its_own_origin_execution_profile_and_classes()
         selected_profile(&m).unwrap().fence,
         Some(r4300_entry::VI_FENCE)
     );
+    m.runtime.emulator_patchset_sha256 = crate::launch::mupen64plus::MEMPAK_PATCHSET.into();
+    assert_eq!(
+        selected_profile(&m).unwrap().fence,
+        Some(r4300_entry::VI_FENCE)
+    );
     m.runtime.emulator_patchset_sha256 = crate::launch::mupen64plus::RICE_PATCHSET.into();
     for id in ["n64_r4300_instruction", "n64_r4300_instruction_block"] {
         m.request.event_classes[2] = EventClassIdentity {

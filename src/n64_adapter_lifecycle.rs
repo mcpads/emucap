@@ -98,6 +98,8 @@ impl Mupen64PlusHost {
                 if self.recording_identity.as_ref().is_some_and(|identity| {
                     let components = &identity.host["runtime_components"];
                     components["randomize_pi_si_interrupt"] == false
+                        && components["save_storage"] == "empty_generation"
+                        && components["mempak_seed"] == 0
                         && components["plugins"]["mupen64plus-rsp-hle"].is_string()
                 }) {
                     let profile = crate::launch::mupen64plus::RspProfile::HleRecording.identity();

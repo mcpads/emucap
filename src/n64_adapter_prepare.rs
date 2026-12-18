@@ -59,6 +59,25 @@ impl Drop for PreparationGuard {
     }
 }
 
+// Passing ConfigDir and DataPath to CoreStartup does not change the native
+// save directory. Bind both settings before opening the cartridge. A managed
+// generation must start empty, even if an earlier launch used the same port.
+fn save_directory(home: &Path, managed: bool) -> N64Result<PathBuf> {
+    let saves = std::path::absolute(home.join("saves"))?;
+    // get_savepathdefault appends a separator and a NUL in a 1024-byte buffer.
+    if saves.to_str().is_none_or(|text| text.len() > 1022) {
+        return Err(N64Error::BadParams(
+            "N64 save path cannot be represented by the native core".into(),
+        ));
+    }
+    if managed {
+        std::fs::create_dir(&saves)?;
+    } else {
+        std::fs::create_dir_all(&saves)?;
+    }
+    Ok(saves)
+}
+
 impl Mupen64PlusHost {
     pub fn prepare(root: &Path, runtime_home: &Path, rom_path: &Path) -> N64Result<Self> {
         reset_observation_state();
@@ -164,14 +183,33 @@ impl Mupen64PlusHost {
             M64TYPE_BOOL,
             i32::from(trace_on_vi),
         )?;
-        if hle_recording || rsp_mode == "repeatable" {
+        let saves = save_directory(runtime_home, launch_id.is_some())?;
+        set_config_string(&api, core_section, b"SaveSRAMPath\0", &saves)?;
+        set_config_string(&api, core_section, b"SaveStatePath\0", &saves)?;
+        let repeatable = hle_recording || rsp_mode == "repeatable";
+        if repeatable {
             set_config_int(&api, core_section, b"RandomizeInterrupt\0", M64TYPE_BOOL, 0)?;
         }
-        if hle_recording {
-            let host = host_build.as_mut().ok_or_else(|| {
-                N64Error::BadState("fixed interrupts need a pinned HLE build".into())
-            })?;
-            host["runtime_components"]["randomize_pi_si_interrupt"] = json!(false);
+        let fixed_pak = repeatable
+            && host_build.as_ref().is_some_and(|host| {
+                host["patchset_sha256"] == crate::launch::mupen64plus::MEMPAK_PATCHSET
+            });
+        if hle_recording && !fixed_pak {
+            return Err(N64Error::BadState(
+                "instruction recording needs a pinned core with fixed Controller Pak initialization".into()
+            ));
+        }
+        if fixed_pak {
+            set_config_int(&api, core_section, b"EmucapFixedMempak\0", M64TYPE_BOOL, 1)?;
+        }
+        if let Some(host) = host_build.as_mut() {
+            host["runtime_components"]["save_storage"] = json!("empty_generation");
+            if repeatable {
+                host["runtime_components"]["randomize_pi_si_interrupt"] = json!(false);
+            }
+            if fixed_pak {
+                host["runtime_components"]["mempak_seed"] = json!(0);
+            }
             provenance::seal_components(host)?;
         }
         set_config_int(&api, core_section, b"EnableDebugger\0", M64TYPE_BOOL, 1)?;
@@ -467,42 +505,5 @@ fn read_rom(path: &Path) -> N64Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod admission_tests {
-    use super::*;
-    #[test]
-    fn rom_admission_bounds_actual_file_before_native_open() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("game.z64");
-        std::fs::write(&path, b"rom").unwrap();
-        assert_eq!(read_rom(&path).unwrap(), b"rom");
-        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        file.set_len(MAX_ROM_BYTES + 1).unwrap();
-        assert!(matches!(
-            read_rom(&path),
-            Err(N64Error::Core {
-                operation: "ROM_OPEN",
-                code: 4
-            })
-        ));
-        file.set_len(c_int::MAX as u64 + 1).unwrap();
-        assert!(matches!(read_rom(&path), Err(N64Error::BadParams(_))));
-        file.set_len(MAX_ROM_BYTES).unwrap();
-        assert_eq!(read_rom(&path).unwrap().len() as u64, MAX_ROM_BYTES);
-        assert!(read_rom(tmp.path()).is_err());
-    }
-    #[cfg(unix)]
-    #[test]
-    fn explicit_rom_symlinks_remain_supported_and_special_files_reject() {
-        let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("game.z64");
-        let link = tmp.path().join("selected.z64");
-        std::fs::write(&target, b"explicit ROM").unwrap();
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert_eq!(read_rom(&link).unwrap(), b"explicit ROM");
-        let pipe = tmp.path().join("pipe");
-        use std::os::unix::ffi::OsStrExt;
-        let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        assert!(read_rom(&pipe).is_err());
-    }
-}
+#[path = "n64_adapter_prepare_tests.rs"]
+mod admission_tests;

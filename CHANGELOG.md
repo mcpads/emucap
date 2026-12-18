@@ -42,6 +42,10 @@ Release compatibility is defined in [COMPATIBILITY.md](COMPATIBILITY.md).
   of the recorded runtime identity. Normal launches retain their clocks.
 - Rebuild optional cxd4 with the patched Rice bundle on Windows. Rice now
   skips empty texture rows. Existing 0024 VI captures remain readable.
+- Managed N64 launches keep save RAM, Controller Paks and native states
+  in a fresh directory per launch. Existing global saves stay untouched.
+  Rebuild Mupen64Plus with patch 0026 for stable new Controller Pak IDs
+  during HLE instruction recording and repeatable cxd4 runs.
 - A refused savestate probe reports `error_code=unsafe_halt` in the
   corresponding regression case or determinism result. Check the halt
   before retrying. The controller leaves CPU advancement to the caller.

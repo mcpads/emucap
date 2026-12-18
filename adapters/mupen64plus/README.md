@@ -300,12 +300,21 @@ copied entry word with the exact image submitted to ROM_OPEN. The native hook ch
 the entire IPL3 copy at cold initialization. This scope starts after the firmware model
 has run. It provides no PIF firmware or RSP instruction stream.
 
+A managed launch starts with an empty `saves` directory in its runtime home.
+Save RAM, Controller Paks and native state files stay there. They do not
+carry over to the next managed launch. The adapter leaves the global
+Mupen64Plus save directory alone. Direct, unmanaged invocations can reuse
+the same runtime home to keep their saves.
+
 For comparisons of R4300 dispatches across cold launches, add
 `execution_profile="instruction_recording"` to the hidden frozen launch. This keeps
 the standard RSP HLE plugin and sets `RandomizeInterrupt` to false, removing PI/SI
 interrupt jitter. The entry receipt identifies `mupen64plus_instruction_recording`
-and the runtime component hash includes the setting. Ordinary launches retain
-the upstream timing. Other sources of variation in game state can still change a trace.
+and the runtime component hash includes the setting. Patch 0026 also
+initializes new Controller Paks with seed zero for this profile and for
+the repeatable cxd4 profile. The [Controller Pak check](../../_tests/live/n64/mempak.py)
+reads the ID through the emulated SI interface. Ordinary launches retain
+the upstream timing and Controller Pak seeding. Other sources of variation in game state can still change a trace.
 Run [the two-launch check](../../_tests/live/n64/dispatch_recording.py) with
 `--repeatable` to compare the CPU traces for one cartridge.
 

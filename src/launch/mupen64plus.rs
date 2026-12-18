@@ -188,6 +188,8 @@ pub(crate) fn validate_build_metadata(metadata: &BuildMetadata, lock: &str) -> i
         && metadata.host_api == REQUIRED_HOST_API
         && metadata.bundle_sha256 == required_lock_value(lock, "M64P_BUNDLE_SHA256")?
         && (metadata.patchset_sha256 == required_lock_value(lock, "M64P_PATCHSET_SHA256")?
+            || lock_value(lock, "M64P_RICE_PATCHSET_SHA256").as_deref()
+                == Some(metadata.patchset_sha256.as_str())
             || lock_value(lock, "M64P_VI_PATCHSET_SHA256").as_deref()
                 == Some(metadata.patchset_sha256.as_str())
             || lock_value(lock, "M64P_RSP_TASK_PATCHSET_SHA256").as_deref()
@@ -270,7 +272,7 @@ impl RspProfile {
         let (id, conditions) = match self {
             Self::HleRecording => (
                 HLE_RECORDING_PROFILE,
-                "rsp-hle;pure-r4300;headless;cold-pif-hle;pi-si-interrupt-jitter=off".into(),
+                "rsp-hle;pure-r4300;headless;cold-pif-hle;pi-si-interrupt-jitter=off;private-saves=empty;mempak-seed=0".into(),
             ),
             Self::Lle => ("mupen64plus_rsp_lle", common.to_owned()),
             Self::Repeatable => ("mupen64plus_rsp_lle_repeatable", repeatable),
@@ -304,6 +306,9 @@ pub fn launch_with_rsp_profile(
     launch_with_rsp_mode(launch, controlled_entry, rsp_lle.then_some(RspProfile::Lle))
 }
 
+pub(crate) const MEMPAK_PATCHSET: &str =
+    "f16ffeab3f8af554ec084f0e2ec6ad112a0e2fa08878cabb558b6e0561ea90bb";
+
 pub(crate) const RICE_PATCHSET: &str =
     "f3431fe1806262f05f90011d37396779b8ba34e21167f6012f2431a38dfde18d";
 
@@ -327,7 +332,18 @@ pub fn launch_with_rsp_mode(
     }
     validate_content(launch.content)?;
     let native = require_compatible_root(launch.repo_root, launch.root, launch.display)?;
-    if cfg!(windows) && lle && native.patchset_sha256 != RICE_PATCHSET {
+    if hle_recording && native.patchset_sha256 != MEMPAK_PATCHSET {
+        return Err(io::Error::other(
+            "N64 instruction recording needs fixed Controller Pak initialization. Rebuild adapters/mupen64plus/build.sh",
+        ));
+    }
+    if cfg!(windows)
+        && lle
+        && !matches!(
+            native.patchset_sha256.as_str(),
+            RICE_PATCHSET | MEMPAK_PATCHSET
+        )
+    {
         return Err(io::Error::other(
             "Windows RSP LLE needs the Rice empty-row fix. Rebuild adapters/mupen64plus/build.sh",
         ));

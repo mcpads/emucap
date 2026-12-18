@@ -158,6 +158,11 @@ def launch(args, d, frames):
 
         status = w.call("status")
         assert status["runtime_instance"]["launch_id"] == session["launch_id"]
+        if profile:
+            components = status["emulator_identity"]["host_build"]["runtime_components"]
+            assert components["save_storage"] == "empty_generation"
+            assert components["randomize_pi_si_interrupt"] is False
+            assert components["mempak_seed"] == 0
         assert status["frame"] == 0, "dispatch campaigns require the launch gate"
         assert (
             status["contracts"]["state"] == "validated" and status["state"] == "frozen"
