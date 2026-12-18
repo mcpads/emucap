@@ -25,6 +25,25 @@ class PayloadTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'does not match'):
                     stage(binary, root / 'wrong', adapter=adapter)
 
+    def test_sdl2_compat_retains_dynamic_sdl3_and_its_imports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload, deps, system = (root / name for name in ('payload', 'deps', 'system'))
+            for folder in (payload, deps, system):
+                folder.mkdir()
+            (payload / 'app.exe').write_bytes(b'host')
+            (deps / 'SDL2.dll').write_bytes(b'sdl2-compat\0SDL3.dll\0')
+            (system / 'SDL3.dll').write_bytes(b'not a portable dependency')
+            graph = {'app.exe': ['SDL2.dll'], 'SDL2.dll': [],
+                     'SDL3.dll': ['libiconv-2.dll'], 'libiconv-2.dll': []}
+            with self.assertRaisesRegex(ValueError, 'unresolved import SDL3'):
+                collect_imports(payload, [deps], [system], lambda p: graph[p.name])
+            (deps / 'SDL3.dll').write_bytes(b'portable')
+            (deps / 'libiconv-2.dll').write_bytes(b'iconv')
+            collect_imports(payload, [deps], [system], lambda p: graph[p.name])
+            self.assertEqual((payload / 'SDL3.dll').read_bytes(), b'portable')
+            self.assertEqual((payload / 'libiconv-2.dll').read_bytes(), b'iconv')
+
     def test_transitive_imports_preserve_assets_and_exclude_system_libraries(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

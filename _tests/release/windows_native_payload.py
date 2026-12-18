@@ -53,7 +53,13 @@ def collect_imports(payload, search_dirs, system_dirs, inspect=imports):
         if binary in seen:
             continue
         seen.add(binary)
-        for name in inspect(binary):
+        dependencies = list(inspect(binary))
+        # As on macOS, sdl2-compat opens SDL3 dynamically, outside the import table.
+        if binary.name.lower() == 'sdl2.dll':
+            data = binary.read_bytes()
+            if b'sdl2-compat' in data and b'SDL3.dll\0' in data:
+                dependencies.append('SDL3.dll')
+        for name in dependencies:
             if Path(name).name != name or '/' in name or '\\' in name:
                 raise ValueError(f'invalid PE import: {name}')
             # API-set contracts are supplied by the Windows loader.
@@ -69,7 +75,7 @@ def collect_imports(payload, search_dirs, system_dirs, inspect=imports):
                 destination = payload / source.name
                 shutil.copy2(source, destination)
                 queue.append(destination)
-            elif not any(find_file(directory, name) for directory in system_dirs):
+            elif name.lower() == 'sdl3.dll' or not any(find_file(directory, name) for directory in system_dirs):
                 raise ValueError(f'unresolved import {name} in {binary}')
 
 
