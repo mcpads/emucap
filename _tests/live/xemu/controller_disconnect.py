@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check controller release across Control exits in both managed Xbox profiles.
+"""Check controller release across Control exits and the host recording policy.
 
 Requires qemu-img, the pinned xemu package and a built core. The reset program,
 disk, EEPROM and DVD are generated locally. Only test-owned clients are closed.
@@ -74,6 +74,19 @@ def run_clients(args, folder, profile, disc, env):
     launch_id = None
     cases = []
     try:
+        if profile == "instruction_recording" and sys.platform != "darwin":
+            # The hidden Xbox TCG recording profile is published only for macOS.
+            # Exercise the real launch boundary before accepting that limitation.
+            reply, failed = w.call_result("launch", dict(
+                system="xbox", content_path=str(disc.resolve()), display=False,
+                sound=False, start_frozen=True, execution_profile=profile,
+            ))
+            launch_id = reply.get("launch_id")
+            assert failed and reply.get("launched") is False and not launch_id, reply
+            assert reply.get("adapter") == "xemu" and reply.get("system") == "xbox", reply
+            assert "instruction_recording" in reply["reason"] and "Xbox (macOS)" in reply["reason"], reply
+            return {"unsupported_profile_rejected": True, "host": sys.platform}
+
         launch = w.launch_frozen("xbox", disc, execution_profile=profile)
         launch_id = launch["launch_id"]
         assert Path(launch["bridge"]).samefile(env["EMUCAP_XEMU_BRIDGE_BIN"])
@@ -112,7 +125,9 @@ def run_clients(args, folder, profile, disc, env):
             w = connect("cleanup")
         try:
             if launch_id:
-                assert w.call("stop", {"launch_id": launch_id})["stopped"]
+                result = w.call("stop", {"launch_id": launch_id})
+                assert result["stopped"] and result["launch_id"] == launch_id, result
+                assert result["processes"]["completed"], result
         finally:
             w.process.close()
 

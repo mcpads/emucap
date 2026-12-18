@@ -184,8 +184,11 @@ class McpProcess:
 
     def _read_stdout(self) -> None:
         assert self.process.stdout is not None
-        for line in self.process.stdout:
-            self.responses.put(line)
+        # Only the reader closes this buffered stream. Calling close on another
+        # thread can block on its read lock if a detached process kept the pipe.
+        with self.process.stdout as stream:
+            for line in stream:
+                self.responses.put(line)
 
     def _send(self, message: dict) -> None:
         assert self.process.stdin is not None
@@ -256,19 +259,22 @@ class McpProcess:
             self.process.kill()
             self.process.wait()
         self.reader.join(timeout=2)
+        waiting_for_eof = self.reader.is_alive()
         error = ""
         try:
             if self.process.returncode != expected:
                 if self.stderr_log:
                     self.stderr_log.seek(0)
                     error = self.stderr_log.read()[-8192:]
-                elif self.process.stderr:
+                elif self.process.stderr and not waiting_for_eof:
                     error = self.process.stderr.read()[-8192:]
         finally:
-            for stream in (self.process.stdout, self.process.stderr, self.stderr_log):
+            for stream in (self.process.stderr, self.stderr_log):
                 if stream:
                     stream.close()
         if self.process.returncode != expected:
             raise RuntimeError(f"MCP process exited with {self.process.returncode}: {error}")
+        if waiting_for_eof:
+            raise RuntimeError("MCP stdout remained open after the controller exited")
         if already_exited:
             raise RuntimeError("MCP process exited before the requested interruption")

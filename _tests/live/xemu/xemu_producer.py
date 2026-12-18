@@ -1,11 +1,10 @@
 """Identify the actual core tools used by the Xbox clock and IRQ witnesses."""
 
 import hashlib
-import json
-import re
 import shutil
 import subprocess
 
+from core_identity import installed_revision
 from observation_speed import core_binary
 
 
@@ -19,13 +18,8 @@ def identify(root, out, *, include_diff=False):
 
     manifest = root / 'CORE-BUILD.json'
     if not (root / '.git').exists() and manifest.is_file():
-        build = json.loads(manifest.read_bytes())
-        revision = build['source_revision']
-        if not re.fullmatch(r'[a-f0-9]{40}', revision):
-            raise ValueError('invalid package source revision')
-        for name, path in paths.items():
-            if build['binaries'].get(path.name) != digests[name]:
-                raise ValueError(f'installed core digest mismatch for {path.name}')
+        revision = installed_revision(
+            manifest, {path.name: digests[name] for name, path in paths.items()})
         shutil.copyfile(manifest, out / manifest.name)
     else:
         revision = subprocess.check_output(
