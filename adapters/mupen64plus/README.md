@@ -300,6 +300,15 @@ copied entry word with the exact image submitted to ROM_OPEN. The native hook ch
 the entire IPL3 copy at cold initialization. This scope starts after the firmware model
 has run. It provides no PIF firmware or RSP instruction stream.
 
+For comparisons of R4300 dispatches across cold launches, add
+`execution_profile="instruction_recording"` to the hidden frozen launch. This keeps
+the standard RSP HLE plugin and sets `RandomizeInterrupt` to false, removing PI/SI
+interrupt jitter. The entry receipt identifies `mupen64plus_instruction_recording`
+and the runtime component hash includes the setting. Ordinary launches retain
+the upstream timing. Other sources of variation in game state can still change a trace.
+Run [the two-launch check](../../_tests/live/n64/dispatch_recording.py) with
+`--repeatable` to compare the CPU traces for one cartridge.
+
 Select `launch_first_instruction`, `n64_r4300_launch_fence`, `n64_r4300_instruction`,
 `frame_boundary` and `frame_completed` for the initial CPU recording. Frame zero ends
 at the first completed RSP graphics task callback. Continue from that callback with
@@ -323,6 +332,11 @@ On 0022, select `n64_r4300_instruction_block` in place of `n64_r4300_instruction
 A block holds at most 4,096 dispatches and 24,576 encoded bytes. A rendered interval accepts up to 32 million dispatches and 256 MiB of block data, subject to the requested archive limits. On the upstream diagnostic cartridge, the first rendered interval sealed 6,875,042 actual dispatches in 4,637 blocks. Independent starts can have different register streams. The generated cartridge's two-task split and whole captures match all ordinary row register cells. External saves, Joybus responses and PI DMA copies use their original row classes. [Compact capture witness](../../_tests/live/n64/compact_launch.py)
 
 ### Optional RSP low-level instruction capture
+
+On Windows, rebuild the bundle with patch 0025 before installing cxd4.
+Rice skips a texture when clipping would divide by an empty row or zero
+pitch. The launcher checks the patch identity for LLE. Existing 0024
+VI recordings remain readable.
 
 Build the pinned cxd4 plugin with `adapters/mupen64plus/rsp-cxd4/build.sh` and place its library and build sidecar under the managed native root's `rsp-cxd4/` directory. On Windows, use an MSYS2 MinGW64 shell with the same pinned core archive as the main build. Keep `mupen64plus-rsp-cxd4.dll` and `emucap-rsp-cxd4.json` together. The plugin links the MinGW C++ runtime statically so the isolated copy can load without an MSYS2 entry in `PATH`.
 

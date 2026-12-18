@@ -90,3 +90,22 @@ fn recording_admission_rechecks_plugins_and_shared_configuration() {
         .to_string()
         .contains("shared data differs"));
 }
+
+#[test]
+fn fixed_interrupt_timing_changes_the_component_identity_and_keeps_hle() {
+    let mut host = json!({"runtime_components":{"plugins":{"mupen64plus-rsp-hle":"pinned"}}});
+    seal_components(&mut host).unwrap();
+    let ordinary = host.clone();
+    host["runtime_components"]["randomize_pi_si_interrupt"] = json!(false);
+    seal_components(&mut host).unwrap();
+    assert_ne!(
+        host["runtime_components_sha256"],
+        ordinary["runtime_components_sha256"]
+    );
+    assert_eq!(
+        host["runtime_components"]["plugins"],
+        ordinary["runtime_components"]["plugins"]
+    );
+    let expected = Sha256::digest(serde_json::to_vec(&host["runtime_components"]).unwrap());
+    assert_eq!(host["runtime_components_sha256"], hex::encode(expected));
+}

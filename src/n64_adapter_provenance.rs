@@ -53,6 +53,12 @@ const DATA: [&str; 5] = [
     "mupencheat.txt",
 ];
 
+pub(super) fn seal_components(host: &mut Value) -> N64Result<()> {
+    let bytes = serde_json::to_vec(&host["runtime_components"]).map_err(std::io::Error::other)?;
+    host["runtime_components_sha256"] = json!(hex::encode(Sha256::digest(bytes)));
+    Ok(())
+}
+
 pub(super) fn verified_host(root: &Path, shared_data: &Path) -> N64Result<Option<Value>> {
     let meta = read_build_metadata(root)?;
     let Some(core) = meta.core_sha256.as_deref() else {
@@ -100,14 +106,10 @@ pub(super) fn verified_host(root: &Path, shared_data: &Path) -> N64Result<Option
         return Err(error);
     }
     let components = json!({"plugins":meta.plugin_sha256,"shared_data":meta.data_sha256});
-    let components_sha = hex::encode(Sha256::digest(
-        serde_json::to_vec(&components).map_err(std::io::Error::other)?,
-    ));
-    Ok(Some(
-        json!({"upstream":meta.upstream,"commit":meta.core_commit,"binary_sha256":core,
-        "patchset_sha256":meta.patchset_sha256,"runtime_components":components,
-        "runtime_components_sha256":components_sha}),
-    ))
+    let mut host = json!({"upstream":meta.upstream,"commit":meta.core_commit,"binary_sha256":core,
+        "patchset_sha256":meta.patchset_sha256,"runtime_components":components});
+    seal_components(&mut host)?;
+    Ok(Some(host))
 }
 
 #[cfg(test)]

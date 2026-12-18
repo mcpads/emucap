@@ -252,8 +252,11 @@ pub fn launch_at_entry(launch: &Launch<'_>, controlled_entry: bool) -> io::Resul
     launch_with_rsp_profile(launch, controlled_entry, false)
 }
 
+pub const HLE_RECORDING_PROFILE: &str = "mupen64plus_instruction_recording";
+
 #[derive(Clone, Copy)]
 pub enum RspProfile {
+    HleRecording,
     Lle,
     Repeatable,
     ViRepeatable,
@@ -265,6 +268,10 @@ impl RspProfile {
         let common = "cxd4-2.6.0;pure-r4300;headless;gfx-hle=0;audio-hle=0;wait-for-cpu=0;cpu-semaphore=0;emitted-imem-dispatch";
         let repeatable = format!("{common};cold-process;rsp-power-on=zero-gpr-vr-acc-flags;rdp-undefined=zero;pi-si-interrupt-jitter=off");
         let (id, conditions) = match self {
+            Self::HleRecording => (
+                HLE_RECORDING_PROFILE,
+                "rsp-hle;pure-r4300;headless;cold-pif-hle;pi-si-interrupt-jitter=off".into(),
+            ),
             Self::Lle => ("mupen64plus_rsp_lle", common.to_owned()),
             Self::Repeatable => ("mupen64plus_rsp_lle_repeatable", repeatable),
             Self::ViJointRepeatable => (
@@ -305,9 +312,14 @@ pub fn launch_with_rsp_mode(
     controlled_entry: bool,
     rsp: Option<RspProfile>,
 ) -> io::Result<Launched> {
-    if rsp.is_some()
-        && (launch.display || !launch.root.join("rsp-cxd4/emucap-rsp-cxd4.json").is_file())
-    {
+    let hle_recording = matches!(rsp, Some(RspProfile::HleRecording));
+    if hle_recording && (launch.display || !controlled_entry) {
+        return Err(io::Error::other(
+            "N64 instruction recording needs a hidden controlled launch",
+        ));
+    }
+    let lle = rsp.is_some() && !hle_recording;
+    if lle && (launch.display || !launch.root.join("rsp-cxd4/emucap-rsp-cxd4.json").is_file()) {
         return Err(io::Error::other("RSP LLE needs a hidden launch and the optional pinned cxd4 plugin; run adapters/mupen64plus/rsp-cxd4/build.sh"));
     }
     if controlled_entry && launch.display {
@@ -315,7 +327,7 @@ pub fn launch_with_rsp_mode(
     }
     validate_content(launch.content)?;
     let native = require_compatible_root(launch.repo_root, launch.root, launch.display)?;
-    if cfg!(windows) && rsp.is_some() && native.patchset_sha256 != RICE_PATCHSET {
+    if cfg!(windows) && lle && native.patchset_sha256 != RICE_PATCHSET {
         return Err(io::Error::other(
             "Windows RSP LLE needs the Rice empty-row fix. Rebuild adapters/mupen64plus/build.sh",
         ));
@@ -339,6 +351,7 @@ pub fn launch_with_rsp_mode(
                     | RspProfile::ViJointRepeatable,
                 ) => "repeatable",
                 Some(RspProfile::Lle) => "1",
+                Some(RspProfile::HleRecording) => "fixed-hle",
                 None => "0",
             },
         )

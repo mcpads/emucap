@@ -95,6 +95,15 @@ impl Mupen64PlusHost {
                 value["launch_start"] = json!({"controlled":true,"boundary":"pre_first_instruction",
                     "boot":"pif_hle_cartridge_ipl3_in_sp_dmem","pc":0xa4000040u32,"physical_address":0x04000040,
                     "entry_opcode":f[4],"ipl3_copy_source":self.recording_identity.as_ref().and_then(|v|v.fetch_source(0x10000040,f[4])),"ordinal":0,"epoch":f[1],"tick":f[3]});
+                if self.recording_identity.as_ref().is_some_and(|identity| {
+                    let components = &identity.host["runtime_components"];
+                    components["randomize_pi_si_interrupt"] == false
+                        && components["plugins"]["mupen64plus-rsp-hle"].is_string()
+                }) {
+                    let profile = crate::launch::mupen64plus::RspProfile::HleRecording.identity();
+                    value["launch_start"]["execution_profile"] = json!(profile.id);
+                    value["launch_start"]["conditions_sha256"] = json!(profile.conditions_sha256);
+                }
             }
         }
     }

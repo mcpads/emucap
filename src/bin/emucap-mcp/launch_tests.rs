@@ -3078,56 +3078,76 @@ fn controlled_n64_launch_refuses_a_display_before_spawn() {
 }
 
 #[test]
-fn nds_fixed_rtc_requires_a_hidden_controlled_ds_launch() {
+fn fixed_timing_profiles_require_the_matching_hidden_controlled_launch() {
     let tmp = tempfile::tempdir().unwrap();
-    for (system, display, start_frozen) in [
-        ("nds", true, true),
-        ("nds", false, false),
-        ("gba", false, true),
+    for (profile, system, display, start_frozen) in [
+        ("instruction_recording", "n64", true, true),
+        ("instruction_recording", "n64", false, false),
+        ("instruction_recording", "gba", false, true),
+        ("nds_fixed_rtc", "nds", true, true),
+        ("nds_fixed_rtc", "nds", false, false),
+        ("nds_fixed_rtc", "gba", false, true),
     ] {
         let content = tmp.path().join(format!("fixture.{system}"));
         std::fs::write(&content, b"rom").unwrap();
         let args: LaunchArgs = serde_json::from_value(serde_json::json!({
             "content_path":content, "system":system, "display":display, "start_frozen":start_frozen,
-            "execution_profile":"nds_fixed_rtc"
+            "execution_profile":profile
         }))
         .unwrap();
         let mut link = NotConnectedPortLink::new();
         let out = make_launch(&mut link, &args);
         assert_eq!(out["launched"], false, "{out}");
-        assert!(
-            out["reason"].as_str().unwrap().contains("nds_fixed_rtc"),
-            "{out}"
-        );
+        assert!(out["reason"].as_str().unwrap().contains(profile), "{out}");
         assert_eq!(link.calls, 1);
     }
 }
 
 #[test]
-fn nds_fixed_rtc_requires_the_pinned_profile_on_the_live_entry() {
+fn fixed_timing_profiles_require_the_pinned_conditions_on_the_live_entry() {
     let mut caps = Capabilities::empty();
     caps.identity.host_features.push("controlled_start".into());
-    let clock = emucap::launch::desmume_nds::fixed_rtc_profile();
-    let status = serde_json::json!({"state":"frozen","launch_start":{
-        "controlled":true,"boundary":"pre_first_instruction","boot":"direct_cartridge",
-        "execution_profile":clock.id,"conditions_sha256":clock.conditions_sha256
-    }});
-    let verify = |s: &serde_json::Value| {
-        controlled_launch_contract_error(true, false, s, Some(&clock), &caps)
-    };
-    assert_eq!(verify(&status), None);
-    for field in [
-        "boot",
-        "execution_profile",
-        "conditions_sha256",
-        "controlled",
-        "boundary",
+    for (clock, boot) in [
+        (
+            emucap::launch::desmume_nds::fixed_rtc_profile(),
+            "direct_cartridge",
+        ),
+        (
+            emucap::launch::mupen64plus::RspProfile::HleRecording.identity(),
+            "pif_hle_cartridge_ipl3_in_sp_dmem",
+        ),
     ] {
-        let mut invalid = status.clone();
-        invalid["launch_start"][field] = serde_json::Value::Null;
-        assert!(verify(&invalid).is_some(), "{field}");
+        let status = serde_json::json!({"state":"frozen","launch_start":{
+            "controlled":true,"boundary":"pre_first_instruction","boot":boot,
+            "execution_profile":clock.id,"conditions_sha256":clock.conditions_sha256
+        }});
+        let verify = |s: &serde_json::Value| {
+            controlled_launch_contract_error(true, false, s, Some(&clock), &caps)
+        };
+        assert_eq!(verify(&status), None);
+        for field in [
+            "boot",
+            "execution_profile",
+            "conditions_sha256",
+            "controlled",
+            "boundary",
+        ] {
+            let mut invalid = status.clone();
+            invalid["launch_start"][field] = serde_json::Value::Null;
+            assert!(verify(&invalid).is_some(), "{field}");
+        }
+        assert!(
+            controlled_launch_contract_error(false, false, &status, Some(&clock), &caps).is_some()
+        );
+        let mut spoofed = clock;
+        spoofed.conditions_sha256 = "11".repeat(32);
+        let mut invalid = status;
+        invalid["launch_start"]["conditions_sha256"] = serde_json::json!(spoofed.conditions_sha256);
+        assert!(
+            controlled_launch_contract_error(true, false, &invalid, Some(&spoofed), &caps)
+                .is_some()
+        );
     }
-    assert!(controlled_launch_contract_error(false, false, &status, Some(&clock), &caps).is_some());
 }
 
 #[test]

@@ -151,7 +151,7 @@ def launch(args, d, frames):
         w.process.initialize()
         # Cold equality of a retail title requires the pinned interrupt
         # schedule. A frozen launch by itself still permits PI/SI jitter.
-        profile = "rsp_lle_repeatable" if args.repeatable else None
+        profile = "instruction_recording" if args.repeatable else None
         session = w.launch_frozen("n64", args.rom, execution_profile=profile)
         if profile:
             assert session["execution_profile"]["id"] == "mupen64plus_" + profile
@@ -290,7 +290,7 @@ def main():
     p.add_argument("--start-frame", type=int, default=64)
     p.add_argument(
         "--repeatable", action="store_true",
-        help="Use the repeatable cxd4 profile for cold retail comparisons",
+        help="Use RSP HLE with fixed PI/SI timing for cold retail comparisons",
     )
     p.add_argument(
         "--default-launcher",

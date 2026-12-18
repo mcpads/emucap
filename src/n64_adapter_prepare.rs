@@ -74,6 +74,14 @@ impl Mupen64PlusHost {
             None
         };
         let rsp_mode = std::env::var("EMUCAP_N64_RSP_LLE").unwrap_or_default();
+        let entry_requested = std::env::var("EMUCAP_N64_CONTROLLED_ENTRY").as_deref() == Ok("1");
+        let display = display_requested();
+        let hle_recording = rsp_mode == "fixed-hle";
+        if hle_recording && (!entry_requested || display) {
+            return Err(N64Error::BadState(
+                "fixed HLE timing requires a pinned managed N64 launch at hidden entry".into(),
+            ));
+        }
         let vi_mode = std::env::var("EMUCAP_N64_TRACE_VI");
         let vi_joint = vi_mode.as_deref() == Ok("joint");
         let trace_on_vi = vi_joint || vi_mode.as_deref() == Ok("1");
@@ -156,8 +164,15 @@ impl Mupen64PlusHost {
             M64TYPE_BOOL,
             i32::from(trace_on_vi),
         )?;
-        if rsp_mode == "repeatable" {
+        if hle_recording || rsp_mode == "repeatable" {
             set_config_int(&api, core_section, b"RandomizeInterrupt\0", M64TYPE_BOOL, 0)?;
+        }
+        if hle_recording {
+            let host = host_build.as_mut().ok_or_else(|| {
+                N64Error::BadState("fixed interrupts need a pinned HLE build".into())
+            })?;
+            host["runtime_components"]["randomize_pi_si_interrupt"] = json!(false);
+            provenance::seal_components(host)?;
         }
         set_config_int(&api, core_section, b"EnableDebugger\0", M64TYPE_BOOL, 1)?;
         set_config_int(&api, core_section, b"OnScreenDisplay\0", M64TYPE_BOOL, 0)?;
@@ -203,7 +218,6 @@ impl Mupen64PlusHost {
             .transpose()?;
         eprintln!("[mupen64plus-native] ROM opened");
 
-        let display = display_requested();
         let mut rsp_profile = None;
         for (kind, default_stem) in provenance::PLUGINS {
             let selected = rsp_path.as_ref().filter(|_| kind == M64PLUGIN_RSP);
@@ -312,7 +326,6 @@ impl Mupen64PlusHost {
         })?;
         eprintln!("[mupen64plus-native] debugger callbacks registered");
 
-        let entry_requested = std::env::var("EMUCAP_N64_CONTROLLED_ENTRY").as_deref() == Ok("1");
         if entry_requested
             && (display
                 || launch_id.is_none()

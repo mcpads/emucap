@@ -2,7 +2,6 @@
 use super::*;
 use crate::live::dispatch_recording::{self as archive, Fence, Profile, Source};
 use crate::live::recording_capability::RecordingCapability;
-use sha2::Sha256;
 
 pub(super) const STEM: &str = "mupen64plus-rsp-cxd4";
 #[path = "n64_adapter_rsp_tasks.rs"]
@@ -158,9 +157,7 @@ pub(super) fn plugin(
     if trace_on_vi {
         components["r4300_trace_boundary"] = json!("vertical_interrupt");
     }
-    host["runtime_components_sha256"] = json!(hex::encode(Sha256::digest(
-        serde_json::to_vec(components).map_err(std::io::Error::other)?
-    )));
+    provenance::seal_components(host)?;
     Ok(dest)
 }
 pub(super) fn capability(cold: bool, api: Api, compact: bool) -> N64Result<RecordingCapability> {

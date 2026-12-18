@@ -174,12 +174,12 @@ pub(crate) fn make_launch_with_import_root(
         && (a.display == Some(true)
             || !(adapter == "flycast"
                 || adapter == "dolphin"
-                || adapter == "mame_neogeo" && a.start_frozen
+                || matches!(adapter, "mame_neogeo" | "mupen64plus") && a.start_frozen
                 || adapter == "xemu" && cfg!(target_os = "macos") && a.start_frozen))
     {
         return serde_json::json!({
             "launched": false,
-            "reason": "execution_profile=instruction_recording requires a hidden Dreamcast, headless GameCube/Wii, or a hidden Xbox (macOS) or Neo Geo launch with start_frozen=true",
+            "reason": "execution_profile=instruction_recording requires a hidden Dreamcast, headless GameCube/Wii, or a hidden Xbox (macOS), N64 or Neo Geo launch with start_frozen=true",
             "system": system,
             "adapter": adapter,
         });
@@ -926,7 +926,10 @@ pub(super) fn launch_mupen64plus(
         runtime: Some(runtime),
         display,
     };
-    let rsp_lle = match a.execution_profile {
+    let rsp = match a.execution_profile {
+        Some(LaunchExecutionProfileArgs::InstructionRecording) => {
+            Some(mupen64plus_launch::RspProfile::HleRecording)
+        }
         Some(LaunchExecutionProfileArgs::RspLleViJointRepeatable) => {
             Some(mupen64plus_launch::RspProfile::ViJointRepeatable)
         }
@@ -939,7 +942,7 @@ pub(super) fn launch_mupen64plus(
         }
         _ => None,
     };
-    match mupen64plus_launch::launch_with_rsp_mode(&launch, a.start_frozen, rsp_lle) {
+    match mupen64plus_launch::launch_with_rsp_mode(&launch, a.start_frozen, rsp) {
         Ok(launched) => serde_json::json!({
             "launched": true,
             "adapter": "mupen64plus",
@@ -948,7 +951,7 @@ pub(super) fn launch_mupen64plus(
             "port": port,
             "binary": binary.display().to_string(),
             "plugin_root": plugin_root.display().to_string(),
-            "execution_profile":rsp_lle.map(mupen64plus_launch::RspProfile::identity),
+            "execution_profile":rsp.map(mupen64plus_launch::RspProfile::identity),
             "emucap_home": launched.runtime_home.display().to_string(),
             "host_build": host_build,
             "log": log.display().to_string(),
