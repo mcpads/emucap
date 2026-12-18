@@ -212,6 +212,11 @@ impl GdbTransport for StateSaveGdb {
         budget: Duration,
     ) -> crate::gdb_rsp::GdbResult<String> {
         assert!(!budget.is_zero());
+        if payload.starts_with("qEmucap,saveitems,") {
+            assert!(budget > Duration::from_secs(5) && budget <= Duration::from_secs(30));
+        } else {
+            assert!(budget <= Duration::from_secs(5));
+        }
         self.send(payload)
     }
 
@@ -319,6 +324,11 @@ impl GdbTransport for StateLoadGdb {
         budget: Duration,
     ) -> crate::gdb_rsp::GdbResult<String> {
         assert!(!budget.is_zero());
+        if payload.starts_with("qEmucap,loaditems,") {
+            assert!(budget > Duration::from_secs(5) && budget <= Duration::from_secs(30));
+        } else {
+            assert!(budget <= Duration::from_secs(5));
+        }
         self.send(payload)
     }
 
@@ -2847,6 +2857,22 @@ fn send_cmd_data_drains_stale_ok_ahead_of_frame_read() {
         resp, "2028",
         "frame은 stale OK가 아니라 프레임 번호를 받아야"
     );
+}
+
+#[test]
+fn state_item_exchange_respects_an_expired_recording_deadline() {
+    let gdb = StaleStopReadGdb {
+        stale: None,
+        hex: "OK|3|0".into(),
+        reads: Vec::new(),
+    };
+    let mut bridge = Bridge::new(gdb, GdbBridgeEnv::default());
+    bridge.recording_deadline = Some(std::time::Instant::now());
+    let err = bridge
+        .lua_data_cmd_reply("saveitems", Some("/tmp"))
+        .unwrap_err();
+    assert!(err.to_string().contains("deadline expired"), "{err}");
+    assert!(bridge.gdb.reads.is_empty());
 }
 
 #[test]

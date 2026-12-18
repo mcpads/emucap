@@ -281,7 +281,7 @@ impl<G: GdbTransport> Bridge<G> {
         path: &Path,
     ) -> BridgeResult<serde_json::Map<String, Value>> {
         fs::create_dir_all(path)?;
-        let resp = self.lua_cmd_reply("saveitems", Some(path.to_string_lossy().as_ref()))?;
+        let resp = self.lua_data_cmd_reply("saveitems", Some(path.to_string_lossy().as_ref()))?;
         parse_save_items_response(&resp, "saveitems")
     }
 
@@ -290,7 +290,7 @@ impl<G: GdbTransport> Bridge<G> {
         path: &Path,
     ) -> BridgeResult<serde_json::Map<String, Value>> {
         let parsed = parse_save_items_response(
-            &self.lua_cmd_reply("loaditems", Some(path.to_string_lossy().as_ref()))?,
+            &self.lua_data_cmd_reply("loaditems", Some(path.to_string_lossy().as_ref()))?,
             "loaditems",
         )?;
         let mut out = serde_json::Map::new();
@@ -660,7 +660,17 @@ impl<G: GdbTransport> Bridge<G> {
         if let Some(error) = &self.control_fatal {
             return Err(BridgeError::Emulator(error.clone()));
         }
-        let mut budget = crate::gdb_rsp::ExchangeBudget::new(self.gdb.get_timeout()?)?;
+        let mut timeout = self.gdb.get_timeout()?;
+        // MAME opens and serializes every save-manager item before replying. Give only
+        // these two file operations extra time, shared with all intervening stop packets.
+        if payload.starts_with("qEmucap,saveitems,") || payload.starts_with("qEmucap,loaditems,") {
+            timeout = Duration::from_secs(30);
+            if let Some(deadline) = self.recording_deadline {
+                timeout =
+                    timeout.min(deadline.saturating_duration_since(std::time::Instant::now()));
+            }
+        }
+        let mut budget = crate::gdb_rsp::ExchangeBudget::new(timeout)?;
         let result = (|| {
             let mut resp = self.gdb.send_with_timeout(payload, budget.remaining()?)?;
             loop {
