@@ -1,4 +1,5 @@
 use std::net::TcpListener;
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -123,20 +124,7 @@ pub(super) fn returned_generation(
             }
         })?;
         listener.set_nonblocking(true).map_err(io_to_link)?;
-        Some(listener)
-    };
-    let prepared_preaccept_listener = if let Some(listener) = prepared_listener.as_ref() {
-        Some(listener.try_clone().map_err(io_to_link)?)
-    } else if link.conn.is_none() && link.preaccept.is_none() {
-        Some(
-            link.listener
-                .as_ref()
-                .ok_or(LinkError::NotConnected)?
-                .try_clone()
-                .map_err(io_to_link)?,
-        )
-    } else {
-        None
+        Some(Arc::new(listener))
     };
 
     // Publish the generation's immutable compatibility capability only while the same current
@@ -184,11 +172,7 @@ pub(super) fn returned_generation(
         .write()
         .unwrap_or_else(|error| error.into_inner()) = token;
     link.runtime_candidates.clear();
-    if let Some(listener) = prepared_preaccept_listener {
-        link.start_preaccept(listener);
-    } else {
-        link.arm_preaccept()?;
-    }
+    link.arm_preaccept()?;
 
     Ok(serde_json::json!({
         "launch_id": expected_launch_id,

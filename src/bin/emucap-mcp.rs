@@ -59,6 +59,9 @@ mod temporal;
 #[cfg(test)]
 #[path = "emucap-mcp/tests.rs"]
 mod tests;
+#[cfg(windows)]
+#[path = "emucap-mcp/windows.rs"]
+mod windows;
 
 use crate::args::*;
 use crate::instructions::SERVER_INSTRUCTIONS;
@@ -1151,6 +1154,8 @@ impl Emucap {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    #[cfg(windows)]
+    windows::isolate_stdio()?;
     let memory_import_root = emucap::mcp_files::memory_import_root_from_env()?;
     let export_root = emucap::mcp_files::mcp_export_root_from_env()?;
     let link = server_handler::open_link()?;

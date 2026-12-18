@@ -32,7 +32,9 @@ pub(crate) use session::{reusable_session_token, write_persisted_port, write_ses
 pub struct TcpLink {
     addr: String,
     base_port: u16,
-    listener: Option<TcpListener>,
+    // Share the same listener with preaccept. A Winsock try_clone can be
+    // inheritable, leaving the old port open inside the detached emulator.
+    listener: Option<Arc<TcpListener>>,
     timeout: Duration,
     conn: Option<Conn>,
     caps: Capabilities,
@@ -84,7 +86,7 @@ fn fresh(addr: &str, listener: Option<TcpListener>, timeout: Duration) -> std::i
     Ok(TcpLink {
         addr: addr.to_string(),
         base_port: split_addr(addr).1,
-        listener,
+        listener: listener.map(Arc::new),
         timeout,
         conn: None,
         caps: Capabilities::empty(),
@@ -150,6 +152,8 @@ fn handshake_stream_with_stop(
     .map_err(io_to_link)?;
     stream.set_nonblocking(false).map_err(io_to_link)?;
     let mut writer = stream.try_clone().map_err(io_to_link)?;
+    #[cfg(windows)]
+    crate::windows_socket::prevent_inheritance(&writer).map_err(io_to_link)?;
     // Configure the handles that perform I/O: Windows duplicates retain separate timeouts.
     stream
         .set_read_timeout(Some(if stop.is_some() { poll } else { timeout }))
@@ -551,7 +555,7 @@ impl TcpLink {
                         write_session_token(local.port(), &self.session_token)
                             .map_err(io_to_link)?;
                     }
-                    self.listener = Some(l);
+                    self.listener = Some(Arc::new(l));
                 }
                 // 범위 내 전부 점유 — 그래도 죽지 않고 보고만 한다.
                 None => {

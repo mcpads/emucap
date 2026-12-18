@@ -1,4 +1,4 @@
-//! Windows socket readiness for bounded synchronous protocol exchanges.
+//! Windows socket lifetime and readiness for synchronous protocol exchanges.
 
 use std::io;
 use std::net::TcpStream;
@@ -7,6 +7,18 @@ use std::time::Duration;
 use windows_sys::Win32::Networking::WinSock::{
     WSAGetLastError, WSAPoll, POLLERR, POLLHUP, POLLNVAL, POLLRDNORM, SOCKET_ERROR, WSAPOLLFD,
 };
+
+/// A Winsock duplicate can have HANDLE_FLAG_INHERIT even when the source
+/// socket was private. Keep the control connection out of later child processes.
+pub(crate) fn prevent_inheritance(stream: &TcpStream) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+    let handle = stream.as_raw_socket() as HANDLE;
+    // SAFETY: stream keeps the socket open. Only the inheritance bit is changed.
+    if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 pub(crate) fn wait_readable(
     stream: &TcpStream,

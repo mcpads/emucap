@@ -123,6 +123,8 @@ fn authenticate_session(
     // 블록해 링크 뮤텍스를 쥔 채 MCP를 wedge한다. 쓰기 실패는 poison → NotConnected로 처리한다.
     stream.set_write_timeout(Some(timeout)).map_err(io_e)?;
     let reader = BufReader::new(stream.try_clone().map_err(io_e)?);
+    #[cfg(windows)]
+    crate::windows_socket::prevent_inheritance(reader.get_ref()).map_err(io_e)?;
     reader
         .get_ref()
         .set_read_timeout(Some(timeout))
