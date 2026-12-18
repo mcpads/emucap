@@ -110,6 +110,7 @@ impl Pc98SoundBoardArgs {
 
 #[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[schemars(rename = "LaunchExecutionProfileV2")]
 pub(crate) enum LaunchExecutionProfileArgs {
     Repeatable,
     InstructionRecording,

@@ -51,6 +51,7 @@ pub enum ToolOutput {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
+#[schemars(rename = "StepUnitV2")]
 pub enum StepUnit {
     #[default]
     Frames,

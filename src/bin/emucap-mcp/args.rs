@@ -578,9 +578,20 @@ pub(crate) struct PulseTouchArgs {
     pub(crate) frames: u64,
 }
 
+// Keep deserializing StepUnit so unsupported timing still receives the
+// established bad_params response. A new stepping unit need not admit input.
+fn tap_unit_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "title": "TapUnitV1",
+        "type": "string",
+        "enum": [StepUnit::Frames.as_str(), StepUnit::InputPolls.as_str()]
+    })
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TapTiming {
+    #[schemars(schema_with = "tap_unit_schema")]
     pub(crate) unit: StepUnit,
     #[serde(deserialize_with = "deser_input_frames")]
     pub(crate) press: u64,
