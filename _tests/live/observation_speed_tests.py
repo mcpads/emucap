@@ -3,7 +3,7 @@ import importlib.util
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 PATH = Path(__file__).with_name('observation_speed.py')
@@ -11,6 +11,29 @@ SPEC = importlib.util.spec_from_file_location('observation_speed_under_test', PA
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
 from support import with_file_roots  # noqa: E402
+
+
+class StateErrorTests(unittest.TestCase):
+    def test_retry_requires_an_explicit_unsafe_halt_code(self):
+        error = {'error': {'code': 'io_error', 'message': 'unexpected unsafe_halt'}}
+        client = Mock()
+        client.call_result.return_value = (error, True)
+        with patch.object(MODULE, 'instruction_units', return_value=True):
+            self.assertEqual(MODULE.state_call(client, {}, 'save_state', {}), (None, error))
+        client.call.assert_not_called()
+        for content in ({'error_code': 'unsafe_halt'}, {'error': {'code': 'unsafe_halt'}}):
+            client.call_result.side_effect = [(content, True), ({}, False)]
+            with patch.object(MODULE, 'instruction_units', return_value=True):
+                self.assertEqual(MODULE.state_call(client, {}, 'save_state', {}), ({}, None))
+        self.assertEqual(client.call.call_count, 2)
+
+    def test_lifecycle_fails_on_save_io_error(self):
+        client = Mock()
+        client.speed.return_value = {'percent': 50}
+        client.call.return_value = {'state': 'frozen'}
+        client.call_result.return_value = ({'error_code': 'io_error'}, True)
+        with self.assertRaisesRegex(AssertionError, 'io_error'):
+            MODULE.check_lifecycle(client, Path('work'), {})
 
 
 class FileRootTests(unittest.TestCase):

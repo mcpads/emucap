@@ -186,6 +186,14 @@ def instruction_units(status):
     return 'instructions' in units
 
 
+def state_error_code(content):
+    # Control may return a structured tool error or a native adapter envelope.
+    if not isinstance(content, dict):
+        return None
+    error = content.get('error')
+    return error.get('code') if isinstance(error, dict) else content.get('error_code')
+
+
 def state_call(w, status, name, arguments):
     # Ask the producer at the current boundary first. Only an explicit unsafe_halt rejection
     # permits this witness to seek an instruction boundary before retrying.
@@ -198,7 +206,7 @@ def state_call(w, status, name, arguments):
         content, failed = w.call_result(name, arguments)
         if not failed:
             return content, None
-        if 'unsafe_halt' not in json.dumps(content):
+        if state_error_code(content) != 'unsafe_halt':
             return None, content
     return None, content
 
@@ -216,6 +224,7 @@ def check_lifecycle(w, out, status, checkpoint=None):
             save['snapshot_key'] = 'pacing-lifecycle'
         saved, error = state_call(w, status, 'save_state', save)
         if saved is None:
+            assert state_error_code(error) in ('unsafe_halt', 'unsupported'), error
             return {'reset_preserved': True, 'load_preserved': None, 'save_error': error}
     snapshot_hash = hashlib.sha256(state.read_bytes()).hexdigest()
     w.speed({'mode': 'limited', 'percent': 400})
