@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise the production restore transaction and probe routing with fault injection."""
 from pathlib import Path
+import os
+import shutil
 import subprocess
 import tempfile
 
@@ -17,15 +19,17 @@ code = r'''
 #include <cassert>
 #include <cstring>
 #include "emucap_native_control.h"
+#include "emucap_control_wire.h"
+using uint8 = uint8_t;
 using uint32 = uint32_t;
 using Bytes = std::vector<uint8_t>;
 static int fault, loads, allocations, reads, prepared, commits;
 static bool quarantined, history;
 static uint64_t file_size = 32;
-static std::string error, path = "state";
+static std::string error, opened;
 struct FileStream {
  enum { MODE_READ };
- FileStream(const std::string&, int) {}
+ FileStream(const std::string& path, int) { opened = path; }
  uint64_t size() { return file_size; }
  void read(void* p, size_t n) { memset(p, 0, n); }
  void close() {}
@@ -37,17 +41,97 @@ struct MemoryStream {
  size_t map_size() { return bytes.size(); }
  void truncate(size_t n) { bytes.resize(n); }
 };
+using Digest = std::array<uint8,32>;
 struct EmucapSnapshot {
+ using Identity = Digest;
+ struct BoundaryOrigin {
+  enum class Phase { None, Cpu, Frame } phase = Phase::None;
+ } origin;
+ bool md_frame_owner = false, pce_frame_owner = false;
+ Digest source_launch{};
  static constexpr uint64_t max_bytes = 512ull*1024*1024;
  size_t native_size = 32;
  bool history;
  std::array<Bytes, 4> blocks;
  static int identity(const char*, const uint8_t*) { return 0; }
- static EmucapSnapshot decode(const uint8_t*, size_t, int) {
+ static EmucapSnapshot decode(const uint8_t*, size_t, int, const uint8*, const Digest*, bool) {
   if (fault == 1) throw std::runtime_error("invalid state");
-  EmucapSnapshot s; s.history = ::history; return s;
+  EmucapSnapshot s; s.history = ::history; s.pce_frame_owner = fault == 8; return s;
  }
 };
+// Device identities and observers are external to the transaction. This fixture
+// drives its PCE path and fails if it starts observing another machine.
+struct FrameSaveIdentity {
+ EmucapSnapshot::BoundaryOrigin origin;
+ std::string sha, md5, cartridge;
+ uint64_t bytes = 0, epoch = 0;
+} restored_frame_save;
+struct Position { bool valid; uint64_t tick, ordinal; };
+struct { FrameSaveIdentity save; Position position; Digest graph; uint64_t tick; } pcfx_restored;
+struct { FrameSaveIdentity save; Position position; } saturn_restored;
+struct PcfxPacket {
+ PcfxPacket(const uint8_t*, size_t size) { assert(size == 0); }
+ size_t prefix = 0;
+ bool final = false;
+ EmucapControl::Json marker;
+};
+bool is_pce() { return true; }
+bool is_ws() { return false; }
+bool is_psx() { return false; }
+bool is_ngp() { return false; }
+bool is_ss() { return false; }
+bool is_pcfx() { return false; }
+bool is_md() { return false; }
+bool pcfx_cue_graph(Digest&) { std::abort(); }
+bool recording_repeatable_conditions() { std::abort(); }
+bool emucap_md_frame_clocks_rebased() { std::abort(); }
+const Digest* saturn_cue_graph() { std::abort(); }
+const uint8* emucap_md_source_digest() { std::abort(); }
+std::string psx_direct_ports() { std::abort(); }
+std::string hex_bytes(const uint8*, size_t n) { return std::string(2*n,'0'); }
+namespace Mednafen { Digest sha256(const void*, size_t) { return {}; } }
+namespace MDFN_IEN_PCE {
+ Digest HuC_ImageDigest() { return {}; }
+ bool HuC_HasPrimarySource() { return true; }
+ bool PCE_HuCardFrameOwner() { return fault != 8; }
+}
+namespace MDFN_IEN_WSWAN {
+ struct Image { Digest image_digest; };
+ Image emucap_ws_image() { std::abort(); }
+ bool emucap_ws_has_cartridge() { std::abort(); }
+ bool emucap_ws_cpu_ready() { std::abort(); }
+ bool emucap_ws_frame_ready() { std::abort(); }
+ void emucap_ws_first_after_load(int) { std::abort(); }
+}
+namespace MDFN_IEN_NGP {
+ struct State { bool active; };
+ State emucap_ngp_frame_state() { std::abort(); }
+ Digest emucap_ngp_source_digest() { std::abort(); }
+}
+namespace MDFN_IEN_PCFX {
+ const uint8* emucap_pcfx_inserted_bios() { std::abort(); }
+ bool emucap_pcfx_accurate() { std::abort(); }
+ bool emucap_pcfx_between_frames() { std::abort(); }
+ Position emucap_pcfx_position() { std::abort(); }
+ void emucap_pcfx_observe_next(int) { std::abort(); }
+}
+namespace MDFN_IEN_SS {
+ const uint8* emucap_ss_inserted_bios() { std::abort(); }
+ Position emucap_ss_master_position() { std::abort(); }
+ bool emucap_ss_between_frames() { std::abort(); }
+ void emucap_ss_observe_next_master(int) { std::abort(); }
+}
+namespace MDFN_IEN_PSX {
+ Digest emucap_psx_bios_digest() { std::abort(); }
+ const uint8* emucap_psx_executable_digest() { std::abort(); }
+}
+namespace TLCS900H { void emucap_ngp_first_after_load(int) { std::abort(); } }
+int pcfx_first, remember_saturn_master, remember_psx_first, remember_ngp_first,
+    remember_ws_first, remember_pce_first, remember_md_first;
+void emucap_psx_first_after_load(int) { std::abort(); }
+void emucap_pce_first_after_load(int) { std::abort(); }
+void emucap_md_first_after_load(int) { std::abort(); }
+bool restore_state_transaction(long, const std::string&, bool&, const EmucapControl::Json* = nullptr);
 struct Game { const char* shortname = "pce"; uint8_t MD5[16]{}; int soundchan = 2; } game;
 static Game* MDFNGameInfo = &game;
 void MDFNSS_LoadSM(MemoryStream*) {
@@ -79,7 +163,8 @@ void quarantine_state_restore(const char*) { quarantined = true; }
 void reply_err(long, const char* kind, const char*) { error = kind; }
 void reply_ok(long, const std::string&) {}
 EmucapControl::NativeControl g_native_control;
-std::string json_str(const std::string&, const char* key) { return std::string(key) == "state" ? path : "ram"; }
+std::string json_str(const std::string&, const char* key) { assert(!strcmp(key, "memory_type")); return "ram"; }
+EmucapControl::Json params;
 static long frame_count;
 void json_num(const std::string&, const char* key, long& v) { v = std::string(key) == "frame" ? frame_count : 1; }
 bool json_u32_arg(long, const std::string&, const char*, uint32& v, bool) { v=0; return true; }
@@ -100,12 +185,13 @@ void reset() {
 }
 int main() {
  bool restored=false;
+ assert(EmucapControl::Parse(R"({"state":"\\\\?\\C:\\folder with spaces\\saved.state"})", params));
  for (bool wrapped : {false,true}) {
   reset(); history=wrapped;
   assert(restore_state_transaction(1,"state",restored));
   assert(loads==1 && restored==wrapped && !quarantined);
  }
- for (int f=1; f<=7; ++f) {
+ for (int f=1; f<=8; ++f) {
   reset(); history=true; fault=f;
   assert(!restore_state_transaction(1,"state",restored));
   const bool mutated=f!=1 && f!=5;
@@ -123,6 +209,7 @@ int main() {
   EmucapControl::NativeControl::Scope scope(g_native_control,context);
   probe(1,"");
   assert(loads==int(context==C::Frame) && reads==int(context==C::Frame));
+  if (loads) assert(opened == R"(\\?\C:\folder with spaces\saved.state)");
  }
  for (long frames : {0L,3L}) {
   reset(); fault=2; frame_count=frames;
@@ -137,6 +224,13 @@ int main() {
   assert(g_probe_id==9 && g_probe_requested==3 && g_probe_remaining==3);
   assert(g_probe_progress_ms==1 && g_probe_addr==0 && g_probe_len==1);
  }
+ reset();
+ {
+  EmucapControl::NativeControl::Scope scope(g_native_control,C::Frame);
+  params["state"] = std::string("x\0y", 3);
+  probe(1,"");
+  assert(loads==0 && reads==0 && error=="bad_params" && !quarantined);
+ }
  reset(); g_native_control.Invalidate();
  EmucapControl::NativeControl::Scope scope(g_native_control,C::Frame);
  probe(1,""); assert(loads==0 && error=="unsafe_halt");
@@ -144,11 +238,15 @@ int main() {
 '''
 with tempfile.TemporaryDirectory(prefix="mednafen-restore-") as temporary:
     directory = Path(temporary)
+    adapter = root / "adapters/mednafen"
+    cache = Path(os.environ.get("EMUCAP_MEDNAFEN_WORK", adapter / "work")) / "emucap-json-3.11.3.hpp"
+    subprocess.run(["bash", str(adapter / "fetch-json.sh"), str(cache)], check=True)
+    shutil.copyfile(cache, directory / "emucap_json.hpp")
     cpp = directory / "test.cpp"
     cpp.write_text(code + transaction + '\nvoid probe(long id,const std::string& line) {\n' + probe + '\n}\n' + checks)
     binary = directory / "test"
     subprocess.run(["clang++", "-std=c++11", "-Wall", "-Wextra", "-Werror",
-        "-fsanitize=address,undefined", "-I" + str(root / "adapters/mednafen"),
+        "-fsanitize=address,undefined", "-I" + str(adapter), "-I" + str(directory),
         str(cpp), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
 print("Restore transaction and probe context/failure routing passed")
