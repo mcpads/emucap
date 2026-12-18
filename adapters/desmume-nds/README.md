@@ -323,6 +323,8 @@ Ordinary launches read the host clock. A cartridge can branch on a single bit of
 
 The 0038 interpreter starts the RTC at 2000-01-01 00:00:00. It advances by one second every 67,027,964 scheduler ticks, wraps after the two-digit year range, and follows the saved scheduler on restore. The bridge confirms the clock at direct entry. Check `status.launch_start.execution_profile` and `conditions_sha256` before advancing. The firmware manifest includes `rtc="NRTC1"`, so verified saves and campaigns distinguish the two clock sources. The profile controls the RTC only. Validate the actual dispatch stream for each comparison.
 
+Patch 0039 makes the Windows headless CLI recognize both slash styles. The guest receives the cartridge filename under fat:/ on all hosts. Keep the filename the same when comparing runs across hosts. A cartridge can read the argument length before the first frame even if it never opens a file.
+
 Run `python3 _tests/live/nds/rtc_clock.py --binary DESMUME_CLI --output NEW_DIRECTORY` to check serial reads made by a generated ARM7 guest before and after restoring a save. Use `_tests/live/nds/dispatch_recording.py --fixed-rtc --content GAME.nds --binary DESMUME_CLI --output NEW_DIRECTORY` to compare two one-frame windows with an independent two-frame run.
 
 ### Direct cartridge entry on both CPUs

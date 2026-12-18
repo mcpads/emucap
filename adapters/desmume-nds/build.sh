@@ -57,6 +57,7 @@ PATCH35="$HERE/patches/0035-record-main-ram-dma-beats-at-the-joint-dispatch-fron
 PATCH36="$HERE/patches/0036-record-dma-completion-and-irq-attribution.patch"
 PATCH37="$HERE/patches/0037-observe-main-ram-word-writes-and-decoded-fetches.patch"
 PATCH38="$HERE/patches/0038-bind-optional-rtc-to-restored-scheduler-time.patch"
+PATCH39="$HERE/patches/0039-handle-windows-separators-in-the-headless-cli.patch"
 WORK_INPUT="${EMUCAP_DESMUME_WORK:-$HERE/work}"
 [ ! -L "$WORK_INPUT" ] || { echo "ERROR: DeSmuME work path must not be a symlink: $WORK_INPUT" >&2; exit 1; }
 mkdir -p "$WORK_INPUT"
@@ -83,14 +84,14 @@ JOBS="${DESMUME_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
 if command -v shasum >/dev/null 2>&1; then
   ACTUAL_PATCHSET_SHA256="$(
     for patch in "$PATCH" "$PATCH2" "$PATCH3" "$PATCH4" "$PATCH5" \
-      "$PATCH6" "$PATCH7" "$PATCH8" "$PATCH9" "$PATCH10" "$PATCH11" "$PATCH12" "$PATCH13" "$PATCH14" "$PATCH15" "$PATCH16" "$PATCH17" "$PATCH18" "$PATCH19" "$PATCH20" "$PATCH21" "$PATCH22" "$PATCH23" "$PATCH24" "$PATCH25" "$PATCH26" "$PATCH27" "$PATCH28" "$PATCH29" "$PATCH30" "$PATCH31" "$PATCH32" "$PATCH33" "$PATCH34" "$PATCH35" "$PATCH36" "$PATCH37" "$PATCH38"; do
+      "$PATCH6" "$PATCH7" "$PATCH8" "$PATCH9" "$PATCH10" "$PATCH11" "$PATCH12" "$PATCH13" "$PATCH14" "$PATCH15" "$PATCH16" "$PATCH17" "$PATCH18" "$PATCH19" "$PATCH20" "$PATCH21" "$PATCH22" "$PATCH23" "$PATCH24" "$PATCH25" "$PATCH26" "$PATCH27" "$PATCH28" "$PATCH29" "$PATCH30" "$PATCH31" "$PATCH32" "$PATCH33" "$PATCH34" "$PATCH35" "$PATCH36" "$PATCH37" "$PATCH38" "$PATCH39"; do
       cat "$patch"
     done | shasum -a 256 | awk '{print $1}'
   )"
 elif command -v sha256sum >/dev/null 2>&1; then
   ACTUAL_PATCHSET_SHA256="$(
     for patch in "$PATCH" "$PATCH2" "$PATCH3" "$PATCH4" "$PATCH5" \
-      "$PATCH6" "$PATCH7" "$PATCH8" "$PATCH9" "$PATCH10" "$PATCH11" "$PATCH12" "$PATCH13" "$PATCH14" "$PATCH15" "$PATCH16" "$PATCH17" "$PATCH18" "$PATCH19" "$PATCH20" "$PATCH21" "$PATCH22" "$PATCH23" "$PATCH24" "$PATCH25" "$PATCH26" "$PATCH27" "$PATCH28" "$PATCH29" "$PATCH30" "$PATCH31" "$PATCH32" "$PATCH33" "$PATCH34" "$PATCH35" "$PATCH36" "$PATCH37" "$PATCH38"; do
+      "$PATCH6" "$PATCH7" "$PATCH8" "$PATCH9" "$PATCH10" "$PATCH11" "$PATCH12" "$PATCH13" "$PATCH14" "$PATCH15" "$PATCH16" "$PATCH17" "$PATCH18" "$PATCH19" "$PATCH20" "$PATCH21" "$PATCH22" "$PATCH23" "$PATCH24" "$PATCH25" "$PATCH26" "$PATCH27" "$PATCH28" "$PATCH29" "$PATCH30" "$PATCH31" "$PATCH32" "$PATCH33" "$PATCH34" "$PATCH35" "$PATCH36" "$PATCH37" "$PATCH38" "$PATCH39"; do
       cat "$patch"
     done | sha256sum | awk '{print $1}'
   )"
@@ -160,7 +161,7 @@ git checkout -- .
 for patch in "$PATCH" "$PATCH2" "$PATCH3" "$PATCH4" "$PATCH5" \
   "$PATCH6" "$PATCH7" "$PATCH8" "$PATCH9" "$PATCH10" "$PATCH11" "$PATCH12" \
   "$PATCH13" "$PATCH14" "$PATCH15" "$PATCH16" "$PATCH17" "$PATCH18" \
-  "$PATCH19" "$PATCH20" "$PATCH21" "$PATCH22" "$PATCH23" "$PATCH24" "$PATCH25" "$PATCH26" "$PATCH27" "$PATCH28" "$PATCH29" "$PATCH30" "$PATCH31" "$PATCH32" "$PATCH33" "$PATCH34" "$PATCH35" "$PATCH36" "$PATCH37" "$PATCH38"; do
+  "$PATCH19" "$PATCH20" "$PATCH21" "$PATCH22" "$PATCH23" "$PATCH24" "$PATCH25" "$PATCH26" "$PATCH27" "$PATCH28" "$PATCH29" "$PATCH30" "$PATCH31" "$PATCH32" "$PATCH33" "$PATCH34" "$PATCH35" "$PATCH36" "$PATCH37" "$PATCH38" "$PATCH39"; do
   while IFS= read -r added_file; do
     case "$added_file" in
       desmume/*) rm -f -- "$added_file" ;;
@@ -209,7 +210,8 @@ for entry in \
   "$PATCH35|main RAM DMA service (0035)" \
   "$PATCH36|DMA completion IRQ source and CPU acceptance (0036)" \
   "$PATCH37|selected main RAM execution provenance (0037)" \
-  "$PATCH38|optional fixed RTC from scheduler time (0038)"; do
+  "$PATCH38|optional fixed RTC from scheduler time (0038)" \
+  "$PATCH39|native path separators in the Windows CLI (0039)"; do
   patch="${entry%%|*}"
   label="${entry#*|}"
   echo "→ applying $label"

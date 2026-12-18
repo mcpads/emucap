@@ -68,6 +68,16 @@ def run(args, rom, name, fixed):
         host = status["emulator_identity"]["host_build"]
         start = status["launch_start"]
         assert start["controlled"] and start["global_ordinal"] == 0
+        # DeSmuME exposes the libnds argv header at direct entry. The path
+        # must be independent of the host installation and staging directory.
+        def read_guest(address, length):
+            reply = w.call("read_memory", dict(memory_type="arm7", address=address, length=length))
+            return bytes.fromhex(reply["hex"])
+
+        magic, address, length = struct.unpack("<III", read_guest(0x027FFE70, 12))
+        expected = b"fat:/rtc.nds\0"
+        assert magic == 0x5F617267 and length == len(expected), (magic, length)
+        assert read_guest(address, length) == expected
         result = {"firmware": host["firmware_manifest_sha256"], "binary": host["binary_sha256"]}
         if not fixed:
             assert "rtc" not in host["firmware_manifest"] and "execution_profile" not in start
