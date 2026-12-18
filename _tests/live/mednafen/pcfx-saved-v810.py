@@ -37,8 +37,11 @@ spec.loader.exec_module(fixture)
 @contextmanager
 def launch(args, temp):
     temp.mkdir()
+    # Each phase owns a different runtime under the same temporary case.
     env = host_environment(
         args.binary,
+        import_root=temp.parent,
+        export_root=temp.parent,
         EMUCAP_PORT=str(free_port()),
         EMUCAP_REPO_ROOT=str(ROOT),
         EMUCAP_EMU_HOME=str(temp / "home"),

@@ -8,10 +8,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def host_environment(override, *, import_root=None, **values):
+def host_environment(override, *, import_root=None, export_root=None, **values):
     env = dict(os.environ, **values)
     if import_root is not None:
         env.setdefault("EMUCAP_MEMORY_IMPORT_ROOT", str(import_root.absolute()))
+    if export_root is not None:
+        env.setdefault("EMUCAP_EXPORT_ROOT", str(export_root.absolute()))
     env.pop("MEDNAFEN_BIN", None)
     if override is not None:
         env["MEDNAFEN_BIN"] = str(override.resolve(strict=True))

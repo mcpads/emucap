@@ -25,7 +25,7 @@ def declare(args, root, path, exe, fw, phase):
     assert (
         parked["content_sha256"] == file_digest(exe) and parked["source_phase"] == phase
     )
-    with save.launch(args, root / "calibrate", exe, fw) as w:
+    with save.launch(args, root / "calibrate", exe, fw, case=root) as w:
         w.call("load_state", dict(path=str(path)))
         w.call("step", dict(unit="instructions", count=2))
         first = w.call("get_state")["restored_first_dispatch"]
@@ -84,7 +84,7 @@ def dense(args, root):
     cli = args.bin / "emucap"
     exe, fw, n, _ = pad.fixture(root, dense=True, gated=True)
     path = root / "frame.mcs"
-    with save.launch(args, root / "source", exe, fw) as w:
+    with save.launch(args, root / "source", exe, fw, case=root) as w:
         w.call("step", dict(unit="frames", count=1))
         w.call(
             "write_memory", dict(memory_type="ram", address=pad.RAM + 0x200, hex="01")
@@ -97,7 +97,7 @@ def dense(args, root):
         assert before == w.call("get_state")["state"]
     start = declare(args, root, path, exe, fw, "frame")
     assert start["alignment"]["source_clock_tick"] == cursor["value"]
-    with save.launch(args, root / "natural", exe, fw) as w:
+    with save.launch(args, root / "natural", exe, fw, case=root) as w:
         folder = root / "natural"
         ref = capture(w, folder, 1, None, start)
         receipt = joint.verify(cli, ref)
@@ -111,7 +111,7 @@ def dense(args, root):
         ("whole", [joint.WORDS]),
     ]:
         folder = root / side
-        with save.launch(args, folder, exe, fw) as w:
+        with save.launch(args, folder, exe, fw, case=root) as w:
             refs = [
                 capture(
                     w, folder, 1 if side == "split" else 2, words, None if i else start
@@ -149,11 +149,11 @@ def dense(args, root):
         [cli, "inspect-psx-save", path, "--exe", other], capture_output=True, text=True
     )
     assert result.returncode and "digest differs" in result.stderr, result.stderr
-    with save.launch(args, root / "different-media", other, fw) as w:
+    with save.launch(args, root / "different-media", other, fw, case=root) as w:
         before = w.call("get_state")["state"]
         w.call("load_state", dict(path=str(path)), error=True)
         assert before == w.call("get_state")["state"]
-    with save.launch(args, root / "wrong-opcode", exe, fw) as w:
+    with save.launch(args, root / "wrong-opcode", exe, fw, case=root) as w:
         bad = copy.deepcopy(start)
         bad["alignment"]["opcode"] ^= 1
         joint.capture(
@@ -168,7 +168,7 @@ def queued(args, root, firmware=None):
     if firmware:
         fw = firmware
     path = root / "queued.mcs"
-    with save.launch(args, root / "source", exe, fw) as w:
+    with save.launch(args, root / "source", exe, fw, case=root) as w:
         base = pad.park_exe_entry(w) if firmware else save.BASE
         d = pad.keypad.cursor(w, "sio_final_bit_of_command_42")
         pad.plan(d, d("read_input_polls", {}), [0xD7EE])
@@ -181,7 +181,7 @@ def queued(args, root, firmware=None):
     hashes = []
     for i in range(2):
         folder = root / f"restore-{i}"
-        with save.launch(args, folder, exe, fw) as w:
+        with save.launch(args, folder, exe, fw, case=root) as w:
             ref = capture(w, folder, 1, [0xBFFF, 0xFFEF], start)
             r = joint.verify(args.bin / "emucap", ref)
             assert r["psx_serial"]["replayed"] == 2
@@ -219,12 +219,12 @@ def exception(args, root, offset):
     root.mkdir()
     exe, fw, _ = save.firmware_fixture(root, software_irq=offset == 0x18)
     path = root / "exception.mcs"
-    with save.launch(args, root / "source", exe, fw) as w:
+    with save.launch(args, root / "source", exe, fw, case=root) as w:
         save.source_save(w, path, offset)
     start = declare(args, root, path, exe, fw, "cpu")
     a = start["alignment"]
     assert a["preceding_transitions"] == 1 and a["pc"] == save.BASE + 0x180
-    with save.launch(args, root / "restore", exe, fw) as w:
+    with save.launch(args, root / "restore", exe, fw, case=root) as w:
         ref = capture(w, root / "restore", 1, [], start)
         r = joint.verify(args.bin / "emucap", ref)
         assert r["save_start"]["alignment"] == a

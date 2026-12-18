@@ -62,10 +62,12 @@ def firmware_fixture(root, software_irq=False):
 
 
 @contextmanager
-def launch(args, root, exe, fw):
+def launch(args, root, exe, fw, *, case=None):
     root.mkdir()
     env = host_environment(
         args.binary,
+        import_root=case,
+        export_root=case,
         EMUCAP_PORT=str(cop.free_port()),
         EMUCAP_EMU_HOME=str(root / "home"),
         EMUCAP_REPO_ROOT=str(ROOT),
@@ -120,7 +122,7 @@ def check(args, folder, exe, fw, bios, offset):
     name = "frame" if offset is None else f"pc-{offset:x}"
     folder.mkdir()
     path = folder / "parked.mcs"
-    with launch(args, folder / "source", exe, fw) as w:
+    with launch(args, folder / "source", exe, fw, case=folder) as w:
         state = source_save(w, path, offset)
     saved = inspect(args, path, "--bios", fw / "scph5501.bin")
     assert saved["pc"] == state["g0.PC"] and saved["next_pc"] == state["g0.NPC"]
@@ -142,7 +144,7 @@ def check(args, folder, exe, fw, bios, offset):
     baseline = None
     for attempt in range(2):
         run = folder / f"restore-{attempt}"
-        with launch(args, run, exe, fw) as w:
+        with launch(args, run, exe, fw, case=folder) as w:
             w.call("load_state", dict(path=str(path)))
             assert "restored_first_dispatch" not in w.call("get_state")
             if offset is None:

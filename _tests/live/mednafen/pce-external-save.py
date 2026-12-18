@@ -30,6 +30,8 @@ def run(args, root, rom, save=None, plans=None, whole=False, tap=False):
         root,
         host_environment(
             args.binary,
+            # Baseline, split and whole runs share the same private case directory.
+            import_root=root.parent if save is not None else root,
             EMUCAP_REPO_ROOT=str(ROOT),
             EMUCAP_PCE_DIRECT_PAD="0" if tap else "1",
             EMUCAP_PORT=str(free_port()),
