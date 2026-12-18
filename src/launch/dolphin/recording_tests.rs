@@ -23,3 +23,23 @@ fn stages_each_controller_only_on_its_qualified_system_and_host() {
         }
     }
 }
+
+#[test]
+fn recording_sys_belongs_to_the_running_generation() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("recording home");
+    let exe = home.join("runtime/DolphinNoGUI.exe");
+    let adjacent = home.join("runtime/Sys");
+    std::fs::create_dir_all(&adjacent).unwrap();
+    let sys = super::recording_system_directory(&exe, &home).unwrap();
+    assert_eq!(
+        sys.canonicalize().unwrap(),
+        adjacent.canonicalize().unwrap()
+    );
+    #[cfg(windows)]
+    assert_eq!(sys, std::path::absolute(&adjacent).unwrap());
+
+    let other = root.path().join("other/runtime");
+    std::fs::create_dir_all(other.join("Sys")).unwrap();
+    assert!(super::recording_system_directory(&other.join("DolphinNoGUI.exe"), &home).is_err());
+}

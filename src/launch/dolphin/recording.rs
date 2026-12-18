@@ -184,6 +184,27 @@ fn direct(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn recording_system_directory(binary: &Path, home: &Path) -> io::Result<PathBuf> {
+    let adjacent = binary
+        .parent()
+        .ok_or_else(|| io::Error::other("Dolphin runtime has no parent"))?
+        .join("Sys");
+    let sys = adjacent.canonicalize()?;
+    let runtime_dir = home.join("runtime").canonicalize()?;
+    if sys != runtime_dir.join("Sys") {
+        return Err(io::Error::other(
+            "Dolphin recording Sys must be private to the generation",
+        ));
+    }
+    // On Windows Dolphin compares the lexical path from GetModuleFileNameW
+    // with the supplied path. canonicalize() adds a verbatim prefix that the
+    // loaded executable need not have. Keep its spelling after the identity check.
+    #[cfg(windows)]
+    return std::path::absolute(adjacent);
+    #[cfg(not(windows))]
+    Ok(sys)
+}
+
 impl Files {
     pub(super) fn prepare(
         launch: &Launch,
@@ -211,18 +232,7 @@ impl Files {
             .sys_manifest_sha256
             .as_deref()
             .ok_or_else(|| io::Error::other("missing Dolphin Sys build identity"))?;
-        let sys = portable
-            .binary
-            .parent()
-            .unwrap()
-            .join("Sys")
-            .canonicalize()?;
-        let runtime_dir = portable.home.join("runtime").canonicalize()?;
-        if sys != runtime_dir.join("Sys") {
-            return Err(io::Error::other(
-                "Dolphin recording Sys must be private to the generation",
-            ));
-        }
+        let sys = recording_system_directory(&portable.binary, &portable.home)?;
         let mut assets = BTreeMap::new();
         tree(&sys, &sys, &mut assets)?;
         let components = manifest(&assets);
