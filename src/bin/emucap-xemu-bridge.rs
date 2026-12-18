@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context};
 use emucap::gdb_rsp::{GdbBridgeEnv, GdbRspClient};
-use emucap::live::reconnect::{serve_reconnecting_controlled, BridgeReply, ProcessDependency};
+use emucap::live::reconnect::{
+    cancellation::TemporalAdmission, owned::serve_reconnecting_owned, ProcessDependency,
+};
 use emucap::qmp::QmpClient;
 use emucap::xemu_bridge::{XemuBridge, XemuMachineIdentity, XemuStateEnvironment};
 use emucap::xemu_native_auth::{connect_authenticated, XemuNativeEndpoint};
@@ -68,43 +70,27 @@ fn main() -> anyhow::Result<()> {
         ProcessDependency::from_process_env().context("load emulator process dependency")?;
 
     if std::env::var("EMUCAP_XEMU_GUEST_DISPATCH").as_deref() == Ok("1") {
-        let runtime = std::env::var("EMUCAP_LAUNCH_ID")
-            .context("Xbox recording needs managed launch identity")?;
         bridge.request_dispatch();
         bridge.select_snapshot_image(
             std::env::var("EMUCAP_XEMU_SNAPSHOT_SELECTED").as_deref() == Ok("1"),
         );
-        return emucap::live::reconnect::owned::serve_reconnecting_owned(
-            emucap_port,
-            "xemu-rust",
-            bridge,
-            move || {
-                dependency
-                    .as_ref()
-                    .and_then(ProcessDependency::terminal_reason)
-            },
-            emucap::live::reconnect::cancellation::TemporalAdmission {
-                runtime,
-                methods: vec![],
-            },
-        )
-        .context("serve owned Xbox recording");
     }
-    serve_reconnecting_controlled(
+    // Both profiles can hold controller input across requests. Even an idle
+    // disconnect must reach the bridge before another controller attaches.
+    let runtime =
+        std::env::var("EMUCAP_LAUNCH_ID").context("Xbox control needs managed launch identity")?;
+    serve_reconnecting_owned(
         emucap_port,
         "xemu-rust",
-        move |request| {
-            let response = bridge.handle_request(request);
-            if bridge.backend_terminal() {
-                BridgeReply::terminate_with(response)
-            } else {
-                BridgeReply::continue_with(response)
-            }
-        },
+        bridge,
         move || {
             dependency
                 .as_ref()
                 .and_then(ProcessDependency::terminal_reason)
+        },
+        TemporalAdmission {
+            runtime,
+            methods: vec![],
         },
     )
     .context("serve reconnecting xemu session")

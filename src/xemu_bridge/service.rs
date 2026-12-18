@@ -70,6 +70,10 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
         }
         if let Some(launch_id) = &self.env.launch_id {
             object.insert("launch_id".into(), json!(launch_id));
+            object.insert(
+                crate::live::control_session::LIFECYCLE_FIELD.into(),
+                json!(true),
+            );
         }
         if let Some(content) = &self.current_disc {
             object.insert("content".into(), json!(content.display().to_string()));

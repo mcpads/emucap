@@ -417,7 +417,14 @@ fn hello_advertises_implemented_state_and_debug_methods() {
         temp.path(),
     );
     let hello = result(bridge.handle_request(Request::new(1, "hello", json!({}))));
+    assert_eq!(
+        crate::live::control_session::advertised_runtime(&hello)
+            .unwrap()
+            .as_deref(),
+        Some("launch-test")
+    );
     let methods = hello["methods"].as_array().unwrap();
+    assert!(!methods.iter().any(|method| method == "record_window"));
     assert!(methods.iter().any(|method| method == "step"));
     assert!(methods.iter().any(|method| method == "call_stack"));
     assert!(methods.iter().any(|method| method == "save_state"));

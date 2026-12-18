@@ -679,7 +679,8 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
 
 impl<Q: QmpTransport + Send, G: GdbTransport + Send> owned::OwnedHandler for XemuBridge<Q, G> {
     fn recording_progress(&mut self) -> Option<owned::RecordingProgress> {
-        Some(self.recording_progress.clone())
+        self.recording_enabled
+            .then(|| self.recording_progress.clone())
     }
 
     fn request(

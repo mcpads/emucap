@@ -40,6 +40,13 @@ neutral axis still owns the controller, and empty buttons plus axes return owner
 input. The `l` and `r` button names remain full-trigger aliases; combining one with an explicit
 value for the same trigger fails before mutation.
 
+Disconnecting Control releases held buttons and axes in both the default and
+instruction recording profiles. The bridge verifies native ownership before
+accepting another controller. If it cannot confirm release, stop that generation.
+The [disconnect check](../../_tests/live/xemu/controller_disconnect.py) uses
+`qemu-img` and a generated reset program. Pass `--native PATH_TO_XEMU` for direct
+control and add `--broker target/release/emucap-broker` to exercise the broker relay.
+
 The live bridge exposes the common debugger baseline only when both the pinned QMP extension and the
 GDB endpoint are ready. The patch stack preserves an already-held QEMU big lock when a TCG data
 watchpoint re-enters its interrupt path. A watchpoint hit during x86 interrupt injection completes
