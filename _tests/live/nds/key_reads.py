@@ -6,11 +6,11 @@ import importlib
 import json
 import os
 from pathlib import Path
-import shutil
 import struct
 import subprocess
 
 from processor_clock import Witness, ROOT, free_port
+from recording_copy import copy_recording
 
 native=importlib.import_module("key-reads")
 CPU="nds_scheduler_instruction"
@@ -29,7 +29,7 @@ def reject_mutations(cli, out, ref):
     ]
     for name, event, field, reason in cases:
         bundle = out/name/Path(ref["bundle_path"]).name
-        shutil.copytree(ref["bundle_path"], bundle)
+        copy_recording(ref["bundle_path"], bundle)
         manifest = json.loads((bundle/"manifest.json").read_bytes())
         member = next(m for m in manifest["members"] if m["role"]=="events")
         path = bundle/member["path"]

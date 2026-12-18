@@ -10,29 +10,33 @@ import tempfile
 import zlib
 
 from processor_clock import ROOT, Witness, cartridge, free_port
+from observation_speed import core_binary
 
 
 @contextmanager
 def session(args, root, cart, *, import_root=None):
     root.mkdir()
     env = dict(os.environ, EMUCAP_PORT=str(free_port()), EMUCAP_EMU_HOME=str(root / "home"),
-               EMUCAP_REPO_ROOT=str(args.repo), EMUCAP_NDS_BRIDGE_BIN=str(args.bin / "emucap-desmume-nds-bridge"))
+               EMUCAP_REPO_ROOT=str(args.repo), EMUCAP_NDS_BRIDGE_BIN=str(core_binary(args.bin, "emucap-desmume-nds-bridge")))
     if args.native:
         env["EMUCAP_DESMUME_BIN"] = str(args.native)
     if import_root is not None:
         env.setdefault("EMUCAP_MEMORY_IMPORT_ROOT", str(import_root))
-    w = Witness(root, env, args.bin / "emucap-mcp")
+    w = Witness(root, env, core_binary(args.bin, "emucap-mcp"))
     launch = None
     try:
         w.process.initialize()
         w.call("bootstrap")
         launch = w.call("launch", dict(system="nds", content_path=str(cart), start_frozen=True, display=False, sound=False))
-        assert w.call("status")["state"] == "frozen"
+        status = w.call("status")
+        assert status["state"] == "frozen"
+        assert status["runtime_instance"]["launch_id"] == launch["launch_id"]
         yield w
     finally:
         try:
             if launch:
-                w.call("stop", dict(launch_id=launch["launch_id"]))
+                stopped = w.call("stop", dict(launch_id=launch["launch_id"]))
+                assert stopped["stopped"] and stopped["processes"]["completed"]
         finally:
             w.process.close()
 

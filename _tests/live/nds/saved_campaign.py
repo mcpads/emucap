@@ -4,7 +4,6 @@
 import argparse
 import copy
 import hashlib
-import shutil
 import json
 from pathlib import Path
 import subprocess
@@ -12,6 +11,7 @@ import tempfile
 
 from saved_scheduler import ROOT, session
 from key_reads import CLASSES, CPU, READ, native, reject_mutations
+from recording_copy import copy_recording
 
 FORMAT = "nds_key_read_replay_v1"
 
@@ -168,7 +168,7 @@ def run(args, root, direct):
                     altered = (
                         folder / ("changed-" + key) / Path(ref["bundle_path"]).name
                     )
-                    shutil.copytree(ref["bundle_path"], altered)
+                    copy_recording(ref["bundle_path"], altered)
                     manifest = altered / "manifest.json"
                     m = json.loads(manifest.read_bytes())
                     if key == "plan":

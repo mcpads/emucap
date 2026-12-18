@@ -5,6 +5,10 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from recording_copy import copy_recording  # noqa: E402
 
 
 def toggle_decimal_digit(n):
@@ -22,7 +26,7 @@ def check(cli, source, work):
     ):
         parent = work / ("forgery-" + label)
         target = parent / source.name
-        shutil.copytree(source, target)
+        copy_recording(source, target)
         try:
             mpath = target / "manifest.json"
             manifest = json.loads(mpath.read_bytes())

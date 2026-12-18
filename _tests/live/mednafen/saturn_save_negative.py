@@ -3,6 +3,11 @@ import hashlib
 import json
 import shutil
 import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from recording_copy import copy_recording  # noqa: E402
 
 
 def rejected_request(w, opts, first):
@@ -31,7 +36,7 @@ def rejected_request(w, opts, first):
 
 def rehashed(a, bundle, out, label, *, instruction="saturn_master_instruction", fence="saturn_master_save_fence", mutate_event=None):
     dest = out / label / bundle.name
-    shutil.copytree(bundle, dest)
+    copy_recording(bundle, dest)
     try:
         manifest = dest / "manifest.json"
         m = json.loads(manifest.read_bytes())

@@ -17,6 +17,7 @@ from host_identity import (
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "_tests/live"))
 from observation_speed import Witness, free_port
+from recording_copy import copy_recording
 
 SAMPLE = "md_port0_transaction"
 FENCE = "md_port0_transaction_fence"
@@ -218,7 +219,6 @@ def run(args, root, rom, save=None, plans=None, whole=False):
 
 
 def reject_forged(executables, root, source):
-    import shutil
 
     for name, field in (
         ("bus", "bus"),
@@ -227,7 +227,7 @@ def reject_forged(executables, root, source):
         ("poll-fence", "reads"),
     ):
         folder = root / ("forged-" + name) / source.name
-        shutil.copytree(source, folder)
+        copy_recording(source, folder)
         manifest_path = folder / "manifest.json"
         m = json.loads(manifest_path.read_bytes())
         (member,) = [x for x in m["members"] if x["role"] == "events"]

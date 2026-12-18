@@ -4,7 +4,6 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
-import shutil
 import runpy
 import subprocess
 import sys
@@ -19,6 +18,7 @@ from host_identity import (
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "_tests/live"))
 from observation_speed import Witness, free_port
+from recording_copy import copy_recording
 
 OP = "md_cpu_instruction"
 FENCE = "md_save_instruction_fence"
@@ -54,7 +54,7 @@ def trajectory(paths):
 def reject_forged_anchor(executables, out, source):
     for label in ("opening-sha", "closing-sha", "first-register"):
         target = out / ("wrong-" + label) / source.name
-        shutil.copytree(source, target)
+        copy_recording(source, target)
         member_path = target / "manifest.json"
         manifest = json.loads(member_path.read_bytes())
         changed = False

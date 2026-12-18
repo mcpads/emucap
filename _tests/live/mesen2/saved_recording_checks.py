@@ -5,7 +5,11 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from recording_copy import copy_recording  # noqa: E402
 
 
 def sha(path):
@@ -27,7 +31,7 @@ def reject_changed_native_count(cli, ref, fence, counter):
     source = Path(ref["bundle_path"])
     with tempfile.TemporaryDirectory() as tmp:
         bundle = Path(tmp) / source.name
-        shutil.copytree(source, bundle)
+        copy_recording(source, bundle)
         manifest = bundle / "manifest.json"
         data = json.loads(manifest.read_bytes())
         (member,) = (m for m in data["members"] if m["role"] == "events")
@@ -64,7 +68,7 @@ def reject_changed_plan(cli, bundle):
     plan = manifest["request"]["poll_replay"]
     with tempfile.TemporaryDirectory() as tmp:
         copy = Path(tmp) / bundle.name
-        shutil.copytree(bundle, copy)
+        copy_recording(bundle, copy)
         plan["entries"][0]["controller_word"] ^= 1
         changed = copy / "manifest.json"
         changed.write_text(json.dumps(manifest, separators=(",", ":")))

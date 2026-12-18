@@ -2,7 +2,6 @@
 
 import argparse
 import hashlib
-import shutil
 import json
 from pathlib import Path
 import subprocess
@@ -18,6 +17,7 @@ from host_identity import (
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "_tests/live"))
 from observation_speed import Witness, free_port
+from recording_copy import copy_recording
 
 SAMPLE = "pce_controller_poll_with_cpu"
 FENCE = "pce_controller_poll_fence"
@@ -360,7 +360,7 @@ def main():
     )
     for field in ("mpr7", "save_bytes", "clock"):
         altered = root / ("forged-" + field) / bundle.name
-        shutil.copytree(bundle, altered)
+        copy_recording(bundle, altered)
         mf = altered / "manifest.json"
         m = json.loads(mf.read_bytes())
         member = next(x for x in m["members"] if x["role"] == "events")

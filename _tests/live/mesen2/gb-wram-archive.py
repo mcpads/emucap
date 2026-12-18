@@ -5,12 +5,12 @@ import importlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from observation_speed import ROOT,Witness,free_port
+from recording_copy import copy_recording
 from saved_recording_checks import stage_save
 base=importlib.import_module("gb-wram-writer")
 CLASSES=["frame_boundary","gb_wram_bus_block","gb_wram_writer_fence","frame_completed"]
@@ -48,7 +48,7 @@ def chain(args,refs,work,address=0xc100,reason=None):
 
 def forge(args,source,work,kind):
     bundle=work/kind/Path(source["bundle_path"]).name
-    shutil.copytree(source["bundle_path"],bundle)
+    copy_recording(source["bundle_path"],bundle)
     manifest=bundle/"manifest.json";m=json.loads(manifest.read_bytes())
     member=next(i for i in m["members"] if i["role"]=="events")
     file=bundle/member["path"];events=[json.loads(l) for l in file.read_bytes().splitlines()]

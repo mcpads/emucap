@@ -4,7 +4,6 @@
 import argparse
 import hashlib
 import os
-import shutil
 from contextlib import contextmanager
 from copy import deepcopy
 import importlib.util
@@ -26,6 +25,7 @@ from saturn_save_negative import rehashed
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from observation_speed import ROOT, Witness, free_port, warmup
+from recording_copy import copy_recording
 
 spec = importlib.util.spec_from_file_location(
     "pcfx_fixture", HERE / "pcfx-instruction-recording.py"
@@ -112,11 +112,10 @@ def cli(a, *args):
 def reject_reused_launch(a, bundle, temp, launch_id):
     with tempfile.TemporaryDirectory(dir=temp) as folder:
         duplicate = Path(folder) / bundle.name
-        shutil.copytree(bundle, duplicate, copy_function=os.link)
+        copy_recording(bundle, duplicate)
         manifest = duplicate / "manifest.json"
         data = json.loads(manifest.read_bytes())
         data["runtime"]["launch_id"] = launch_id
-        manifest.unlink()
         blob = json.dumps(data, separators=(",", ":")).encode()
         manifest.write_bytes(blob)
         failed = subprocess.run(

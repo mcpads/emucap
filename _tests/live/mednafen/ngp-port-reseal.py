@@ -3,11 +3,14 @@
 import copy
 import json
 from pathlib import Path
-import shutil
 import subprocess
+import sys
 import tempfile
 
 from host_identity import file_digest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from recording_copy import copy_recording  # noqa: E402
 
 
 def verify_rejections(binary, original):
@@ -22,7 +25,7 @@ def verify_rejections(binary, original):
     ]
     with tempfile.TemporaryDirectory(prefix="ngp-port-reseal-") as tmp:
         bundle = Path(tmp) / "bundle"
-        shutil.copytree(original, bundle)
+        copy_recording(original, bundle)
         manifest = bundle / "manifest.json"
         original_manifest = json.loads(manifest.read_bytes())
         for field, reason in cases:

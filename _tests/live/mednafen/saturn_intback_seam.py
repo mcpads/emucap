@@ -5,6 +5,10 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from recording_copy import copy_recording  # noqa: E402
 
 
 def reject_cross_window(cli, index, dest):
@@ -12,7 +16,7 @@ def reject_cross_window(cli, index, dest):
     assert len(refs) == 3
     source = Path(refs[2]["bundle_path"])
     target = dest / source.name
-    shutil.copytree(source, target)
+    copy_recording(source, target)
     try:
         manifest = target / "manifest.json"
         m = json.loads(manifest.read_bytes())
