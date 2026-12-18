@@ -128,9 +128,19 @@ pub fn result_status(result: &Value) -> &str {
 // Consume at most one buffered chunk per poll. A continuously trickling partial frame must
 // not keep the executor inside a read loop after the native worker has completed.
 pub(crate) fn read_ndjson_chunk(
-    reader: &mut impl BufRead,
+    reader: &mut io::BufReader<std::net::TcpStream>,
     pending: &mut Vec<u8>,
 ) -> io::Result<Option<String>> {
+    // Temporal exchanges poll both ends of a reusable connection. On Windows,
+    // wait for readiness instead of repeatedly timing out a synchronous recv.
+    // A previous read may already contain the terminal or cancellation ACK.
+    #[cfg(windows)]
+    if reader.buffer().is_empty() {
+        let stream = reader.get_ref();
+        if let Some(timeout) = stream.read_timeout()? {
+            crate::windows_socket::wait_readable(stream, timeout, "NDJSON")?;
+        }
+    }
     read_ndjson_chunk_with_limit(reader, pending, MAX_NDJSON_FRAME_BYTES)
 }
 
