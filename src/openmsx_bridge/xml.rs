@@ -1,5 +1,7 @@
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+#[cfg(not(windows))]
+use std::io::Write;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,9 +54,17 @@ enum XmlEvent {
     Terminal(String),
 }
 
+#[cfg(windows)]
+#[path = "xml_windows.rs"]
+mod windows_input;
+#[cfg(windows)]
+use windows_input::CommandInput;
+#[cfg(not(windows))]
+type CommandInput = ChildStdin;
+
 pub struct XmlControl {
     child: Child,
-    stdin: ChildStdin,
+    stdin: CommandInput,
     events: Receiver<XmlEvent>,
     pause: Option<bool>,
     terminal: Arc<AtomicBool>,
@@ -98,11 +108,14 @@ impl XmlControl {
             .stdin
             .take()
             .ok_or_else(|| OpenMsxBridgeError::Protocol("openMSX stdin was not piped".into()))?;
-        if let Err(error) = configure_stdin(&stdin) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error.into());
-        }
+        let stdin = match configure_stdin(stdin) {
+            Ok(stdin) => stdin,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.into());
+            }
+        };
         let stdout = child
             .stdout
             .take()
@@ -176,11 +189,12 @@ impl XmlControl {
                 ))
             }
         }
-        control
-            .stdin
-            .write_all(b"<openmsx-control>\n")
-            .map_err(OpenMsxBridgeError::Io)?;
-        control.stdin.flush().map_err(OpenMsxBridgeError::Io)?;
+        if let Err(error) =
+            control.write_until(b"<openmsx-control>\n", Instant::now() + COMMAND_TIMEOUT)
+        {
+            control.retire();
+            return Err(error.into());
+        }
         Ok(control)
     }
 
@@ -203,11 +217,14 @@ impl XmlControl {
         if self.finished {
             return;
         }
-        let _ = self
-            .stdin
-            .write_all(b"<command>quit</command>\n</openmsx-control>\n");
-        let _ = self.stdin.flush();
         let deadline = Instant::now() + Duration::from_secs(2);
+        if self
+            .write_until(b"<command>quit</command>\n</openmsx-control>\n", deadline)
+            .is_err()
+        {
+            self.retire();
+            return;
+        }
         while Instant::now() < deadline {
             match self.child.try_wait() {
                 Ok(Some(_)) => {
@@ -235,6 +252,31 @@ impl XmlControl {
             .map_or(deadline, |cancel| deadline.min(cancel))
     }
 
+    #[cfg(windows)]
+    fn write_until(&mut self, bytes: &[u8], deadline: Instant) -> io::Result<()> {
+        if Instant::now() >= self.effective_deadline(deadline) {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let receipt = self.stdin.start(bytes)?;
+        loop {
+            let remaining = self
+                .effective_deadline(deadline)
+                .saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "openMSX command write deadline expired",
+                ));
+            }
+            match receipt.recv_timeout(remaining.min(CANCEL_SERVICE)) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Timeout) => (),
+                Err(RecvTimeoutError::Disconnected) => return Err(io::ErrorKind::BrokenPipe.into()),
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
     fn write_until(&mut self, mut bytes: &[u8], deadline: Instant) -> std::io::Result<()> {
         while !bytes.is_empty() {
             let deadline = self.effective_deadline(deadline);
@@ -430,7 +472,7 @@ impl OpenMsxControl for XmlControl {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 #[path = "xml_tests.rs"]
 mod tests;
 
@@ -441,7 +483,7 @@ impl Drop for XmlControl {
 }
 
 #[cfg(unix)]
-fn configure_stdin(stdin: &ChildStdin) -> std::io::Result<()> {
+fn configure_stdin(stdin: ChildStdin) -> io::Result<CommandInput> {
     use std::os::fd::AsRawFd;
     let fd = stdin.as_raw_fd();
     // We own this pipe descriptor for the child's lifetime.
@@ -449,11 +491,15 @@ fn configure_stdin(stdin: &ChildStdin) -> std::io::Result<()> {
     if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(())
+    Ok(stdin)
 }
 
-#[cfg(not(unix))]
-fn configure_stdin(_: &ChildStdin) -> std::io::Result<()> {
-    // Non-Unix pipe writes still require a cancellable host transport before capability admission.
-    Ok(())
+#[cfg(windows)]
+fn configure_stdin(stdin: ChildStdin) -> io::Result<CommandInput> {
+    CommandInput::new(stdin)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn configure_stdin(stdin: ChildStdin) -> io::Result<CommandInput> {
+    Ok(stdin)
 }

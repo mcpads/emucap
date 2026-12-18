@@ -276,9 +276,9 @@ impl<C: OpenMsxControl + Send> crate::live::reconnect::owned::OwnedHandler for O
                     if describes_session && response.ok {
                         if let Some(result) = response.result.as_mut() {
                             result[crate::live::control_session::LIFECYCLE_FIELD] = json!(true);
-                            // Native pipe I/O has bounded cancellation on Unix. Advertise
+                            // Native pipe I/O has a bounded cancellation path. Advertise
                             // only through the dispatcher that also owns parent cleanup.
-                            #[cfg(unix)]
+                            #[cfg(any(unix, windows))]
                             {
                                 result["methods"]
                                     .as_array_mut()
