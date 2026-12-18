@@ -34,6 +34,21 @@ pub(crate) fn read_snapshot_copy(
     })
 }
 
+pub(crate) fn marked_output_path(
+    slot: &emucap::mcp_files::McpExportSlot,
+    adapter: Option<&str>,
+) -> Result<String, LinkError> {
+    // MinGW libstdc++ does not consider a verbatim drive path absolute.
+    #[cfg(windows)]
+    if matches!(adapter, Some("flycast-native" | "flycast")) {
+        let path = slot.windows_drive_path().map_err(save_export_error)?;
+        return Ok(path.display().to_string());
+    }
+    #[cfg(not(windows))]
+    let _ = adapter;
+    Ok(slot.path().display().to_string())
+}
+
 pub(crate) struct AdapterSaveAuthority {
     main: emucap::mcp_files::McpExportSlot,
     _sidecar: Option<emucap::mcp_files::McpExportSlot>,
@@ -162,7 +177,8 @@ pub async fn save(
         };
         if args.mark_external_origin {
             let export = admit(&args.path)?;
-            let path = export.path().display().to_string();
+            let path =
+                marked_output_path(&export, link.capabilities().identity.adapter.as_deref())?;
             let result = tools::save_marked_origin(&mut *link, &path);
             drop(export);
             result

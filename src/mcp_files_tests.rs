@@ -456,3 +456,20 @@ fn export_directory_authorization_rejects_symlink_components() {
 
     assert!(exports.authorize_existing_directory(&link).is_err());
 }
+
+#[cfg(windows)]
+#[test]
+fn native_drive_path_rechecks_the_admitted_slot_and_preserves_the_leaf() {
+    let directory = tempfile::tempdir().unwrap();
+    let parent = directory.path().join("저장 경로");
+    std::fs::create_dir(&parent).unwrap();
+    let root = McpExportRoot::open(&parent).unwrap();
+    let slot = root.admit_new_file(parent.join("대기.mark")).unwrap();
+    let path = slot.windows_drive_path().unwrap();
+    assert!(path.is_absolute());
+    assert!(!path.to_str().unwrap().starts_with(r"\\?\"));
+    assert_eq!(path.file_name(), slot.path().file_name());
+    std::fs::write(path, b"first publication").unwrap();
+    assert_eq!(std::fs::read(slot.path()).unwrap(), b"first publication");
+    assert!(slot.windows_drive_path().is_err());
+}

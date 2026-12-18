@@ -567,7 +567,13 @@ pub(crate) fn execute_locked(server: &Emucap, arguments: RoutedOperationArgs) ->
             Ok(slot) => slot,
             Err(error) => return error,
         };
-        args.output_path = export.path().display().to_string();
+        args.output_path = match crate::state_snapshot::marked_output_path(
+            &export,
+            link.capabilities().identity.adapter.as_deref(),
+        ) {
+            Ok(path) => path,
+            Err(error) => return crate::link_error_result(error),
+        };
         return match link.call(operation, serde_json::json!(args)) {
             Ok(value) => tool_output_result(ToolOutput::Json(value)),
             Err(error) => crate::link_error_result(error),

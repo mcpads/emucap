@@ -408,6 +408,34 @@ impl McpExportSlot {
         &self.path
     }
 
+    /// Some MinGW producers require an ordinary drive path. Expose it only
+    /// when it addresses the exact retained directory and the same fresh leaf.
+    #[cfg(windows)]
+    pub fn windows_drive_path(&self) -> io::Result<&Path> {
+        use std::path::Prefix;
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "native export requires an unambiguous local drive path",
+            )
+        };
+        let canonical = self.path.to_str().ok_or_else(invalid)?;
+        let path = Path::new(canonical.strip_prefix(r"\\?\").unwrap_or(canonical));
+        if !path.is_absolute()
+            || !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+            || path.file_name() != self.path.file_name()
+        {
+            return Err(invalid());
+        }
+        let parent = RootedDirectory::open(path.parent().ok_or_else(invalid)?)?;
+        if Some(parent.canonical()) != self.path.parent() {
+            return Err(invalid());
+        }
+        self.slot.require_same_parent(&parent)?;
+        self.slot.require_absent()?;
+        Ok(path)
+    }
+
     pub fn publish_new(&self, bytes: &[u8]) -> io::Result<()> {
         self.slot.publish_new(bytes)
     }
