@@ -80,6 +80,7 @@ def main() -> int:
 
     home = Path(tempfile.mkdtemp(prefix="emucap-mesen-handoff-"))
     launch_id: str | None = None
+    launch_requested = False
     stopped = False
     try:
         base_port = free_port()
@@ -91,11 +92,15 @@ def main() -> int:
         try:
             origin.initialize()
             source_revision = require_current_build(origin.tool("bootstrap", {}), mcp_binary)
+            plan = origin.tool("launch_plan", {"content_path": str(content), "system": "snes"})
+            if not plan.get("ready_to_launch") or plan.get("adapter") != "mesen2":
+                raise RuntimeError(f"SNES launch unavailable: {plan.get('next_action')}")
+            launch_args = plan["preferred_launcher"]["args"]
+            launch_requested = True
             launched = origin.tool(
                 "launch",
                 {
-                    "content_path": str(content),
-                    "system": "snes",
+                    **launch_args,
                     "name": "mesen-runtime-handoff-test",
                     "display": False,
                     "start_frozen": True,
@@ -181,10 +186,12 @@ def main() -> int:
                 finally:
                     controller.close()
     finally:
-        if launch_id is None or stopped:
+        # A lost launch reply may still leave a managed generation on this port.
+        if not launch_requested or stopped:
             shutil.rmtree(home)
         else:
-            print(f"Retained {home} for managed stop of {launch_id}", file=sys.stderr)
+            detail = f"managed stop of {launch_id}" if launch_id else "launch status verification"
+            print(f"Retained {home} for {detail}", file=sys.stderr)
 
 
 def stop_verified(controller: McpProcess, launch_id: str) -> bool:
