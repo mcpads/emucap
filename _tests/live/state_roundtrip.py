@@ -17,6 +17,44 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from observation_speed import ROOT, Witness, free_port, instruction_units, warmup  # noqa: E402
 
 
+def seek_handheld_instruction(call, status, facts, phase='save'):
+    """Catch the next real fetch after a handheld CPU sleeps through idle steps."""
+    buses = [r for r in status.get('memory_regions', [])
+             if r['memory_type'] in ('gameboyMemory', 'gbaMemory') and r['size'] > 0]
+    assert len(buses) == 1, f'no safe instruction halt before {phase}'
+    bus = buses[0]
+    for _ in range(3):
+        point = call('set_breakpoint', {
+            'kind': 'exec', 'memory_type': bus['memory_type'],
+            'start': 0, 'end': bus['size'] - 1, 'pause_on_hit': True})['id']
+        try:
+            hit = call('step', {'unit': 'frames', 'count': 2})
+            assert hit['status'] == 'interrupted' and hit.get('breakpoint_id') == point, hit
+            events = call('poll_events')['events']
+            assert any(e.get('type') == 'breakpoint_hit' and e.get('kind') == 'exec'
+                       and e.get('breakpoint_id') == point for e in events), 'missing fetch event'
+        finally:
+            call('clear_breakpoint', {'id': point})
+        facts[f'fetch_breaks_before_{phase}'] = facts.get(f'fetch_breaks_before_{phase}', 0) + 1
+        step = call('step', {'unit': 'instructions', 'count': 1})
+        assert step['status'] == 'completed' and step['count'] == 1, step
+        facts[f'instruction_steps_before_{phase}'] = facts.get(f'instruction_steps_before_{phase}', 0) + 1
+        facts['halt_savestate_safe'] = call('status').get('halt_savestate_safe')
+        if facts['halt_savestate_safe'] is True:
+            return
+    raise AssertionError('no safe instruction halt after three handheld fetches')
+
+
+def prepare_regression(call, status, facts):
+    """A completed probe can leave a sleeping CPU ineligible for the next load."""
+    if any(r['memory_type'] in ('gameboyMemory', 'gbaMemory')
+           for r in status.get('memory_regions', [])):
+        current = call('status')
+        assert current['runtime_instance']['launch_id'] == status['runtime_instance']['launch_id']
+        if current.get('halt_savestate_safe') is False:
+            seek_handheld_instruction(call, current, facts, 'regression')
+
+
 def disturb(w, status):
     """Overwrite 16 guest bytes and return a reader for them with their prior value."""
     # ROM windows accept debugger writes but are not part of a save state.
@@ -111,7 +149,7 @@ def main():
                 if facts['halt_savestate_safe'] is not False:
                     break
             else:
-                raise AssertionError('no safe instruction halt before save')
+                seek_handheld_instruction(w.call, status, facts)
             reply, failed = w.call_result('save_state', save_args)
         assert not failed, reply
         facts['save_arguments'] = sorted(save_args)
@@ -160,6 +198,7 @@ def main():
                             '--advance', '2', '--rom', str(content), *identity, '--expect', 'present',
                             '--predicate', f"{target['memory_type']}:{target['address']}:1:eq:0x{value[:2]}"],
                            check=True, capture_output=True, text=True)
+            prepare_regression(w.call, status, facts)
             result = w.call('analysis', {'operation': 'regression_run',
                                          'arguments': {'suite_dir': str(suite)}})
             verdicts = [case.get('verdict') for case in result.get('cases', [])]
