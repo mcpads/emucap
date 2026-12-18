@@ -5,7 +5,11 @@ import importlib
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from recording_copy import rewrite_member  # noqa: E402
 
 from host_identity import ROOT, file_digest
 
@@ -93,8 +97,7 @@ def tamper(cli, ref, expected_error="serial shift"):
     (member,) = (m for m in metadata["members"] if m["role"] == "events")
     events = bundle / member["path"]
     changed = False
-    replacement = events.with_suffix(".tmp")
-    with events.open("rb") as source, replacement.open("wb") as dest:
+    with rewrite_member(events) as dest, events.open("rb") as source:
         for line in source:
             if not changed and BYTE.encode() in line:
                 row = json.loads(line)
@@ -107,9 +110,7 @@ def tamper(cli, ref, expected_error="serial shift"):
                     line = json.dumps(row, separators=(",", ":")).encode() + b"\n"
                     changed = True
             dest.write(line)
-    assert changed
-    replacement.chmod(events.stat().st_mode & 0o777)
-    replacement.replace(events)
+        assert changed
     member["sha256"] = file_digest(events)
     metadata["counters"]["bytes"] = member["bytes"] = events.stat().st_size
     manifest.write_text(json.dumps(metadata, separators=(",", ":")))

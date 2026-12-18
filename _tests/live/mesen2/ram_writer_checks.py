@@ -4,11 +4,11 @@ import hashlib
 import importlib
 import json
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 
 from saved_recording_checks import sha
+from recording_copy import copy_recording
 from support import campaign_member_path
 
 
@@ -38,7 +38,7 @@ def tamper(source, gba, fault, lookup, reason):
     with tempfile.TemporaryDirectory() as work:
         path = Path(source["bundle_path"])
         copy = Path(work) / path.name
-        shutil.copytree(path, copy)
+        copy_recording(path, copy)
         m, member, file = events(copy)
         rows = [json.loads(line) for line in file.read_bytes().splitlines()]
         h = hashlib.sha256()

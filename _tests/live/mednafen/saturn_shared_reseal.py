@@ -2,9 +2,12 @@
 
 import json
 from pathlib import Path
-import shutil
 import subprocess
+import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from recording_copy import copy_recording  # noqa: E402
 
 from host_identity import file_digest
 
@@ -56,7 +59,7 @@ def mutate_shared(rows, kind):
 def reseal(cli, original, reasons, mutate):
     with tempfile.TemporaryDirectory() as tmp:
         bundle = Path(tmp) / "bundle"
-        shutil.copytree(original, bundle)
+        copy_recording(original, bundle)
         manifest = bundle / "manifest.json"
         for kind, reason in reasons.items():
             m = json.loads((original / manifest.name).read_text())

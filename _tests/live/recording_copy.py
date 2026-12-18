@@ -1,5 +1,6 @@
 """Copy a verified recording for a mutation test without losing its private layout."""
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import shutil
@@ -38,6 +39,22 @@ def _copy_windows_dacl(source, target):
             raise c.WinError(error)
     finally:
         free(descriptor)
+
+
+@contextmanager
+def rewrite_member(path):
+    """Publish a test mutation with the original member's protection."""
+    replacement = path.with_suffix(".tmp")
+    replacement.touch(mode=0o600, exist_ok=False)
+    try:
+        if os.name == "nt":
+            _copy_windows_dacl(path, replacement)
+        with replacement.open("wb") as target:
+            yield target
+        replacement.chmod(path.stat().st_mode & 0o777)
+        replacement.replace(path)
+    finally:
+        replacement.unlink(missing_ok=True)
 
 
 def copy_recording(source, target):

@@ -6,8 +6,11 @@ import importlib
 import json
 from pathlib import Path
 import struct
-import shutil
+import sys
 import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from recording_copy import copy_recording  # noqa: E402
 import subprocess
 
 from host_identity import (
@@ -182,7 +185,7 @@ def verify_handler_seam(cli, refs):
     with tempfile.TemporaryDirectory() as scratch:
         folder = Path(scratch)
         bundle = folder / source.name
-        shutil.copytree(source, bundle)
+        copy_recording(source, bundle)
         manifest = bundle / "manifest.json"
         metadata = json.loads(manifest.read_bytes())
         (member,) = (m for m in metadata["members"] if m["role"] == "events")
