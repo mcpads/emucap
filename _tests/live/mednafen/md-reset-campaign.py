@@ -7,9 +7,12 @@ import runpy
 import socket
 import struct
 import subprocess
+import sys
 from pathlib import Path
 
 from host_identity import host_environment, verify_bundle_host, verify_launch
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "mesen2"))
+from support import campaign_member_path
 
 support = runpy.run_path(str(Path(__file__).with_name("md-instruction-recording.py")))
 
@@ -144,7 +147,7 @@ def run_campaign(repo, binaries, output, cartridge, total, window, resumed):
                 stream.write(
                     json.dumps(
                         dict(
-                            bundle_path=str(bundle.relative_to(output)),
+                            bundle_path=campaign_member_path(bundle, output),
                             manifest_sha256=digest,
                         )
                     )

@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 
 from saved_recording_checks import sha
+from support import campaign_member_path
 
 
 def events(bundle):
@@ -259,8 +260,8 @@ def verify(binary, out, prefix, refs):
         with index.open("x") as f:
             f.write(json.dumps(scope) + "\n")
             for ref in entries:
-                path = Path(ref["bundle_path"]).relative_to(out)
-                f.write(json.dumps(dict(ref, bundle_path=str(path))) + "\n")
+                path = campaign_member_path(Path(ref["bundle_path"]), out)
+                f.write(json.dumps(dict(ref, bundle_path=path)) + "\n")
         return cli(cmd + "-campaign", index, "--address", hex(address), fail=fail)
 
     first, tail, after, single, loaded = map(

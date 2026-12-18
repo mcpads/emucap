@@ -9,7 +9,32 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from support import McpProcess, read_runtime_record, staged_core
+from support import McpProcess, campaign_member_path, read_runtime_record, staged_core
+
+
+class CampaignMemberTests(unittest.TestCase):
+    def test_requires_a_descendant_of_the_output_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            bundle = root / "run" / "split" / "capture"
+            bundle.mkdir(parents=True)
+            self.assertEqual(campaign_member_path(bundle, root / "run"), "split/capture")
+            with self.assertRaises(ValueError):
+                campaign_member_path(bundle, bundle)
+            other = root / "run-again"
+            other.mkdir()
+            with self.assertRaises(ValueError):
+                campaign_member_path(other, root / "run")
+
+    @unittest.skipUnless(os.name == "nt", "Windows verbatim paths")
+    def test_verbatim_member_of_ordinary_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            bundle = root / "경로" / "capture"
+            bundle.mkdir(parents=True)
+            verbatim = Path('\\\\?\\' + str(bundle))
+            self.assertTrue(verbatim.samefile(bundle))
+            self.assertEqual(campaign_member_path(verbatim, root), "경로/capture")
 
 
 class PublishedRecordTests(unittest.TestCase):

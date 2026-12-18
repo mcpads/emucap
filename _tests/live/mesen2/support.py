@@ -18,6 +18,18 @@ ROOT = Path(__file__).resolve().parents[3]
 LAUNCHER = ROOT / "adapters/mesen2/launch.sh"
 
 
+def campaign_member_path(bundle: Path, output: Path) -> str:
+    """Return a portable index entry below the actual output directory."""
+    bundle = bundle.resolve(strict=True)
+    owner = output.resolve(strict=True)
+    # A Windows verbatim path and an ordinary path can name the same directory.
+    # Compare the directory identities before taking a lexical relative path.
+    for parent in bundle.parents:
+        if parent.samefile(owner):
+            return bundle.relative_to(parent).as_posix()
+    raise ValueError("recording bundle is outside the campaign directory")
+
+
 def default_binary() -> Path:
     machine = platform.machine().lower()
     if sys.platform == "darwin":

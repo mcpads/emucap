@@ -16,7 +16,7 @@ import tempfile
 
 from recording_archive import digest, archive_round_trip
 import snes_ppu_fields as field_profile
-from support import McpProcess, ROOT
+from support import McpProcess, ROOT, campaign_member_path
 
 BLOCK = "snes_ppu_lineage_block"
 CPU_BLOCK = "snes_ppu_lineage_cpu_block"
@@ -1196,7 +1196,7 @@ def record_chunks(control, status, index, rom, rows, window, block, *, mutate=Fa
             assert scope["f_start"] == first + start
             assert scope["f_end"] == first + start + len(chunk)
             pin = record["manifest_sha256"]
-            ref = dict(bundle_path=str(path.relative_to(root)), manifest_sha256=pin)
+            ref = dict(bundle_path=campaign_member_path(path, root), manifest_sha256=pin)
             print(json.dumps(ref), file=stream, flush=True)
             print(json.dumps(dict(completed=start + len(chunk), frames=len(rows), pin=pin)), flush=True)
     return index, path, manifest

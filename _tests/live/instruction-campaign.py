@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 
 from observation_speed import ROOT, Witness, free_port
+from support import campaign_member_path
 
 
 def run(args):
@@ -66,7 +67,7 @@ def run(args):
                     scope = json.loads((path / "manifest.json").read_bytes())["scope"]
                     stream.write(json.dumps(dict(origin=origin, f_start=scope["f_start"],
                                 f_end=scope["f_start"] + args.windows * args.frames)) + "\n")
-                stream.write(json.dumps(dict(bundle_path=str(path.relative_to(out)),
+                stream.write(json.dumps(dict(bundle_path=campaign_member_path(path, out),
                             manifest_sha256=result["manifest_sha256"])) + "\n")
             manifest_chain = hashlib.sha256(b"emucap-instruction-campaign-v1\0" + manifest_chain
                                             + bytes.fromhex(result["manifest_sha256"])).digest()
