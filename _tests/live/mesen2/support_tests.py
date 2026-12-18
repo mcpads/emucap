@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from support import McpProcess, read_runtime_record
+from support import McpProcess, read_runtime_record, staged_core
 
 
 class PublishedRecordTests(unittest.TestCase):
@@ -22,21 +22,42 @@ class PublishedRecordTests(unittest.TestCase):
             with self.assertRaises(json.JSONDecodeError):
                 read_runtime_record(path)
 
-    def test_observer_does_not_block_atomic_replacement(self):
+    def test_closes_observed_version_before_decoding(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "link.json"
             path.write_bytes(b'{"state":"active"}')
             replacement = path.with_suffix(".tmp")
             replacement.write_bytes(b'{"state":"done"}')
 
-            def read_during_replace(stream):
-                os.replace(replacement, path)
-                return json.loads(stream.read())
+            decode = json.loads
 
-            with patch("support.json.load", side_effect=read_during_replace) as probe:
+            def replace_during_decode(data):
+                os.replace(replacement, path)
+                return decode(data)
+
+            with patch("support.json.loads", side_effect=replace_during_decode) as probe:
                 self.assertEqual(read_runtime_record(path), {"state": "active"})
                 probe.assert_called_once()
             self.assertEqual(read_runtime_record(path), {"state": "done"})
+
+
+class StagedCoreTests(unittest.TestCase):
+    def test_requires_one_pair_and_ignores_the_packaged_dependency(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = Path(folder)
+            root = session / "portable"
+            dependencies = root / "Dependencies"
+            dependencies.mkdir(parents=True)
+            name = "MesenCore.dll"
+            (dependencies / name).touch()
+            (root / "Mesen.dll").touch()
+            with self.assertRaises(ValueError):
+                staged_core(session, name)
+            (root / name).touch()
+            self.assertEqual(staged_core(session, name), root / name)
+            (dependencies / "Mesen.dll").touch()
+            with self.assertRaises(ValueError):
+                staged_core(session, name)
 
 
 class ControllerCloseTests(unittest.TestCase):

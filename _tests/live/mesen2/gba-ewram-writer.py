@@ -13,7 +13,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from observation_speed import ROOT, Witness, free_port
 from saved_recording_checks import stage_save
-from support import default_binary
+from support import default_binary, staged_core
 
 BASE = 0x08000000
 WORD = 0x02000100
@@ -144,7 +144,7 @@ def run(args, out):
                 / "emulators"
                 / "mesen2"
             )
-            [core] = gen.rglob(inventory["native_core"])
+            core = staged_core(gen, inventory["native_core"])
             for f, d in [
                 (core, inventory["native_core_sha256"]),
                 (core.with_name("Mesen.dll"), inventory["managed_assembly_sha256"]),

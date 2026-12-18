@@ -10,7 +10,7 @@ from pathlib import Path
 import socket
 import subprocess
 
-from support import ROOT, McpProcess
+from support import ROOT, McpProcess, staged_core
 
 SYSTEM = {'.gb': 'gb', '.gbc': 'gbc', '.nes': 'nes', '.gba': 'gba', '.sms': 'gamegear', '.gg': 'gamegear'}
 CLASSES = ['frame_boundary', 'mesen_instruction_fence', 'mesen_cpu_dispatch', 'frame_completed']
@@ -119,7 +119,7 @@ def run(rom, root, cli, server, registers, banked_fixture=False):
             assert launch['host_build']['runtime_components_sha256'] == fingerprint
             assert status['host_build']['runtime_components_sha256'] == fingerprint
             generation = root / 'home' / 'sessions' / str(port) / 'generations' / launch['launch_id']
-            [core] = (generation / 'emulators' / 'mesen2').rglob(inventory['native_core'])
+            core = staged_core(generation / 'emulators' / 'mesen2', inventory['native_core'])
             assert hashlib.sha256(core.read_bytes()).hexdigest() == inventory['native_core_sha256']
             assert hashlib.sha256(core.with_name('Mesen.dll').read_bytes()).hexdigest() == inventory['managed_assembly_sha256']
         parked_cpu = mcp.tool('get_state', {'groups': ['cpu']})['state'] if registers else {}

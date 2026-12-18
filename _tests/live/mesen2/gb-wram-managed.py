@@ -10,7 +10,7 @@ import tempfile
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from observation_speed import ROOT, Witness, free_port
-from support import default_binary
+from support import default_binary, staged_core
 cartridge = importlib.import_module("gb-wram-writer").cartridge
 
 def run(args, system, out):
@@ -42,7 +42,7 @@ def run(args, system, out):
             digest=hashlib.sha256(json.dumps(inventory,sort_keys=True,separators=(",",":")).encode()).hexdigest()
             assert host["runtime_components_sha256"]==status["host_build"]["runtime_components_sha256"]==digest
             gen=case/"home"/"sessions"/env["EMUCAP_PORT"]/"generations"/launch["launch_id"]/"emulators"/"mesen2"
-            [core]=gen.rglob(inventory["native_core"])
+            core = staged_core(gen, inventory["native_core"])
             for file,expected in [(core,inventory["native_core_sha256"]),(core.with_name("Mesen.dll"),inventory["managed_assembly_sha256"]),(binary,side["binary_sha256"])]:
                 assert hashlib.sha256(file.read_bytes()).hexdigest()==expected
             assert host["patchset_sha256"]==side["patchset_sha256"]

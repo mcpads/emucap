@@ -32,8 +32,20 @@ def default_binary() -> Path:
     return ROOT / "adapters/mesen2/work/mesen/bin/win-x64/Release/Mesen.exe"
 
 
+def staged_core(session: Path, name: str) -> Path:
+    """Locate the runtime pair checked by the Mesen launcher.
+
+    The Windows package may include a second core in Dependencies. Only the
+    copy beside the managed assembly belongs to the portable runtime.
+    """
+    cores = [p for p in session.rglob(name) if p.is_file() and p.with_name("Mesen.dll").is_file()]
+    if len(cores) != 1:
+        raise ValueError(f"expected a single staged Mesen runtime pair, found {len(cores)}")
+    return cores[0]
+
+
 def _shared_read(path, _flags):
-    """Open a read-only Windows handle that permits atomic replacement."""
+    """Share the observed file for read, write and delete on Windows."""
     import ctypes
     from ctypes import wintypes
     import msvcrt
@@ -62,7 +74,10 @@ def read_runtime_record(path: Path) -> dict:
     while True:
         try:
             with open(path, "rb", opener=opener) as stream:
-                return json.load(stream)
+                data = stream.read()
+            # MoveFileEx can still refuse to replace an open destination even
+            # when it was opened with FILE_SHARE_DELETE. Decode after closing.
+            return json.loads(data)
         except OSError as error:
             # MoveFileEx can briefly deny an open while switching generations.
             # Never retry malformed JSON or treat an unreadable record as idle.

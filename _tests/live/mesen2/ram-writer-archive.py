@@ -12,7 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from observation_speed import ROOT, Witness, free_port
 from ram_writer_checks import verify
 from saved_recording_checks import sha, stage_save
-from support import default_binary
+from support import default_binary, staged_core
 
 FIRST = "launch_first_instruction"
 NEXT = "next_frame_boundary"
@@ -61,7 +61,7 @@ def check_host(args, env, handle, status):
         / "emulators"
         / "mesen2"
     )
-    [core] = session.rglob(components["native_core"])
+    core = staged_core(session, components["native_core"])
     assert sha(core) == components["native_core_sha256"]
     assert sha(core.with_name("Mesen.dll")) == components["managed_assembly_sha256"]
     assert sha(binary) == side["binary_sha256"]

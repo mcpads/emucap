@@ -12,7 +12,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from observation_speed import ROOT, Witness, free_port
 from saved_recording_checks import stage_save
-from support import default_binary
+from support import default_binary, staged_core
 
 cartridge = importlib.import_module("nes-wram-fetch").cartridge
 
@@ -66,7 +66,7 @@ def run(args, system, out):
                 / "emulators"
                 / "mesen2"
             )
-            [core] = gen.rglob(inventory["native_core"])
+            core = staged_core(gen, inventory["native_core"])
             for file, expected in [
                 (core, inventory["native_core_sha256"]),
                 (core.with_name("Mesen.dll"), inventory["managed_assembly_sha256"]),
