@@ -175,7 +175,9 @@ def execute(args, directory, partitions, rom):
 
         def record(view, n, **extra):
             op = "nds_" + view + "_instruction"
-            extra.setdefault("limits", {}).setdefault("max_host_ms", 120_000 if args.dense else 30_000)
+            # A two-frame retail window can exceed the dense fixture's event count.
+            budget = 120_000 if args.dense or not args.generated else 30_000
+            extra.setdefault("limits", {}).setdefault("max_host_ms", budget)
             return w.call(
                 "debug",
                 dict(
