@@ -232,12 +232,13 @@ fn emulator_spec_uses_hidden_rendering_and_controlled_start() {
     };
     let launch = launch_fixture(&temporary, &firmware, runtime);
     let home = temporary.path().join("home");
-    let runtime_home = home.join("xemu-test");
+    let runtime_home = home.join("실행 xemu-test");
     crate::private_fs::ensure_private_dir_tree(&home, &runtime_home).unwrap();
     let prepared = prepare_generation_in_home(&launch, runtime_home, false).unwrap();
-    let spec = emulator_spec(&launch, &prepared, 48123, 48124, "native-token", false);
+    let spec = emulator_spec(&launch, &prepared, 48123, 48124, "native-token", false).unwrap();
     for selected in [false, true] {
-        let native = emulator_spec(&launch, &prepared, 48123, 48124, "native-token", selected);
+        let native =
+            emulator_spec(&launch, &prepared, 48123, 48124, "native-token", selected).unwrap();
         let bridge = bridge_spec(
             &launch,
             &prepared,
@@ -255,10 +256,23 @@ fn emulator_spec_uses_hidden_rendering_and_controlled_start() {
                     && v == if selected { "1" } else { "0" }));
         }
     }
-    assert!(spec
-        .args
-        .iter()
-        .any(|argument| Path::new(argument) == prepared.dvd.as_path()));
+    assert_eq!(
+        spec.cwd.as_deref(),
+        cfg!(windows).then_some(prepared.runtime_home.as_path())
+    );
+    for (flag, staged) in [
+        ("-config_path", &prepared.settings),
+        ("-dvd_path", &prepared.dvd),
+    ] {
+        let argument = spec.args.windows(2).find(|arg| arg[0] == flag).unwrap();
+        let name = Path::new(&argument[1]);
+        if let Some(directory) = &spec.cwd {
+            assert!(argument[1].is_ascii() && name.is_relative());
+            assert_eq!(&directory.join(name), staged);
+        } else {
+            assert_eq!(name, staged);
+        }
+    }
     assert!(spec.args.iter().any(|argument| argument == "-S"));
     assert!(spec
         .args
@@ -278,6 +292,27 @@ fn emulator_spec_uses_hidden_rendering_and_controlled_start() {
         .env
         .iter()
         .any(|(key, value)| { key == "EMUCAP_NATIVE_DEBUG_TOKEN" && value == "native-token" }));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_command_rejects_names_outside_the_staged_runtime() {
+    let home = Path::new(r"C:\검사 경로\runtime");
+    assert_eq!(
+        native_argument(home, &home.join("xemu.toml")).unwrap(),
+        Path::new("xemu.toml")
+    );
+    for invalid in [
+        home.to_owned(),
+        home.join("../elsewhere"),
+        home.join("다른 파일"),
+        home.with_file_name("peer"),
+    ] {
+        assert_eq!(
+            native_argument(home, &invalid).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
 }
 
 #[test]

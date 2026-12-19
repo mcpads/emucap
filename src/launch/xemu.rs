@@ -294,6 +294,30 @@ pub fn instruction_recording_profile(
     }
 }
 
+// The Windows entry point reads narrow argv before xemu's UTF-8 path
+// conversion. Keep the managed paths absolute in TOML and in the bridge.
+// Only the two staged command-line names need to cross that boundary.
+fn native_argument<'a>(home: &Path, path: &'a Path) -> io::Result<&'a Path> {
+    if !cfg!(windows) {
+        return Ok(path);
+    }
+    path.strip_prefix(home)
+        .ok()
+        .filter(|name| {
+            !name.as_os_str().is_empty()
+                && name.to_str().is_some_and(str::is_ascii)
+                && name
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "xemu requires an ASCII name inside the prepared runtime directory",
+            )
+        })
+}
+
 fn emulator_spec(
     launch: &Launch<'_>,
     prepared: &PreparedGeneration,
@@ -301,16 +325,16 @@ fn emulator_spec(
     gdb_port: u16,
     native_debug_token: &str,
     recording: bool,
-) -> LaunchSpec {
+) -> io::Result<LaunchSpec> {
     let mut spec = LaunchSpec::new(launch.binary, &prepared.log)
         .env(
             "EMUCAP_XEMU_GUEST_DISPATCH",
             if recording { "1" } else { "0" },
         )
         .arg("-config_path")
-        .arg(prepared.settings.to_string_lossy())
+        .arg(native_argument(&prepared.runtime_home, &prepared.settings)?.to_string_lossy())
         .arg("-dvd_path")
-        .arg(prepared.dvd.to_string_lossy())
+        .arg(native_argument(&prepared.runtime_home, &prepared.dvd)?.to_string_lossy())
         .arg("-gdb")
         .arg(format!("tcp:127.0.0.1:{gdb_port},emucap-auth=xemu-gdb-v1"))
         .arg("-qmp")
@@ -335,7 +359,10 @@ fn emulator_spec(
     if !launch.display {
         spec = spec.arg("-emucap-hidden");
     }
-    spec
+    if cfg!(windows) {
+        spec = spec.cwd(&prepared.runtime_home);
+    }
+    Ok(spec)
 }
 
 fn bridge_spec(
@@ -506,7 +533,7 @@ pub fn launch_with_instruction_recording(
         gdb_port,
         &native_debug_token,
         recording,
-    ))?;
+    )?)?;
     write_pidfile(&prepared.runtime_home, "xemu.pid", xemu_pid);
     let eeprom_initial_identity =
         match wait_for_eeprom(xemu_pid, &prepared.eeprom, Duration::from_secs(10)) {
