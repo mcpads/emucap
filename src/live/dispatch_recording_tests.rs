@@ -1,4 +1,72 @@
 use super::*;
+
+fn recording_pair(budget: Duration) -> (SinkSocket, TcpStream) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let producer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (peer, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    (
+        SinkSocket::new(
+            producer,
+            Instant::now() + budget,
+            RequestCancellation::default(),
+        )
+        .unwrap(),
+        peer,
+    )
+}
+
+#[test]
+fn slow_recording_reader_receives_the_exact_buffered_prefix_once() {
+    use std::io::Read;
+    let (mut sink, mut peer) = recording_pair(Duration::from_secs(15));
+    let reader = std::thread::spawn(move || {
+        // Leave several poll periods with a full send buffer.
+        std::thread::sleep(Duration::from_millis(350));
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+    const CHUNK: usize = 64 * 1024;
+    for ordinal in 0..160_u8 {
+        let mut batch = vec![b'a' + ordinal % 26; CHUNK];
+        batch[CHUNK - 1] = b'\n';
+        sink.write_all(&batch).unwrap();
+    }
+    assert_eq!(sink.written.events, 160);
+    sink.socket.shutdown(std::net::Shutdown::Write).unwrap();
+    let received = reader.join().unwrap();
+    assert_eq!(received.len(), 160 * CHUNK);
+    assert_eq!(received.len() as u64, sink.written.complete_bytes);
+    for (ordinal, batch) in received.chunks_exact(CHUNK).enumerate() {
+        assert_eq!(batch[CHUNK - 1], b'\n');
+        assert!(batch[..CHUNK - 1]
+            .iter()
+            .all(|&b| b == b'a' + (ordinal % 26) as u8));
+    }
+}
+
+#[test]
+fn blocked_recording_writes_still_observe_deadline_and_cancellation() {
+    let (mut sink, _peer) = recording_pair(Duration::from_millis(150));
+    let start = Instant::now();
+    let bytes = vec![b'x'; 65536];
+    let error = (0..1024)
+        .try_for_each(|_| sink.write_all(&bytes))
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert_eq!(sink.written.events, 0);
+
+    let (mut sink, _peer) = recording_pair(Duration::from_secs(5));
+    sink.cancellation.cancel();
+    assert_eq!(
+        sink.write(b"event\n").unwrap_err().to_string(),
+        "recording sink cancelled"
+    );
+    assert_eq!(sink.written.physical, 0);
+}
+
 #[test]
 fn partially_written_sink_tracks_only_complete_records() {
     let mut written = Written::default();

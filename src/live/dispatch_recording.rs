@@ -545,6 +545,33 @@ struct SinkSocket {
     deadline: Instant,
     cancellation: crate::live::link::RequestCancellation,
 }
+impl SinkSocket {
+    fn new(
+        socket: TcpStream,
+        deadline: Instant,
+        cancellation: RequestCancellation,
+    ) -> io::Result<Self> {
+        // A blocking Winsock send can deliver bytes even when it times out.
+        // Poll a nonblocking socket instead, preserving the exact accepted prefix.
+        #[cfg(windows)]
+        socket.set_nonblocking(true)?;
+        #[cfg(not(windows))]
+        socket.set_write_timeout(Some(Self::poll_budget(deadline)))?;
+        Ok(Self {
+            socket,
+            deadline,
+            cancellation,
+            written: Written::default(),
+        })
+    }
+
+    fn poll_budget(deadline: Instant) -> Duration {
+        deadline
+            .saturating_duration_since(Instant::now())
+            .clamp(Duration::from_millis(1), Duration::from_millis(25))
+    }
+}
+
 impl Write for SinkSocket {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         loop {
@@ -558,6 +585,28 @@ impl Write for SinkSocket {
                 ));
             }
             match self.socket.write(bytes) {
+                #[cfg(windows)]
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    match crate::windows_socket::wait_writable(
+                        &self.socket,
+                        Self::poll_budget(self.deadline),
+                        "recording",
+                    ) {
+                        Ok(()) => continue,
+                        Err(poll)
+                            if matches!(
+                                poll.kind(),
+                                io::ErrorKind::TimedOut
+                                    | io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::Interrupted
+                            ) =>
+                        {
+                            continue
+                        }
+                        Err(poll) => return Err(poll),
+                    }
+                }
+                #[cfg(not(windows))]
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -987,15 +1036,9 @@ pub(crate) fn record<const STRIDE: usize, S: Source<STRIDE>>(
     let deadline = start + timeout;
     let socket =
         TcpStream::connect_timeout(&req.sink.endpoint, timeout.min(Duration::from_secs(1)))?;
-    socket.set_write_timeout(Some(timeout.min(Duration::from_millis(25))))?;
     let mut sink = BufWriter::with_capacity(
         64 * 1024,
-        SinkSocket {
-            written: Written::default(),
-            socket,
-            deadline,
-            cancellation: cancel.clone(),
-        },
+        SinkSocket::new(socket, deadline, cancel.clone())?,
     );
     writeln!(
         sink,
