@@ -13,6 +13,7 @@ pub(crate) fn fixed_clock_build(pin: &str) -> bool {
             matches!(
                 key,
                 "FLYCAST_RECORDING_PATCHSET_SHA256"
+                    | "FLYCAST_RECORDING_BLOCKING_SEND_PATCHSET_SHA256"
                     | "FLYCAST_RECORDING_AICA_FIXED_PATCHSET_SHA256"
             ) && value == pin
         })

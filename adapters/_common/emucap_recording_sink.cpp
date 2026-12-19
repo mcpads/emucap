@@ -51,7 +51,25 @@ class SocketRecordingSink : public EmucapRecordingSink {
       if (n == 0) { error = "sink closed"; break; }
 #ifdef _WIN32
       const int code = ::WSAGetLastError();
-      if (code == WSAEINTR || code == WSAEWOULDBLOCK || code == WSAETIMEDOUT) continue;
+      // A timed-out blocking Winsock send has an indeterminate delivery
+      // state. Only retry bytes that a nonblocking send did not accept.
+      if (code == WSAEWOULDBLOCK) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline_) break;
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline_ - now);
+        const int wait_ms = left.count() >= 100 ? 100 : static_cast<int>(left.count()) + 1;
+        WSAPOLLFD poll_fd = {socket_, POLLWRNORM, 0};
+        const int ready = ::WSAPoll(&poll_fd, 1, wait_ms);
+        if (ready == SOCKET_ERROR) {
+          error = "sink poll failed: winsock " + std::to_string(::WSAGetLastError());
+          break;
+        }
+        if (poll_fd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+          error = "sink closed while waiting to write";
+          break;
+        }
+        continue;
+      }
       error = "winsock " + std::to_string(code);
 #else
       if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
@@ -119,14 +137,7 @@ std::unique_ptr<EmucapRecordingSink> emucap_open_recording_sink(
     setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
   }
 #endif
-#ifdef _WIN32
-  {
-    const DWORD timeout_ms = 100;
-    setsockopt(
-        socket, SOL_SOCKET, SO_SNDTIMEO,
-        reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
-  }
-#else
+#ifndef _WIN32
   {
     struct timeval timeout;
     timeout.tv_sec = 0;
@@ -145,6 +156,14 @@ std::unique_ptr<EmucapRecordingSink> emucap_open_recording_sink(
     return std::unique_ptr<EmucapRecordingSink>();
   }
 
+#ifdef _WIN32
+  u_long nonblocking = 1;
+  if (::ioctlsocket(socket, FIONBIO, &nonblocking) != 0) {
+    error = "failed to configure nonblocking recording socket";
+    recording_close_socket(socket);
+    return std::unique_ptr<EmucapRecordingSink>();
+  }
+#endif
   std::unique_ptr<EmucapRecordingSink> sink(new SocketRecordingSink(socket, max_host_ms));
   const std::string handshake =
       "{\"token\":\"" + token + "\",\"capture_id\":\"" + capture_id + "\"}\n";

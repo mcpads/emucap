@@ -288,6 +288,7 @@ fn recording_stages_only_a_bound_single_file_and_rejects_mismatched_executable()
     assert!(identity["capability"]["poll_replay"].is_null());
     for key in [
         "FLYCAST_RECORDING_PATCHSET_SHA256=",
+        "FLYCAST_RECORDING_BLOCKING_SEND_PATCHSET_SHA256=",
         "FLYCAST_RECORDING_AICA_FIXED_PATCHSET_SHA256=",
         "FLYCAST_RECORDING_AICA_DMA_PATCHSET_SHA256=",
     ] {
