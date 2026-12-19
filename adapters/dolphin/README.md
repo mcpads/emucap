@@ -266,6 +266,12 @@ domain as `custom`. Frame steps follow the speed. Host patch `CoreTiming-sliced-
 CPU thread's throttle sleep in 10 ms slices and stop sleeping when a pause or CPU lock is requested,
 so control stays responsive at slow speeds. `status.frame` is the VI frame counter.
 
+After a speed change, a concurrent settings reader can briefly delay verification.
+The host retries acquiring the settings lock for readback up to four times within
+the existing deadline. The write and notifications run once. Verification still
+compares the speed, temporary override and all three revisions. If these changed
+or the host cannot verify the write, it retires control of that runtime.
+
 `reset` owns an isolated native reset-button press and release, resumes only for that guest-time
 window, and freezes in the exact release callback. This is the same hardware reset-button surface
 used by Dolphin's UI; completion does not claim that guest software has finished rebooting. A
