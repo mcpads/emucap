@@ -46,6 +46,34 @@ class NativeBuildTests(unittest.TestCase):
                 if body:
                     self.assertEqual(data.replace(build.PAGE, b''), raw)
 
+    def test_host_replacement_keeps_original_access_rules(self):
+        raw = b'<assembly xmlns="urn:schemas-microsoft-com:asm.v1"></assembly>'
+        updated = build.with_utf8(raw)
+        with tempfile.TemporaryDirectory() as tmp:
+            host = (Path(tmp) / 'host.exe').resolve()
+            host.write_bytes(b'original')
+            replacements = []
+
+            def win32(name, _result, _types, *args):
+                if name == 'ReplaceFileW':
+                    target, edited, *options = args
+                    self.assertEqual(Path(target), host)
+                    self.assertEqual(Path(edited).parent.parent, host.parent)
+                    self.assertEqual(Path(edited).read_bytes(), b'original')
+                    self.assertEqual(options, [None, 0, None, None])
+                    replacements.append(target)
+                    raise PermissionError('cannot preserve permissions')
+                return 1
+
+            with patch.object(build, 'os') as platform, patch.object(build, '_win32', side_effect=win32), \
+                    patch.object(build, 'manifest_resource', side_effect=[(0, raw), (0, updated)]):
+                platform.name = 'nt'
+                with self.assertRaisesRegex(PermissionError, 'cannot preserve permissions'):
+                    build.embed_utf8(host)
+            self.assertEqual(replacements, [str(host)])
+            self.assertEqual(host.read_bytes(), b'original')
+            self.assertEqual(list(host.parent.iterdir()), [host])
+
     def test_utf8_staging_rejects_unknown_or_conflicting_settings(self):
         for bad in [
             b'<root/>',

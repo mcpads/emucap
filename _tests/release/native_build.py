@@ -182,7 +182,11 @@ def embed_utf8(path):
         _win32('EndUpdateResourceW', w.BOOL, [w.HANDLE, w.BOOL], edit, False)
         if manifest_resource(output) != (language, data):
             raise ValueError('Windows manifest readback failed')
-        os.replace(output, path)
+        # A private temporary directory grants access only to its owner and
+        # administrators. Keep the staged host's DACL for the runtime user.
+        _win32('ReplaceFileW', w.BOOL,
+               [w.LPCWSTR, w.LPCWSTR, w.LPCWSTR, w.DWORD, c.c_void_p, c.c_void_p],
+               str(path), str(output), None, 0, None, None)
 
 
 def set_host_encoding(adapter, directory):

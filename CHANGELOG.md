@@ -11,7 +11,8 @@ Release compatibility is defined in [COMPATIBILITY.md](COMPATIBILITY.md).
   a UTF-8 process code page for DeSmuME, Flycast, both MAME hosts, openMSX,
   PCSX2 and PPSSPP before recording the executable hashes. Use these
   packaged hosts for non-ASCII paths. Windows 10 version 1903 or later
-  supports the process setting.
+  supports the process setting. Updating the manifest keeps the staged
+  executable's access permissions for other users.
 - Start Windows xemu from its private runtime directory. Its command line
   carries the configuration filename. The UTF-8 settings file carries
   the absolute disc path used by the bridge for state verification.
