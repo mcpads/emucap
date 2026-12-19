@@ -505,7 +505,7 @@ pub(crate) fn make_launch_with_import_root(
         }
     };
     let producer_key = Some(front_key.as_str());
-    let mut outcome = match adapter {
+    let (mut outcome, exits) = emucap::launch::startup::observe(|| match adapter {
         "mesen2" => launch_mesen(
             port,
             producer_key,
@@ -552,7 +552,7 @@ pub(crate) fn make_launch_with_import_root(
             "launched": false,
             "reason": format!("system {system} is not supported by the Rust launcher"),
         }),
-    };
+    });
     super::media::annotate_bound_content(&mut outcome, &bound_content);
     if !outcome
         .get("launched")
@@ -620,6 +620,7 @@ pub(crate) fn make_launch_with_import_root(
     if emulator_state != ProcessState::Alive
         || bridge_state.is_some_and(|state| state != ProcessState::Alive)
     {
+        exits.annotate(&mut outcome, emulator_pid, bridge_pid);
         if let Some(bridge_pid) = bridge_pid {
             let _ = emucap::launch::terminate_detached(bridge_pid);
         }
@@ -666,6 +667,7 @@ pub(crate) fn make_launch_with_import_root(
     ) {
         Ok(status) => status,
         Err(error) => {
+            exits.annotate(&mut outcome, emulator_pid, bridge_pid);
             let _ = manifest.terminate_owned_processes();
             let log_tail = super::log_tail::read(&outcome);
             let token_cleanup_error = abort_staged_reclaim(link, direct_reclaim);

@@ -2376,10 +2376,15 @@ fn successful_launch_publishes_generation_and_refuses_duplicate() {
 
     std::fs::write(&binary, b"#!/bin/sh\nexit 7\n").unwrap();
     make_executable(&binary);
+    write_mesen_sidecar(&binary);
     link.disconnect();
     let token_before_failed_launch = link.token.clone();
     let failed = make_launch(&mut link, &args);
     assert_eq!(failed["launched"], false, "{failed}");
+    let details = &failed["launcher_outcome"];
+    let exit = &details["startup_exits"]["emulator"];
+    assert_eq!(exit["pid"], details["pid"], "{failed}");
+    assert_eq!(exit["code"], 7, "{failed}");
     assert_eq!(
         link.token, token_before_failed_launch,
         "a failed replacement must preserve the active listener token"

@@ -29,6 +29,7 @@ mod packaged_libraries;
 pub mod pcsx2;
 pub mod ppsspp;
 pub mod spec;
+pub mod startup;
 pub mod xemu;
 
 pub(crate) fn new_native_debug_token() -> String {
@@ -366,8 +367,11 @@ pub fn spawn_detached(spec: &LaunchSpec) -> std::io::Result<u32> {
 
     let mut child = cmd.spawn()?;
     let pid = child.id();
+    let reporter = startup::reporter();
     std::thread::spawn(move || {
-        let _ = child.wait();
+        if let (Ok(status), Some(send)) = (child.wait(), reporter) {
+            let _ = send.send((pid, status));
+        }
     });
     Ok(pid)
 }
