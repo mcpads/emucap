@@ -57,15 +57,22 @@ pub(super) fn current_readiness(display: bool) -> AdapterReadiness {
     )
 }
 
+// Mupen64Plus 2.6.0 sends DEBUG_UI_INIT before creating the semaphore
+// used by DebugStep. The first DEBUG_UI_UPDATE comes from the interpreter
+// after init_debugger has returned, while execution is still paused.
+pub(super) fn initial_stop_seen(initialized: bool, updates: u64) -> bool {
+    initialized && updates != 0
+}
+
 impl Mupen64PlusHost {
     pub fn release_initial_pause(&self) -> N64Result<()> {
-        wait_until("debugger initialization", OPERATION_DEADLINE, || {
-            DEBUG_READY.load(Ordering::Acquire)
+        wait_until("first debugger stop", OPERATION_DEADLINE, || {
+            initial_stop_seen(
+                DEBUG_READY.load(Ordering::Acquire),
+                UPDATE_COUNT.load(Ordering::Acquire),
+            ) && (!self.entry_requested || self.cold_entry(0).is_some())
         })?;
         if self.entry_requested {
-            wait_until("post-HLE first debugger stop", OPERATION_DEADLINE, || {
-                UPDATE_COUNT.load(Ordering::Acquire) > 0 && self.cold_entry(0).is_some()
-            })?;
             return Ok(());
         }
         check_core("DebugSetRunState(running)", unsafe {

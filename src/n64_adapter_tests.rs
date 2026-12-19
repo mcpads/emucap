@@ -9,6 +9,15 @@ fn frame_gate_test_lock() -> &'static std::sync::Mutex<()> {
 }
 
 #[test]
+fn debugger_initialization_alone_cannot_release_the_boot_pause() {
+    use super::lifecycle::initial_stop_seen;
+    assert!(!initial_stop_seen(false, 0));
+    assert!(!initial_stop_seen(true, 0));
+    assert!(!initial_stop_seen(false, 1));
+    assert!(initial_stop_seen(true, 1));
+}
+
+#[test]
 fn readiness_requires_the_first_rendered_frame_in_both_modes() {
     assert_eq!(
         readiness_for(true, false, false, false, false),
