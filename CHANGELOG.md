@@ -4,10 +4,17 @@ Release compatibility is defined in [COMPATIBILITY.md](COMPATIBILITY.md).
 
 ## 1.2.0-rc.0
 
-- Update the Windows core and rebuild Mesen, DeSmuME, Mupen64Plus and
-  Mednafen. The Windows packages include SDL3 when SDL2 loads it at run
-  time. Mesen requests UTF-8 for paths passed to its Lua runtime. Mednafen uses the
-  decoded path for saves, restores, probes and memory dumps.
+- Update the Windows core and regenerate the Windows native packages.
+  Packages include SDL3 when SDL2 loads it at run time. Mednafen uses
+  decoded paths for saves, restores, probes and memory dumps.
+- Mesen requests UTF-8 for its Lua runtime. Windows packaging also selects
+  a UTF-8 process code page for DeSmuME, Flycast, both MAME hosts, openMSX,
+  PCSX2 and PPSSPP before recording the executable hashes. Use these
+  packaged hosts for non-ASCII paths. Windows 10 version 1903 or later
+  supports the process setting.
+- Start Windows xemu from its private runtime directory. Its command line
+  carries the configuration filename. The UTF-8 settings file carries
+  the absolute disc path used by the bridge for state verification.
 - The Windows DeSmuME CLI passes only the cartridge filename under
   `fat:/` to the DS guest. Use matching filenames for cross-host traces.
 - Keep the Windows NP2kai runtime with its private core copy and load the

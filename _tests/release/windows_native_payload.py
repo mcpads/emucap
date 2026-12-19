@@ -7,7 +7,7 @@ import re
 import shutil
 import subprocess
 
-from native_build import payload_hashes, sha
+from native_build import payload_hashes, set_host_encoding, sha
 
 
 def imports(binary):
@@ -133,6 +133,7 @@ def main():
     parser.add_argument('--dll-directory', type=Path, action='append', default=[])
     args = parser.parse_args()
     stage(args.binary, args.directory, args.tree, args.include, adapter=args.adapter)
+    set_host_encoding(args.adapter, args.directory)
     system = Path(os.environ['SystemRoot']) / 'System32'
     collect_imports(args.directory, [args.binary.parent, *args.dll_directory], [system])
     if args.adapter == 'np2kai':

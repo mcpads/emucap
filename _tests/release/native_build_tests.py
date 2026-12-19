@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location('native_build', Path(__file__).with_name('native_build.py'))
 build = importlib.util.module_from_spec(spec)
@@ -16,11 +17,93 @@ class NativeBuildTests(unittest.TestCase):
         wrapper = ('<assembly xmlns="urn:schemas-microsoft-com:asm.v1">'
                    '<application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings>'
                    '{}</windowsSettings></application></assembly>')
-        build.check_mesen_manifest(wrapper.format(page).encode('utf-8-sig'))
+        build.check_utf8_manifest(wrapper.format(page).encode('utf-8-sig'))
         for bad in ['', '<!--' + page + '-->', page * 2, page.replace('UTF-8', 'Legacy'),
                     page.replace('2019', '2016')]:
             with self.subTest(page=bad), self.assertRaisesRegex(ValueError, 'UTF-8'):
-                build.check_mesen_manifest(wrapper.format(bad))
+                build.check_utf8_manifest(wrapper.format(bad))
+
+    def test_utf8_staging_retains_compatibility_and_existing_settings(self):
+        wrapper = ('<assembly xmlns="urn:schemas-microsoft-com:asm.v1" '
+                   'xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">'
+                   '<compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">'
+                   '<application><supportedOS Id="test"/></application></compatibility>'
+                   '{}</assembly>')
+        for body in [
+            '',
+            '<asmv3:application><asmv3:windowsSettings><dpiAware>true</dpiAware>'
+            '</asmv3:windowsSettings></asmv3:application>',
+            '<application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings>'
+            '<longPathAware>true</longPathAware></windowsSettings></application>',
+        ]:
+            with self.subTest(body=body):
+                raw = wrapper.format(body).encode()
+                data = build.with_utf8(raw)
+                build.check_utf8_manifest(data)
+                self.assertEqual(build.with_utf8(data), data)
+                self.assertEqual(data.count(build.PAGE), 1)
+                self.assertIn(b'<supportedOS Id="test"/>', data)
+                if body:
+                    self.assertEqual(data.replace(build.PAGE, b''), raw)
+
+    def test_utf8_staging_rejects_unknown_or_conflicting_settings(self):
+        for bad in [
+            b'<root/>',
+            b'<assembly xmlns="urn:schemas-microsoft-com:asm.v1"><activeCodePage>UTF-8</activeCodePage></assembly>',
+            b'<assembly xmlns="urn:schemas-microsoft-com:asm.v1"><application xmlns="urn:schemas-microsoft-com:asm.v3"/></assembly>',
+        ]:
+            with self.subTest(manifest=bad), self.assertRaises(ValueError):
+                build.with_utf8(bad)
+        valid = build.with_utf8(b'<assembly xmlns="urn:schemas-microsoft-com:asm.v1"></assembly>')
+        for bad in [valid.replace(b'UTF-8', b'Legacy'), valid.replace(build.PAGE, build.PAGE * 2)]:
+            with self.assertRaisesRegex(ValueError, 'UTF-8'):
+                build.with_utf8(bad)
+
+    def test_staged_encoding_checks_the_source_hash_and_preserves_build_identity(self):
+        manifest = build.with_utf8(b'<assembly xmlns="urn:schemas-microsoft-com:asm.v1"></assembly>')
+        for adapter, (name, sidecar) in build.UTF8_HOSTS.items():
+            with self.subTest(adapter=adapter), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                exe = root / name
+                meta = root / sidecar
+                exe.write_bytes(b'original')
+                native = dict(binary_sha256=build.sha(exe), patchset_sha256='a' * 64)
+                meta.write_text(json.dumps(native))
+                exe.write_bytes(b'other build')
+                with self.assertRaisesRegex(ValueError, 'metadata'):
+                    build.set_host_encoding(adapter, root)
+                self.assertEqual(json.loads(meta.read_text()), native)
+                exe.write_bytes(b'original')
+                with patch.object(build, 'embed_utf8', side_effect=lambda p: p.write_bytes(b'updated')), \
+                        patch.object(build, 'manifest_resource', return_value=(1033, manifest)):
+                    build.set_host_encoding(adapter, root)
+                self.assertEqual(json.loads(meta.read_text()), dict(native, binary_sha256=build.sha(exe)))
+                (root / 'NATIVE-BUILD.json').write_text('{}')
+                with self.assertRaisesRegex(ValueError, 'fresh'):
+                    build.set_host_encoding(adapter, root)
+
+    def test_ppsspp_staging_hashes_changed_host_without_editing_build_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder, name = build.OUTPUTS['ppsspp']
+            src = root / 'adapters/ppsspp' / folder
+            src.mkdir(parents=True)
+            host = src / name
+            host.write_bytes(b'original')
+            sidecar = src / 'emucap-ppsspp-build.json'
+            before = dict(binary_sha256=build.sha(host), assets_sha256='a' * 64)
+            sidecar.write_text(json.dumps(before))
+            data = build.with_utf8(b'<assembly xmlns="urn:schemas-microsoft-com:asm.v1"></assembly>')
+            with patch.object(build, 'ROOT', root), \
+                    patch.object(build, 'embed_utf8', side_effect=lambda p: p.write_bytes(b'updated')), \
+                    patch.object(build, 'manifest_resource', return_value=(1033, data)):
+                build.stage('ppsspp', root / 'payload', 'identity', {})
+            hashes = build.verify(root / 'payload', 'identity')['files']
+            self.assertEqual(host.read_bytes(), b'original')
+            self.assertEqual(json.loads(sidecar.read_text()), before)
+            self.assertNotEqual(hashes[name], before['binary_sha256'])
+            self.assertEqual(json.loads((root / 'payload' / sidecar.name).read_text()),
+                             dict(before, binary_sha256=hashes[name]))
 
     def test_native_changes_invalidate_but_core_and_documentation_do_not(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -72,21 +155,21 @@ class NativeBuildTests(unittest.TestCase):
             previous = build.ROOT
             build.ROOT = root
             try:
-                source = root / 'adapters/ppsspp' / build.OUTPUTS['ppsspp'][0]
+                source = root / 'adapters/dolphin' / build.OUTPUTS['dolphin'][0]
                 source.mkdir(parents=True)
                 with self.assertRaises(ValueError):
-                    build.stage('ppsspp', root / 'missing', 'identity', {})
-                (source / 'PPSSPPHeadless.exe').write_bytes(b'executable')
+                    build.stage('dolphin', root / 'missing', 'identity', {})
+                (source / 'Dolphin.exe').write_bytes(b'executable')
                 (source / 'runtime.dll').write_bytes(b'dependency')
                 (source / 'debug.pdb').write_bytes(b'debug symbols')
                 (source / 'assets').mkdir()
                 (source / 'assets/font.bin').write_bytes(b'font')
                 (source / 'assets/.nojekyll').write_bytes(b'')
                 (source / 'assets/.git').write_text('gitdir: private build location')
-                build.stage('ppsspp', root / 'payload', 'identity', {})
+                build.stage('dolphin', root / 'payload', 'identity', {})
                 record = build.verify(root / 'payload', 'identity')
                 self.assertEqual(set(record['files']), {
-                    'PPSSPPHeadless.exe', 'runtime.dll', 'assets/font.bin', 'assets/.nojekyll'})
+                    'Dolphin.exe', 'runtime.dll', 'assets/font.bin', 'assets/.nojekyll'})
                 (root / 'payload/assets/NATIVE-BUILD.json').write_text('{}')
                 with self.assertRaises(ValueError):
                     build.verify(root / 'payload', 'identity')
