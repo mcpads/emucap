@@ -49,6 +49,17 @@ pub trait QmpTransport {
         self.execute(command, arguments)
     }
 
+    /// Submit or poll a snapshot using the one deadline set by the job owner.
+    /// The VM may block QMP while copying RAM or flushing a disk image.
+    fn execute_job_until(
+        &mut self,
+        command: &str,
+        arguments: Option<Value>,
+        deadline: Instant,
+    ) -> QmpResult<Value> {
+        self.execute_until(command, arguments, deadline)
+    }
+
     fn drain_events(&mut self) -> Vec<Value> {
         Vec::new()
     }
@@ -326,6 +337,17 @@ impl QmpTransport for QmpClient {
             deadline.min(Instant::now() + self.timeout),
         )
     }
+    fn execute_job_until(
+        &mut self,
+        command: &str,
+        arguments: Option<Value>,
+        deadline: Instant,
+    ) -> QmpResult<Value> {
+        // A snapshot can stall the VM's command loop past the short control
+        // timeout. Keep one absolute budget across writes, events and replies.
+        self.execute_inner(command, arguments, deadline)
+    }
+
     fn drain_events(&mut self) -> Vec<Value> {
         self.event_bytes = 0;
         self.events.drain(..).collect()

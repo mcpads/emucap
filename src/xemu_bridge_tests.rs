@@ -12,6 +12,7 @@ struct FakeQmp {
     replies: VecDeque<(String, QmpResult<Value>)>,
     calls: Vec<(String, Option<Value>)>,
     terminal: bool,
+    job_deadlines: Vec<(String, std::time::Instant)>,
     require_stop_before_call: Option<(usize, Rc<Cell<bool>>)>,
 }
 
@@ -25,6 +26,7 @@ impl FakeQmp {
             calls: Vec::new(),
             pending_events: Vec::new(),
             terminal: false,
+            job_deadlines: Vec::new(),
             require_stop_before_call: None,
         }
     }
@@ -47,6 +49,16 @@ impl FakeQmp {
 }
 
 impl QmpTransport for FakeQmp {
+    fn execute_job_until(
+        &mut self,
+        command: &str,
+        arguments: Option<Value>,
+        deadline: std::time::Instant,
+    ) -> QmpResult<Value> {
+        self.job_deadlines.push((command.into(), deadline));
+        self.execute(command, arguments)
+    }
+
     fn drain_events(&mut self) -> Vec<Value> {
         std::mem::take(&mut self.pending_events)
     }
@@ -786,6 +798,10 @@ fn load_state_restores_eeprom_and_proves_both_transports_while_frozen() {
             ("query-jobs", concluded_job("emucap-save-1", "save")),
             ("job-dismiss", json!({})),
             ("snapshot-load", json!({})),
+            (
+                "query-jobs",
+                json!([{"id":"emucap-load-2","status":"running"}]),
+            ),
             ("query-jobs", concluded_job("emucap-load-2", "load")),
             ("job-dismiss", json!({})),
             ("query-status", machine(false)),
@@ -819,6 +835,24 @@ fn load_state_restores_eeprom_and_proves_both_transports_while_frozen() {
         .find(|(command, _)| command == "snapshot-load")
         .unwrap();
     assert_eq!(target_load.1.as_ref().unwrap()["tag"], snapshot_tag);
+    let jobs = &bridge.qmp.job_deadlines;
+    assert_eq!(
+        jobs.iter()
+            .map(|(command, _)| command.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "snapshot-save",
+            "query-jobs",
+            "snapshot-load",
+            "query-jobs",
+            "query-jobs",
+            "snapshot-delete",
+            "query-jobs"
+        ]
+    );
+    for group in [&jobs[0..2], &jobs[2..5], &jobs[5..7]] {
+        assert!(group.iter().all(|(_, deadline)| *deadline == group[0].1));
+    }
     assert_eq!(bridge.gdb.calls, ["g"]);
     bridge.qmp.assert_drained();
 }
