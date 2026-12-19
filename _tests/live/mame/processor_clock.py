@@ -4,28 +4,12 @@ import argparse
 import json
 import os
 from pathlib import Path
-import secrets
 import shutil
-import socket
 import sys
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / '_tests/live'))
-from observation_speed import Witness
-
-
-def free_port():
-    """Check both Emucap and MAME's derived GDB port before launching."""
-    for _ in range(128):
-        with socket.socket() as control, socket.socket() as debugger:
-            port = 20000 + secrets.randbelow(44536)
-            try:
-                control.bind(('127.0.0.1', port))
-                debugger.bind(('127.0.0.1', port + 1000))
-            except OSError:
-                continue
-            return port
-    raise RuntimeError("No available MAME control and GDB port pair")
+from observation_speed import Witness, free_port
 
 
 def verify(profile, binary, out):

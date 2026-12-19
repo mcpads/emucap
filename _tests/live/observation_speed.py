@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import socket
 import sys
 import time
@@ -84,9 +85,24 @@ class Witness:
 
 
 def free_port():
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        return sock.getsockname()[1]
+    """Probe a control port usable even when launch_plan selects a MAME host."""
+    # MAME derives its GDB port from EMUCAP_PORT before either process starts.
+    # Ephemeral ports can exceed 64535 in sequence on Windows, so bound retries.
+    offset = 1000
+    last = 65535 - offset
+    for attempt in range(128):
+        candidate = 0 if attempt == 0 else 20000 + secrets.randbelow(last - 20000 + 1)
+        with socket.socket() as control, socket.socket() as debugger:
+            try:
+                control.bind(('127.0.0.1', candidate))
+                port = control.getsockname()[1]
+                if port > last:
+                    continue
+                debugger.bind(('127.0.0.1', port + offset))
+            except OSError:
+                continue
+            return port
+    raise RuntimeError('No available control and MAME GDB port pair')
 
 
 def warmup(w, status, frames):
