@@ -111,3 +111,38 @@ fn candidate_activity_cannot_extend_deadline_and_stop_is_prompt() {
         assert!(start.elapsed() < Duration::from_millis(500));
     }
 }
+
+#[test]
+fn an_idle_authenticated_stream_keeps_its_buffer_and_resumes_after_multiple_polls() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut producer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    producer
+        .write_all(b"{\"token\":\"key\",\"capture_id\":\"id\"}\nfirst")
+        .unwrap();
+    let mut reader = accept_authenticated(
+        &listener,
+        "key",
+        "id",
+        Instant::now() + Duration::from_secs(2),
+        &AtomicBool::new(false),
+        Duration::from_millis(20),
+    )
+    .unwrap()
+    .unwrap();
+    let mut initial = [0; 5];
+    reader.read_exact(&mut initial).unwrap();
+    assert_eq!(&initial, b"first");
+    for _ in 0..3 {
+        let error = reader.fill_buf().unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ));
+    }
+    producer.write_all(b" second\n").unwrap();
+    producer.shutdown(Shutdown::Write).unwrap();
+    let mut tail = Vec::new();
+    reader.read_to_end(&mut tail).unwrap();
+    assert_eq!(tail, b" second\n");
+}

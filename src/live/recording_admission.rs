@@ -21,8 +21,34 @@ struct Handshake {
     capture_id: String,
 }
 
+// Keep one buffer across the handshake and stream. A Winsock receive timeout
+// leaves the stream in an indeterminate state. Poll only authenticated readers
+// that have no bytes ready, so a quiet candidate never delays its peers.
+#[cfg(windows)]
+#[derive(Debug)]
+pub(super) struct Input {
+    socket: TcpStream,
+    poll: Option<Duration>,
+}
+
+#[cfg(windows)]
+impl io::Read for Input {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match (self.poll, self.socket.read(buf)) {
+            (Some(poll), Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                crate::windows_socket::wait_readable(&self.socket, poll, "recording")?;
+                self.socket.read(buf)
+            }
+            (_, result) => result,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) type Input = TcpStream;
+
 struct Candidate {
-    reader: BufReader<TcpStream>,
+    reader: BufReader<Input>,
     line: Vec<u8>,
     deadline: Instant,
 }
@@ -36,7 +62,7 @@ pub(super) fn accept_authenticated(
     deadline: Instant,
     stop: &AtomicBool,
     poll: Duration,
-) -> Result<Option<BufReader<TcpStream>>, String> {
+) -> Result<Option<BufReader<Input>>, String> {
     let mut candidates = VecDeque::<Candidate>::new();
     loop {
         if stop.load(Ordering::Acquire) {
@@ -53,6 +79,11 @@ pub(super) fn accept_authenticated(
                     if candidates.len() == MAX_CANDIDATES {
                         candidates.pop_front();
                     }
+                    #[cfg(windows)]
+                    let stream = Input {
+                        socket: stream,
+                        poll: None,
+                    };
                     candidates.push_back(Candidate {
                         reader: BufReader::with_capacity(STREAM_BUFFER_BYTES, stream),
                         line: Vec::new(),
@@ -107,16 +138,18 @@ pub(super) fn accept_authenticated(
             if complete {
                 if let Ok(handshake) = serde_json::from_slice::<Handshake>(&candidate.line) {
                     if handshake.token == token && handshake.capture_id == capture {
-                        candidate
-                            .reader
-                            .get_ref()
-                            .set_nonblocking(false)
-                            .map_err(|e| e.to_string())?;
-                        candidate
-                            .reader
-                            .get_ref()
-                            .set_read_timeout(Some(poll))
-                            .map_err(|e| e.to_string())?;
+                        #[cfg(windows)]
+                        {
+                            candidate.reader.get_mut().poll = Some(poll);
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            let stream = candidate.reader.get_ref();
+                            stream.set_nonblocking(false).map_err(|e| e.to_string())?;
+                            stream
+                                .set_read_timeout(Some(poll))
+                                .map_err(|e| e.to_string())?;
+                        }
                         return Ok(Some(candidate.reader));
                     }
                 }
