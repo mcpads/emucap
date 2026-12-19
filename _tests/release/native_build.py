@@ -182,11 +182,13 @@ def embed_utf8(path):
         _win32('EndUpdateResourceW', w.BOOL, [w.HANDLE, w.BOOL], edit, False)
         if manifest_resource(output) != (language, data):
             raise ValueError('Windows manifest readback failed')
-        # A private temporary directory grants access only to its owner and
-        # administrators. Keep the staged host's DACL for the runtime user.
-        _win32('ReplaceFileW', w.BOOL,
-               [w.LPCWSTR, w.LPCWSTR, w.LPCWSTR, w.DWORD, c.c_void_p, c.c_void_p],
-               str(path), str(output), None, 0, None, None)
+        # The temporary file inherits private ACLs. Keep the staged file
+        # and its inherited permissions when copying the verified bytes.
+        with output.open('rb') as source, path.open('r+b') as staged:
+            shutil.copyfileobj(source, staged)
+            staged.truncate()
+        if sha(path) != sha(output):
+            raise ValueError('Windows host copy verification failed')
 
 
 def set_host_encoding(adapter, directory):
@@ -196,7 +198,8 @@ def set_host_encoding(adapter, directory):
     filename, sidecar = UTF8_HOSTS[adapter]
     binary, metadata = directory / filename, directory / sidecar
     if (not binary.is_file() or binary.is_symlink() or not metadata.is_file()
-            or metadata.is_symlink() or any(directory.glob('NATIVE-*.json'))):
+            or metadata.is_symlink() or binary.stat().st_nlink != 1 or metadata.stat().st_nlink != 1
+            or any(directory.glob('NATIVE-*.json'))):
         raise ValueError(f'expected a fresh {adapter} staging directory')
     info = json.loads(metadata.read_text(encoding='utf-8-sig'))
     if info.get('binary_sha256') != sha(binary):
