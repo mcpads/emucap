@@ -789,7 +789,6 @@ fn packed_items_keep_manifest_order_and_original_state_members() {
 
 #[test]
 fn packed_items_reject_unbound_bytes_and_invalid_manifest() {
-    let root = tempfile::tempdir().unwrap();
     let manifest = "0|1|2|2|a.bin\n";
     for (data, text, count) in [
         ("a", manifest, 1),
@@ -798,9 +797,14 @@ fn packed_items_reject_unbound_bytes_and_invalid_manifest() {
         ("ab", "0|1|2|2|../outside.bin\n", 1),
         ("ab", "0|1|1|1|a.bin\n1|1|1|1|A.bin\n", 2),
     ] {
-        fs::write(root.path().join("items.bin"), data).unwrap();
-        fs::write(root.path().join("manifest.txt"), text).unwrap();
-        let members = save_item_members(root.path()).unwrap();
+        // Elevated Windows runners may assign ordinary temp files to the
+        // Administrators group. Mirror the bridge's per-save ownership here.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(SAVE_ITEMS_DIR);
+        crate::private_fs::create_private_dir(&root).unwrap();
+        write_emulator_owned_file(&root.join("items.bin"), data.as_bytes()).unwrap();
+        write_emulator_owned_file(&root.join("manifest.txt"), text.as_bytes()).unwrap();
+        let members = save_item_members(&root).unwrap();
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
         assert!(write_packed_save_items(
             &mut zip,
