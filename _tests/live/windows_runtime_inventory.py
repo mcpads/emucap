@@ -34,9 +34,31 @@ def check_bytes(root, member, expected):
     return path
 
 
-def freeze(root, layout, media, firmware, draft):
+def check_software_gl(record, installed, required_directories):
+    """Match the installer receipt to the bytes entering the frozen batch."""
+    if not isinstance(record.get('files'), list) or not record['files']:
+        raise ValueError('expected software OpenGL deployment files')
+    by_directory = {}
+    for item in record['files']:
+        if not isinstance(item, dict) or not isinstance(item.get('path'), str):
+            raise ValueError('expected a software OpenGL file path')
+        path = Path(item['path'])
+        if path.name.lower() not in ('opengl32.dll', 'libgallium_wgl.dll', 'libglapi.dll'):
+            raise ValueError(f'unexpected software OpenGL file: {path}')
+        if path not in installed or installed[path] != item.get('sha256'):
+            raise ValueError(f'software OpenGL file missing or changed: {path}')
+        by_directory.setdefault(path.parent, set()).add(path.name.lower())
+    if not required_directories.issubset(by_directory):
+        raise ValueError('software OpenGL deployment missing a required host directory')
+    for directory, names in by_directory.items():
+        if not {'opengl32.dll', 'libgallium_wgl.dll'} <= names:
+            raise ValueError(f'incomplete software OpenGL deployment: {directory}')
+
+
+def freeze(root, layout, media, firmware, draft, *, software_gl=None):
     root = root.resolve(strict=True)
     files = set()
+    need_core_gl = False
     ready = {row['id']: row for row in media['rows'] if row['status'] == 'media_ready'}
     if {row['id'] for row in draft['rows']} != set(ready):
         raise ValueError('batch rows differ from prepared media inventory')
@@ -46,6 +68,9 @@ def freeze(root, layout, media, firmware, draft):
             files.add(check_bytes(root, f"media/{item['id']}/{entry['member']}", entry))
         profile_path = relative_path(root, row['profile'])
         profile = json.loads(profile_path.read_text(encoding='utf-8'))
+        # The Rice plugin is loaded by emucap-mupen64plus.exe in the core directory.
+        if item['adapter'] == 'mupen64plus' and profile['env'].get('GALLIUM_DRIVER') == 'llvmpipe':
+            need_core_gl = True
         expected_content = root / 'media' / item['id'] / item['content']
         if Path(profile['launch_plan']['content_path']).resolve(strict=True) != expected_content.resolve():
             raise ValueError(f'profile content differs from inventory: {row["id"]}')
@@ -77,9 +102,12 @@ def freeze(root, layout, media, firmware, draft):
             relative_path(root, path.relative_to(root))
             if path.is_file():
                 files.add(path)
+    installed = {path: sha(path) for path in sorted(files)}
+    if software_gl is not None:
+        check_software_gl(software_gl, installed, {core} if need_core_gl else set())
     return {'rows': draft['rows'], 'artifacts': [
-        {'path': path.relative_to(root).as_posix(), 'sha256': sha(path)}
-        for path in sorted(files)],
+        {'path': path.relative_to(root).as_posix(), 'sha256': digest}
+        for path, digest in installed.items()],
         'unprepared_media': [row['id'] for row in media['rows'] if row['status'] != 'media_ready']}
 
 
@@ -88,10 +116,17 @@ def main():
     parser.add_argument('--root', type=Path, required=True)
     for name in ('layout', 'media', 'firmware', 'draft'):
         parser.add_argument('--' + name, type=Path, required=True)
+    parser.add_argument('--software-gl', type=Path,
+                        help='Check the deployment.json from windows_software_gl.ps1')
     args = parser.parse_args()
     records = [json.loads(getattr(args, name).read_text(encoding='utf-8'))
                for name in ('layout', 'media', 'firmware', 'draft')]
-    manifest = freeze(args.root, *records)
+    software_gl = None
+    if args.software_gl:
+        software_gl = json.loads(args.software_gl.read_text(encoding='utf-8-sig'))
+        if not isinstance(software_gl, dict):
+            raise ValueError('expected a software OpenGL deployment record')
+    manifest = freeze(args.root, *records, software_gl=software_gl)
     destination = args.root / 'runtime-batch.json'
     # Never replace the identities used by an existing batch.
     with destination.open('x', encoding='utf-8') as stream:

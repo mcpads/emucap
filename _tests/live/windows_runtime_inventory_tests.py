@@ -40,6 +40,56 @@ class InventoryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'deployed bytes differ'):
                 freeze(root, layout, media, firmware, draft)
 
+    def test_software_gl_deployment_follows_the_n64_host_and_catches_deleted_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            core = root / 'repo/target/release'
+            plugin = root / 'native/mupen64plus'
+            native = plugin / 'mupen64plus.dll'
+            for path in (core / 'emucap-mupen64plus.exe', native, root / 'media/game/test.rom'):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'fixture')
+            (root / 'repo/Cargo.toml').write_text('[[bin]]\nname="emucap-mupen64plus"\n')
+            rom = {'member': 'test.rom', 'bytes': 7, 'sha256': sha(root / 'media/game/test.rom')}
+            media = {'rows': [{'id': 'game', 'adapter': 'mupen64plus', 'content': 'test.rom',
+                               'status': 'media_ready', 'files': [rom]}]}
+            layout = {'core_directory': 'repo/target/release', 'native_directory': 'native',
+                      'adapter_env': {'mupen64plus': {'EMUCAP_M64P_BIN': native.relative_to(root).as_posix()}}}
+            profile = {'launch_plan': {'content_path': str(root / 'media/game/test.rom')},
+                       'env': {'EMUCAP_M64P_BIN': str(native), 'GALLIUM_DRIVER': 'llvmpipe'}}
+            (root / 'game.json').write_text(json.dumps(profile))
+            draft = {'rows': [{'id': 'game', 'profile': 'game.json', 'checks': ['capture']}]}
+            args = (root, layout, media, {'files': []}, draft)
+
+            def install(where):
+                copies = []
+                for name in ('opengl32.dll', 'libgallium_wgl.dll'):
+                    dst = where / name
+                    dst.write_bytes(name.encode())
+                    copies.append({'path': str(dst), 'sha256': sha(dst)})
+                return {'files': copies}
+
+            # Existing batches can omit the optional installer record.
+            freeze(*args)
+            with self.assertRaisesRegex(ValueError, 'deployment files'):
+                freeze(*args, software_gl={'files': []})
+            with self.assertRaisesRegex(ValueError, 'required host directory'):
+                freeze(*args, software_gl=install(plugin))
+            receipt = install(core)
+            manifest = freeze(*args, software_gl=receipt)
+            frozen = {item['path']: item['sha256'] for item in manifest['artifacts']}
+            for item in receipt['files']:
+                self.assertEqual(frozen[Path(item['path']).relative_to(root).as_posix()], item['sha256'])
+            with self.assertRaisesRegex(ValueError, 'incomplete software OpenGL'):
+                freeze(*args, software_gl={'files': receipt['files'][:1]})
+            loader = core / 'opengl32.dll'
+            loader.write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'missing or changed'):
+                freeze(*args, software_gl=receipt)
+            loader.unlink()
+            with self.assertRaisesRegex(ValueError, 'missing or changed'):
+                freeze(*args, software_gl=receipt)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -71,6 +71,20 @@ with automatic driver selection. Both launches with llvmpipe selected
 passed the same observation and speed checks. Record the driver with
 the result. Hardware rendering needs a separate check.
 
+For a software-rendered N64 run, include the core executable directory
+in the installer's `directories`. The Rice plugin runs inside
+`emucap-mupen64plus.exe`. Place `opengl32.dll` and `libgallium_wgl.dll`
+beside that host. Check the captured image as well as its hash and frame
+numbers. A valid PNG can still contain a blank scene.
+
+To check a completed installation before freezing the batch, pass
+`--software-gl <path-to-deployment.json>` to
+`_tests/live/windows_runtime_inventory.py`. Use the record written by
+`windows_software_gl.ps1` for this deployment. The inventory checks each
+recorded DLL against its installed hash and requires a complete pair per
+directory. A Mupen64Plus profile with `GALLIUM_DRIVER=llvmpipe` also
+requires the pair in the core directory when this option is used.
+
 Use a separate installation for these local DLLs. Package release hosts
 from clean inputs and confirm their file lists against the native manifests.
 
