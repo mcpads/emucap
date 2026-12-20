@@ -29,7 +29,7 @@ class InventoryTests(unittest.TestCase):
                       'adapter_env': {'test': {'TEST_BIN': 'native/test/emulator.exe'}}}
             profile = {'launch_plan': {'content_path': str(root / 'media/game/test.rom')},
                        'env': {'TEST_BIN': str(root / 'native/test/emulator.exe')}}
-            (root / 'game.json').write_text(json.dumps(profile))
+            (root / 'game.json').write_text(json.dumps(profile), encoding='utf-8-sig')
             draft = {'rows': [{'id': 'game', 'profile': 'game.json', 'checks': ['observation_speed']}]}
             result = freeze(root, layout, media, firmware, draft)
             self.assertEqual(len(result['artifacts']), 6)

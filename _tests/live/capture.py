@@ -37,7 +37,7 @@ def main():
     parser.add_argument('--profile', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
-    profile = json.loads(args.profile.read_text())
+    profile = json.loads(args.profile.read_bytes())
     mode = profile['capture_mode']
     assert mode in ('running', 'frozen_stable', 'frozen_advancing'), mode
     out = args.output.resolve()

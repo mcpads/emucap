@@ -266,7 +266,7 @@ def main():
     args = parser.parse_args()
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    profile = json.loads(args.profile.read_text())
+    profile = json.loads(args.profile.read_bytes())
     env = dict(os.environ, EMUCAP_REPO_ROOT=str(ROOT), EMUCAP_PORT=str(free_port()),
                EMUCAP_EMU_HOME=str(out / 'home'))
     # A profile may move the runtime home, e.g. where a Unix socket path must stay short.

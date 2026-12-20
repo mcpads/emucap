@@ -29,7 +29,7 @@ def sha(path):
 
 
 def prepare(manifest_path):
-    manifest = json.loads(manifest_path.read_text())
+    manifest = json.loads(manifest_path.read_bytes())
     inputs = {'manifest': sha(manifest_path)}
     for name in ('qualification_batch.py', 'observation_speed.py', 'input_pacing.py',
                  'pacing_images.py', 'control_restore.py', 'capture.py', 'mesen2/support.py', 'openmsx/media_change.py',
@@ -83,8 +83,8 @@ def run_check(script, profile, out):
         result = subprocess.run([sys.executable, str(script), '--profile', str(profile),
                                  '--output', str(out)], stdout=log, stderr=subprocess.STDOUT)
     result_path, stop_path = out / 'result.json', out / 'stop.json'
-    record = json.loads(result_path.read_text()) if result_path.is_file() else {}
-    stopped = json.loads(stop_path.read_text()) if stop_path.is_file() else None
+    record = json.loads(result_path.read_bytes()) if result_path.is_file() else {}
+    stopped = json.loads(stop_path.read_bytes()) if stop_path.is_file() else None
     return {'exit_code': result.returncode,
             'passed': result.returncode == 0 and record.get('passed') is True
                       and isinstance(stopped, dict) and stopped.get('stopped') is True,
@@ -94,7 +94,7 @@ def run_check(script, profile, out):
 def execute(rows, inputs, output):
     output.mkdir(parents=True, exist_ok=True)
     ledger_path = output / 'batch.json'
-    ledger = json.loads(ledger_path.read_text()) if ledger_path.exists() else {'inputs': inputs, 'checks': {}}
+    ledger = json.loads(ledger_path.read_bytes()) if ledger_path.exists() else {'inputs': inputs, 'checks': {}}
     if ledger['inputs'] != inputs:
         raise ValueError('batch inputs changed; use a new output directory')
     for row in rows:

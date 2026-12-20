@@ -8,6 +8,27 @@ import qualification_batch as batch
 
 
 class BatchTests(unittest.TestCase):
+    def test_manifest_decodes_unicode_paths_and_hashes_original_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profile = root / '확인 profile.json'
+            profile.write_bytes(b'{}')
+            binary = root / '실행 파일.exe'
+            binary.write_bytes(b'example')
+            manifest = root / 'matrix.json'
+            plan = {'rows': [{'id': 'guest', 'profile': profile.name, 'checks': ['capture']}],
+                    'artifacts': [{'path': binary.name, 'sha256': batch.sha(binary)}]}
+            hashes = set()
+            for encoding in ('utf-8', 'utf-8-sig'):
+                with self.subTest(encoding=encoding):
+                    manifest.write_bytes(json.dumps(plan, ensure_ascii=False).encode(encoding))
+                    rows, inputs = batch.prepare(manifest)
+                    self.assertTrue(profile.samefile(rows[0]['profile']))
+                    self.assertEqual(inputs['artifact/0'], batch.sha(binary))
+                    self.assertEqual(inputs['manifest'], batch.sha(manifest))
+                    hashes.add(inputs['manifest'])
+            self.assertEqual(len(hashes), 2)
+
     def test_checkpoint_survives_transient_windows_reader_and_preserves_denied_write(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'batch.json'

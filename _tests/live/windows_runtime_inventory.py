@@ -68,7 +68,7 @@ def freeze(root, layout, media, firmware, draft, *, software_gl=None):
         for entry in item['files']:
             files.add(check_bytes(root, f"media/{item['id']}/{entry['member']}", entry))
         profile_path = relative_path(root, row['profile'])
-        profile = json.loads(profile_path.read_text(encoding='utf-8'))
+        profile = json.loads(profile_path.read_bytes())
         if software_gl is not None and item['adapter'] == 'mupen64plus':
             # Windows environment keys are case insensitive. An explicit host
             # overrides the executable adjacent to emucap-mcp.
@@ -126,11 +126,11 @@ def main():
     parser.add_argument('--software-gl', type=Path,
                         help='Check the deployment.json from windows_software_gl.ps1')
     args = parser.parse_args()
-    records = [json.loads(getattr(args, name).read_text(encoding='utf-8'))
+    records = [json.loads(getattr(args, name).read_bytes())
                for name in ('layout', 'media', 'firmware', 'draft')]
     software_gl = None
     if args.software_gl:
-        software_gl = json.loads(args.software_gl.read_text(encoding='utf-8-sig'))
+        software_gl = json.loads(args.software_gl.read_bytes())
         if not isinstance(software_gl, dict):
             raise ValueError('expected a software OpenGL deployment record')
     manifest = freeze(args.root, *records, software_gl=software_gl)

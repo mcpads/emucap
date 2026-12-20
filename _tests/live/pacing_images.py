@@ -22,7 +22,7 @@ def main():
     args = parser.parse_args()
     if not __debug__:
         parser.error('run without Python optimization')
-    profile = json.loads(args.profile.read_text())
+    profile = json.loads(args.profile.read_bytes())
     setup = profile.get('pre_origin_actions', [])
     assert all(action['tool'] in ('tap', 'step', 'change_media') for action in setup)
     out = args.output.resolve()
