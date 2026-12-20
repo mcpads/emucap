@@ -38,7 +38,9 @@ fn slow_recording_reader_receives_the_exact_buffered_prefix_once() {
     let received = reader.join().unwrap();
     assert_eq!(received.len(), 160 * CHUNK);
     assert_eq!(received.len() as u64, sink.written.complete_bytes);
-    for (ordinal, batch) in received.chunks_exact(CHUNK).enumerate() {
+    let (batches, tail) = received.as_chunks::<CHUNK>();
+    assert!(tail.is_empty());
+    for (ordinal, batch) in batches.iter().enumerate() {
         assert_eq!(batch[CHUNK - 1], b'\n');
         assert!(batch[..CHUNK - 1]
             .iter()
