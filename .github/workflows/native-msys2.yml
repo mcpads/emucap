@@ -49,6 +49,7 @@ jobs:
           msystem: MINGW64
           path-type: inherit
           update: true
+          # Flycast builds its pinned core/deps/libzip when MINGW64 has no libzip package.
           install: >-
             git base-devel util-linux patch perl curl tar xz
             mingw-w64-x86_64-gcc
@@ -63,7 +64,6 @@ jobs:
             mingw-w64-x86_64-lzo2
             mingw-w64-x86_64-zlib
             mingw-w64-x86_64-zstd
-            mingw-w64-x86_64-libzip
             mingw-w64-x86_64-freetype
             mingw-w64-x86_64-libpng
             mingw-w64-x86_64-python
