@@ -26,6 +26,17 @@ Release compatibility is defined in [COMPATIBILITY.md](COMPATIBILITY.md).
   cancellation deadlines apply.
 - Batch socket reads and file writes for dense instruction traces. The
   recording deadline, per-event limits and authentication size stay the same.
+- Windows recording writers wait for socket readiness and resume at the
+  first unsent byte. This prevents duplicate events when the reader falls
+  behind. Rebuild Flycast and Mednafen to pick up the native writer.
+- N64 startup waits for the first debugger stop before releasing the
+  initial pause. When a host or bridge exits during launch, check
+  `startup_exits` in the failure details for any observed exit status.
+- Xbox snapshot submission and polling share one ten-second deadline.
+  A slow submission no longer triggers a separate five-second timeout.
+- Rebuild Dolphin to verify speed changes under settings contention.
+  The host retries the readback within the original operation deadline
+  and sends the speed change only once.
 - Update the PC-98 MAME plugin with the bridge. A frame halt now exposes
   stable registers even before the next instruction callback. New pairs
   stage device state in one stream while preserving the named ZIP entries.
