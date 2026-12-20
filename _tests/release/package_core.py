@@ -23,6 +23,36 @@ def run(*args, **kwargs):
     return subprocess.check_output(args, text=True, encoding="utf-8", **kwargs).strip()
 
 
+def check_registration(root, env):
+    """Check the packaged scripts without registering servers or using caller paths."""
+    env = dict(env, EMUCAP_REGISTER_DRY_RUN="1", EMUCAP_REPO_ROOT=str(root))
+    for key in ("EMUCAP_EXPORT_ROOT", "EMUCAP_MEMORY_IMPORT_ROOT"):
+        env.pop(key, None)
+    suffix = ".exe" if os.name == "nt" else ""
+    bindir = root / "target/release"
+    if suffix:
+        # A legacy console code page can replace characters with '?' before
+        # Python receives the pipe. Keep paths out of the PowerShell source.
+        output = run("pwsh", "-NoProfile", "-NonInteractive", "-Command", """
+            $ErrorActionPreference = 'Stop'
+            $previous = [Console]::OutputEncoding
+            try {
+                [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+                & (Join-Path $env:EMUCAP_REPO_ROOT 'tools/register-codex-mcp.ps1')
+            } finally {
+                [Console]::OutputEncoding = $previous
+            }
+        """, env=env)
+    else:
+        output = run("sh", str(root / "tools/register-codex-mcp.sh"), env=env)
+    registered = [Path(line.split("->", 1)[1].strip())
+                  for line in output.splitlines() if "->" in line]
+    assert len(registered) == 2, output
+    for name, actual in zip(CORE[1:3], registered):
+        # PowerShell resolves Windows short names and case; compare file identity.
+        assert (bindir / (name + suffix)).samefile(actual), output
+
+
 def smoke(root, version, revision, scratch):
     suffix = ".exe" if os.name == "nt" else ""
     bindir = root / "target/release"
@@ -30,15 +60,7 @@ def smoke(root, version, revision, scratch):
                EMUCAP_EMU_HOME=str(scratch / "home"), EMUCAP_TRACK_ROOT=str(scratch / "track"),
                EMUCAP_REPO_ROOT=str(root))
     env.pop("EMUCAP_BROKER", None)
-    script = root / "tools" / ("register-codex-mcp.ps1" if suffix else "register-codex-mcp.sh")
-    command = ["pwsh", "-NoProfile", "-File"] if suffix else ["sh"]
-    output = run(*command, str(script), env=env)
-    registered = [Path(line.split("->", 1)[1].strip())
-                  for line in output.splitlines() if "->" in line]
-    assert len(registered) == 2, output
-    for name, actual in zip(CORE[1:3], registered):
-        # PowerShell resolves Windows short names and case; compare file identity.
-        assert (bindir / (name + suffix)).samefile(actual), output
+    check_registration(root, env)
     assert "Usage:" in run(str(bindir / ("emucap" + suffix)), "--help", env=env)
     evidence = {"emucap": {"help": "passed"}}
     for name in CORE[1:3]:
