@@ -38,9 +38,13 @@ pub(crate) fn marked_output_path(
     slot: &emucap::mcp_files::McpExportSlot,
     adapter: Option<&str>,
 ) -> Result<String, LinkError> {
-    // MinGW libstdc++ does not consider a verbatim drive path absolute.
+    // MinGW's filesystem code can treat a verbatim drive path as relative.
+    // Both the pending save and the calibrated output use this pinned slot.
     #[cfg(windows)]
-    if matches!(adapter, Some("flycast-native" | "flycast")) {
+    if matches!(
+        adapter,
+        Some("flycast-native" | "flycast" | "dolphin-native" | "dolphin")
+    ) {
         let path = slot.windows_drive_path().map_err(save_export_error)?;
         return Ok(path.display().to_string());
     }
@@ -234,6 +238,37 @@ pub async fn save(
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn marked_exports_use_the_admitted_drive_path_for_mingw_producers() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("저장 상태");
+    std::fs::create_dir(&parent).unwrap();
+    let exports = emucap::mcp_files::McpExportRoot::open(&parent).unwrap();
+    for adapter in ["dolphin-native", "dolphin", "flycast-native", "flycast"] {
+        for step in ["pending", "calibrated"] {
+            let leaf = format!("{adapter}-{step}.bin");
+            let slot = exports.admit_new_file(parent.join(&leaf)).unwrap();
+            let native = marked_output_path(&slot, Some(adapter)).unwrap();
+            assert!(!native.starts_with(r"\\?\"));
+            let path = std::path::Path::new(&native);
+            assert!(path.is_absolute());
+            assert_eq!(path.file_name().unwrap(), leaf.as_str());
+            assert_eq!(
+                marked_output_path(&slot, None).unwrap(),
+                slot.path().display().to_string()
+            );
+            assert_eq!(
+                marked_output_path(&slot, Some("pcsx2")).unwrap(),
+                slot.path().display().to_string()
+            );
+            std::fs::write(path, b"first").unwrap();
+            assert_eq!(std::fs::read(slot.path()).unwrap(), b"first");
+            assert!(marked_output_path(&slot, Some(adapter)).is_err());
         }
     }
 }
