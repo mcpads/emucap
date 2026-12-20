@@ -124,8 +124,9 @@ them (see the composition section below).
   advance uses `step`, which returns the guest frozen; adapter free-running frame waits are
   compatibility wire operations and are not exposed to MCP agents.
   `tap` holds one or more buttons together for `press_frames`, releases them, advances
-  `after_frames`, and returns frozen. This covers short presses and long holds. A
-  real-time pulse that leaves the guest running is available only as the explicitly named
+  `after_frames`, and returns frozen. For advertised poll timing, replace both frame fields with
+  `timing={"unit":"input_polls","press":2,"after":1}` to hold for two polls and advance one after release.
+  A real-time pulse that leaves the guest running is available only as the explicitly named
   `pulse_while_running` operation in the debug drawer when the runtime supports it.
 - **Tracking MCP** (`emucap-track-mcp`) — the experiment ledger (`.emucap/`).
   Starts (`run_start`), records (`log_*`), and queries (`query_runs` /
@@ -218,6 +219,9 @@ For several memory ranges, pause a running guest and use advertised `read_memory
 describe `debug`, query `execution_speed` with `{}`, then set an advertised rate: `limited` with
 percent (100 = normal), or `unlimited` with mode only. Check the returned policy and state.
 
+For MCP 2025-11-25 clients, read object results from `structuredContent` and parse
+top-level arrays such as disassembly from the first text block as JSON.
+
 ### 3b. Three tiers, composed by the agent
 
 Three tiers work together but stay independent (analogy: ② Tracking MCP is
@@ -237,9 +241,10 @@ The two MCPs never call each other — **the agent composes them**:
   `get_rom_info` (`.rom_sha1`) and pass it unchanged to the Tracking MCP's
   `run_start(rom_sha1=…)`. Managed descriptor media bind a pre-launch `content_identity` to the
   entry and every loader-declared member before execution; the compatibility `rom_sha1` slot carries
-  that SHA-256 identity. Never identify composite media by hashing only its descriptor. Passing
-  `connection_ref` (the Control MCP `status` connection name, or `"port:N"`)
-  auto-finalizes the previous unfinished run on that connection.
+  that SHA-256 identity. Reuse the same `connection_ref` and `rom_sha1` to resume an unfinished
+  run (`resumed:true`). Use `status.emulator_identity.name` or `port:N` with the actual listening
+  port as the connection reference. Starting a different ROM on that connection closes the
+  previous run as `aborted`. To select a running experiment by ID, use `run_resume(run_id)`.
 - **Keep returned identities opaque**: pass `rom_sha1`, `run_id`, and `finding_id`
   back unchanged. Managed identifiers contain only ASCII letters and digits joined by
   single hyphens; path syntax, dots, underscores, and platform-reserved device names are
@@ -265,38 +270,36 @@ The two MCPs never call each other — **the agent composes them**:
 
 ### 4. First run (the agent starts with bootstrap)
 
-Install the selected native emulator package below, then use managed launch.
-`bootstrap(include=["installation"])` reports the resolved paths and missing runtime inputs.
+Call Control `bootstrap()` and follow `entry.primary_action`. The response includes the
+bound `listener.port`, supported system IDs, catalog revision and managed runtime count.
+Request `include=["systems"]` for routing or `include=["installation"]` for paths and prerequisites.
 
-Every emucap task starts with `bootstrap`. Ask the agent to "call emucap
-`bootstrap`", and its compact response returns `listener.port`, system IDs, a
-catalog revision, and questions about what to bring up. The full routing catalog
-is available through `bootstrap(include=["systems"])`; build and runtime paths
-through `bootstrap(include=["installation"])`. The compact response includes a live managed-runtime
-count; request `bootstrap(include=["runtimes"])` only when continuing an existing generation. An
-available entry supplies the exact arguments for `reattach`, so a client without a stable host
-session ID can resume a returned lease without editing runtime files. Then
-`launch_plan(content_path, system?)` returns the validated MCP `launch` tool
-arguments. The agent calls `launch`, which waits for adapter readiness, and
-verifies the resulting live and runtime identities with `status`. Launcher
-scripts are developer entry points, not an alternative managed lifecycle.
+- **Continue a session.** Use `bootstrap(include=["runtimes"])` and pass the selected
+  available entry's exact arguments to `reattach`.
+- **Start a session.** Call `launch_plan` with `content_path` and, if needed, `system`.
+  Once the plan is ready, pass its launch arguments to managed `launch`. After the adapter
+  connects, check the emulator identity and runtime binding with full `status`.
 
 Managed CUE, GDI, CCD, TOC, and M3U entries are closed media graphs. Selecting a descriptor authorizes
-only that entry. `launch_plan` returns `review_input` with the exact relative member names before it
-reads their metadata, content, or hashes; review each name and echo only the server-produced
-`indirect_media_approval`. Nested M3U descriptors may require another review frontier. References
-must remain portable and below the entry directory and resolve to real regular files without
+only that entry. When `launch_plan` returns `next_action.kind=review_input`, check every
+relative name in `next_action.review` against the selected media. Once confirmed, call
+`launch_plan` again with `next_action.then_call.arguments` unchanged. This passes the server's
+`indirect_media_approval` before it reads the members' metadata or contents. Repeat for each
+nested M3U review. References must remain portable and below the entry directory and resolve to real regular files without
 symlinks. Planning and launch fail before emulator startup when review or graph validation fails.
 `content_identity_binding: "prelaunch"` describes the resulting identity; it is not a claim that a
 mutable source path was snapshotted or that the emulator consumed every byte.
 
-An ordinary launch can return while the guest is already running. If the first follow-up action
-must not inherit network or agent delay as guest time, request `start_frozen: true`; a supported
-launcher succeeds only after the adapter is connected at a frozen guest boundary. This controls
-post-launch guest time, not power-on RAM, RTC, saves, or other initial conditions. A live-advertised
-`execution_profile: "repeatable"` is the separate opt-in for those producer-owned conditions, and
-`record_window(require_repeatable: true)` fails before reset, input, or guest advance unless the
-selected recording origin is eligible.
+For a paused first observation, request `start_frozen: true` and verify `state=frozen`.
+For repeatable initial conditions such as RAM and RTC, also select
+`execution_profile: "repeatable"` when advertised. To require a repeatable recording
+origin, set `require_repeatable: true` in the `record_window` arguments.
+
+For `debug` and `pointer`, call `operation="describe"` first. Pass the selected operation's
+inputs in `arguments` and its tool's returned `capability_revision` as `known_capability_revision`.
+For example, when listed, query pacing with
+`debug(operation="execution_speed", arguments={}, known_capability_revision=revision)`.
+
 For Mesen SNES, refreshing the isolated runtime preserves the ordinary profile's battery saves and
 other portable data. Its repeatable profile uses a separate disposable portable root, so obtaining
 fresh initial conditions never deletes the ordinary profile's data or the user's standard Mesen
@@ -315,11 +318,10 @@ A full connected `status` returns `capability_revision`. Pass it back as
 catalog while retaining current execution, continuity, generation, and
 ownership state.
 
-When that full status includes `recording_capability`, the debug `record_window`
-operation can own a
-finite guest-frame interval without making agent or network latency part of guest
-time. Give it an existing absolute `output_root` in the current workspace and a
-frame count; it returns with the emulator frozen plus a validated bundle path and
+When full `status` includes `recording_capability`, use the `record_window` operation in
+`debug` to capture a fixed frame interval independent of client latency. Supply a frame
+count and the absolute path of an existing directory under `EMUCAP_EXPORT_ROOT` as
+`output_root`. The operation returns frozen with a verified bundle path and
 manifest hash. The live capability is the authority for event classes and limits.
 Optional origin, input movie, and event-stop arguments are valid only when that exact capability
 advertises them; omitting them retains the bounded next-frame behavior.
@@ -524,6 +526,8 @@ The emucap patches provide native control while the guest is halted.
   → `adapters/xemu/README.md`
 
 ## Known issues
+
+See [Windows notes](CHANGELOG.md#known-issues-on-windows) for PSP startup and Xbox replay.
 
 On Windows, DeSmuME may intermittently time out while verifying a halt, and MAME
 PC-98 may time out when restoring a state. If this occurs, preserve the checkpoint,

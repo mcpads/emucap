@@ -111,8 +111,9 @@ emucap은 **두 MCP**로 나뉘어 있고 **둘 다 등록한다** — 에이전
   돌아오는 `step`을 사용한다. 어댑터의 free-running frame wait는 호환용 wire 동작으로만 남고 MCP
   에이전트에게는 노출하지 않는다.
   `tap`은 하나 이상의 버튼을 `press_frames` 동안 함께 누르고 해제한 뒤, `after_frames`만큼
-  진행하고 frozen으로 끝난다. 짧은 누름과 길게 누르기 모두 이 방식으로 처리한다. Guest가 계속
-  실행되는 실시간 pulse는 runtime이 지원할 때만 디버그 서랍의 `pulse_while_running`으로 명시적으로 연다.
+  진행하고 frozen으로 끝난다. 입력 폴링 단위를 지원하면 두 프레임 인자 대신
+  `timing={"unit":"input_polls","press":2,"after":1}`을 써서 두 번의 폴링 동안 누르고 해제 후 한 번 더 진행한다.
+  Guest가 계속 실행되는 실시간 pulse는 runtime이 지원할 때만 디버그 서랍의 `pulse_while_running`으로 명시적으로 연다.
 - **추적 MCP**(`emucap-track-mcp`) — 실험 원장(`.emucap/`). run을 시작(`run_start`)·기록(`log_*`)·
   질의(`query_runs`/`compare_runs`/`summarize_runs`)한다. **에뮬레이터를 모른다**(emulator-less). 제어
   MCP에 *얹혀* 실험을 남기는 add-on이라, 켜지 않아도 제어 MCP는 그대로 동작한다.
@@ -190,6 +191,9 @@ admission 검사를 유지하되 이 local same-user 경계를 pathname으로 �
 `CORE-BUILD.json` 소스 커밋 또는 소스 빌드의 대상 커밋과 비교한다. 도구 목록이나 식별자가
 다르면 등록된 실행 파일 경로를 확인하고 선택한 릴리스 바이너리에 재연결한다.
 
+MCP 2025-11-25 클라이언트는 객체 결과를 `structuredContent`에서 읽는다.
+디스어셈블리처럼 최상위 값이 배열이면 첫 텍스트 블록을 JSON으로 읽는다.
+
 ### 3b. 3계층과 에이전트 조립
 
 세 계층이 조화를 이루되 서로 독립이다(비유: ②추적 MCP는 MLflow, ①제어 MCP는 TensorFlow):
@@ -205,9 +209,10 @@ admission 검사를 유지하되 이 local same-user 경계를 pathname으로 �
   MCP의 `run_start(rom_sha1=…)`에 그대로 넘긴다. 관리형 descriptor media는 에뮬레이터 시작 전에
   진입 파일과 loader가 선언한 모든 파일을 pre-launch `content_identity`로 묶으며, 호환용 `rom_sha1`에는
   그 SHA-256 식별자를 담는다.
-  복합 미디어의 설명 파일만 따로 해시해서는 안 된다.
-  `connection_ref`(제어 MCP `status`의 연결 이름 또는 `"port:N"`)를 함께 넘기면 같은 연결의 직전
-  미종료 run이 자동 마감된다.
+  같은 `connection_ref`와 `rom_sha1`을 넘기면 진행 중인 실험을 이어간다(`resumed:true`).
+  `connection_ref`에는 `status.emulator_identity.name` 또는 실제 수신 포트를 넣은 `port:N`을 쓴다.
+  같은 연결에서 다른 ROM으로 시작하면 이전 실험은 `aborted`로 종료된다.
+  진행 중인 실험을 ID로 선택하려면 `run_resume(run_id)`를 쓴다.
 - **반환된 식별자는 그대로 사용**: `rom_sha1`, `run_id`, `finding_id`를 경로나 별도 이름으로
   가공하지 않는다. 관리 식별자는 영문·숫자를 단일 하이픈으로만 연결하며 경로 문법, 점, underscore는
   물론 플랫폼 예약 장치명도 파일시스템 접근 전에 거부한다.
@@ -229,36 +234,35 @@ admission 검사를 유지하되 이 local same-user 경계를 pathname으로 �
 
 ### 4. 첫 동작 (에이전트가 bootstrap으로 시작)
 
-아래 절차로 선택한 네이티브 에뮬레이터를 설치한 뒤 managed launch로 진행한다.
-`bootstrap(include=["installation"])`에서 확인된 경로와 빠진 실행 준비물을 확인한다.
+제어 MCP의 `bootstrap()`을 호출하고 `entry.primary_action`을 따른다. 기본 응답에는 실제로 할당된
+`listener.port`, 지원 시스템 ID, 카탈로그 버전, 관리 중인 런타임 수가 들어 있다.
+시스템별 실행 방법은 `include=["systems"]`, 설치 경로와 준비물은 `include=["installation"]`으로 조회한다.
 
-모든 emucap 작업은 `bootstrap`으로 시작한다. 에이전트에게 "emucap `bootstrap`을 호출해줘"라고
-하면, 기본 응답이 `listener.port`·system ID·catalog revision·그리고 무엇을 켤지 물어볼 질문을
-간결하게 돌려준다. 전체 routing catalog는 `bootstrap(include=["systems"])`, build/runtime 경로는
-`bootstrap(include=["installation"])`으로 명시적으로 요청한다. 기본 응답은 살아 있는 managed runtime
-개수만 포함한다. 기존 generation을 이어갈 때만 `bootstrap(include=["runtimes"])`을 요청하면,
-stable host session ID가 없는 client도 반환된 lease의 exact `launch_id`로 `reattach`할 수 있다. runtime
-파일을 직접 편집할 필요가 없다. 이후
-`launch_plan(content_path, system?)`이 검증된 MCP `launch` 도구 인자를 돌려준다.
-에이전트는 adapter readiness까지 기다리는 `launch`를 호출한 뒤 `status`로 live identity와 runtime
-identity를 확인한다. Launcher script는 개발자용 진입점이지 managed lifecycle의 대체 경로가 아니다.
+- **기존 세션 이어가기** — `bootstrap(include=["runtimes"])`에서 다시 연결할 수 있는 항목을
+  선택하고 해당 항목의 인자를 그대로 `reattach`에 넘긴다.
+- **새 세션 시작하기** — `launch_plan`에 `content_path`와 필요할 경우 `system`을 넘긴다.
+  준비가 끝나면 반환된 실행 인자로 `launch`를 호출한다. 어댑터가 연결되면 전체 `status`에서
+  에뮬레이터와 관리 중인 런타임이 선택한 대상과 일치하는지 확인한다.
 
 관리형 CUE·GDI·CCD·TOC·M3U는 닫힌 미디어 그래프다. Descriptor를 선택하면 그 진입 파일 하나만
-읽도록 허용된다. `launch_plan`은 간접 파일의 metadata·내용·해시를 읽기 전에 정확한 상대 경로를
-`review_input`으로 반환한다. 각 이름이 선택한 미디어에 속하는지 검토한 뒤 서버가 만든
-`indirect_media_approval`을 그대로 되돌려 보낸다. 중첩 M3U는 다음 descriptor frontier를 한 번 더
-검토할 수 있다. 참조는 이식 가능한 상대 경로이고 진입 파일 디렉터리 아래의 symlink가 아닌 실제
+읽도록 허용된다. `launch_plan`의 `next_action.kind`가 `review_input`이면 `next_action.review`에
+나온 각 상대 경로가 선택한 미디어에 속하는지 확인한다. 확인이 끝나면
+`next_action.then_call.arguments`를 그대로 넘겨 `launch_plan`을 다시 호출한다. 이때 서버가 만든
+`indirect_media_approval`이 전달된 뒤에 파일 정보와 내용을 읽는다. 중첩 M3U는 새 목록이 나올 때마다
+같은 절차를 거친다. 참조는 이식 가능한 상대 경로이고 진입 파일 디렉터리 아래의 symlink가 아닌 실제
 일반 파일이어야 한다. 검토나 그래프 검증이 실패하면 에뮬레이터 시작 전에 거부된다.
 `content_identity_binding: "prelaunch"`는 이 identity가 mutable source의 snapshot이나 실제 loader
 소비 증명이 아님을 밝힌다.
 
-일반 launch는 guest가 이미 실행 중인 상태로 반환할 수 있다. 첫 후속 동작에 네트워크·에이전트 지연이
-guest time으로 섞이면 안 될 때는 `start_frozen: true`를 요청한다. 지원하는 launcher는 adapter가
-frozen guest 경계에 연결된 뒤에만 성공한다. 이는 launch 이후 guest time을 닫는 계약이며 power-on RAM,
-RTC, save 같은 초기 조건의 동일성을 뜻하지 않는다. 그러한 producer-owned 조건은 live capability가
-광고하는 `execution_profile: "repeatable"`을 별도로 선택하며,
-`record_window(require_repeatable: true)`는 선택한 recording origin이 해당 조건을 지원하지 않으면 reset,
-input, guest advance 전에 거부한다.
+실행 직후 멈춘 상태에서 관찰하려면 `start_frozen: true`를 요청하고 `state=frozen`을 확인한다.
+RAM과 RTC 등 초기 조건도 재현하려면 지원하는 환경에서 `execution_profile: "repeatable"`을 함께
+선택한다. 재현 가능한 시작점에서만 기록하려면 `record_window` 인자에 `require_repeatable: true`를 넣는다.
+
+`debug`와 `pointer`는 먼저 `operation="describe"`로 조회한다. 선택한 작업의 입력은 `arguments`에,
+해당 도구가 반환한 `capability_revision`은 `known_capability_revision`에 넣는다.
+예를 들어 `execution_speed`가 목록에 있으면 다음과 같이 현재 실행 속도를 조회한다.
+`debug(operation="execution_speed", arguments={}, known_capability_revision=revision)`.
+
 Mesen SNES의 격리 runtime을 갱신할 때는 일반 profile의 battery save와 portable data를 보존한다.
 Repeatable profile은 별도의 폐기 가능한 portable root를 사용하므로, 깨끗한 초기 조건을 만들기 위해
 일반 profile이나 사용자의 표준 Mesen 저장을 삭제하지 않는다. Mednafen Mega Drive도 별도의 폐기 가능한
@@ -275,10 +279,10 @@ MCP 세션이 끝날 때 반환된다.
 `known_capability_revision`으로 보내면 capability catalog가 바뀌지 않았을 때 그 묶음만 생략하고,
 현재 execution·continuity·generation·ownership 상태는 계속 반환한다.
 
-전체 status에 `recording_capability`가 있을 때는 debug `record_window` operation이 에이전트·네트워크 지연을 guest
-time에 섞지 않고 유한한 guest-frame 구간을 소유할 수 있다. 현재 workspace 안의 기존 absolute
-`output_root`와 frame 수를 주면 emulator를 frozen으로 되돌리고 검증된 bundle path와 manifest hash를
-반환한다. event class와 limit의 권위는 live capability다. 지원하지 않는 adapter는 hook을 설치하거나
+전체 `status`에 `recording_capability`가 있으면 `debug`의 `record_window`로 통신 지연의 영향 없이
+지정한 프레임 구간을 기록할 수 있다. 프레임 수와 함께 `EMUCAP_EXPORT_ROOT` 아래에 이미 있는
+디렉터리의 절대 경로를 `output_root`로 넘긴다. 기록이 끝나면 에뮬레이터가 멈추고 검증된 번들 경로와
+매니페스트 해시를 반환한다. event class와 limit의 권위는 live capability다. 지원하지 않는 adapter는 hook을 설치하거나
 guest를 진행하지 않고 거부한다. 선택적 origin·입력 무비·event stop도 그 exact capability가 광고할
 때만 쓸 수 있으며, 생략하면 기존 next-frame bounded 동작을 유지한다.
 현재 유지보수 Mesen SNES는 PPU 프레임 정지의 CPU 실행 중간 상태를 직렬화할 수 없어 `state_load` origin을
@@ -447,6 +451,8 @@ emucap 패치는 guest가 정지한 상태에서도 네이티브 제어 요청�
   launch bridge.
 
 ## 알려진 문제
+
+PSP 시작과 Xbox 재생 관련 증상은 [Windows 변경 로그](CHANGELOG.md#known-issues-on-windows)를 참고한다.
 
 Windows에서 DeSmuME의 정지 확인이나 MAME PC-98의 상태 복원이 간헐적으로 시간 초과될 수 있다.
 해당 증상이 나타나면 체크포인트를 보존하고 `status`와 `get_failure_context()`를 확인한 뒤

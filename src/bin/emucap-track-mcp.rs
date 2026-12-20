@@ -256,21 +256,21 @@ Pass `get_rom_info.rom_sha1` unchanged from Control to `run_start` and ROM-scope
 
 An optional `connection_ref` associates a run with `status.emulator_identity.name` or `"port:" + status.listening_port`.
 
-Start with `bootstrap` to inspect `ledger_path`, its source and any fallback warning. Storage uses `EMUCAP_TRACK_ROOT`, otherwise the nearest Git repository's `.emucap`, otherwise the current directory's `.emucap`. Keep one writer per live ledger and give concurrent broker sessions separate roots. Transfer writer ownership before using another writer on that ledger.
+Start with `bootstrap` to confirm `ledger_path` and its source. Keep one writer per ledger. Give concurrent broker sessions separate `EMUCAP_TRACK_ROOT` directories.
 
 ## Run lifecycle
 
-`run_start` selects an active run. For the same connection and ROM it resumes an unfinished run with `resumed:true`; a different ROM supersedes that connection's unfinished run. After reconnect, use `run_resume(run_id)` to reselect a stored running run.
+`run_start` selects an active run. Reuse `connection_ref` and `rom_sha1` to resume an unfinished run (`resumed:true`). Changing ROMs on that connection supersedes the previous run. After reconnect, use `run_resume(run_id)` to reselect a stored running run.
 
-Logging and reproduction updates require an active run; `log_finding` also accepts an explicit ROM identifier. Use `run_finish` when work on that run has ended, and resume work that will continue.
+Logging and reproduction updates require an active run; `log_finding` also accepts an explicit ROM identifier. Use `run_finish` when the experiment ends.
 
 ## Evidence and queries
 
 Record relevant Control mutations explicitly with `log_intervention`. Use `log_metric` for numeric observations and `log_gate` for machine or judgment evidence; an omitted `passed` means pending. `log_artifact` registers an existing file below `EMUCAP_MEMORY_IMPORT_ROOT` and computes its SHA-256 from an authorized open handle. `set_reproduction` sets the base and movie reference from which reproduction status is derived. Promote a finding after its claim is confirmed.
 
-Use run queries, comparisons and summaries to inspect stored evidence, then assess the outcome against the experiment's criteria. Query results report skipped corrupt records. A resource_limit error means the complete scan or result exceeded its budget; use known record identifiers or partition the ledger. Missing runs and malformed identifiers have distinct structured errors.
+Use queries, comparisons and summaries to assess results against the experiment's criteria. Check skipped records for coverage. On `resource_limit`, query by ID or partition the ledger.
 
-For large query or summary results, use `output_path` only when `EMUCAP_EXPORT_ROOT` is configured. The destination must be a fresh leaf under an existing parent inside that root; otherwise omit `output_path` for an inline result. Produce emulator artifacts through Control and register the resulting files here."#;
+Results are inline by default. For large results, set `output_path` to a fresh file under an existing parent in `EMUCAP_EXPORT_ROOT`. Produce emulator artifacts through Control and register them here."#;
 
 // ── 도구 구현 ────────────────────────────────────────────────────────────────
 
