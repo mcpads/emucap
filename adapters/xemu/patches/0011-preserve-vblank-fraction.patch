@@ -1,3 +1,5 @@
+diff --git a/hw/xbox/nv2a/nv2a.c b/hw/xbox/nv2a/nv2a.c
+index 98c4d7c83cc4c986e558ceb8a85df1e58f4ef0c4..292ecca8f25d24e1689d5feb0c9e4204f3aee526 100644
 --- a/hw/xbox/nv2a/nv2a.c
 +++ b/hw/xbox/nv2a/nv2a.c
 @@ -24,7 +24,8 @@
@@ -10,7 +12,7 @@
  
  void nv2a_update_irq(NV2AState *d)
  {
-@@ -220,7 +221,10 @@
+@@ -227,7 +228,10 @@ static void nv2a_vblank_on_cpu(CPUState *cpu, run_on_cpu_data data)
  
  static void nv2a_vblank_arm(NV2AState *d)
  {
@@ -22,8 +24,8 @@
      timer_mod_ns(d->vblank_timer, d->vblank_deadline);
  }
  
-@@ -482,10 +486,15 @@
-     NV2AState *d = opaque;
+@@ -502,10 +506,15 @@ static int nv2a_post_load(void *opaque, int version_id)
+     d->pgraph.vsh_carry_cache_dirty = true;
      int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
  
 +    if (d->vblank_fraction >= NV2A_VBLANK_HZ) {
@@ -39,7 +41,7 @@
          nv2a_vblank_arm(d);
      }
      qatomic_set(&d->pgraph.flush_pending, true);
-@@ -509,6 +518,7 @@
+@@ -529,6 +538,7 @@ static const VMStateDescription vmstate_nv2a_vblank = {
      .minimum_version_id = 1,
      .fields = (const VMStateField[]) {
          VMSTATE_INT64(vblank_deadline, NV2AState),
@@ -47,9 +49,11 @@
          VMSTATE_TIMER_PTR(vblank_timer, NV2AState),
          VMSTATE_END_OF_LIST()
      }
+diff --git a/hw/xbox/nv2a/nv2a_int.h b/hw/xbox/nv2a/nv2a_int.h
+index 35d2e5af8529aea674f630769634ac8c698719da..6ed276e512f5bcf8aca09b1fe943eefa2a7eec72 100644
 --- a/hw/xbox/nv2a/nv2a_int.h
 +++ b/hw/xbox/nv2a/nv2a_int.h
-@@ -80,6 +80,7 @@
+@@ -80,6 +80,7 @@ typedef struct NV2AState {
      /* Guest vblank on the running virtual clock. */
      QEMUTimer *vblank_timer;
      int64_t vblank_deadline;

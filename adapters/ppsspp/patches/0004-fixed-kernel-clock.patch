@@ -1,17 +1,17 @@
 diff --git a/Core/HLE/sceRtc.cpp b/Core/HLE/sceRtc.cpp
-index 1df8baa9fe645ac6ea628bd9b603613ac86c7e16..43cd81b1865b9384be072e85f9b1fcce8c0f3c0c 100644
+index 829e69ddb631714d235b5cd59a790d585ebc8445..a03157ee77c2b8e4bb30f3c2df5ca23902d2078a 100644
 --- a/Core/HLE/sceRtc.cpp
 +++ b/Core/HLE/sceRtc.cpp
-@@ -42,6 +42,7 @@
+@@ -44,6 +44,7 @@
  #include "Core/MemMapHelpers.h"
  
  #include "Core/HLE/sceKernel.h"
 +#include "Core/HLE/sceKernelTime.h"
  #include "Core/HLE/sceRtc.h"
  
- #ifdef HAVE_LIBNX
-@@ -165,6 +166,8 @@ void __RtcInit()
- 		g_Config.iTimeZone = 0;
+ #if PPSSPP_PLATFORM(SWITCH)
+@@ -167,6 +168,8 @@ void __RtcInit()
+ 		g_Config.iTimeZoneOffset = 0;
  		g_Config.bDayLightSavings = false;
  		rtcBaseTime.tv_sec = fixedRtcSeconds;
 +		// Kernel time initializes before the RTC and has its own libc base.
@@ -19,7 +19,7 @@ index 1df8baa9fe645ac6ea628bd9b603613ac86c7e16..43cd81b1865b9384be072e85f9b1fcce
  	} else {
  		timeval tv;
  		gettimeofday(&tv, nullptr);
-@@ -182,10 +185,13 @@ void __RtcDoState(PointerWrap &p)
+@@ -184,10 +187,13 @@ void __RtcDoState(PointerWrap &p)
  		return;
  
  	Do(p, rtcBaseTime);

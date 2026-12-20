@@ -151,7 +151,7 @@ pub(in crate::pc98_bridge) fn open_pc98_state_archive(
                 "Zip64 PC-98 state archives are not supported".into(),
             ));
         }
-        // zip-rs retries an older EOCD whenever parsing this selected central directory fails.
+        // zip-rs can retry an older EOCD after some central directory parse errors.
         // PC-98 state bundles are produced without central extra fields or encryption, so reject
         // both before invoking that fallback-capable parser. In particular, malformed Zip64/AES
         // extras and method 99 must not make an earlier, unbounded directory authoritative.
@@ -206,10 +206,8 @@ pub(in crate::pc98_bridge) fn open_pc98_state_archive(
         }
     }
 
-    // Parse metadata from only the selected, bounded central directory and a synthetic EOCD. The
-    // dependency's ordinary reader retries older EOCDs after any directory parse error; this view
-    // contains no earlier EOCD, so such an error is terminal instead of selecting attacker-chosen
-    // metadata outside the admitted directory.
+    // Use only the bounded central directory and a synthetic EOCD. This prevents the reader
+    // from retrying an earlier directory outside the admitted range on a parse error.
     let mut metadata_view = central_directory;
     metadata_view.extend_from_slice(&EOCD_SIGNATURE);
     metadata_view.extend_from_slice(&0u16.to_le_bytes());
@@ -488,11 +486,14 @@ pub(in crate::pc98_bridge) fn extract_save_items<R: Read + Seek>(
             "unsupported PC-98 save item directory: {directory}"
         )));
     }
-    let names = archive
-        .file_names()
-        .filter(|name| name.starts_with(&format!("{SAVE_ITEMS_DIR}/")))
-        .map(str::to_string)
-        .collect::<Vec<_>>();
+    let prefix = format!("{SAVE_ITEMS_DIR}/");
+    let mut names = Vec::new();
+    for name in archive.file_names() {
+        let name = name?;
+        if name.starts_with(&prefix) {
+            names.push(name.into_owned());
+        }
+    }
     if names.len() > MAX_SAVE_ITEM_MEMBERS {
         return Err(BridgeError::BadParams(format!(
             "PC-98 save item count exceeds {MAX_SAVE_ITEM_MEMBERS}"

@@ -4,7 +4,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 root = Path(__file__).resolve().parents[2]
-source = root / 'adapters/openmsx/work/openmsx-21.0/src/main.cc'
+source = root / 'adapters/openmsx/work/openmsx-22.0/src/main.cc'
 text = source.read_text()
 start = text.index('static void EnableConsoleOutput()')
 end = text.index('\n#endif', start)

@@ -1,6 +1,23 @@
 use super::*;
 
 #[test]
+fn launch_and_irq3_require_qualified_patchsets() {
+    let current = include_str!("../../adapters/xemu/upstream.lock")
+        .lines()
+        .find_map(|s| s.strip_prefix("XEMU_PATCHSET_SHA256="))
+        .unwrap();
+    for pin in [current, PIC_IRQ3_PATCH] {
+        assert!(supported_patch(pin));
+        assert!(supports_pic_irq3(pin));
+    }
+    assert!(supported_patch(PATCH));
+    assert!(!supports_pic_irq3(PATCH));
+    let unknown = "0".repeat(64);
+    assert!(!supported_patch(&unknown));
+    assert!(!supports_pic_irq3(&unknown));
+}
+
+#[test]
 fn sha256_suffix_and_sibling_firmware_are_bound() {
     let bytes: Vec<_> = (0..512).map(|i| ((i * 17 + 11) % 251) as u8).collect();
     let machine = XemuMachineIdentity {

@@ -164,19 +164,21 @@ try {
     $VsWhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio/Installer/vswhere.exe"
     $MsBuild = $null
     if (Test-Path -LiteralPath $VsWhere) {
-        $MsBuild = (& $VsWhere -latest -products "*" -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\amd64\MSBuild.exe" | Select-Object -First 1)
+        $MsBuild = (& $VsWhere -latest -products "*" -version "[18.0,19.0)" -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\amd64\MSBuild.exe" | Select-Object -First 1)
     }
     if (-not $MsBuild) {
         $command = Get-Command msbuild -ErrorAction SilentlyContinue
         if ($command) { $MsBuild = $command.Source }
     }
-    if (-not $MsBuild) { throw "Visual Studio 2022 MSBuild was not found" }
+    if (-not $MsBuild -or (Get-Item -LiteralPath $MsBuild).VersionInfo.FileMajorPart -ne 18) {
+        throw "Mesen requires Visual Studio 2026 MSBuild with the MSVC v143 toolset"
+    }
 
     $DotNet = Get-Command dotnet.exe -ErrorAction SilentlyContinue
-    if (-not $DotNet) { throw ".NET 8 SDK was not found" }
-    $SdkLine = @(& $DotNet.Source --list-sdks | Where-Object { $_ -match '^8\.0\.' }) | Select-Object -Last 1
+    if (-not $DotNet) { throw ".NET 10 SDK was not found" }
+    $SdkLine = @(& $DotNet.Source --list-sdks | Where-Object { $_ -match '^10\.0\.[0-9]+ \[' }) | Select-Object -Last 1
     if (-not $SdkLine -or $SdkLine -notmatch '^(\S+) \[(.+)\]$') {
-        throw ".NET 8 SDK was not found through $($DotNet.Source)"
+        throw ".NET 10 SDK was not found through $($DotNet.Source)"
     }
     $SdkVersion = $Matches[1]
     $SdkBase = $Matches[2]
@@ -213,7 +215,7 @@ try {
 
     $Metadata = Join-Path $Binary.DirectoryName "emucap-mesen-build.json"
     # dotnet resolves global.json from the working directory, even for an
-    # absolute --project. Use the same .NET 8 SDK as the native solution.
+    # absolute --project. Use the same .NET 10 SDK as the native solution.
     Push-Location -LiteralPath (Join-Path $Source "UI")
     try {
         $SelectedSdk = & $DotNet.Source --version

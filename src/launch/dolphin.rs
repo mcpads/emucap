@@ -177,26 +177,26 @@ pub fn require_compatible_build(root: &Path, binary: &Path) -> std::io::Result<B
     let lock = std::fs::read_to_string(&lock_path)?;
     let expected_repo = lock_value(&lock, "DOLPHIN_REPO")
         .ok_or_else(|| patch_required("DOLPHIN_REPO missing from upstream.lock"))?;
-    let expected_commit = lock_value(&lock, "DOLPHIN_COMMIT")
-        .ok_or_else(|| patch_required("DOLPHIN_COMMIT missing from upstream.lock"))?;
     let expected_api = lock_value(&lock, "DOLPHIN_HOST_API")
         .and_then(|value| value.parse::<u32>().ok())
         .ok_or_else(|| patch_required("DOLPHIN_HOST_API invalid in upstream.lock"))?;
-    let expected_patchset = lock_value(&lock, "DOLPHIN_PATCHSET_SHA256")
-        .ok_or_else(|| patch_required("DOLPHIN_PATCHSET_SHA256 missing from upstream.lock"))?;
-    let compatible_patch = if metadata.host_api == expected_api {
-        Some(expected_patchset)
+    // Older host APIs were built on 2609a. Their digests are only valid
+    // together with the source revision used to produce those builds.
+    let prefix = if metadata.host_api == expected_api {
+        "DOLPHIN".to_owned()
     } else if metadata.host_api < expected_api {
-        lock_value(
-            &lock,
-            &format!("DOLPHIN_API{}_PATCHSET_SHA256", metadata.host_api),
-        )
+        format!("DOLPHIN_API{}", metadata.host_api)
     } else {
-        None
+        return Err(patch_required("host API is newer than upstream.lock"));
+    };
+    let required = |field| {
+        let key = format!("{prefix}_{field}");
+        lock_value(&lock, &key)
+            .ok_or_else(|| patch_required(format!("{key} missing from upstream.lock")))
     };
     if metadata.upstream != expected_repo
-        || metadata.commit != expected_commit
-        || compatible_patch.as_ref() != Some(&metadata.patchset_sha256)
+        || metadata.commit != required("COMMIT")?
+        || metadata.patchset_sha256 != required("PATCHSET_SHA256")?
     {
         return Err(patch_required(format!(
             "build sidecar does not match {}",

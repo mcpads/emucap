@@ -1,6 +1,20 @@
+diff --git a/src/cpu/CPUCore.cc b/src/cpu/CPUCore.cc
+index fb4ac0cce0f1d22e8bd9e3031e77178bd486b9e8..2e505bda9b13c5f1152dc1225432a11943f97e3a 100644
+--- a/src/cpu/CPUCore.cc
++++ b/src/cpu/CPUCore.cc
+@@ -381,6 +381,7 @@ template<typename T> void CPUCore<T>::doReset(EmuTime time)
+ 	// able to reproduce this assert by recording and replaying using a
+ 	// single openMSX version.
+ 	T::setTime(time);
++	if constexpr (!T::IS_R800) emucapTrace.resetComplete(time.toUint64());
+ 
+ 	assert(NMIStatus == 0); // other devices must reset their NMI source
+ 	assert(IRQStatus == 0); // other devices must reset their IRQ source
+diff --git a/src/cpu/EmucapZ80Trace.hh b/src/cpu/EmucapZ80Trace.hh
+index 47982908d70f529497ce67a35cc5a63140bcee27..124aa9b01e108870cb1e3ca25c726790cbba6c7f 100644
 --- a/src/cpu/EmucapZ80Trace.hh
 +++ b/src/cpu/EmucapZ80Trace.hh
-@@ -30,6 +30,7 @@
+@@ -30,6 +30,7 @@ public:
  	};
  
  	void newEpoch() {
@@ -8,7 +22,7 @@
  		clear();
  		last = {};
  		ordinal = 0;
-@@ -104,14 +105,26 @@
+@@ -104,14 +105,26 @@ public:
  		}
  		return last;
  	}
@@ -37,7 +51,7 @@
  		return opening.text();
  	}
  	std::string finish() const {
-@@ -151,7 +164,8 @@
+@@ -151,7 +164,8 @@ private:
  	Fence last, opening, closing;
  	State state = State::IDLE;
  	unsigned capacity = 0;
@@ -47,28 +61,20 @@
  	uint8_t romMapper = 0;
  	uintptr_t romBase = 0;
  	size_t rawSize = 0, totalSize = 0;
---- a/src/cpu/CPUCore.cc
-+++ b/src/cpu/CPUCore.cc
-@@ -391,6 +391,7 @@
- 	// able to reproduce this assert by recording and replaying using a
- 	// single openMSX version.
- 	T::setTime(time);
-+	if constexpr (!T::IS_R800) emucapTrace.resetComplete((time - EmuTime::zero()).length());
- 
- 	assert(NMIStatus == 0); // other devices must reset their NMI source
- 	assert(IRQStatus == 0); // other devices must reset their IRQ source
+diff --git a/src/cpu/MSXCPU.cc b/src/cpu/MSXCPU.cc
+index 0b8afc15f8d4eddd20e0644a2d3d5dd9025ce413..18133d828e8540a18519a7de132ed82e3bce045d 100644
 --- a/src/cpu/MSXCPU.cc
 +++ b/src/cpu/MSXCPU.cc
-@@ -392,7 +392,7 @@
+@@ -392,7 +392,7 @@ void MSXCPU::TraceInfoTopic::execute(std::span<const TclObject> tokens, TclObjec
  	auto& trace = cpu.z80->emucapTrace;
- 	auto now = (cpu.z80->getCurrentTime() - EmuTime::zero()).length();
+ 	auto now = cpu.z80->getCurrentTime().toUint64();
  	if (tokens.size() >= 4 && (tokens[2] == "rom_info" || tokens[2] == "rom_part" ||
 -	                          tokens[2] == "start_rom")) {
 +	                          (tokens[2] == "start_rom" || tokens[2] == "start_reset_rom"))) {
  		auto* device = dynamic_cast<MSXRom*>(cpu.motherboard.findDevice(tokens[3].getString()));
  		if (!device || !device->emucapMapper()) throw CommandException("unsupported cartridge mapper");
  		const auto& rom = device->emucapRom();
-@@ -415,9 +415,9 @@
+@@ -415,9 +415,9 @@ void MSXCPU::TraceInfoTopic::execute(std::span<const TclObject> tokens, TclObjec
  				}
  				result = std::move(out); return;
  			}
@@ -80,7 +86,7 @@
  				trace.bindRom(rom.data().data(), raw, rom.size(), device->emucapMapper());
  				return;
  			}
-@@ -425,13 +425,16 @@
+@@ -425,13 +425,16 @@ void MSXCPU::TraceInfoTopic::execute(std::span<const TclObject> tokens, TclObjec
  		throw CommandException("invalid raw cartridge source or range");
  	}
  	if (tokens.size() == 3) {

@@ -48,7 +48,7 @@ override를 우선한다.
 [Visual C++ x64 재배포 패키지](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)가 필요하다.
 여기까지 끝나면 3단계로 진행한다. 컴파일러는 이후 선택한 어댑터가 요구할 때 준비한다.
 
-**소스 빌드:** 설치할 릴리스 태그 또는 개발 커밋을 체크아웃한다. Git, Rust 1.88 이상,
+**소스 빌드:** 설치할 릴리스 태그 또는 개발 커밋을 체크아웃한다. Git, Rust 1.89 이상,
 SQLite 번들 빌드용 C 컴파일러를 준비한다. macOS는 Xcode Command Line Tools, Linux는 배포판의
 C 빌드 도구, Windows는 MSVC C++ Build Tools를 사용한다. 저장소 루트에서 코어와 어댑터 호스트를 빌드한다.
 
@@ -412,8 +412,7 @@ emucap 패치는 guest가 정지한 상태에서도 네이티브 제어 요청�
   RSP 상태는 이 profile의 범위가 아니다.
   → `adapters/mupen64plus/README.md`
 - **openMSX MSX profile** — `adapters/openmsx/build.sh`를 실행하고
-  `emucap-openmsx-bridge`를 빌드한다. 공식 launcher는 기록된 upstream compatibility backport와
-  emucap host patch를 적용해 만든 고정 openMSX 21.0 sidecar만 받아 emucap 소유 launch-generation
+  `emucap-openmsx-bridge`를 빌드한다. 공식 launcher는 emucap host patch를 적용해 만든 고정 openMSX 22.0 sidecar만 받아 emucap 소유 launch-generation
   `HOME`에서 실행하며 사용자의 emulator profile을 읽지 않는다. `msx`는 C-BIOS MSX2+,
   `msx1`·`msx2`·`msx2p`는 사용자가 제공한 실제 firmware
   profile이다. 카트리지 범위는 Z80 상태·명령 step, headless/visible exact frame step, 제한된

@@ -25,8 +25,7 @@ impl Inventory {
             let leaf = rest.rsplit('/').next().unwrap_or("");
             if leaf != "rom" && !rest.contains("/rom/") {
                 if let Some(id) = e.try_get_attribute("id")? {
-                    self.devices
-                        .push((path.len(), std::str::from_utf8(&id.value)?.to_owned()));
+                    self.devices.push((path.len(), id.value.into_owned()));
                 }
             }
             if let Some((_, field)) = rest.rsplit_once("/rom/") {
@@ -44,7 +43,7 @@ impl Inventory {
                             let a = e
                                 .try_get_attribute(key)?
                                 .context("missing IC18 window attribute")?;
-                            Ok(std::str::from_utf8(&a.value)?.to_owned())
+                            Ok(a.value.into_owned())
                         };
                         ensure!(
                             self.window
@@ -68,7 +67,7 @@ impl Inventory {
         }
         Ok(())
     }
-    pub fn text(&mut self, path: &str, bytes: &[u8]) -> Result<()> {
+    pub fn text(&mut self, path: &str, text: &str) -> Result<()> {
         if let Some((_, field)) = path
             .strip_prefix(DEVICES)
             .and_then(|s| s.rsplit_once("/rom/"))
@@ -78,16 +77,15 @@ impl Inventory {
                 "resolvedSha1" => &mut self.sha1,
                 "sha1" => {
                     ensure!(
-                        bytes.len() == 40 && self.declared_hashes.len() < 16,
+                        text.len() == 40 && self.declared_hashes.len() < 16,
                         "invalid firmware SHA-1 candidate list"
                     );
-                    self.declared_hashes
-                        .push(std::str::from_utf8(bytes)?.to_owned());
+                    self.declared_hashes.push(text.to_owned());
                     return Ok(());
                 }
                 _ => bail!("unsupported native openMSX firmware source {field}"),
             };
-            let text = std::str::from_utf8(bytes)?.trim();
+            let text = text.trim();
             ensure!(
                 text.len() <= 128 && slot.replace(text.to_owned()).is_none(),
                 "duplicate or invalid openMSX firmware {field}"

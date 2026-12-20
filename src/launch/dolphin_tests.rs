@@ -523,7 +523,7 @@ fn recording_binds_the_private_program_media_and_sys_files() {
 }
 
 #[test]
-fn previous_dolphin_apis_require_their_own_exact_patchset() {
+fn previous_dolphin_apis_require_their_own_revision_and_patchset() {
     let root = private_tempdir().unwrap();
     let lock_dir = root.path().join("adapters/dolphin");
     std::fs::create_dir_all(&lock_dir).unwrap();
@@ -535,7 +535,7 @@ fn previous_dolphin_apis_require_their_own_exact_patchset() {
     for api in 9..REQUIRED_HOST_API {
         let mut legacy = metadata();
         legacy.host_api = api;
-        legacy.commit = lock_value(lock, "DOLPHIN_COMMIT").unwrap();
+        legacy.commit = lock_value(lock, &format!("DOLPHIN_API{api}_COMMIT")).unwrap();
         legacy.patchset_sha256 =
             lock_value(lock, &format!("DOLPHIN_API{api}_PATCHSET_SHA256")).unwrap();
         std::fs::write(&sidecar, serde_json::to_vec(&legacy).unwrap()).unwrap();
@@ -543,6 +543,10 @@ fn previous_dolphin_apis_require_their_own_exact_patchset() {
             require_compatible_build(root.path(), &binary).unwrap(),
             legacy
         );
+        let mut mixed = legacy.clone();
+        mixed.commit = lock_value(lock, "DOLPHIN_COMMIT").unwrap();
+        std::fs::write(&sidecar, serde_json::to_vec(&mixed).unwrap()).unwrap();
+        assert!(require_compatible_build(root.path(), &binary).is_err());
         legacy.patchset_sha256 = lock_value(lock, "DOLPHIN_PATCHSET_SHA256").unwrap();
         std::fs::write(&sidecar, serde_json::to_vec(&legacy).unwrap()).unwrap();
         assert!(require_compatible_build(root.path(), &binary).is_err());

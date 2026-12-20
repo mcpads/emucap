@@ -27,6 +27,13 @@ def relative(name):
     return path
 
 
+def validate_member_name(entry):
+    # zipfile may have normalized the stored name before we see the entry.
+    if entry.orig_filename != entry.filename:
+        raise ValueError('unsafe payload path in ZIP')
+    relative(entry.filename)
+
+
 def target_path(root, name):
     path = root.joinpath(*relative(name).parts)
     if not path.resolve().is_relative_to(root.resolve()):
@@ -54,8 +61,10 @@ def deploy(root, plan_path):
         with ExitStack() as stack:
             archive = stack.enter_context(zipfile.ZipFile(path))
             if spec.get('inner_zip'):
+                entry = archive.getinfo(spec['inner_zip'])
+                validate_member_name(entry)
                 inner = stack.enter_context(tempfile.TemporaryFile())
-                with archive.open(spec['inner_zip']) as stream:
+                with archive.open(entry) as stream:
                     shutil.copyfileobj(stream, inner)
                 inner.seek(0)
                 archive = stack.enter_context(zipfile.ZipFile(inner))
@@ -66,7 +75,7 @@ def deploy(root, plan_path):
             selected = []
             names = set()
             for entry in archive.infolist():
-                relative(entry.filename)
+                validate_member_name(entry)
                 if entry.is_dir() or not entry.filename.startswith(prefix):
                     continue
                 if (entry.external_attr >> 16) & 0o170000 == 0o120000:

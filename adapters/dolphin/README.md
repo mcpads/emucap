@@ -103,8 +103,10 @@ The patch stack adds:
 - synchronous hardware reset-button release completion;
 - build-system entries for the native service.
 
-The upstream revision and patchset digest are pinned in `upstream.lock`. The launcher accepts only a
-binary whose `emucap-dolphin-build.json` sidecar matches that lock.
+The current build uses [Dolphin 2609b](https://github.com/dolphin-emu/dolphin/releases/tag/2609b).
+The launcher checks the source revision and patchset digest in
+`emucap-dolphin-build.json` as a pair against `upstream.lock`.
+Host APIs 9 through 11 retain their own 2609a pairs.
 
 ## Build
 

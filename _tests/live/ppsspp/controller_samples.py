@@ -529,7 +529,8 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp).resolve()
         for mode in ("vblank", "timer"):
-            run(args, Path(tmp) / mode, mode)
+            run(args, base / mode, mode)
         if args.game:
-            retail(args, Path(tmp) / "game")
+            retail(args, base / "game")

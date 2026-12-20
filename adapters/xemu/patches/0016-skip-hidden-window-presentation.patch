@@ -1,6 +1,8 @@
+diff --git a/ui/xemu.c b/ui/xemu.c
+index 0c2c575aa3a8c7273be237142aef624ba435ff03..0e18386c1b4ec673c04abe183e5682c5618d7d61 100644
 --- a/ui/xemu.c
 +++ b/ui/xemu.c
-@@ -802,6 +802,18 @@
+@@ -820,6 +820,33 @@ static void report_stats(void)
   * Renders the main interface. Usually called from the main thread,
   * but may sometimes be called from another thread.
   */
@@ -11,20 +13,61 @@
 +         * wait indefinitely and prevent servicing frozen capture requests.
 +         * Bound host repaint work without advancing any guest clock. */
 +        SDL_Delay(16);
++        return;
++    }
++#ifdef _WIN32
++    if (win32_dxgi_present_is_active()) {
++        win32_dxgi_present_end_frame(g_config.display.window.vsync);
 +    } else {
++        static bool warned = false;
++        if (!warned) {
++            fprintf(stderr,
++                    "win32_dxgi present failed or unavailable, falling back to "
++                    "SDL_GL_SwapWindow\n");
++            warned = true;
++        }
 +        SDL_GL_SwapWindow(scon->real_window);
 +    }
++#else
++    SDL_GL_SwapWindow(scon->real_window);
++#endif
 +}
 +
  static void gl_render_frame(struct xemu_console *scon)
  {
      static bool rendering;
-@@ -862,7 +874,7 @@
+@@ -886,22 +913,7 @@ static void gl_render_frame(struct xemu_console *scon)
+         nv2a_release_framebuffer_surface();
      }
  
-     nv2a_release_framebuffer_surface();
+-#ifdef _WIN32
+-    if (win32_dxgi_present_is_active()) {
+-        win32_dxgi_present_end_frame(g_config.display.window.vsync);
+-    } else {
+-        static bool warned = false;
+-        if (!warned) {
+-            fprintf(stderr,
+-                    "win32_dxgi present failed or unavailable, falling back to "
+-                    "SDL_GL_SwapWindow\n");
+-            warned = true;
+-        }
+-        SDL_GL_SwapWindow(scon->real_window);
+-    }
+-#else
 -    SDL_GL_SwapWindow(scon->real_window);
+-#endif
 +    present_frame(scon);
-     assert(glGetError() == GL_NO_ERROR);
+     ASSERT_NO_GL_ERROR();
  
      qatomic_set(&rendering, false);
+@@ -1152,7 +1164,9 @@ static void display_early_init(DisplayOptions *o)
+     SDL_GL_MakeCurrent(m_window, m_context);
+     SDL_GL_SetSwapInterval(g_config.display.window.vsync ? 1 : 0);
+ #ifdef _WIN32
+-    win32_dxgi_present_init(m_window);
++    if (!emucap_hidden_window) {
++        win32_dxgi_present_init(m_window);
++    }
+ #endif
+     xemu_hud_init(m_window, m_context);
+ }

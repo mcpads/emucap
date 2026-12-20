@@ -56,7 +56,7 @@ and binary hashes. Windows packages require the
 This route is ready for step 3; compiler tools are installed later if the chosen adapter needs them.
 
 **Source build:** Check out the intended release tag or development revision. Install Git,
-Rust 1.88 or newer, and a C compiler for bundled SQLite. On macOS use Xcode Command Line Tools;
+Rust 1.89 or newer, and a C compiler for bundled SQLite. On macOS use Xcode Command Line Tools;
 on Linux use the distribution's C build tools; on Windows use MSVC C++ Build Tools. From the
 repository root, build the core and adapter host executables:
 
@@ -493,8 +493,8 @@ The emucap patches provide native control while the guest is halted.
   → `adapters/mupen64plus/README.md`
 - **openMSX (MSX profiles)** — run
   `adapters/openmsx/build.sh`, then build `emucap-openmsx-bridge`. The official
-  launcher accepts only the pinned openMSX 21.0 sidecar built with the recorded
-  upstream compatibility backport and the maintained emucap host patches. It runs that host
+  launcher accepts only the pinned openMSX 22.0 sidecar built with the
+  maintained emucap host patches. It runs that host
   with an emucap-owned launch-generation `HOME` and does not read the user's emulator
   profile. `msx` is C-BIOS MSX2+; `msx1`, `msx2`, and `msx2p` select
   explicit user-supplied real-firmware profiles. The cartridge surface includes Z80

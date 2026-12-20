@@ -146,7 +146,7 @@ index 0000000000000000000000000000000000000000..ac18d64a866f88991146cd14540d7843
 +
 +}  // namespace Draw
 diff --git a/Common/GPU/D3D11/thin3d_d3d11.cpp b/Common/GPU/D3D11/thin3d_d3d11.cpp
-index 5d1529ccdfe6fc21f7214585d907f71bbb9848ea..238a876e3fe63d2c541b8d0e0fcb9f8f24462e1e 100644
+index 75aa43b9d947d52b94e8065e9ae60a1ce7e1b58a..e8dc54a00918e2e84cd49ce814c300ec9f1c7dd2 100644
 --- a/Common/GPU/D3D11/thin3d_d3d11.cpp
 +++ b/Common/GPU/D3D11/thin3d_d3d11.cpp
 @@ -26,6 +26,7 @@
@@ -157,7 +157,7 @@ index 5d1529ccdfe6fc21f7214585d907f71bbb9848ea..238a876e3fe63d2c541b8d0e0fcb9f8f
  
  using namespace Microsoft::WRL;
  
-@@ -109,6 +110,8 @@ class D3D11DrawContext : public DrawContext {
+@@ -110,6 +111,8 @@ public:
  	Texture *CreateTexture(const TextureDesc &desc) override;
  	ShaderModule *CreateShaderModule(ShaderStage stage, ShaderLanguage language, const uint8_t *data, size_t dataSize, const char *tag) override;
  	Framebuffer *CreateFramebuffer(const FramebufferDesc &desc) override;
@@ -166,7 +166,7 @@ index 5d1529ccdfe6fc21f7214585d907f71bbb9848ea..238a876e3fe63d2c541b8d0e0fcb9f8f
  
  	void UpdateBuffer(Buffer *buffer, const uint8_t *data, size_t offset, size_t size, UpdateBufferFlags flags) override;
  	void UpdateTextureLevels(Texture *texture, const uint8_t **data, TextureCallback initDataCallback, int numLevels) override;
-@@ -215,6 +218,7 @@ class D3D11DrawContext : public DrawContext {
+@@ -216,6 +219,7 @@ private:
  	HRESULT GetCachedDepthStencilState(const D3D11DepthStencilState *state, uint8_t stencilWriteMask, uint8_t stencilCompareMask, ID3D11DepthStencilState **);
  
  	HWND hWnd_;
@@ -174,7 +174,7 @@ index 5d1529ccdfe6fc21f7214585d907f71bbb9848ea..238a876e3fe63d2c541b8d0e0fcb9f8f
  	ComPtr<ID3D11Device> device_;
  	ComPtr<ID3D11Device1> device1_;
  	ComPtr<ID3D11DeviceContext> context_;
-@@ -1493,6 +1497,18 @@ uint32_t D3D11DrawContext::GetDataFormatSupport(DataFormat fmt) const {
+@@ -1487,6 +1491,18 @@ uint32_t D3D11DrawContext::GetDataFormatSupport(DataFormat fmt) const {
  	return support;
  }
  
@@ -192,7 +192,7 @@ index 5d1529ccdfe6fc21f7214585d907f71bbb9848ea..238a876e3fe63d2c541b8d0e0fcb9f8f
 +
  Framebuffer *D3D11DrawContext::CreateFramebuffer(const FramebufferDesc &desc) {
  	HRESULT hr;
- 	D3D11Framebuffer *fb = new D3D11Framebuffer(desc.width, desc.height);
+ 	D3D11Framebuffer *fb = new D3D11Framebuffer(desc.width, desc.height, desc.z_stencil);
 diff --git a/Common/GPU/FramebufferImage.h b/Common/GPU/FramebufferImage.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..268ae17579d59f61e74106584007fdd7ce01681f
@@ -287,27 +287,29 @@ index 0000000000000000000000000000000000000000..268ae17579d59f61e74106584007fdd7
 +
 +}  // namespace Draw
 diff --git a/Common/GPU/OpenGL/GLRenderManager.cpp b/Common/GPU/OpenGL/GLRenderManager.cpp
-index 4a62896e033edb8c080fc51a117dae10978f0d3c..853c0dc53e08ae5bf9c32e809350361e138a1cbb 100644
+index 100d1aeb91f3995cb7e902107d21f717476fa6e5..019b7db2fde99ca1cdec050a39934e74985598e3 100644
 --- a/Common/GPU/OpenGL/GLRenderManager.cpp
 +++ b/Common/GPU/OpenGL/GLRenderManager.cpp
-@@ -2,6 +2,7 @@
+@@ -1,7 +1,9 @@
+ #include "ppsspp_config.h"
  #include "GLRenderManager.h"
++#include "Common/VR/PPSSPPVR.h"
  #include "Common/GPU/OpenGL/GLFeatures.h"
  #include "Common/GPU/thin3d.h"
 +#include "Common/GPU/FramebufferImage.h"
  #include "Common/Thread/ThreadUtil.h"
- #include "Common/VR/PPSSPPVR.h"
  
-@@ -515,6 +516,8 @@ bool GLRenderManager::Run(GLRRenderThreadTask &task) {
+ #include "Common/Log.h"
+@@ -533,6 +535,8 @@ bool GLRenderManager::Run(GLRRenderThreadTask &task) {
  		break;
  
  	case GLRRunType::SYNC:
-+		if (task.onSync && !skipGLCalls_)
++		if (task.onSync)
 +			task.onSync();
  		frameData.hasBegun = false;
  
  		// glFinish is not actually necessary here, and won't be unless we start using
-@@ -533,11 +536,12 @@ bool GLRenderManager::Run(GLRRenderThreadTask &task) {
+@@ -551,11 +555,12 @@ bool GLRenderManager::Run(GLRRenderThreadTask &task) {
  	return false;
  }
  
@@ -321,7 +323,7 @@ index 4a62896e033edb8c080fc51a117dae10978f0d3c..853c0dc53e08ae5bf9c32e809350361e
  		task->frame = curFrame_;
  
  		std::unique_lock<std::mutex> lock(pushMutex_);
-@@ -562,3 +566,111 @@ void GLRenderManager::FlushSync() {
+@@ -580,3 +585,111 @@ void GLRenderManager::FlushSync() {
  		syncDone_ = false;
  	}
  }
@@ -434,7 +436,7 @@ index 4a62896e033edb8c080fc51a117dae10978f0d3c..853c0dc53e08ae5bf9c32e809350361e
 +#endif
 +}
 diff --git a/Common/GPU/OpenGL/GLRenderManager.h b/Common/GPU/OpenGL/GLRenderManager.h
-index 8a7ddf0a9cebd1492ee96c18cadeef8d97bb0bb1..69109088893f3e21856ddfca8c095481429670f7 100644
+index 2e11c70b518891e47dabfce5c393a32baa760374..7cda96c07d76e8996732c726c0e9aee562500395 100644
 --- a/Common/GPU/OpenGL/GLRenderManager.h
 +++ b/Common/GPU/OpenGL/GLRenderManager.h
 @@ -24,6 +24,7 @@ class GLRInputLayout;
@@ -445,7 +447,7 @@ index 8a7ddf0a9cebd1492ee96c18cadeef8d97bb0bb1..69109088893f3e21856ddfca8c095481
  class DrawContext;
  }
  
-@@ -225,6 +226,7 @@ struct GLRRenderThreadTask {
+@@ -235,6 +236,7 @@ struct GLRRenderThreadTask {
  
  	int frame = -1;
  	GLRRunType runType;
@@ -453,7 +455,7 @@ index 8a7ddf0a9cebd1492ee96c18cadeef8d97bb0bb1..69109088893f3e21856ddfca8c095481
  
  	// Avoid copying these by accident.
  	GLRRenderThreadTask(GLRRenderThreadTask &) = delete;
-@@ -417,6 +419,7 @@ class GLRenderManager {
+@@ -433,6 +435,7 @@ public:
  	// Binds a framebuffer as a texture, for the following draws.
  	void BindFramebufferAsTexture(GLRFramebuffer *fb, int binding, int aspectBit);
  
@@ -461,7 +463,7 @@ index 8a7ddf0a9cebd1492ee96c18cadeef8d97bb0bb1..69109088893f3e21856ddfca8c095481
  	bool CopyFramebufferToMemory(GLRFramebuffer *src, int aspectBits, int x, int y, int w, int h, Draw::DataFormat destFormat, uint8_t *pixels, int pixelStride, Draw::ReadbackMode mode, const char *tag);
  	void CopyImageToMemorySync(GLRTexture *texture, int mipLevel, int x, int y, int w, int h, Draw::DataFormat destFormat, uint8_t *pixels, int pixelStride, const char *tag);
  
-@@ -889,7 +892,7 @@ class GLRenderManager {
+@@ -917,7 +920,7 @@ private:
  	bool Run(GLRRenderThreadTask &task);
  
  	// Bad for performance but sometimes necessary for synchronous CPU readbacks (screenshots and whatnot).
@@ -471,10 +473,10 @@ index 8a7ddf0a9cebd1492ee96c18cadeef8d97bb0bb1..69109088893f3e21856ddfca8c095481
  	// When using legacy functionality for push buffers (glBufferData), we need to flush them
  	// before actually making the glDraw* calls. It's best if the render manager handles that.
 diff --git a/Common/GPU/OpenGL/thin3d_gl.cpp b/Common/GPU/OpenGL/thin3d_gl.cpp
-index 7ce2faf1587ddd476e5e55d5af3650912a08539f..469c2c9457e4baa3678622dfdde2b6f30ddb9293 100644
+index c744b052d06a00b9a1cf3a8247b783f4d5e7880b..5604aa5926efb1f198272dda0ed084159dc613f6 100644
 --- a/Common/GPU/OpenGL/thin3d_gl.cpp
 +++ b/Common/GPU/OpenGL/thin3d_gl.cpp
-@@ -363,6 +363,8 @@ class OpenGLContext : public DrawContext {
+@@ -364,6 +364,8 @@ public:
  	Texture *CreateTexture(const TextureDesc &desc) override;
  	Buffer *CreateBuffer(size_t size, uint32_t usageFlags) override;
  	Framebuffer *CreateFramebuffer(const FramebufferDesc &desc) override;
@@ -483,7 +485,7 @@ index 7ce2faf1587ddd476e5e55d5af3650912a08539f..469c2c9457e4baa3678622dfdde2b6f3
  
  	void BeginFrame(DebugFlags debugFlags) override;
  	void EndFrame() override;
-@@ -1576,6 +1578,14 @@ Framebuffer *OpenGLContext::CreateFramebuffer(const FramebufferDesc &desc) {
+@@ -1623,6 +1625,14 @@ Framebuffer *OpenGLContext::CreateFramebuffer(const FramebufferDesc &desc) {
  	return fbo;
  }
  
@@ -496,13 +498,13 @@ index 7ce2faf1587ddd476e5e55d5af3650912a08539f..469c2c9457e4baa3678622dfdde2b6f3
 +}
 +
  void OpenGLContext::BindFramebufferAsRenderTarget(Framebuffer *fbo, const RenderPassInfo &rp, const char *tag) {
+ 	fbo = PrimaryToNull(fbo);
  	OpenGLFramebuffer *fb = (OpenGLFramebuffer *)fbo;
- 	GLRRenderPassAction color = (GLRRenderPassAction)rp.color;
 diff --git a/Common/GPU/Vulkan/VulkanFrameData.cpp b/Common/GPU/Vulkan/VulkanFrameData.cpp
-index f33d36e0bf502ff138047e8a8d98e35f5bf072b1..c9eaa801ab3fd08fcab0a7d0b2999eee9f45ad09 100644
+index 2fe1755fba414bbbc328093da1585b78ec9b8f0d..613833123f4d4093e30240743878e2c4e78cf623 100644
 --- a/Common/GPU/Vulkan/VulkanFrameData.cpp
 +++ b/Common/GPU/Vulkan/VulkanFrameData.cpp
-@@ -268,9 +268,9 @@ void FrameData::Submit(VulkanContext *vulkan, FrameSubmitType type, FrameDataSha
+@@ -340,9 +340,9 @@ void FrameData::Submit(VulkanContext *vulkan, FrameSubmitType type, FrameDataSha
  
  	if (type == FrameSubmitType::Sync) {
  		// Hard stall of the GPU, not ideal, but necessary so the CPU has the contents of the readback.
@@ -516,10 +518,10 @@ index f33d36e0bf502ff138047e8a8d98e35f5bf072b1..c9eaa801ab3fd08fcab0a7d0b2999eee
  }
  
 diff --git a/Common/GPU/Vulkan/VulkanFrameData.h b/Common/GPU/Vulkan/VulkanFrameData.h
-index dbde815515c18621fa1419580913c66d1c73a78e..01f712fd4ce6b540553daf565dca59f386d528ff 100644
+index 62387860ea62c9c5df2ba5654d3d183ed9a3cf26..0a7300ffefb4650e19d634061dd2b4db19f4281f 100644
 --- a/Common/GPU/Vulkan/VulkanFrameData.h
 +++ b/Common/GPU/Vulkan/VulkanFrameData.h
-@@ -113,6 +113,7 @@ struct FrameData {
+@@ -146,6 +146,7 @@ struct FrameData {
  	bool hasAcquired = false;
  
  	bool syncDone = false;
@@ -528,7 +530,7 @@ index dbde815515c18621fa1419580913c66d1c73a78e..01f712fd4ce6b540553daf565dca59f3
  	// Swapchain.
  	uint32_t curSwapchainImage = -1;
 diff --git a/Common/GPU/Vulkan/VulkanQueueRunner.h b/Common/GPU/Vulkan/VulkanQueueRunner.h
-index 3a83bf583ecb00f86434124ac827039e37e7f72f..5244356ea10d38841e95a332dfa70427c305fe97 100644
+index 2bdb52cc8a6ce36093217af6dac7d9697458758b..ba3cb9420dbd020d45b100f6383ebc4d3a386f91 100644
 --- a/Common/GPU/Vulkan/VulkanQueueRunner.h
 +++ b/Common/GPU/Vulkan/VulkanQueueRunner.h
 @@ -1,6 +1,7 @@
@@ -539,7 +541,7 @@ index 3a83bf583ecb00f86434124ac827039e37e7f72f..5244356ea10d38841e95a332dfa70427
  #include <mutex>
  #include <condition_variable>
  
-@@ -206,6 +207,7 @@ struct VKRRenderThreadTask {
+@@ -214,6 +215,7 @@ struct VKRRenderThreadTask {
  	std::vector<VKRStep *> steps;
  	int frame = -1;
  	VKRRunType runType;
@@ -548,10 +550,10 @@ index 3a83bf583ecb00f86434124ac827039e37e7f72f..5244356ea10d38841e95a332dfa70427
  	// Avoid copying these by accident.
  	VKRRenderThreadTask(VKRRenderThreadTask &) = delete;
 diff --git a/Common/GPU/Vulkan/VulkanRenderManager.cpp b/Common/GPU/Vulkan/VulkanRenderManager.cpp
-index a1c2286b535e6d42cd2cfb318c10f26f6c675404..e72c799a569ce660f9faaa28e1f6c1ebe96d4e09 100644
+index c85e3d1bd0394ea707835fef132cbd509dc63ef3..c8342f85c19c781571e25ada32ff98b0f5dd534c 100644
 --- a/Common/GPU/Vulkan/VulkanRenderManager.cpp
 +++ b/Common/GPU/Vulkan/VulkanRenderManager.cpp
-@@ -8,6 +8,7 @@
+@@ -10,6 +10,7 @@
  #include "Common/TimeUtil.h"
  
  #include "Common/GPU/Vulkan/VulkanAlloc.h"
@@ -559,7 +561,7 @@ index a1c2286b535e6d42cd2cfb318c10f26f6c675404..e72c799a569ce660f9faaa28e1f6c1eb
  #include "Common/GPU/Vulkan/VulkanContext.h"
  #include "Common/GPU/Vulkan/VulkanRenderManager.h"
  
-@@ -1744,11 +1745,14 @@ void VulkanRenderManager::Run(VKRRenderThreadTask &task) {
+@@ -2051,11 +2052,14 @@ void VulkanRenderManager::Run(VKRRenderThreadTask &task) {
  		break;
  
  	case VKRRunType::SYNC:
@@ -574,7 +576,7 @@ index a1c2286b535e6d42cd2cfb318c10f26f6c675404..e72c799a569ce660f9faaa28e1f6c1eb
  			syncCondVar_.notify_one();
  		}
  
-@@ -1766,7 +1770,7 @@ void VulkanRenderManager::Run(VKRRenderThreadTask &task) {
+@@ -2073,7 +2077,7 @@ void VulkanRenderManager::Run(VKRRenderThreadTask &task) {
  }
  
  // Called from main thread.
@@ -583,7 +585,7 @@ index a1c2286b535e6d42cd2cfb318c10f26f6c675404..e72c799a569ce660f9faaa28e1f6c1eb
  	_dbg_assert_(!curRenderStep_);
  
  	if (invalidationCallback_) {
-@@ -1785,6 +1789,7 @@ void VulkanRenderManager::FlushSync() {
+@@ -2092,6 +2096,7 @@ void VulkanRenderManager::FlushSync() {
  		{
  			VLOG("PUSH: Frame[%d]", curFrame);
  			VKRRenderThreadTask *task = new VKRRenderThreadTask(VKRRunType::SYNC);
@@ -591,7 +593,7 @@ index a1c2286b535e6d42cd2cfb318c10f26f6c675404..e72c799a569ce660f9faaa28e1f6c1eb
  			task->frame = curFrame;
  			{
  				std::unique_lock<std::mutex> lock(pushMutex_);
-@@ -1806,6 +1811,7 @@ void VulkanRenderManager::FlushSync() {
+@@ -2115,6 +2120,7 @@ void VulkanRenderManager::FlushSync() {
  		}
  	} else {
  		VKRRenderThreadTask task(VKRRunType::SYNC);
@@ -599,7 +601,7 @@ index a1c2286b535e6d42cd2cfb318c10f26f6c675404..e72c799a569ce660f9faaa28e1f6c1eb
  		task.frame = curFrame;
  		task.steps = std::move(steps_);
  		Run(task);
-@@ -2099,3 +2105,142 @@ void VulkanRenderManager::SanityCheckPassesOnAdd() {
+@@ -2404,3 +2410,142 @@ void VulkanRenderManager::SanityCheckPassesOnAdd(VKRFramebuffer *fb, VKRSwapchai
  	}
  #endif
  }
@@ -743,10 +745,10 @@ index a1c2286b535e6d42cd2cfb318c10f26f6c675404..e72c799a569ce660f9faaa28e1f6c1eb
 +	return success;
 +}
 diff --git a/Common/GPU/Vulkan/VulkanRenderManager.h b/Common/GPU/Vulkan/VulkanRenderManager.h
-index e990c157e8f9fe6d4c625f7bde98758e14f46915..92f625a61be38bdf0fe2583d8fa321a9f0d10c83 100644
+index 9f19e7ad19ed593d48378acb387ccc88fbfc3fcc..d83cea359d1d0311aaee7547f2e45f37f55fc7d0 100644
 --- a/Common/GPU/Vulkan/VulkanRenderManager.h
 +++ b/Common/GPU/Vulkan/VulkanRenderManager.h
-@@ -273,6 +273,7 @@ class VulkanRenderManager {
+@@ -274,6 +274,7 @@ public:
  	// With samples, binds the multisampled color image (for texelFetch of single samples) instead of the resolved one.
  	VkImageView BindFramebufferAsTexture(VKRFramebuffer *fb, int binding, VkImageAspectFlags aspectBits, int layer, bool samples = false);
  
@@ -754,7 +756,7 @@ index e990c157e8f9fe6d4c625f7bde98758e14f46915..92f625a61be38bdf0fe2583d8fa321a9
  	bool CopyFramebufferToMemory(VKRFramebuffer *src, VkImageAspectFlags aspectBits, int x, int y, int w, int h, Draw::DataFormat destFormat, uint8_t *pixels, int pixelStride, Draw::ReadbackMode mode, const char *tag);
  	void CopyImageToMemorySync(VkImage image, int mipLevel, int x, int y, int w, int h, Draw::DataFormat destFormat, uint8_t *pixels, int pixelStride, const char *tag);
  
-@@ -561,7 +562,7 @@ class VulkanRenderManager {
+@@ -582,7 +583,7 @@ private:
  	void Run(VKRRenderThreadTask &task);
  
  	// Bad for performance but sometimes necessary for synchronous CPU readbacks (screenshots and whatnot).
@@ -764,10 +766,10 @@ index e990c157e8f9fe6d4c625f7bde98758e14f46915..92f625a61be38bdf0fe2583d8fa321a9
  	void PresentWaitThreadFunc();
  	void PollPresentTiming();
 diff --git a/Common/GPU/Vulkan/thin3d_vulkan.cpp b/Common/GPU/Vulkan/thin3d_vulkan.cpp
-index 38e3c10ac3fd779619fd513786d204ce5d61a428..77fd630f3b2fffa6d4a1cebe051bc732f7bc5649 100644
+index 0370732f5e9e7228f0d5dc544856e3ef97befb27..a82a5bd361e32fd426e668baa7a507abb6889567 100644
 --- a/Common/GPU/Vulkan/thin3d_vulkan.cpp
 +++ b/Common/GPU/Vulkan/thin3d_vulkan.cpp
-@@ -447,6 +447,8 @@ class VKContext : public DrawContext {
+@@ -457,6 +457,8 @@ public:
  	Texture *CreateTexture(const TextureDesc &desc) override;
  	Buffer *CreateBuffer(size_t size, uint32_t usageFlags) override;
  	Framebuffer *CreateFramebuffer(const FramebufferDesc &desc) override;
@@ -776,7 +778,7 @@ index 38e3c10ac3fd779619fd513786d204ce5d61a428..77fd630f3b2fffa6d4a1cebe051bc732
  
  	void UpdateBuffer(Buffer *buffer, const uint8_t *data, size_t offset, size_t size, UpdateBufferFlags flags) override;
  	void UpdateTextureLevels(Texture *texture, const uint8_t **data, TextureCallback initDataCallback, int numLevels) override;
-@@ -1868,6 +1870,14 @@ Framebuffer *VKContext::CreateFramebuffer(const FramebufferDesc &desc) {
+@@ -2039,6 +2041,14 @@ Framebuffer *VKContext::CreateFramebuffer(const FramebufferDesc &desc) {
  	return new VKFramebuffer(vkrfb, desc.multiSampleLevel);
  }
  
@@ -792,7 +794,7 @@ index 38e3c10ac3fd779619fd513786d204ce5d61a428..77fd630f3b2fffa6d4a1cebe051bc732
  	VKFramebuffer *src = (VKFramebuffer *)srcfb;
  	VKFramebuffer *dst = (VKFramebuffer *)dstfb;
 diff --git a/Common/GPU/thin3d.h b/Common/GPU/thin3d.h
-index 8f875e39f7eedb67ec0283cffb9bddec5d74f39d..b5ab24ed8005d3a0257bdf601ce099a8a3324cd6 100644
+index 6b3e46ce4d9e38f95f9a47bfe757f95ee6faf0f0..18e6156bc919202382d802fd4faaf22535e726c7 100644
 --- a/Common/GPU/thin3d.h
 +++ b/Common/GPU/thin3d.h
 @@ -26,6 +26,8 @@ class Matrix4x4;
@@ -804,7 +806,7 @@ index 8f875e39f7eedb67ec0283cffb9bddec5d74f39d..b5ab24ed8005d3a0257bdf601ce099a8
  // Useful in UBOs
  typedef int bool32;
  
-@@ -795,6 +797,10 @@ class DrawContext {
+@@ -843,6 +845,10 @@ public:
  	virtual Texture *CreateTexture(const TextureDesc &desc) = 0;
  	// On some hardware, you might get a 24-bit depth buffer even though you only wanted a 16-bit one.
  	virtual Framebuffer *CreateFramebuffer(const FramebufferDesc &desc) = 0;
@@ -816,10 +818,10 @@ index 8f875e39f7eedb67ec0283cffb9bddec5d74f39d..b5ab24ed8005d3a0257bdf601ce099a8
  	// Copies data from the CPU over into the buffer, at a specific offset. This does not change the size of the buffer and cannot write outside it.
  	virtual void UpdateBuffer(Buffer *buffer, const uint8_t *data, size_t offset, size_t size, UpdateBufferFlags flags) = 0;
 diff --git a/Common/Serialize/Serializer.cpp b/Common/Serialize/Serializer.cpp
-index b222d60be9a9a840a79fd40a9c2a3103391870de..dc8fe7784bde5c25b2a1c1f9d9d395ba205f2c0a 100644
+index e17a3742af384d4ff031856330b37d962b73e425..df9893a894821b26370be112b9da8c0e80b55101 100644
 --- a/Common/Serialize/Serializer.cpp
 +++ b/Common/Serialize/Serializer.cpp
-@@ -374,6 +374,11 @@ CChunkFileReader::Error CChunkFileReader::LoadFileHeader(File::IOFile &pFile, SC
+@@ -373,6 +373,11 @@ CChunkFileReader::Error CChunkFileReader::LoadFileHeader(File::IOFile &pFile, SC
  		title->clear();
  	}
  
@@ -832,10 +834,10 @@ index b222d60be9a9a840a79fd40a9c2a3103391870de..dc8fe7784bde5c25b2a1c1f9d9d395ba
  	if (header.ExpectedSize != sz) {
  		ERROR_LOG(Log::SaveState, "ChunkReader: Bad file size, got %u expected %u", sz, header.ExpectedSize);
 diff --git a/Common/Serialize/Serializer.h b/Common/Serialize/Serializer.h
-index e583391f28b5fea2a7c02c70520d278ea3eaa8d9..008ce096b652df5b22073b6f69ba03c7928e6b26 100644
+index c132c620287728ee582d5af7dbb8cf3ae065a534..ef0d6d19f083afb0162112171deab53cbd1a6062 100644
 --- a/Common/Serialize/Serializer.h
 +++ b/Common/Serialize/Serializer.h
-@@ -223,7 +223,7 @@ class CChunkFileReader
+@@ -224,7 +224,7 @@ public:
  		u8 *ptr = nullptr;
  		PointerWrap p(&ptr, PointerWrap::MODE_MEASURE);
  		_class.DoState(p);
@@ -844,7 +846,7 @@ index e583391f28b5fea2a7c02c70520d278ea3eaa8d9..008ce096b652df5b22073b6f69ba03c7
  	}
  
  	// If *saved is null, will allocate storage using malloc.
-@@ -234,7 +234,8 @@ class CChunkFileReader
+@@ -236,7 +236,8 @@ public:
  		u8 *ptr = nullptr;
  		PointerWrap p(&ptr, PointerWrap::MODE_MEASURE);
  		_class.DoState(p);
@@ -854,7 +856,7 @@ index e583391f28b5fea2a7c02c70520d278ea3eaa8d9..008ce096b652df5b22073b6f69ba03c7
  
  		size_t measuredSize = p.Offset();
  		u8 *data;
-@@ -249,7 +250,7 @@ class CChunkFileReader
+@@ -253,7 +254,7 @@ public:
  		p.RewindForWrite(data);
  		_class.DoState(p);
  
@@ -863,7 +865,7 @@ index e583391f28b5fea2a7c02c70520d278ea3eaa8d9..008ce096b652df5b22073b6f69ba03c7
  			*saved = data;
  			*savedSize = measuredSize;
  			return ERROR_NONE;
-@@ -269,14 +270,15 @@ class CChunkFileReader
+@@ -273,14 +274,15 @@ public:
  		u8 *ptr = nullptr;
  		PointerWrap p(&ptr, PointerWrap::MODE_MEASURE);
  		_class.DoState(p);
@@ -881,7 +883,7 @@ index e583391f28b5fea2a7c02c70520d278ea3eaa8d9..008ce096b652df5b22073b6f69ba03c7
  			return ERROR_NONE;
  		} else {
  			saved->clear();
-@@ -327,6 +329,8 @@ class CChunkFileReader
+@@ -333,6 +335,8 @@ public:
  		// Step 1: Measure the space required.
  		PointerWrap p(&ptr, PointerWrap::MODE_MEASURE);
  		_class.DoState(p);
@@ -890,15 +892,15 @@ index e583391f28b5fea2a7c02c70520d278ea3eaa8d9..008ce096b652df5b22073b6f69ba03c7
  		size_t const sz = (size_t)ptr;
  		std::vector<u8> buffer(sz);
  
-@@ -335,6 +339,9 @@ class CChunkFileReader
- 		p.SetMode(PointerWrap::MODE_WRITE);
- 		_class.DoState(p);
+@@ -343,6 +347,9 @@ public:
+ 			return ERROR_BROKEN_STATE;
+ 		}
  
 +		if (p.Failed())
 +			return ERROR_BROKEN_STATE;
 +
  		// Step 3: Verify the state.
- 		ptr = &buffer[0];
+ 		ptr = buffer.data();
  		p.SetMode(PointerWrap::MODE_VERIFY);
 diff --git a/Core/Debugger/WebSocket/SaveStateSubscriber.cpp b/Core/Debugger/WebSocket/SaveStateSubscriber.cpp
 index ed4945c37f43378917fef200442e5146f2054c4f..17270d113493ca20a68a368c6e7528fc911f740c 100644
@@ -925,24 +927,29 @@ index ed4945c37f43378917fef200442e5146f2054c4f..17270d113493ca20a68a368c6e7528fc
  	json.writeString("path", path);
  	if (!isSave)
 diff --git a/Core/HLE/sceDisplay.cpp b/Core/HLE/sceDisplay.cpp
-index 1d4b12e1f59c912da348127ab4bacb9896a5d2aa..5c37cf86487ee6485b7c07b8b8cee5214dee7f5b 100644
+index 906c748c65d901a8aab5048436d5740bd1d9a777..5d72f3d3b238183f30c5f5c5f0fb4f9fdeda1145 100644
 --- a/Core/HLE/sceDisplay.cpp
 +++ b/Core/HLE/sceDisplay.cpp
-@@ -124,6 +124,9 @@ static double curFrameTime;
- static double lastFrameTime;
- static double nextFrameTime;
- static int numVBlanksSinceFlip;
+@@ -185,6 +185,14 @@ static double frameTimePerFrame;
+ static double fastForwardNextTime;
+ // 2000%.
+ constexpr double FAST_FORWARD_SKIP_FLIP_MAX_SPEED = 20.0;
 +void __DisplayRestoreNumVBlanksSinceFlip(int value) { numVBlanksSinceFlip = value; }
 +int __DisplayGetNumVBlanksSinceFlip() { return numVBlanksSinceFlip; }
 +
- // Host timestamp of the last flip we let through, for the fast-forward flip limiter in
- // __DisplayFlip. Up here with the rest of them so a boot resets it - as a static inside the
- // function it kept a timestamp from whatever ran before, and the first flip of a new game was
++// Host timestamp of the last flip we let through, for the fast-forward flip limiter in
++// __DisplayFlip. Up here with the rest of them so a boot resets it - as a static inside the
++// function it kept a timestamp from whatever ran before, and the first flip of a new game was
++// compared against it.
++static double lastFlipHostTime;
+ 
+ const int PSP_DISPLAY_MODE_LCD = 0;
+ 
 diff --git a/Core/HLE/sceDisplay.h b/Core/HLE/sceDisplay.h
-index 84220b91c015c724ddeb67bacbd8425e2ca45b9a..1bdcc7a71f1db2658b13856ea7fff4de60808243 100644
+index 1136a55fd84c298c53be5c06d92681b0ab651be7..fa0749b3fe28ebb13037368019dcb2fce9c6365b 100644
 --- a/Core/HLE/sceDisplay.h
 +++ b/Core/HLE/sceDisplay.h
-@@ -58,6 +58,8 @@ void __DisplayPublishEmucapAdhocState(int &nativeState, int next, bool connected
+@@ -70,6 +70,8 @@ void __DisplayPublishEmucapAdhocState(int &nativeState, int next, bool connected
  void __DisplayPublishEmucapAdhocInit(bool &nativeFlag, bool value, bool control);
  void __DisplayRestoreEmucapAdhoc(int &state, bool &initialized, bool &controlInitialized,
      int next, bool connected, bool init, bool controlInit);
@@ -952,10 +959,10 @@ index 84220b91c015c724ddeb67bacbd8425e2ca45b9a..1bdcc7a71f1db2658b13856ea7fff4de
  // Changes whenever the agent speed changes, so a wait computed for the old target can end.
  uint32_t __DisplayEmucapPacingGeneration();
 diff --git a/Core/HW/Display.cpp b/Core/HW/Display.cpp
-index 856478412f3d4889f30d2381897e66809f4f5535..f5a3fbc57e9bc70ba869becf922acd5ad71fd230 100644
+index f3195646b981fa210c7148c48f7d0d29c00042bd..3e80723bd10cc29959133d4a30baa0c279fe9ca7 100644
 --- a/Core/HW/Display.cpp
 +++ b/Core/HW/Display.cpp
-@@ -139,6 +139,8 @@ void __DisplayGetAveragedFPS(float *out_vps, float *out_fps) {
+@@ -176,6 +176,8 @@ void __DisplayGetAveragedFPS(float *out_vps, float *out_fps) {
  	*out_vps = *out_fps = (float)avg;
  }
  
@@ -965,7 +972,7 @@ index 856478412f3d4889f30d2381897e66809f4f5535..f5a3fbc57e9bc70ba869becf922acd5a
  	return actualFlips;
  }
 diff --git a/Core/HW/Display.h b/Core/HW/Display.h
-index 91522f8837f346d1d1de109eae9a4ce3c9bf158e..a1a349bae24d1fc4c553699109aec320e28fbd23 100644
+index c710205d1a64f6be9285e29bbaf7c71240b3c761..728036d64a53cc16ea3972c2c68588f71cd43a51 100644
 --- a/Core/HW/Display.h
 +++ b/Core/HW/Display.h
 @@ -27,6 +27,7 @@ typedef void (*FlipCallback)(void *userdata);
@@ -977,29 +984,18 @@ index 91522f8837f346d1d1de109eae9a4ce3c9bf158e..a1a349bae24d1fc4c553699109aec320
  void __DisplaySetRecordingFrame(int frame);
  int __DisplayGetNumVblanks();
 diff --git a/Core/SaveState.cpp b/Core/SaveState.cpp
-index 6cb1beb4a3d104a79566421b76baa21ddbe2c196..0feea1a94f357309ee310912d4992772de6e2738 100644
+index 4b49ef8d2ecacc2971d872c22d5d561a5b8ac40f..fb79318184cfce4818254285777388429af8a490 100644
 --- a/Core/SaveState.cpp
 +++ b/Core/SaveState.cpp
-@@ -56,6 +56,7 @@
+@@ -63,6 +63,7 @@
  #include "Core/MIPS/EmucapDispatch.h"
  #include "GPU/GPU.h"
  #include "GPU/GPUCommon.h"
 +#include "GPU/Common/FramebufferSnapshot.h"
  #include "Core/MIPS/JitCommon/JitBlockCache.h"
+ #include "Core/MIPS/JitCommon/JitCommon.h"
  #include "Core/RetroAchievements.h"
- #include "HW/MemoryStick.h"
-@@ -103,6 +104,10 @@ static std::map<std::string, uint64_t, std::less<>> g_files;  // the value is th
- 
- struct SaveStart {
- 	void DoState(PointerWrap &p);
-+	bool guestStarted = false;
-+private:
-+	void Contents(PointerWrap &p, bool hardware);
-+	FramebufferSnapshot renderer;
- };
- 
- enum class OperationType {
-@@ -134,7 +139,11 @@ int g_screenshotFailures;
+@@ -199,7 +200,11 @@ int g_screenshotFailures;
  
  	CChunkFileReader::Error LoadFromRam(std::vector<u8> &data, std::string *errorString) {
  		SaveStart state;
@@ -1012,8 +1008,8 @@ index 6cb1beb4a3d104a79566421b76baa21ddbe2c196..0feea1a94f357309ee310912d4992772
  	}
  
  	// TODO: Should this be configurable?
-@@ -143,6 +152,26 @@ int g_screenshotFailures;
- 	// when in-game it's just not an issue.
+@@ -228,6 +233,26 @@ int g_screenshotFailures;
+ 	}
  
  	void SaveStart::DoState(PointerWrap &p) {
 +		const auto mode = p.mode;
@@ -1039,35 +1035,41 @@ index 6cb1beb4a3d104a79566421b76baa21ddbe2c196..0feea1a94f357309ee310912d4992772
  		// Nothing may still be writing PSP memory while it's saved, or be left to write into what's loaded.
  		__UtilityWaitForIO();
  		__SasWaitForMix();
-@@ -155,10 +184,17 @@ int g_screenshotFailures;
+@@ -240,9 +265,7 @@ int g_screenshotFailures;
  		const bool identified = media && std::string_view(media).size() == 64;
  		EmucapAllegrex::Row savedRow{};
  		const bool mark = !reading && RtcFixedGuestProfile() && identified && EmucapAllegrex::parkedRow(savedRow);
--		auto s = p.Section("SaveStart", 1, (reading || mark) ? 5 : 4);
-+		auto s = p.Section("SaveStart", 1, (reading || hardware) ? 6 : mark ? 5 : 4);
+-		// Upstream formats through 6 have no managed clock profile. Earlier
+-		// managed streams lack the new MMIO, Media Engine and boot records.
+-		auto s = p.Section("SaveStart", 7, (reading || mark) ? 8 : 7);
++		auto s = p.Section("SaveStart", 7, (reading || hardware) ? 9 : mark ? 8 : 7);
  		if (!s)
  			return;
  
+@@ -270,6 +293,13 @@ int g_screenshotFailures;
+ 		}
+ 
+ 
 +		// A legacy/software stream cannot satisfy an exact managed hardware
-+		// restore. The marked software recording layout remains revision 5.
-+		if ((s == 6) != hardware || (hardware && mark)) {
++		// restore. The marked software recording layout uses revision 8.
++		if ((s == 9) != hardware || (hardware && mark)) {
 +			p.SetError(p.ERROR_FAILURE);
 +			return;
 +		}
 +
  		// Check the mode before deserializing any guest memory or devices.
  		bool savedFixed = false;
- 		if (s >= 4) {
-@@ -170,7 +206,7 @@ int g_screenshotFailures;
+ 		if (s >= 7) {
+@@ -281,7 +311,7 @@ int g_screenshotFailures;
  			return;
  		}
  		uint32_t savedFrame = 0;
--		if (s >= 5) {
-+		if (s == 5) {
+-		if (s >= 8) {
++		if (s == 8) {
  			char savedMedia[64]{};
  			if (!reading && identified) std::copy_n(media, 64, savedMedia);
  			savedFrame = __DisplayGetNumVblanks();
-@@ -182,6 +218,11 @@ int g_screenshotFailures;
+@@ -293,6 +323,11 @@ int g_screenshotFailures;
  				return;
  			}
  		}
@@ -1078,60 +1080,82 @@ index 6cb1beb4a3d104a79566421b76baa21ddbe2c196..0feea1a94f357309ee310912d4992772
 +		guestStarted = reading;
  		if (s >= 2) {
  			// This only increments on save, of course (once, not also in the measuring pass.)
- 			if (p.mode == p.MODE_WRITE) {
-@@ -224,7 +265,7 @@ int g_screenshotFailures;
- 		Achievements::DoState(p);
- 		// Kernel object destructors might close open files, so do the filesystem last.
- 		pspFileSystem.DoState(p);
--		if (reading && s >= 5 && p.error == p.ERROR_NONE) {
-+		if (reading && s == 5 && p.error == p.ERROR_NONE) {
+ 			if (p.mode == p.MODE_WRITE && countsAsSave) {
+@@ -363,7 +398,7 @@ int g_screenshotFailures;
+ 			currentMIPS->KeepJitBlocksOnNextLoad({});
+ 			currentMIPS->ClearJitCacheDeferred();
+ 		}
+-		if (reading && s >= 8 && p.error == p.ERROR_NONE) {
++		if (reading && s == 8 && p.error == p.ERROR_NONE) {
  			EmucapAllegrex::Row restored{};
  			auto &trace = EmucapAllegrex::trace;
  			trace.restoredEntry = EmucapAllegrex::parkedRow(restored) && restored == savedRow;
-@@ -891,9 +932,9 @@ int g_screenshotFailures;
+@@ -1478,6 +1513,7 @@ int g_screenshotFailures;
  		}
  
- 		std::vector<Operation> operations = Flush();
--		SaveStart state;
+ 		// Use the state's latest version as a guess for saveStateInitialGitVersion.
++		const std::string priorVersion = saveStateInitialGitVersion;
+ 		saveStateInitialGitVersion = read.gitVersion;
+ 		SaveStart state;
+ 		std::string errorString;
+@@ -1487,7 +1523,8 @@ int g_screenshotFailures;
+ 			FrozenLoadScope frozenScope;
+ 			result = CChunkFileReader::LoadPtr(read.buffer.get(), read.size, state, &errorString);
+ 			read.buffer.reset();
+-			if (result != CChunkFileReader::ERROR_NONE && snapshot) {
++			if (result != CChunkFileReader::ERROR_NONE && state.guestStarted &&
++				!FramebufferSnapshot::Managed() && snapshot) {
+ 				SaveStart current;
+ 				std::string restoreError;
+ 				restored = CChunkFileReader::LoadPtr(snapshot, snapshotSize, current, &restoreError) == CChunkFileReader::ERROR_NONE;
+@@ -1499,6 +1536,18 @@ int g_screenshotFailures;
  
- 		for (const auto &op : operations) {
-+			SaveStart state;
- 			// Re-check here, and not just in Enqueue: during boot, RetroAchievements is still
- 			// identifying the game asynchronously, and until it's done hardcore mode doesn't
- 			// read as active yet. An operation queued in that window (a hotkey press, --state,
-@@ -916,6 +957,7 @@ int g_screenshotFailures;
+ 		// After a failed load we're back where we were (unless that failed too, and the game resets), so
+ 		// the undo already on disk is still the useful one.
++		// A refused stream never mutated the guest. A managed hardware apply
++		// that failed after mutation cannot be certified by loading an undo state.
++		if (result != CChunkFileReader::ERROR_NONE && (!state.guestStarted || FramebufferSnapshot::Managed())) {
++			free(snapshot);
++			if (!state.guestStarted)
++				saveStateInitialGitVersion = priorVersion;
++			if (op.callback)
++				op.callback(Status::FAILURE, state.guestStarted ?
++					"emucap renderer apply unverified" : "emucap state preflight rejected", "");
++			return true;
++		}
++
+ 		if (snapshot && keepUndo && !restored) {
+ 			SaveLoadUndo(op.slotGamePrefix, snapshot, snapshotSize);
+ 		} else {
+diff --git a/Core/SaveState.h b/Core/SaveState.h
+index 9636057e4df0dfbbdfda3182ade82ef99dfae9f0..02ddcbd709996159716e69bd754c5e6f831e6813 100644
+--- a/Core/SaveState.h
++++ b/Core/SaveState.h
+@@ -17,6 +17,8 @@
  
- 			std::string slot_prefix = op.slot >= 0 ? StringFromFormat("(%d) ", op.slot + 1) : "";
- 			std::string errorString;
-+			const std::string priorVersion = saveStateInitialGitVersion;
+ #pragma once
  
- 			switch (op.type) {
- 			case OperationType::Load:
-@@ -946,8 +988,17 @@ int g_screenshotFailures;
- #endif
- 					g_lastSaveTime = time_now_d();
- 				} else if (result == CChunkFileReader::ERROR_BROKEN_STATE) {
--					HandleLoadFailure(false, &callbackMetadata);
--					callbackMessage = std::string(i18nLoadFailure) + ": " + errorString;
-+					if (!state.guestStarted) {
-+						saveStateInitialGitVersion = priorVersion;
-+						callbackMessage = "emucap state preflight rejected";
-+					} else if (FramebufferSnapshot::Managed()) {
-+						// The controller retires this producer. Do not silently restart
-+						// or allow a successful completion after partial mutation.
-+						callbackMessage = "emucap renderer apply unverified";
-+					} else {
-+						HandleLoadFailure(false, &callbackMetadata);
-+						callbackMessage = std::string(i18nLoadFailure) + ": " + errorString;
-+					}
- 					ERROR_LOG(Log::SaveState, "Load state failure: %s", errorString.c_str());
- 					callbackResult = Status::FAILURE;
- 				} else {
++#include "GPU/Common/FramebufferSnapshot.h"
++
+ #include <functional>
+ #include <string>
+ #include <string_view>
+@@ -41,6 +43,10 @@ namespace SaveState {
+ 		void DoState(PointerWrap &p);
+ 		// Rewind snapshots and verification don't count towards IsStale().
+ 		bool countsAsSave = true;
++		bool guestStarted = false;
++	private:
++		void Contents(PointerWrap &p, bool hardware);
++		FramebufferSnapshot renderer;
+ 	};
+ 
+ 	static const char * const SCREENSHOT_EXTENSION = "jpg";
 diff --git a/GPU/CMakeLists.txt b/GPU/CMakeLists.txt
-index 9134eb5904600d2845391584cd9e80e055a88279..d21d7862fedd4acb5cff87864dd117dbcf58ffd1 100644
+index 7a23a6dc9a9f7548b96bf23a9e480fe516af40bc..b19c69ce890b434461f7d7b0d1ec01e72f4dd91f 100644
 --- a/GPU/CMakeLists.txt
 +++ b/GPU/CMakeLists.txt
-@@ -88,6 +88,8 @@ set(GPU_SOURCES
+@@ -107,6 +107,8 @@ set(GPU_SOURCES
  	Common/VertexShaderGenerator.cpp
  	Common/VertexShaderGenerator.h
  	Common/FramebufferManagerCommon.cpp
@@ -1141,10 +1165,10 @@ index 9134eb5904600d2845391584cd9e80e055a88279..d21d7862fedd4acb5cff87864dd117db
  	Common/GPUDebugInterface.cpp
  	Common/GPUDebugInterface.h
 diff --git a/GPU/Common/FramebufferManagerCommon.cpp b/GPU/Common/FramebufferManagerCommon.cpp
-index ebe50ec764715c480885fbe384fa6649766aadf2..3237164de6123014daa9d775acfe18c0e8619813 100644
+index 155e8dee02770a1e700a5e57ad3460d92a3c4b8f..993725a263fc946456f3e6424a44f82a0899eb04 100644
 --- a/GPU/Common/FramebufferManagerCommon.cpp
 +++ b/GPU/Common/FramebufferManagerCommon.cpp
-@@ -35,6 +35,7 @@
+@@ -36,6 +36,7 @@
  #include "GPU/Common/DrawEngineCommon.h"
  #include "GPU/Common/FramebufferManagerCommon.h"
  #include "GPU/Common/PresentationCommon.h"
@@ -1152,7 +1176,7 @@ index ebe50ec764715c480885fbe384fa6649766aadf2..3237164de6123014daa9d775acfe18c0
  #include "GPU/Common/TextureCacheCommon.h"
  #include "GPU/Common/ReinterpretFramebuffer.h"
  #include "GPU/GPUCommon.h"
-@@ -116,9 +117,13 @@ void FramebufferManagerCommon::CheckPostShaders(const DisplayLayoutConfig &confi
+@@ -117,10 +118,17 @@ void FramebufferManagerCommon::CheckPostShaders(const DisplayLayoutConfig &confi
  }
  
  void FramebufferManagerCommon::BeginFrame(const DisplayLayoutConfig &config) {
@@ -1165,10 +1189,15 @@ index ebe50ec764715c480885fbe384fa6649766aadf2..3237164de6123014daa9d775acfe18c0
 +		RebindFramebuffer("Restore target after paused presentation");
  	presentation_->BeginFrame(config);
 -	currentRenderVfb_ = nullptr;
+-	DiscardFramebufferCopy();
++	if (!FramebufferSnapshot::Managed() || !Core_IsStepping()) {
++		currentRenderVfb_ = nullptr;
++		DiscardFramebufferCopy();
++	}
  
  	// Hack.
  	displayLayoutConfigCopy_ = config;
-@@ -1644,8 +1649,10 @@ bool FramebufferManagerCommon::DrawFramebufferToOutput(const DisplayLayoutConfig
+@@ -1916,8 +1924,10 @@ bool FramebufferManagerCommon::DrawFramebufferToOutput(const DisplayLayoutConfig
  	// PresentationCommon sets all kinds of state, we can't rely on anything.
  	gstate_c.Dirty(DIRTY_ALL);
  
@@ -1181,7 +1210,7 @@ index ebe50ec764715c480885fbe384fa6649766aadf2..3237164de6123014daa9d775acfe18c0
  	return true;
  }
  
-@@ -1657,8 +1664,10 @@ void FramebufferManagerCommon::SetViewport2D(int x, int y, int w, int h) {
+@@ -1929,8 +1939,10 @@ void FramebufferManagerCommon::SetViewport2D(int x, int y, int w, int h) {
  void FramebufferManagerCommon::CopyDisplayToOutput(const DisplayLayoutConfig &config) {
  	// PresentationCommon sets all kinds of state, we can't rely on anything.
  	gstate_c.Dirty(DIRTY_ALL);
@@ -1194,33 +1223,11 @@ index ebe50ec764715c480885fbe384fa6649766aadf2..3237164de6123014daa9d775acfe18c0
  	if (useBufferedRendering_) {
  		presentation_->CopyToOutput(config);
  	} else {
-@@ -3455,15 +3464,12 @@ void FramebufferManagerCommon::ReadFramebufferToMemory(VirtualFramebuffer *vfb,
- 		// Let's try to set the flag eventually, if the game copies a lot.
- 		// Some games (like Grand Knights History) copy subranges very frequently.
- 		const static int FREQUENT_SEQUENTIAL_COPIES = 3;
--		static int frameLastCopy = 0;
--		static u32 bufferLastCopy = 0;
--		static int copiesThisFrame = 0;
--		if (frameLastCopy != gpuStats.totals.numFlips || bufferLastCopy != vfb->fb_address) {
--			frameLastCopy = gpuStats.totals.numFlips;
--			bufferLastCopy = vfb->fb_address;
--			copiesThisFrame = 0;
--		}
--		if (++copiesThisFrame > FREQUENT_SEQUENTIAL_COPIES) {
-+		if (frameLastCopy_ != gpuStats.totals.numFlips || bufferLastCopy_ != vfb->fb_address) {
-+			frameLastCopy_ = gpuStats.totals.numFlips;
-+			bufferLastCopy_ = vfb->fb_address;
-+			copiesThisFrame_ = 0;
-+		}
-+		if (++copiesThisFrame_ > FREQUENT_SEQUENTIAL_COPIES) {
- 			gameUsesSequentialCopies_ = true;
- 		}
- 	}
 diff --git a/GPU/Common/FramebufferManagerCommon.h b/GPU/Common/FramebufferManagerCommon.h
-index 3f09413277a8248c3c23b9da086651a58d15eb7f..a9a5ddb4aaf6d39dbb9e10ac5f7dafe766286236 100644
+index 821759ad3131e226f36aff84db4e2d725b4d6263..328d296964fd66d2fab3dbc631f80ba5effb46c8 100644
 --- a/GPU/Common/FramebufferManagerCommon.h
 +++ b/GPU/Common/FramebufferManagerCommon.h
-@@ -294,6 +294,7 @@ class TextureCacheCommon;
+@@ -324,6 +324,7 @@ class TextureCacheCommon;
  struct DisplayLayoutConfig;
  
  class FramebufferManagerCommon {
@@ -1228,22 +1235,12 @@ index 3f09413277a8248c3c23b9da086651a58d15eb7f..a9a5ddb4aaf6d39dbb9e10ac5f7dafe7
  public:
  	FramebufferManagerCommon(const FramebufferManagerCommon &) = delete;
  	FramebufferManagerCommon &operator=(const FramebufferManagerCommon &) = delete;
-@@ -631,6 +632,9 @@ class FramebufferManagerCommon {
- 	std::vector<DrawPixelsEntry> drawPixelsCache_;
- 
- 	bool gameUsesSequentialCopies_ = false;
-+	int frameLastCopy_ = 0;
-+	u32 bufferLastCopy_ = 0;
-+	int copiesThisFrame_ = 0;
- 
- 	// Sampled in BeginFrame/UpdateSize for safety.
- 	float renderWidth_ = 0.0f;
 diff --git a/GPU/Common/FramebufferSnapshot.cpp b/GPU/Common/FramebufferSnapshot.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..86d786b1da040b6a07254508ca798810bf601d8b
+index 0000000000000000000000000000000000000000..a7fb23a38414fdadcc2ee729569ad18c7aee7865
 --- /dev/null
 +++ b/GPU/Common/FramebufferSnapshot.cpp
-@@ -0,0 +1,460 @@
+@@ -0,0 +1,454 @@
 +#include "GPU/Common/FramebufferSnapshot.h"
 +
 +#include <algorithm>
@@ -1382,6 +1379,7 @@ index 0000000000000000000000000000000000000000..86d786b1da040b6a07254508ca798810
 +			for (const auto &b : from) {
 +				auto v = std::make_unique<VirtualFramebuffer>(b.v);
 +				v->fbo = Get(b.image);
++				v->readbackShadowValid = false;
 +				to.push_back(v.get());
 +				views.push_back(std::move(v));
 +			}
@@ -1533,13 +1531,9 @@ index 0000000000000000000000000000000000000000..86d786b1da040b6a07254508ca798810
 +	g.format = m->displayFormat_;
 +	g.bindSeq = m->fbBindSeqCount_;
 +	g.lastUsed = m->frameLastFramebufUsed_;
-+	g.lastCopy = m->frameLastCopy_;
-+	g.copies = m->copiesThisFrame_;
 +	g.rangeEnd = m->framebufColorRangeEnd_;
 +	g.depthShiftedFor = m->depthShiftedFor_;
 +	g.lastRenderAddress = m->lastRenderAddress_;
-+	g.bufferLastCopy = m->bufferLastCopy_;
-+	g.sequential = m->gameUsesSequentialCopies_;
 +	g.flips = gpuStats.totals.numFlips;
 +	g.actualFlips = __DisplayGetFlipCount();
 +	g.vblanks = __DisplayGetNumVblanks();
@@ -1643,6 +1637,7 @@ index 0000000000000000000000000000000000000000..86d786b1da040b6a07254508ca798810
 +		next.Get(g.source)->AddRef();
 +
 +	m->DestroyAllFBOs();
++	m->readbackShadows_.clear();
 +	for (auto *f : p.postShaderFramebuffers_)
 +		f->Release();
 +	for (auto *f : p.previousFramebuffers_)
@@ -1663,13 +1658,9 @@ index 0000000000000000000000000000000000000000..86d786b1da040b6a07254508ca798810
 +	m->displayFormat_ = g.format;
 +	m->fbBindSeqCount_ = g.bindSeq;
 +	m->frameLastFramebufUsed_ = g.lastUsed;
-+	m->frameLastCopy_ = g.lastCopy;
-+	m->copiesThisFrame_ = g.copies;
 +	m->framebufColorRangeEnd_ = g.rangeEnd;
 +	m->depthShiftedFor_ = g.depthShiftedFor;
 +	m->lastRenderAddress_ = g.lastRenderAddress;
-+	m->bufferLastCopy_ = g.bufferLastCopy;
-+	m->gameUsesSequentialCopies_ = g.sequential;
 +	gpuStats.totals.numFlips = g.flips;
 +	__DisplayRestoreActualFlips(g.actualFlips);
 +	__DisplaySetRecordingFrame(g.vblanks);
@@ -1752,7 +1743,7 @@ index 0000000000000000000000000000000000000000..a849dfb36c1b54b8df356136a0e66ae3
 +};
 diff --git a/GPU/Common/FramebufferSnapshotData.cpp b/GPU/Common/FramebufferSnapshotData.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..ba2976c5007749d8e0073a0f253b6d19783d1db3
+index 0000000000000000000000000000000000000000..27f2c93ea015bd3a06b3030ff94b55d402103d3e
 --- /dev/null
 +++ b/GPU/Common/FramebufferSnapshotData.cpp
 @@ -0,0 +1,259 @@
@@ -1771,7 +1762,7 @@ index 0000000000000000000000000000000000000000..ba2976c5007749d8e0073a0f253b6d19
 +
 +namespace FramebufferState {
 +namespace {
-+constexpr uint32_t VERSION = 1;
++constexpr uint32_t VERSION = 2;
 +constexpr size_t MAX_PROFILE = 64 * 1024;
 +constexpr size_t MAX_BYTES = FramebufferSnapshot::MAX_BYTES - sizeof(uint64_t);
 +constexpr int MAX_COUNTER = 0x3fffffff;
@@ -1855,8 +1846,8 @@ index 0000000000000000000000000000000000000000..ba2976c5007749d8e0073a0f253b6d19
 +			return false;
 +		Bytes(g.profile.data(), g.profile.size());
 +		Fields(g.current, g.display, g.prev, g.prevPrev, g.copy, g.displayPtr, g.stride, g.prevPtr,
-+			g.format, g.bindSeq, g.lastUsed, g.lastCopy, g.copies, g.rangeEnd, g.depthShiftedFor,
-+			g.lastRenderAddress, g.bufferLastCopy, g.sequential, g.flips, g.actualFlips, g.vblanks,
++			g.format, g.bindSeq, g.lastUsed, g.rangeEnd, g.depthShiftedFor,
++			g.lastRenderAddress, g.flips, g.actualFlips, g.vblanks,
 +			g.sinceFlip, g.usingDepth, g.skip, g.offsetX, g.offsetY, g.rtWidth, g.rtHeight,
 +			g.renderWidth, g.renderHeight, g.rtFormat);
 +		if (!Buffers(g.primary) || !Buffers(g.downloads) || !Count(g.temporary, Graph::MAX_IMAGES))
@@ -1932,11 +1923,11 @@ index 0000000000000000000000000000000000000000..ba2976c5007749d8e0073a0f253b6d19
 +		renderWidth > SIDE || renderHeight > SIDE || rtFormat > GE_FORMAT_8888 ||
 +		offsetX < -SIDE || offsetX > SIDE || offsetY < -SIDE || offsetY > SIDE)
 +		return false;
-+	for (int count : {flips, actualFlips, vblanks, sinceFlip, bindSeq, copies, lastUsed, lastCopy}) {
++	for (int count : {flips, actualFlips, vblanks, sinceFlip, bindSeq, lastUsed}) {
 +		if (count < 0 || count > MAX_COUNTER)
 +			return false;
 +	}
-+	if (lastUsed > flips || lastCopy > flips)
++	if (lastUsed > flips)
 +		return false;
 +	size_t left = MAX_BYTES;
 +	for (const auto &image : images) {
@@ -2017,10 +2008,10 @@ index 0000000000000000000000000000000000000000..ba2976c5007749d8e0073a0f253b6d19
 +}  // namespace FramebufferState
 diff --git a/GPU/Common/FramebufferSnapshotData.h b/GPU/Common/FramebufferSnapshotData.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..be80ee9586e5eafc0f210f172cfeedce44a4f542
+index 0000000000000000000000000000000000000000..c2ff5f1cc3e3f0e2b300963e70b097f0797c76a2
 --- /dev/null
 +++ b/GPU/Common/FramebufferSnapshotData.h
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,82 @@
 +#pragma once
 +
 +#include <cstddef>
@@ -2081,9 +2072,8 @@ index 0000000000000000000000000000000000000000..be80ee9586e5eafc0f210f172cfeedce
 +	uint32_t current = 0, display = 0, prev = 0, prevPrev = 0, copy = 0;
 +	uint32_t displayPtr = 0, stride = 0, prevPtr = 0;
 +	GEBufferFormat format{};
-+	int bindSeq = 0, lastUsed = 0, lastCopy = 0, copies = 0;
-+	uint32_t rangeEnd = 0, depthShiftedFor = 0, lastRenderAddress = 0, bufferLastCopy = 0;
-+	bool sequential = false;
++	int bindSeq = 0, lastUsed = 0;
++	uint32_t rangeEnd = 0, depthShiftedFor = 0, lastRenderAddress = 0;
 +	int flips = 0, actualFlips = 0, vblanks = 0, sinceFlip = 0;
 +	bool usingDepth = false;
 +	int skip = 0, offsetX = 0, offsetY = 0;
@@ -2105,18 +2095,18 @@ index 0000000000000000000000000000000000000000..be80ee9586e5eafc0f210f172cfeedce
 +};
 +}  // namespace FramebufferState
 diff --git a/GPU/Common/PresentationCommon.cpp b/GPU/Common/PresentationCommon.cpp
-index 09910c7db73d118f2c7e8759d3307256d0dc7b0d..d472020dcf302c49e238711d61a545422e776466 100644
+index f3f25b8bb4b0cc3126ed15a5b02091483d8d326b..7cc5c46cf1f938b90681c5a5d7563ca192f6855f 100644
 --- a/GPU/Common/PresentationCommon.cpp
 +++ b/GPU/Common/PresentationCommon.cpp
-@@ -34,6 +34,7 @@
- #include "Core/System.h"
+@@ -43,6 +43,7 @@
  #include "Core/HW/Display.h"
+ #include "GPU/Common/Overlay.h"
  #include "GPU/Common/PostShader.h"
 +#include "GPU/Common/FramebufferSnapshot.h"
  #include "GPU/Common/PresentationCommon.h"
  #include "GPU/GPUState.h"
  #include "Common/GPU/ShaderTranslation.h"
-@@ -230,7 +231,8 @@ void PresentationCommon::CalculatePostShaderUniforms(int bufferWidth, int buffer
+@@ -287,7 +288,8 @@ void PresentationCommon::CalculatePostShaderUniforms(int bufferWidth, int buffer
  	float v_pixel_delta = 1.0f / targetHeight;
  	int flipCount = __DisplayGetFlipCount();
  	int vCount = __DisplayGetVCount();
@@ -2126,7 +2116,7 @@ index 09910c7db73d118f2c7e8759d3307256d0dc7b0d..d472020dcf302c49e238711d61a54542
  
  	uniforms->texelDelta[0] = u_delta;
  	uniforms->texelDelta[1] = v_delta;
-@@ -329,6 +331,12 @@ bool PresentationCommon::UpdatePostShader(const DisplayLayoutConfig &config) {
+@@ -387,6 +389,12 @@ bool PresentationCommon::UpdatePostShader(const DisplayLayoutConfig &config) {
  				DestroyPostShader();
  				return false;
  			}
@@ -2139,7 +2129,7 @@ index 09910c7db73d118f2c7e8759d3307256d0dc7b0d..d472020dcf302c49e238711d61a54542
  		}
  	}
  
-@@ -580,6 +588,10 @@ void PresentationCommon::DestroyDeviceObjects() {
+@@ -672,6 +680,10 @@ void PresentationCommon::DestroyDeviceObjects() {
  
  void PresentationCommon::DestroyPostShader() {
  	usePostShader_ = false;
@@ -2150,7 +2140,7 @@ index 09910c7db73d118f2c7e8759d3307256d0dc7b0d..d472020dcf302c49e238711d61a54542
  
  	DoReleaseVector(postShaderPipelines_);
  	DoReleaseVector(postShaderFramebuffers_);
-@@ -794,8 +806,18 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config,
+@@ -911,8 +923,18 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config,
  		}
  	}
  
@@ -2171,7 +2161,7 @@ index 09910c7db73d118f2c7e8759d3307256d0dc7b0d..d472020dcf302c49e238711d61a54542
  
  	const auto performShaderPass = [&](const ShaderInfo *shaderInfo, Draw::Framebuffer *postShaderFramebuffer, Draw::Pipeline *postShaderPipeline, int vertsOffset) {
  		if (postShaderOutput_) {
-@@ -813,7 +835,7 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config,
+@@ -930,7 +952,7 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config,
  		draw_->SetViewport(viewport);
  		draw_->SetScissorRect(0, 0, nextWidth, nextHeight);
  
@@ -2180,7 +2170,7 @@ index 09910c7db73d118f2c7e8759d3307256d0dc7b0d..d472020dcf302c49e238711d61a54542
  		CalculatePostShaderUniforms(lastWidth, lastHeight, nextWidth, nextHeight, shaderInfo, &uniforms);
  
  		draw_->BindPipeline(postShaderPipeline);
-@@ -857,9 +879,8 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config,
+@@ -974,9 +996,8 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config,
  			if (!isFinalAtOutputResolution && i == postShaderFramebuffers_.size() - 1 && !previousFramebuffers_.empty()) {
  				// This is the last pass and we're going direct to the backbuffer after this.
  				// Redirect output to a separate framebuffer to keep the previous frame.
@@ -2192,7 +2182,7 @@ index 09910c7db73d118f2c7e8759d3307256d0dc7b0d..d472020dcf302c49e238711d61a54542
  				postShaderFramebuffer = previousFramebuffers_[previousIndex_];
  			}
  
-@@ -883,9 +904,8 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config,
+@@ -1003,9 +1024,8 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config,
  		const ShaderInfo *shaderInfo = &postShaderInfo_.back();
  
  		// Pick the next to render to.
@@ -2204,7 +2194,7 @@ index 09910c7db73d118f2c7e8759d3307256d0dc7b0d..d472020dcf302c49e238711d61a54542
  		Draw::Framebuffer *postShaderFramebuffer = previousFramebuffers_[previousIndex_];
  
  		draw_->BindFramebufferAsRenderTarget(postShaderFramebuffer, {Draw::RPAction::CLEAR, Draw::RPAction::DONT_CARE, Draw::RPAction::DONT_CARE}, "InterFrameBlit");
-@@ -933,7 +953,7 @@ void PresentationCommon::CopyToOutput(const DisplayLayoutConfig &config) {
+@@ -1232,7 +1252,7 @@ void PresentationCommon::CopyToOutput(const DisplayLayoutConfig &config) {
  	}
  	BindSource(1, false);
  
@@ -2214,10 +2204,10 @@ index 09910c7db73d118f2c7e8759d3307256d0dc7b0d..d472020dcf302c49e238711d61a54542
  		CalculatePostShaderUniforms(lastWidth, lastHeight, (int)rc_.w, (int)rc_.h, &postShaderInfo_.back(), &uniforms);
  		draw_->UpdateDynamicUniformBuffer(&uniforms, sizeof(uniforms));
 diff --git a/GPU/Common/PresentationCommon.h b/GPU/Common/PresentationCommon.h
-index fe435b47b44089aaac7b79f222e27762c63d110b..f973c14d2e96c13b01494957b6f9cdb579ce5319 100644
+index 489817570c82c7a53c5f0cdd28b911b6d157eb87..52f623cd878280a5ab073691e32111e221a61657 100644
 --- a/GPU/Common/PresentationCommon.h
 +++ b/GPU/Common/PresentationCommon.h
-@@ -80,6 +80,7 @@ enum class OutputFlags {
+@@ -105,6 +105,7 @@ enum class OutputFlags {
  ENUM_CLASS_BITOPS(OutputFlags);
  
  class PresentationCommon {
@@ -2225,7 +2215,7 @@ index fe435b47b44089aaac7b79f222e27762c63d110b..f973c14d2e96c13b01494957b6f9cdb5
  public:
  	PresentationCommon(const PresentationCommon &) = delete;
  	PresentationCommon &operator=(const PresentationCommon &) = delete;
-@@ -173,6 +174,7 @@ class PresentationCommon {
+@@ -236,6 +237,7 @@ protected:
  	ShaderInfo *stereoShaderInfo_ = nullptr;
  
  	int previousIndex_ = 0;
@@ -2233,7 +2223,7 @@ index fe435b47b44089aaac7b79f222e27762c63d110b..f973c14d2e96c13b01494957b6f9cdb5
  	PostShaderUniforms previousUniforms_{};
  
  	Draw::Texture *srcTexture_ = nullptr;
-@@ -200,6 +202,6 @@ class PresentationCommon {
+@@ -265,6 +267,6 @@ protected:
  
  	// Carry over info between RunPostShaderPasses and CopyToOutput.
  	Draw::Framebuffer *postShaderOutput_ = nullptr;
@@ -2242,7 +2232,7 @@ index fe435b47b44089aaac7b79f222e27762c63d110b..f973c14d2e96c13b01494957b6f9cdb5
  	OutputFlags outputFlags_ = OutputFlags::DEFAULT;
  };
 diff --git a/GPU/GPUCommonHW.cpp b/GPU/GPUCommonHW.cpp
-index ee8e74a924765b706ff9bdcc8c1f0db01066bef1..ab31b6e03b9a2952c5f2601026c45c6105e71572 100644
+index f1eb36b66cd1c6cbedfa2dbc6394a31efd92fa1b..f663ce2dd43742b4e140a8d55c8fc29e3729037a 100644
 --- a/GPU/GPUCommonHW.cpp
 +++ b/GPU/GPUCommonHW.cpp
 @@ -14,6 +14,7 @@
@@ -2253,8 +2243,8 @@ index ee8e74a924765b706ff9bdcc8c1f0db01066bef1..ab31b6e03b9a2952c5f2601026c45c61
  
  struct CommonCommandTableEntry {
  	uint8_t cmd;
-@@ -530,7 +531,8 @@ void GPUCommonHW::DoState(PointerWrap &p) {
- 		textureCache_->Clear(true);
+@@ -537,7 +538,8 @@ void GPUCommonHW::DoState(PointerWrap &p) {
+ 		textureCache_->RecheckAllAfterLoad();
  
  		gstate_c.Dirty(DIRTY_TEXTURE_IMAGE);
 -		framebufferManager_->DestroyAllFBOs();

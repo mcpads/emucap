@@ -150,13 +150,16 @@ def interrupt_step(w, launch, reconnect, *, observation=False):
         assert read_runtime_record(path)["temporal_operation"] == active
     replacement = reconnect(name + "-loss", abrupt=True)
     status = wait_status(replacement, launch)
+    # Status observes the previous controller's exit without claiming its lease.
+    lease = status["runtime_instance"]["lease"]
+    assert lease["state"] == "available" and lease["holder_pid"] == controller.pid, lease
+    recovered = read_runtime_record(path)
+    assert recovered["lease"] == record["lease"]
+    assert recovered["temporal_operation"] == active
     if observation:
         assert 0 < status["frame"] - initial["frame"] < 2400
         refused = replacement.call("debug", tool["arguments"], error=True)
         assert refused["error"]["code"] == "temporal_quarantined", refused
-    recovered = read_runtime_record(path)
-    assert recovered["temporal_operation"] == active
-    assert recovered["lease"]["holder"]["pid"] == replacement.process.process.pid
     blocked = replacement.call("step", dict(unit="frames", count=1), error=True)
     assert blocked["error"]["code"] == "temporal_quarantined", blocked
     after = wait_status(replacement, launch)

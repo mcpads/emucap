@@ -3,12 +3,8 @@ Copyright (C) 2026 emucap contributors
 The separate Rust control bridge, build recipe, and original documentation are
 licensed GPL-2.0-or-later, the project default.
 
-The supported build applies these patches to openMSX 21.0:
-- patches/0001-add-emucap-joystick-override.patch
-- patches/0002-add-emucap-vdp-frame-probe.patch
-- patches/0003-retain-completed-raster-boundary.patch
-- patches/0004-relocate-managed-disk-state.patch
-The modified motherboard, input, video, reactor and disk source/header files
+The supported build applies the source patches in patches/ to openMSX 22.0.
+The modified openMSX source files
 carry no separate license notice. The openMSX release README assigns such files to the GNU GPL
 text in doc/GPL.txt, which is version 2, but does not state an unambiguous
 "or later" permission in the project grant. emucap therefore handles the patch

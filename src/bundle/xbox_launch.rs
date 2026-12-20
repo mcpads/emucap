@@ -8,9 +8,16 @@ pub(crate) const FENCE: &str = "xbox_x86_launch_fence";
 pub(crate) const PATCH: &str = "c82b55d9ede192536d86263100a265137992182a1485ce2599697f76e43def64";
 pub(crate) const PIC_IRQ3_PATCH: &str =
     "18be971cd1215cec02375f5c860570329d4a966187546a915b4c0addad23d9d2";
-pub(crate) fn supported_patch(pin: &str) -> bool {
-    matches!(pin, PATCH | PIC_IRQ3_PATCH)
+const XEMU_0_8_141_PATCH: &str = "49d9ebfd022e7a2338250481e8fc5b590c5eff4cbd118ccb5d1f26ce2e8890f6";
+
+pub(crate) fn supports_pic_irq3(pin: &str) -> bool {
+    matches!(pin, PIC_IRQ3_PATCH | XEMU_0_8_141_PATCH)
 }
+
+pub(crate) fn supported_patch(pin: &str) -> bool {
+    pin == PATCH || supports_pic_irq3(pin)
+}
+
 const IV: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];

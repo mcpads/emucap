@@ -2,6 +2,24 @@
 
 Release compatibility is defined in [COMPATIBILITY.md](COMPATIBILITY.md).
 
+## Unreleased
+
+- Update the native adapters to PPSSPP 2.0.1, Dolphin 2609b, openMSX 22.0
+  and xemu 0.8.141. Rebuild each changed adapter with its matching source
+  and patch stack. Rebuild MesenCE 2.2.1 with the .NET 10 SDK. Linux and
+  Windows users need the .NET 10 runtime. Windows source builds use
+  Visual Studio 2026 with MSVC v143. See the [Mesen build requirements](adapters/mesen2/README.md#1-build-the-compatible-mesence-host).
+- Keep the previous PSP and Xbox hosts for older native saves. PPSSPP
+  uses `SaveStart` revisions 7–9. Offline `inspect-psp-save` still reads
+  marked revisions 5 and 8. The new xemu loader requires NV2A format 6.
+  See the [PSP restore notes](adapters/ppsspp/README.md#operational-notes)
+  and [Xbox state requirements](adapters/xemu/README.md).
+- Source builds now require Rust 1.89 or newer. Update bundled SQLite
+  through rusqlite 0.44.0 to address [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html).
+  Update the ZIP reader to 9.10.0.
+  The PSP desktop build uses SDL 3.4.22. Mednafen uses nlohmann JSON 3.12.0
+  to parse control requests.
+
 ## 1.2.0-rc.0
 
 - Update the Windows core and regenerate the Windows native packages.

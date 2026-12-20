@@ -36,6 +36,12 @@ def compile_fixture(source, build, output, fixture):
     old = [i for i, value in enumerate(link) if value.endswith("/headless/Headless.cpp.o")]
     if len(old) != 1 or link.count("-o") != 1:
         raise RuntimeError("unexpected link command")
+    # This probe runs outside the source checkout. Keep the same pinned
+    # macOS framework relative to its temporary executable.
+    sdl = "-Wl,-rpath,@executable_path/../SDL/macOS"
+    if sdl in link:
+        (output / "macOS").symlink_to(source / "SDL/macOS", target_is_directory=True)
+        link[link.index(sdl)] = "-Wl,-rpath,@executable_path/macOS"
     link[old[0]] = str(obj)
     link[link.index("-o") + 1] = str(exe)
     subprocess.run(link, cwd=build, check=True)

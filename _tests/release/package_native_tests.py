@@ -193,6 +193,30 @@ class PackageBoundaries(unittest.TestCase):
             original.rename(root / 'unavailable')
             subprocess.run([str(binary)], check=True)
 
+    @unittest.skipUnless(sys.platform == 'darwin', 'Mach-O loader fixture')
+    def test_standalone_headless_relative_rpath_resolves_before_packaging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            build = root / 'original' / 'build-headless'
+            libraries = build.parent / 'SDL' / 'macOS'
+            stage = root / 'package'
+            for path in (build, libraries, stage):
+                path.mkdir(parents=True)
+            (root / 'leaf.c').write_text('int leaf(void) { return 42; }')
+            (root / 'main.c').write_text('int leaf(void); int main(void) { return leaf() != 42; }')
+            leaf = libraries / 'libleaf.dylib'
+            binary = build / 'probe'
+            subprocess.run(['cc', '-dynamiclib', str(root / 'leaf.c'), '-o', str(leaf),
+                            '-Wl,-install_name,@rpath/libleaf.dylib'], check=True)
+            subprocess.run(['cc', str(root / 'main.c'), str(leaf), '-o', str(binary),
+                            '-Wl,-rpath,@executable_path/../SDL/macOS'], check=True)
+            copy = stage / binary.name
+            shutil.copy2(binary, copy)
+            macho_dependencies(stage, copy, build_executable=binary)
+            self.assertNotIn('SDL/macOS', subprocess.check_output(['otool', '-l', copy], text=True))
+            build.parent.rename(root / 'unavailable')
+            subprocess.run([str(copy)], check=True)
+
     def test_source_omits_in_tree_build_products_and_keeps_their_inputs(self):
         cases = {
             'mednafen': (['src/mednafen', 'src/mednafen.emucap-build.json', 'config.log',

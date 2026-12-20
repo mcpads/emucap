@@ -37,13 +37,12 @@ fn program(zip_bytes: &[u8]) -> Result<Vec<u8>> {
             && !archive.has_overlapping_files()?,
         "unsupported or ambiguous cartridge ZIP directory"
     );
-    let indices: Vec<_> = (0..archive.len())
-        .filter(|&i| {
-            archive
-                .name_for_index(i)
-                .is_some_and(|n| n.eq_ignore_ascii_case(MEMBER))
-        })
-        .collect();
+    let mut indices = Vec::new();
+    for (index, name) in archive.file_names().enumerate() {
+        if name?.eq_ignore_ascii_case(MEMBER) {
+            indices.push(index);
+        }
+    }
     let &[index] = indices.as_slice() else {
         anyhow::bail!("expected one Neo Bomberman program member");
     };

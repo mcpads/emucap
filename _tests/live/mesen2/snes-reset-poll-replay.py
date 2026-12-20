@@ -96,16 +96,11 @@ def main():
         )
         bad = plan([1])
         bad["entries"][0]["selector"] = 0x4017
-        assert (
-            "1024 valid port-zero words"
-            in capture("reset_release", bad, error=True)["error"]["message"]
-        )
-        assert (
-            "1024 valid port-zero words"
-            in capture("reset_release", plan([1] * 1025), error=True)["error"][
-                "message"
-            ]
-        )
+        for invalid in (bad, plan([1] * 1025)):
+            error = capture("reset_release", invalid, error=True)["error"]
+            assert error["code"] == "recording_failed", error
+            assert "poll_replay" in error["message"], error
+            assert "1024 valid controller words" in error["message"], error
         pre = debug("read_input_polls", {})
         debug(
             "queue_input_poll_replay",

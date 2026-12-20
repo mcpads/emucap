@@ -14,7 +14,7 @@ if [ "$(uname -s)" = Darwin ]; then
   case "$adapter" in
     mesen2) packages+=(sdl2-compat) ;;
     dolphin) packages+=(qt@6 libusb sfml ffmpeg miniupnpc pugixml) ;;
-    ppsspp) packages+=(sdl3 sdl3_ttf fontconfig) ;;
+    ppsspp) ;; # The pinned macOS submodule provides SDL3. Cocoa renders text.
     mednafen) packages+=(sdl2-compat libsndfile flac zlib lzo) ;;
     flycast) packages+=(sdl2-compat libzip) ;;
     np2kai) ;;
@@ -41,7 +41,8 @@ else
     dolphin) packages+=(qt6-base-dev qt6-base-private-dev qt6-tools-dev libqt6svg6-dev libusb-1.0-0-dev libevdev-dev
       libsfml-dev libavcodec-dev libavformat-dev libswscale-dev libminiupnpc-dev libpugixml-dev
       libudev-dev libcurl4-openssl-dev liblzma-dev libbz2-dev libxxhash-dev libfmt-dev libxrandr-dev libxi-dev) ;;
-    ppsspp) packages+=(fonts-noto-cjk libfontconfig1-dev libfreetype-dev libharfbuzz-dev libvulkan-dev libglew-dev
+    ppsspp) packages+=(fonts-noto-cjk libfontconfig1-dev libfreetype-dev libharfbuzz-dev libfribidi-dev
+      libvulkan-dev libglew-dev
       libsnappy-dev libasound2-dev libpulse-dev libudev-dev libx11-dev libxcursor-dev
       libxi-dev libxrandr-dev libxss-dev libxtst-dev libwayland-dev libxkbcommon-dev wayland-protocols) ;;
     mednafen) packages+=(libsdl2-dev libsndfile1-dev libflac-dev liblzo2-dev libasound2-dev) ;;
@@ -105,7 +106,7 @@ if [ "$adapter" = xemu ]; then
   export EMUCAP_XEMU_PYTHON="$(command -v python3.13)"
   "$EMUCAP_XEMU_PYTHON" -m venv "$source_root/native-python"
   export EMUCAP_XEMU_PYTHON="$source_root/native-python/bin/python3"
-  "$EMUCAP_XEMU_PYTHON" -m pip install 'PyYAML==6.0.2'
+  "$EMUCAP_XEMU_PYTHON" -m pip install 'PyYAML==6.0.5'
 fi
 bash _tests/adapters/build-lock-test.sh
 if [ "$adapter" = ppsspp ]; then export EMUCAP_PPSSPP_REQUIRE_GUI=1; fi

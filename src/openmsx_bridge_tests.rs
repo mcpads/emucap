@@ -180,7 +180,7 @@ impl OpenMsxControl for FakeControl {
                 parts.push(self.boundary());
                 parts.join(";")
             }
-            "openmsx_info version" => "openMSX 21.0".into(),
+            "openmsx_info version" => "openMSX 22.0".into(),
             "machine_info config_name" => self.machine.clone(),
             "machine_info type" => self.machine_type.clone(),
             "dict get [machine_info device [lindex [dict get [machine_info extension [lindex [carta] 1]] devices] 0]] actualSHA1" => {

@@ -27,7 +27,7 @@ from PIL import Image
 
 
 @contextmanager
-def native(binary, image, out, backend, extra=(), *, temporal=False, no_vsync=False):
+def native(binary, image, out, backend, *, gui=False, temporal=False, no_vsync=False):
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     token = secrets.token_hex(24)
     with socket.socket() as s:
@@ -38,9 +38,10 @@ def native(binary, image, out, backend, extra=(), *, temporal=False, no_vsync=Fa
            "EMUCAP_PPSSPP_MEMSTICK": str(out / "stick"), "EMUCAP_NATIVE_DEBUG_TOKEN": token,
            "EMUCAP_PPSSPP_GUEST_DISPATCH": "0", "EMUCAP_PPSSPP_RTC_MODE": "",
            "EMUCAP_PPSSPP_ASSET_ROOT": str(binary.parent / "assets")}
+    extra = ["--no-save-config", "--resolution-scale=1"] if gui else []
     command = [str(binary), "--cpu=interpreter", "--graphics=" + backend, f"--debugger={port}",
                *extra, str(image)]
-    if temporal or no_vsync:
+    if gui or temporal or no_vsync:
         gui_profile(out, temporal, no_vsync)
     with (out / "native.log").open("wb") as log:
         handle = subprocess.Popen(command, cwd=out, env=env, stdout=log, stderr=log)
@@ -170,12 +171,15 @@ def parse_state(saved):
     assert 100 < size <= 512 << 20
     payload = zstandard.ZstdDecompressor().decompress(package[176:], max_output_size=size)
     assert len(payload) == size and payload[:16] == b"SaveStart".ljust(16, b"\0")
-    assert struct.unpack_from("<I", payload, 16)[0] == 6
-    n = struct.unpack_from("<I", payload, 21)[0]
+    assert struct.unpack_from("<I", payload, 16)[0] == 9
+    # SaveStart header, boot information and the managed RTC flag.
+    size_offset = 20 + 16 + 8 + 1 + 1
+    graph = size_offset + 4
+    n = struct.unpack_from("<I", payload, size_offset)[0]
     assert 8 < n <= 192 << 20
-    table = memoryview(payload)[25:25+n-8]
-    assert xxhash.xxh3_64_intdigest(table) == struct.unpack_from("<Q", payload, 25+n-8)[0]
-    assert xxhash.xxh3_64_intdigest(memoryview(payload)[33+n:]) == struct.unpack_from("<Q", payload, 25+n)[0]
+    table = memoryview(payload)[graph:graph+n-8]
+    assert xxhash.xxh3_64_intdigest(table) == struct.unpack_from("<Q", payload, graph+n-8)[0]
+    assert xxhash.xxh3_64_intdigest(memoryview(payload)[graph+8+n:]) == struct.unpack_from("<Q", payload, graph+n)[0]
     pos = 0
 
     def words(count):
@@ -186,11 +190,11 @@ def parse_state(saved):
         return values
 
     version, profile_len = words(2)
-    assert version == 1
+    assert version == 2
     profile = bytes(table[pos:pos+profile_len])
     pos += profile_len
     metadata = pos
-    header = words(31)
+    header = words(27)
     for width in (35, 35, 3):
         count = words(1)[0]
         assert count <= 256
@@ -220,18 +224,18 @@ def parse_state(saved):
             "backend": struct.unpack_from("<I", profile)[0],
             "persistence": b"LCDPersistence" in profile,
             "planes": planes, "presentation": presentation}
-    return info, (package[:176], payload, n, 25 + metadata, 25 + first)
+    return info, (package[:176], payload, n, graph, graph + metadata, graph + first)
 
 
 def damaged(case, original):
-    prefix, payload, n, metadata, first = original
+    prefix, payload, n, graph, metadata, first = original
     data = bytearray(payload)
     if case == "legacy":
         struct.pack_into("<I", data, 16, 4)
     elif case == "overflow":
-        struct.pack_into("<I", data, 21, 0xffffffff)
+        struct.pack_into("<I", data, graph - 4, 0xffffffff)
     elif case == "truncated":
-        del data[25+n-32:]
+        del data[graph+n-32:]
     elif case == "corrupt":
         data[first + 24] ^= 0x80
     elif case == "guest":
@@ -240,12 +244,12 @@ def damaged(case, original):
         # An internally corrupt guest stream with a valid envelope. Only
         # the final section marker is wrong, after guest state was applied.
         data[-1] ^= 1
-        struct.pack_into("<Q", data, 25+n, xxhash.xxh3_64_intdigest(memoryview(data)[33+n:]))
+        struct.pack_into("<Q", data, graph+n, xxhash.xxh3_64_intdigest(memoryview(data)[graph+8+n:]))
     else:
         offsets = {"reference": metadata + 4, "dimension": first + 4, "id": first, "format": first + 12,
-                   "sample": first + 20, "profile": 33}
+                   "sample": first + 20, "profile": graph + 8}
         struct.pack_into("<I", data, offsets[case], 0xffffffff)
-        struct.pack_into("<Q", data, 25+n-8, xxhash.xxh3_64_intdigest(memoryview(data)[25:25+n-8]))
+        struct.pack_into("<Q", data, graph+n-8, xxhash.xxh3_64_intdigest(memoryview(data)[graph:graph+n-8]))
     body = zstandard.ZstdCompressor(level=1).compress(data)
     return prefix[:8] + struct.pack("<II", len(body), len(data)) + prefix[16:] + body
 
@@ -281,7 +285,10 @@ def check_rejections(call, out, original):
 def gui_profile(out, temporal, no_vsync):
     ini = out / "stick/PSP/SYSTEM/ppsspp.ini"
     ini.parent.mkdir(parents=True)
-    config = "[General]\nFirstRun = False\n[Graphics]\nInternalResolution = 1\nMultiSampleLevel = 0\n"
+    # GUI --debugger starts the guest running. This fixture requires the
+    # boot halt before the first frame, even without a post-processing shader.
+    config = ("[General]\nFirstRun = False\nAutoRun = False\n"
+              "[Graphics]\nInternalResolution = 1\nMultiSampleLevel = 0\n")
     if no_vsync:
         config += "VerticalSync = False\n"
     if temporal:
@@ -423,8 +430,7 @@ def main():
         parser.error("run without Python optimization")
     binary, rom, out = (v.resolve() for v in (args.binary, args.fixture, args.output))
     mode = rom.parent.stat().st_mode
-    extra = ["-s", "--resolution-scale=1"] if args.gui else []
-    with native(binary, rom, out, args.backend, extra,
+    with native(binary, rom, out, args.backend, gui=args.gui,
                 temporal=args.temporal, no_vsync=args.no_vsync) as call:
         if args.self_texture:
             report = check_self_texture(call, out)

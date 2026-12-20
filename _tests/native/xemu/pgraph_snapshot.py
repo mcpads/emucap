@@ -42,9 +42,9 @@ typedef struct {
     struct { uint64_t object_instance; uint32_t beta; } beta;
     bool zpass_pixel_count_enable,texture_matrix_enable[4];
     uint16_t compressed_attrs,uniform_attrs,swizzle_attrs;
-    float material_alpha,light_infinite_half_vector[8][3],light_infinite_direction[8][3];
+    float light_infinite_half_vector[8][3],light_infinite_direction[8][3];
     float light_local_position[8][3],light_local_attenuation[8][3];
-    float specular_params[6],specular_power,specular_params_back[6],specular_power_back,point_params[8];
+    float specular_params[6],specular_params_back[6],point_params[8];
     VertexAttribute vertex_attributes[16];
 } PGRAPHState;
 typedef struct { uint8_t *data; size_t length,position,capacity; int error; } QEMUFile;
@@ -85,11 +85,10 @@ int main(void) {
     source.texture_matrix_enable[3]=true;source.zpass_pixel_count_enable=true;
     source.compressed_attrs=0x8001;source.uniform_attrs=0x4422;source.swizzle_attrs=0x1234;
     uint32_t patterns[]={0x80000000,0x7fc01234,0xff800000,0x3f800000};
-    memcpy(&source.material_alpha,patterns,4);
     float *extra[]={source.light_infinite_half_vector[0],source.light_infinite_direction[0],
         source.light_local_position[0],source.light_local_attenuation[0],source.specular_params,
-        &source.specular_power,source.specular_params_back,&source.specular_power_back,source.point_params};
-    unsigned sizes[]={24,24,24,24,6,1,6,1,8};
+        source.specular_params_back,source.point_params};
+    unsigned sizes[]={24,24,24,24,6,6,8};
     for(unsigned k=0;k<ARRAY_SIZE(extra);k++)for(unsigned j=0;j<sizes[k];j++)memcpy(extra[k]+j,&patterns[j%4],4);
     for(unsigned i=0;i<16;i++) {
         VertexAttribute *v=&source.vertex_attributes[i];
@@ -99,7 +98,7 @@ int main(void) {
     /* Unpopulated/empty storage is not read, even with a null pointer. */
     source.vertex_attributes[0].inline_buffer_populated=true;
     QEMUFile empty={0};assert(!pgraph_snapshot_put(&empty,&source));
-    assert(empty.data[3]==1 && !empty.data[4]);
+    assert(empty.data[3]==2 && !empty.data[4]);
     assert(!memcmp(empty.data+13,"\x10\x20\x30\x40\x50\x60\x70\x80",8));
     assert(!memcmp(empty.data+36,"\x80\0\0\0",4));
     assert(!pgraph_snapshot_get(&empty,&target));
@@ -108,8 +107,11 @@ int main(void) {
     /* Every byte truncation rejects without publishing any command-state field. */
     size_t length=empty.length;
     for(size_t n=0;n<length;n++){empty.length=n;reject_unchanged(&empty,&target);}empty.length=length;
-    size_t invalid_offsets[]={3,12,25,26,512,524,532,534};
-    unsigned invalid_values[]={2,2,2,2,2,3,5,1};
+    /* Revision 2 drops three obsolete floats. The first attribute now
+     * follows 36 bytes of flags/scalars and 116 float32 values. */
+    const size_t attr = 36 + 116 * 4;
+    size_t invalid_offsets[]={3,12,25,26,attr,attr+12,attr+20,attr+22};
+    unsigned invalid_values[]={1,2,2,2,2,3,5,1};
     for(unsigned i=0;i<ARRAY_SIZE(invalid_offsets);i++) {
         size_t at=invalid_offsets[i];uint8_t before=empty.data[at];empty.data[at]=invalid_values[i];
         reject_unchanged(&empty,&target);empty.data[at]=before;

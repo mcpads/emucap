@@ -188,8 +188,7 @@ GOT_MEDNAFEN_SHA256="$(sha256_path "$TARBALL")"
   exit 1
 }
 
-JSON_HEADER="$WORK/emucap-json-3.11.3.hpp"
-bash "$HERE/fetch-json.sh" "$JSON_HEADER"
+JSON_HEADER="$(bash "$HERE/fetch-json.sh" --cache "$WORK")"
 
 # 2. 깨끗이 추출
 echo "→ 추출"
@@ -816,7 +815,7 @@ inject_check 'ngp/TLCS-900h/TLCS900h_disassemble.$(OBJEXT)' src/Makefile "ngp di
 
 # 7. 빌드
 echo "→ make"
-make -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
+make -j"${EMUCAP_BUILD_JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)}"
 
 case "$(uname -s 2>/dev/null || echo unknown)" in
   MINGW*|MSYS*|CYGWIN*) BUILT_BINARY="$SRC/src/mednafen.exe" ;;

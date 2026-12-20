@@ -127,16 +127,6 @@ done
 . "$HERE/../_common/build-env.sh"
 emucap_scrub_build_env
 
-# MesenCE 2.2.1 pins the .NET 8 SDK. Homebrew installs dotnet@8 keg-only on macOS,
-# so select it explicitly when available instead of accidentally invoking a newer
-# globally linked SDK that global.json is required to reject.
-if [ "$(uname -s)" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
-  DOTNET8_PREFIX="$(brew --prefix dotnet@8 2>/dev/null || true)"
-  if [ -x "$DOTNET8_PREFIX/bin/dotnet" ]; then
-    export DOTNET_ROOT="$DOTNET8_PREFIX/libexec"
-    export PATH="$DOTNET8_PREFIX/bin:$PATH"
-  fi
-fi
 # A detached Roslyn/MSBuild server can inherit make's job pipe after `dotnet publish` exits and keep
 # make waiting forever. A reproducible one-shot adapter build has no benefit from those servers.
 export DOTNET_CLI_USE_MSBUILD_SERVER=0
@@ -144,6 +134,22 @@ export MSBUILDDISABLENODEREUSE=1
 export UseSharedCompilation=false
 export DOTNET_CLI_TELEMETRY_OPTOUT=1
 export DOTNET_NOLOGO=1
+# The UI and metadata helper must resolve the same SDK through UI/global.json.
+# Prefer an explicit toolchain (including setup-dotnet) before Homebrew's keg.
+mesen_has_sdk() {
+  (cd "$SRC/UI" && dotnet --version 2>/dev/null) | grep -Eq '^10\.0\.[0-9]+$'
+}
+if ! mesen_has_sdk && [ "$(uname -s)" = Darwin ] && command -v brew >/dev/null; then
+  DOTNET_PREFIX="$(brew --prefix dotnet@10 2>/dev/null || true)"
+  if [ -n "$DOTNET_PREFIX" ] && [ -x "$DOTNET_PREFIX/bin/dotnet" ]; then
+    export DOTNET_ROOT="$DOTNET_PREFIX/libexec"
+    export PATH="$DOTNET_PREFIX/bin:$PATH"
+  fi
+fi
+if ! mesen_has_sdk; then
+  echo "ERROR: Mesen requires the .NET 10 SDK" >&2
+  exit 1
+fi
 JOBS="${EMUCAP_BUILD_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
 echo "→ building MesenCE locally with make (-j$JOBS)"
 # Upstream's makefile does not emit header dependencies. A new EventType value can otherwise leave
@@ -177,8 +183,11 @@ fi
 }
 
 METADATA="$(dirname "$BIN")/emucap-mesen-build.json"
-dotnet run --project "$HERE/build-metadata/BuildMetadata.csproj" --configuration Release -- \
-  "$BIN" "$MESEN_REPO" "$MESEN_TAG" "$MESEN_COMMIT" "$MESEN_HOST_API" "$MESEN_PATCHSET_SHA256"
+(
+  cd "$SRC/UI"
+  dotnet run --project "$HERE/build-metadata/BuildMetadata.csproj" --configuration Release -- \
+    "$BIN" "$MESEN_REPO" "$MESEN_TAG" "$MESEN_COMMIT" "$MESEN_HOST_API" "$MESEN_PATCHSET_SHA256"
+)
 
 echo "OK: $BIN"
 echo "metadata: $METADATA"

@@ -1,4 +1,4 @@
-//! The openMSX 21 native gzip contains the machine, VDP, active Z80 and cartridge identities.
+//! The openMSX native gzip contains the machine, VDP, active Z80 and cartridge identities.
 use super::Z80Boundary;
 use anyhow::{bail, ensure, Context, Result};
 use flate2::bufread::GzDecoder;
@@ -57,7 +57,7 @@ pub(super) fn check(bytes: &[u8], expected: &Z80Boundary) -> Result<(String, Str
     loop {
         match reader.read_event()? {
             Event::Start(e) => {
-                let tag = std::str::from_utf8(e.name().into_inner())?;
+                let tag = e.name().into_inner();
                 ensure!(
                     tag.len() <= 128 && starts.len() < 64,
                     "invalid openMSX XML nesting"
@@ -72,20 +72,21 @@ pub(super) fn check(bytes: &[u8], expected: &Z80Boundary) -> Result<(String, Str
                         "duplicate native Z80 state element {key}"
                     );
                 }
-                let version = match path.as_str() {
-                    "/serial" => Some(("openmsx_version", "openMSX 21.0")),
-                    "/serial/machine" => Some(("version", "5")),
-                    "/serial/machine/cpu" => Some(("version", "3")),
-                    "/serial/machine/cpu/z80" => Some(("version", "5")),
-                    "/serial/machine/cpu/z80/clock" => Some(("version", "2")),
-                    "/serial/machine/cpu/z80/regs" => Some(("version", "3")),
+                // Both releases serialize these state sections with the same schema.
+                let version: Option<(&str, &[&str])> = match path.as_str() {
+                    "/serial" => Some(("openmsx_version", &["openMSX 21.0", "openMSX 22.0"])),
+                    "/serial/machine" => Some(("version", &["5"])),
+                    "/serial/machine/cpu" => Some(("version", &["3"])),
+                    "/serial/machine/cpu/z80" => Some(("version", &["5"])),
+                    "/serial/machine/cpu/z80/clock" => Some(("version", &["2"])),
+                    "/serial/machine/cpu/z80/regs" => Some(("version", &["3"])),
                     _ => None,
                 };
-                if let Some((attr, ver)) = version {
+                if let Some((attr, supported)) = version {
                     ensure!(
                         sections.insert(path.clone())
                             && e.try_get_attribute(attr)?
-                                .is_some_and(|a| a.value.as_ref() == ver.as_bytes()),
+                                .is_some_and(|a| supported.contains(&a.value.as_ref())),
                         "duplicate or unsupported native Z80 state section {path}"
                     );
                 }
@@ -97,8 +98,8 @@ pub(super) fn check(bytes: &[u8], expected: &Z80Boundary) -> Result<(String, Str
                     vdp = false;
                     for attr in e.attributes() {
                         let attr = attr?;
-                        if attr.key.as_ref() == b"type" {
-                            vdp = attr.value.as_ref() == b"VDP";
+                        if attr.key.as_ref() == "type" {
+                            vdp = attr.value == "VDP";
                         }
                     }
                 }
@@ -114,12 +115,12 @@ pub(super) fn check(bytes: &[u8], expected: &Z80Boundary) -> Result<(String, Str
                 roms.text(&path, &t)?;
                 if path.contains("/changer/disk/filename/") || path.ends_with("/changer/checksum") {
                     ensure!(
-                        t.iter().all(u8::is_ascii_whitespace),
+                        t.trim_ascii().is_empty(),
                         "Z80 cartridge save includes mounted disk media"
                     );
                 }
                 if let Some(key) = field_key(&path, vdp) {
-                    let val = std::str::from_utf8(t.as_ref())?.trim();
+                    let val = t.trim();
                     ensure!(
                         val.len() <= 128 && values.insert(key.to_owned(), val.to_owned()).is_none(),
                         "duplicate or invalid native Z80 state field {key}"
@@ -127,7 +128,7 @@ pub(super) fn check(bytes: &[u8], expected: &Z80Boundary) -> Result<(String, Str
                 }
             }
             Event::DocType(d) => ensure!(
-                &d[..] == b"openmsx-serialize SYSTEM 'openmsx-serialize.dtd'",
+                d.as_ref() == "openmsx-serialize SYSTEM 'openmsx-serialize.dtd'",
                 "unsupported openMSX document type"
             ),
             Event::GeneralRef(_) | Event::CData(_) => {

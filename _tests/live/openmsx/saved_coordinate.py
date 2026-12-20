@@ -1,4 +1,4 @@
-"""Read the pinned openMSX 21 native save from a cartridge or disk witness."""
+"""Read the pinned openMSX 22 native save from a cartridge or disk witness."""
 import gzip
 import hashlib
 import xml.etree.ElementTree as ET
@@ -14,7 +14,7 @@ def check_saved_coordinate(path, observation):
         with zipfile.ZipFile(path) as archive:
             raw = archive.read('machine.state')
     root = ET.fromstring(gzip.decompress(raw))
-    assert root.get('openmsx_version') == 'openMSX 21.0'
+    assert root.get('openmsx_version') == 'openMSX 22.0'
     cpu = root.find('machine/cpu')
     assert cpu.findtext('z80Active') == 'true'
     regs = cpu.find('z80/regs')

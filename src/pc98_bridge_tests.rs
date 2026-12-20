@@ -646,6 +646,12 @@ fn state_archive_preflight_does_not_fall_back_from_malformed_selected_extra_fiel
     let path = root.path().join("malformed-selected-extra.zip");
     write_format_only_state(&path, STATE_FORMAT);
     let mut bytes = fs::read(&path).unwrap();
+    // The earlier directory must describe a usable state on its own. Whether the ZIP
+    // library retries it after seeing a malformed extra field varies by version.
+    assert!(ZipArchive::new(Cursor::new(&bytes))
+        .unwrap()
+        .by_name("state.json")
+        .is_ok());
     let real_eocd = eocd_offset(&bytes);
 
     let mut fake_directory = vec![0u8; 46];
@@ -653,8 +659,7 @@ fn state_archive_preflight_does_not_fall_back_from_malformed_selected_extra_fiel
     fake_directory[4..6].copy_from_slice(&20u16.to_le_bytes());
     fake_directory[6..8].copy_from_slice(&20u16.to_le_bytes());
     fake_directory[30..32].copy_from_slice(&4u16.to_le_bytes());
-    // Zip64 extra header claiming 24 bytes but carrying none. zip-rs rejects this selected
-    // directory and, without our preflight, retries the earlier EOCD.
+    // A Zip64 extra header claiming 24 bytes but carrying none.
     fake_directory.extend_from_slice(&[0x01, 0x00, 0x18, 0x00]);
     let fake_directory_offset = bytes.len();
     let appended_len = fake_directory.len() + 22;
@@ -670,7 +675,10 @@ fn state_archive_preflight_does_not_fall_back_from_malformed_selected_extra_fiel
     bytes.extend_from_slice(&(fake_directory_offset as u32).to_le_bytes());
     bytes.extend_from_slice(&0u16.to_le_bytes());
 
-    assert!(ZipArchive::new(Cursor::new(bytes.clone())).is_ok());
+    assert_eq!(
+        eocd_offset(&bytes),
+        fake_directory_offset + fake_directory.len()
+    );
     fs::write(&path, bytes).unwrap();
     assert!(matches!(
         open_pc98_state_archive(&path),
@@ -770,7 +778,11 @@ fn packed_items_keep_manifest_order_and_original_state_members() {
     write_packed_save_items(&mut zip, SimpleFileOptions::default(), &members, Some(3)).unwrap();
     let mut restored = ZipArchive::new(zip.finish().unwrap()).unwrap();
     assert_eq!(restored.len(), 4);
-    for name in archive.file_names().map(str::to_owned).collect::<Vec<_>>() {
+    for name in archive
+        .file_names()
+        .map(|n| n.unwrap().into_owned())
+        .collect::<Vec<_>>()
+    {
         let mut expected = Vec::new();
         let mut actual = Vec::new();
         archive

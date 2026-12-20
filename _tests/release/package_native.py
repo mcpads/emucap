@@ -211,7 +211,7 @@ def linux_dependencies(stage, library_dirs=()):
     return seen
 
 
-def macho_dependencies(stage, executable):
+def macho_dependencies(stage, executable, *, build_executable=None):
     lib = stage / 'lib'
     lib.mkdir(exist_ok=True)
     brew = shutil.which('brew')
@@ -257,6 +257,17 @@ def macho_dependencies(stage, executable):
                 candidates.append(original.parent / dep[len('@loader_path/'):])
             if dep.startswith('@rpath/'):
                 candidates = [Path(expand(r)) / dep[7:] for r in rpaths]
+                # The standalone headless binary was moved without its source
+                # directory. Resolve its relative build rpath once and remove
+                # that search path after rewriting the dependency.
+                if build_executable and binary == executable:
+                    for rpath in rpaths:
+                        if not rpath.startswith(('@executable_path/', '@loader_path/')):
+                            continue
+                        build_lib = build_executable.parent / rpath.split('/', 1)[1] / dep[7:]
+                        if build_lib.is_file():
+                            candidates.insert(0, build_lib)
+                            build_rpaths.add(rpath)
                 candidates.append(lib / Path(dep).name)
                 if brew_lib:
                     candidates.append(brew_lib / dep[7:])
@@ -529,7 +540,11 @@ def main():
                 copy(src / 'hash', stage / 'hash')
         move_app_metadata(stage)
         library_dirs = [p for p in (source / 'native-dependencies' / args.adapter / 'lib',) if p.is_dir()]
-        native_files = macho_dependencies(stage, executable) if mac else linux_dependencies(stage, library_dirs)
+        if mac:
+            build_executable = binary if args.adapter == 'ppsspp' and not args.reuse else None
+            native_files = macho_dependencies(stage, executable, build_executable=build_executable)
+        else:
+            native_files = linux_dependencies(stage, library_dirs)
         for p in native_files:
             arches = run('lipo', '-archs', p) if mac else run('file', p)
             expected = 'x86_64' if mac and args.adapter == 'pcsx2' else ('arm64' if mac else 'x86-64')

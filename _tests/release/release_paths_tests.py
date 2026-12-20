@@ -4,10 +4,26 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from release_paths import native_spellings, rustflags, verify_binary, verify_native_tree
+from release_paths import native_spellings, rustflags, verify_bin_dir, verify_binary, verify_native_tree
 
 
 class CorePathTests(unittest.TestCase):
+    def test_staged_binaries_are_all_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            paths = {tmp: "source"}
+            with self.assertRaisesRegex(ValueError, "empty"):
+                verify_bin_dir(folder, paths)
+            (folder / "emucap").write_bytes(b"build/source/main.rs")
+            verify_bin_dir(folder, paths)
+            (folder / "bridge.exe").write_bytes(tmp.encode("utf-16-le"))
+            with self.assertRaisesRegex(ValueError, "bridge.exe contains a producer source path"):
+                verify_bin_dir(folder, paths)
+            (folder / "bridge.exe").unlink()
+            (folder / "nested").mkdir()
+            with self.assertRaisesRegex(ValueError, "regular files"):
+                verify_bin_dir(folder, paths)
+
     def test_specific_mapping_wins_and_spaces_survive(self):
         flags = rustflags({"prefix with space/cargo": "cargo", "prefix with space": "home"})
         self.assertEqual(flags.split("\x1f")[:2], [

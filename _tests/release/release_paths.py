@@ -1,4 +1,5 @@
 """Keep producer paths and host ownership out of release archives and binaries."""
+import argparse
 import os
 from pathlib import Path
 import subprocess
@@ -81,10 +82,32 @@ def verify_native_tree(directory, source):
                 tail = data[-overlap:] if overlap else b""
 
 
-if __name__ == "__main__":
-    flags = rustflags(roots(Path.cwd()))
+def verify_bin_dir(directory, paths):
+    binaries = list(directory.iterdir())
+    if not binaries:
+        raise ValueError("empty binary directory")
+    for binary in binaries:
+        if binary.is_symlink() or not binary.is_file():
+            raise ValueError("expected regular files in binary directory")
+        verify_binary(binary, paths)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verify-bin-dir", type=Path,
+                        help="check staged core binaries instead of emitting compiler flags")
+    args = parser.parse_args()
+    paths = roots(Path.cwd())
+    if args.verify_bin_dir is not None:
+        verify_bin_dir(args.verify_bin_dir, paths)
+        return
+    flags = rustflags(paths)
     if "GITHUB_ENV" in os.environ:
         with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as out:
             out.write(f"CARGO_ENCODED_RUSTFLAGS={flags}\n")
     else:
         print(flags)
+
+
+if __name__ == "__main__":
+    main()

@@ -87,19 +87,23 @@ cmake --build "$SRC/build-headless" --target PPSSPPHeadless -j "${PPSSPP_JOBS:-2
 cmake "-DBINARY=$SRC/build-headless/PPSSPPHeadless" "-DUPSTREAM=$PPSSPP_REPO" \
   "-DCOMMIT=$PPSSPP_COMMIT" "-DPATCHSET=$ACTUAL_PATCHSET_SHA256" -P "$HERE/build-identity.cmake"
 echo "built: $SRC/build-headless/PPSSPPHeadless"
-# PPSSPPSDL (the HITL display:true window) needs SDL3 + sdl3_ttf, which a headless-only host may not
-# have. Build it best-effort so a missing GUI toolchain never fails an otherwise-good headless build.
+# Linux needs SDL3 and SDL3_ttf for the GUI. macOS uses the pinned SDL3 framework.
+# Release builds require the GUI. Local builds can use headless alone.
 # Opt out entirely with EMUCAP_PPSSPP_BUILD_GUI=0.
 if [ "${EMUCAP_PPSSPP_BUILD_GUI:-1}" != "0" ]; then
   if cmake --build "$SRC/build-headless" --target PPSSPPSDL -j "${PPSSPP_JOBS:-2}"; then
-    echo "built: $SRC/build-headless/PPSSPPSDL.app (HITL display:true)"
+    target="$SRC/build-headless/PPSSPPSDL"
+    if [ "$(uname)" = Darwin ]; then target="$target.app"; fi
+    echo "built: $target (HITL display:true)"
   else
     if [ "${EMUCAP_PPSSPP_REQUIRE_GUI:-0}" = 1 ]; then
       echo "ERROR: required PPSSPPSDL target failed to build" >&2
       exit 1
     fi
     echo "WARNING: PPSSPPSDL (GUI/display:true) target failed to build — PPSSPPHeadless is ready for headless debugging." >&2
-    echo "         display:true (HITL window) needs SDL3 + sdl3_ttf; install them and re-run to enable it (or set EMUCAP_PPSSPP_BUILD_GUI=0 to skip)." >&2
+    if [ "$(uname)" = Linux ]; then
+      echo "         For display:true, install SDL3 + SDL3_ttf using build-sdl.sh and re-run." >&2
+    fi
   fi
 else
   echo "skipped: PPSSPPSDL (EMUCAP_PPSSPP_BUILD_GUI=0) — headless only; display:true is unavailable until built"

@@ -9,6 +9,9 @@ their own copyright and license; retain the notices supplied with each package.
 
 Mednafen
   Upstream: https://mednafen.github.io/
+  Pinned source: 1.32.1
+  Control requests use JSON for Modern C++ 3.12.0 (MIT)
+  from https://github.com/nlohmann/json, copyright 2013-2025 Niels Lohmann.
   License:  GPL-2.0-or-later (per source-file headers)
   Used by:  adapters/mednafen (emucap.cpp compiled in; drives Saturn, PSX, PCE,
             PC-FX, Mega Drive, WonderSwan, and Neo Geo Pocket profiles)
@@ -16,12 +19,14 @@ Mednafen
 
 Flycast
   Upstream: https://github.com/flyinghead/flycast
+  Pinned source: v2.7 (5aa091fde632fb332c8d8c34e280d62dc951954c)
   License:  GPL-2.0-or-later (Reicast/nullDC lineage)
   Used by:  adapters/flycast (emucap.cpp compiled in; Dreamcast)
   Bundles MIT/BSD/zlib deps (imgui, xxHash, libchdr, ...).
 
 MAME
   Upstream: https://github.com/mamedev/mame
+  Pinned source: mame0289 (0.289)
   License:  GPL-2.0-or-later as a whole (majority of files BSD-3-Clause)
   Used by:  adapters/mame-pc98 and adapters/mame-neogeo
             (patches + Lua plugin + GDB bridges; PC-98 and Neo Geo MVS/AES/CD)
@@ -29,7 +34,7 @@ MAME
 
 NP2kai
   Upstream: https://github.com/AZO234/NP2kai
-  Pinned source: d1a40352e24f943a91966c48211c92e6eb07f3a5
+  Pinned source: 5939e0c6d5985c4c08fc70f289a83290e5d3e6f7
   License: mixed source tree. The supported profile excludes FMGEN, GPL MAME
            sound, DOSBox FPU, legacy SoftFloat, and Trident TGUI; it retains
            the root MIT code, BSD MAME sound, SoftFloat 3, and their notices.
@@ -43,20 +48,28 @@ MesenCE
   License:  GPL-3.0-or-later
   Used by:  adapters/mesen2 (GPL-3.0-or-later local patch stack and build recipe,
             plus separately loaded GPL-2.0-or-later runtime Lua; SNES/NES/GB/
-            GBC/GBA/Game Gear)
-  Distribution: emucap does not ship Mesen binaries. Each user builds the pinned
-                source plus the complete patch stack on their own machine.
+            GBC/GBA/Master System/Game Gear)
+  The macOS application bundles the .NET 10 runtime. Its runtime directory
+  includes DOTNET-LICENSE.txt and DOTNET-THIRD-PARTY-NOTICES.txt from the
+  matching Microsoft.NETCore.App runtime pack.
+  Source and build instructions: adapters/mesen2/README.md and upstream.lock.
 
 DeSmuME
   Upstream: https://github.com/TASEmulators/desmume
+  Pinned source: 1275dc64f5d1f5ef18dc1bc1fa9e012024b6df1a
   License:  GPL-2.0-or-later
   Used by:  adapters/desmume-nds (patch stack + GDB bridge; Nintendo DS)
 
 PPSSPP
   Upstream: https://github.com/hrydgard/ppsspp
+  Pinned source: v2.0.1 (267700baf996270cbc17dc8df31d6f817f6a25b2)
   License:  GPL-2.0-or-later (per source-file headers)
   Used by:  adapters/ppsspp (patch stack applied to the source tree, compiled into
-            PPSSPPHeadless; PSP)
+            PPSSPPHeadless and PPSSPPSDL for PSP)
+  The macOS package includes SDL3.framework 3.4.22 (zlib license) from
+  the SDL/macOS submodule. Linux builds use SDL3 3.4.22 and SDL3_ttf 3.2.2
+  (zlib license). See https://github.com/libsdl-org/SDL and
+  https://github.com/libsdl-org/SDL_ttf.
   Bundles third-party code under its own license in ext/, notably FFmpeg, plus zlib,
   zstd, snappy, lzma-sdk, libpng, libzip, libchdr, freetype, glew, glslang, SPIRV-Cross,
   vulkan/vma, basis_universal, xbrz, jpge, stb, nanosvg, minimp3/at3_standalone, libkirk,
@@ -65,19 +78,20 @@ PPSSPP
 
 PCSX2
   Upstream: https://github.com/PCSX2/pcsx2
-  Pinned source: v2.6.3 (bc8151d2a46d4aba039ea5580afbfc7bfcf6d730)
+  Pinned source: v2.8.2 (fd9d310ccbb6b8b62c976da8886a3c8fd3a10ff3)
   License:  GPL-3.0-or-later (per source-file SPDX headers)
   Used by:  adapters/pcsx2 (GPL-3.0-or-later patch stack; PlayStation 2)
   The separate Rust PINE bridge is GPL-2.0-or-later project code.
-  Distribution: emucap ships source patches and a build recipe, not PCSX2
-                binaries, BIOS files, or game media.
+  Source and build instructions: adapters/pcsx2/README.md and upstream.lock.
+  Users supply BIOS files and game media separately.
 
 Dolphin
   Upstream: https://github.com/dolphin-emu/dolphin
+  Pinned source: 2609b (3a5b3743b18da3e8f04cbc44f20dc50fbd3a9ef3)
   License:  GPL-2.0-or-later
   Used by:  adapters/dolphin (native patch stack; GameCube and Wii)
-  Distribution: emucap ships source patches and a build recipe, not Dolphin
-                binaries, keys, firmware, or game media.
+  Source and build instructions: adapters/dolphin/README.md and upstream.lock.
+  Users supply keys, firmware and game media separately.
 
 Mupen64Plus
   Upstream: https://github.com/mupen64plus
@@ -96,23 +110,22 @@ Mupen64Plus
 
 xemu
   Upstream: https://github.com/xemu-project/xemu
-  Pinned source: v0.8.136 (fc24584ce88f0915ad7f04775bb7712c2e3f49ee)
+  Pinned source: v0.8.141 (9896f073e739a46102d8f4b97c7eaa3bac54c1aa)
   License: GNU GPL version 2 as a whole; individual files and bundled
            dependencies retain their compatible upstream notices.
   Used by: adapters/xemu (source patch stack, QMP/GDB bridge, and build recipe;
            original Xbox)
   The Rust bridge uses iced-x86 under the MIT license for target-side i386
   disassembly because xemu's host monitor has no target disassembler on every build.
-  Distribution: emucap ships source patches and a build recipe, not xemu
-                binaries, Xbox firmware, HDD or EEPROM images, or game media.
+  Source and build instructions: adapters/xemu/README.md and upstream.lock.
+  Users supply Xbox firmware, HDD or EEPROM images and game media separately.
 
 openMSX
   Upstream: https://github.com/openMSX/openMSX
-  Pinned source: 21.0
+  Pinned source: 22.0
   License: GNU GPL version 2 for the modified host boundary. The supported build
-           applies a pinned upstream SDL2 compatibility backport plus four emucap
-           patches to source files that carry no separate license notice and
-           therefore use the release README's default GPL.txt (version 2).
+           applies emucap patches to source files that carry no separate license
+           notice and therefore use the release README's default GPL.txt (version 2).
   Used by: adapters/openmsx and emucap-openmsx-bridge (source-build recipe and
            external XML control; joystick ownership, VDP frame probe, completed raster
            and disk-state relocation patches; experimental MSX profiles)

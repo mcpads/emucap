@@ -194,9 +194,9 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
                 "MSX turboR requires a separately proven active Z80/R800 bridge".into(),
             ));
         }
-        if control.command("openmsx_info version")? != "openMSX 21.0" {
+        if control.command("openmsx_info version")? != "openMSX 22.0" {
             return Err(OpenMsxBridgeError::Unsupported(
-                "the MSX adapter requires openMSX 21.0".into(),
+                "the MSX adapter requires openMSX 22.0".into(),
             ));
         }
         if control.command("machine_info config_name")? != session.machine
@@ -417,7 +417,7 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
             "protocol_version": PROTOCOL_VERSION,
             "system": self.session.system,
             "adapter": "openmsx-rust-xml",
-            "backend": "openMSX 21.0",
+            "backend": "openMSX 22.0",
             "host_api": OPENMSX_HOST_API,
             "debugger": true,
             "methods": self.methods(),
@@ -498,7 +498,7 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
             "connected": !self.control.is_terminal(),
             "system": self.session.system,
             "adapter": "openmsx-rust-xml",
-            "backend": "openMSX 21.0",
+            "backend": "openMSX 22.0",
             "state": if self.frozen { "frozen" } else { "running" },
             "frame": self.current_frame()?,
             "methods": self.methods(),

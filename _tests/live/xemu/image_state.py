@@ -63,6 +63,7 @@ def verify_restore(a, work, state, path, disc, firmware, expected, capture, refe
         root = work / tag
         root.mkdir()
         env = dict(os.environ, EMUCAP_REPO_ROOT=str(ROOT), EMUCAP_PORT=str(free_port()),
+                   EMUCAP_MEMORY_IMPORT_ROOT=str(work),
                    EMUCAP_EMU_HOME=str(root / "home"), EMUCAP_XEMU_FIRMWARE=str(firmware),
                    EMUCAP_XEMU_BRIDGE_BIN=str(a.bin / "emucap-xemu-bridge"), EMUCAP_XEMU_QUALIFICATION_SHIFT="3")
         w = Witness(root, env, a.bin / "emucap-mcp")

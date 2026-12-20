@@ -89,7 +89,7 @@ int main(){
  puts("Dolphin actual clock owner: pause, backward guest clock, rate transition and unlimited passed");
 }
 '''
-msx = ROOT/'adapters/openmsx/work/openmsx-21.0/src/RealTime.cc'
+msx = ROOT/'adapters/openmsx/work/openmsx-22.0/src/RealTime.cc'
 msx_code = common+r'''
 using EmuTime=double;
 namespace Timer {static uint64_t now=1000000; uint64_t getTime(){return now;}}

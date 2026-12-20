@@ -1,6 +1,7 @@
 # emucap — PPSSPP (PSP) adapter
 
-The adapter that gives emucap PlayStation Portable support. Headless PPSSPP already exposes an
+The PSP adapter targets [PPSSPP v2.0.1](https://github.com/hrydgard/ppsspp/releases/tag/v2.0.1).
+Headless PPSSPP already exposes an
 external debugger over its own JSON WebSocket (`debugger.ppsspp.org`); the emucap **PSP bridge**
 (`emucap-ppsspp-bridge`) is a pure WebSocket client that relays it to the emucap wire protocol. A
 small repo-owned patch stack adds missing lifecycle and exact-time hooks: savestate, screenshots
@@ -14,8 +15,10 @@ emucap Core ──emucap protocol (TCP)──▶ emucap-ppsspp-bridge ──WebS
                                                           subprotocol: debugger.ppsspp.org
 ```
 
-- No GDB stub, no per-CPU split — PPSSPP has one CPU context and a single JSON WebSocket endpoint
-  (`Core/Debugger/WebSocket.cpp`). A request is `{"event": "<name>", ...params}`; the reply reuses
+- The bridge uses one JSON WebSocket endpoint (`Core/Debugger/WebSocket.cpp`).
+  Allegrex recording follows the main CPU. PPSSPP also runs Media Engine code
+  through its interpreter. Those dispatches are excluded from the main CPU trace.
+  A request is `{"event": "<name>", ...params}`; the reply reuses
   the event name; PPSSPP also emits spontaneous events (log lines, breakpoint/stepping hits)
   unprompted, so the bridge queues anything it wasn't waiting for.
 - The adapter applies source patches to pinned upstream PPSSPP. Upstream supplies CPU-thread
@@ -82,14 +85,13 @@ before boot. On a small container, increase `/dev/shm` for that fallback.
 The [RTC test](../../_tests/live/ppsspp/fixed_rtc.py) exercises full saves,
 loads and reset under either configuration.
 
-`PPSSPPHeadless` is the **guaranteed default target** — if it fails to build, build.sh fails.
-`PPSSPPSDL` (the HITL `display:true` window) is built **best-effort**: it additionally needs SDL3
-(`brew install sdl3 sdl3_ttf`), so on a host that has only the headless prerequisites its target is
-allowed to fail without failing the whole build — build.sh prints a warning that headless is ready
-and SDL3 is needed for `display:true`, and exits successfully. Set `EMUCAP_PPSSPP_REQUIRE_GUI=1` to require both targets; release CI uses this mode. Set `EMUCAP_PPSSPP_BUILD_GUI=0` to
-skip the GUI target entirely (headless-only). On macOS the GUI output is an `.app` bundle
-(`build-headless/PPSSPPSDL.app`), whose executable emucap launches directly; it runs under the
-adhoc-signed JIT from a rebuilt bundle (no crash) and boots a commercial ISO in a Vulkan window.
+`build.sh` always requires `PPSSPPHeadless`. It tries to build `PPSSPPSDL` for
+`display:true` by default. Set `EMUCAP_PPSSPP_REQUIRE_GUI=1` to require both
+targets as in release CI, or `EMUCAP_PPSSPP_BUILD_GUI=0` to skip the GUI.
+On macOS the build uses the upstream SDL3 framework (3.4.22) from the
+`SDL/macOS` submodule and the Cocoa text renderer. The launcher starts
+the executable inside `build-headless/PPSSPPSDL.app`. On Linux, install the
+[pinned desktop dependencies](#pinned-linux-desktop-dependencies) to build the GUI.
 
 - Dependencies: `cmake`, a C++ toolchain, and `git` (the clone pulls submodules, including bundled
   FFmpeg).
@@ -282,7 +284,7 @@ reaches the native 240 s budget returns `reason: "host_deadline"`.
   a rejected load, exact replay and recovery after a late failure.
   The launcher disables guest dispatch recording in this mode. Leave the
   variable unset for software rendering, controlled starts or repeatable runs.
-- **Hardware-renderer restore** now requires a managed revision 6
+- **Hardware-renderer restore** now requires a managed revision 9
   `SaveStart` state. Use the same backend, render and window dimensions,
   shader chain and settings. Supported snapshots use buffered, single-layer,
   single-sample RGBA8 targets and exact depth/stencil transfers. Unsupported
@@ -309,7 +311,7 @@ reaches the native 240 s budget returns `reason: "host_deadline"`.
 
 ### Pinned Linux desktop dependencies
 
-Release builds prepare SDL3 and SDL3_ttf from `sdl.lock` with `build-sdl.sh PREFIX WORK`.
+Release builds prepare SDL3 3.4.22 and SDL3_ttf 3.2.2 from `sdl.lock` with `build-sdl.sh PREFIX WORK`.
 The helper verifies source archive hashes and installs into the supplied prefix. Pass that prefix
 through `CMAKE_PREFIX_PATH`, its `lib/pkgconfig` through `PKG_CONFIG_PATH`, and its `lib` through
 `LD_LIBRARY_PATH` when building/running locally. The release packager collects the shared libraries
@@ -352,7 +354,9 @@ For a reproducible RTC, request a managed headless launch with `execution_profil
 
 With the repeatable profile, select `origin: "launch_first_instruction"` and `psp_allegrex_launch_fence` in place of the VBlank fence. The opening event records the parked HLE boot PC, frame zero, dispatch ordinal zero, CoreTiming tick zero and the native epoch. The first fetched instruction must match that PC and tick. The initial frame is a partial interval from HLE entry to the first native VBlank. The opening fence sets `initial_partial_frame` to true. Continue at `next_frame_boundary` for later windows. A guest dispatch, VBlank, debug write, reset or state load invalidates the original opening.
 
-Save state version 4 of the PPSSPP `SaveStart` section stores the RTC mode for load admission. Earlier saves use ordinary RTC mode. Loading preserves the saved guest clock origin and starts a new dispatch epoch. An ordinary software load keeps the session's VBlank counter. A revision 6 hardware load restores the captured display counters. A real game reset returns to the boot PC in a new power-on epoch.
+PPSSPP 2.0.1 stores boot metadata, MMIO and Media Engine state. Managed `SaveStart` revisions 7 (software), 8 (marked software) and 9 (hardware) include the RTC mode. A load preserves the guest clock origin and starts a new dispatch epoch. An ordinary software load keeps the session's VBlank counter. A hardware load restores the captured display counters. A real game reset returns to the boot PC in a new power-on epoch.
+
+Keep the previous native build to load older saves. The offline `inspect-psp-save` command can still read marked revision 5 as well as revision 8. It does not convert saves between versions.
 
 The fixed profile also seeds `sceKernelLibcTime` on boot, reset and load.
 Older fixed saves can contain a separate host-time seed. Future calls now
@@ -361,7 +365,7 @@ Start from power-on to reproduce a run that previously read host seconds.
 The [RTC check](../../_tests/live/ppsspp/fixed_rtc.py) reads both clocks
 from the guest.
 
-The software renderer writes a version 5 `SaveStart` marker at a valid Allegrex instruction in a managed repeatable launch. It contains the SHA-256 of the staged boot media, the original VBlank number and the full dispatch coordinate, including opcode, tick, delay-slot state and all register banks. To start a recording there, run `emucap inspect-psp-save /absolute/path/to/state.ppst`. Supply its JSON output as `save_start` to `debug.record_window` with `external_save_alignment`, zero alignment frames, `frame_boundary`, `psp_allegrex_instruction`, `psp_allegrex_save_fence` and `frame_completed`. The native recorder restores a private copy of the verified bytes, compares the restored CPU with the marker, and opens the partial frame with the saved VBlank number. The producer and bundle reader check the actual ordinal-zero instruction against the declaration. Subsequent windows use the ordinary VBlank fence. A standalone `load_state` with `expected_sha256` also checks marked bytes and restored CPU state. [Saved dispatch test](../../_tests/live/ppsspp/saved_dispatch.py)
+The software renderer writes a version 8 `SaveStart` marker at a valid Allegrex instruction in a managed repeatable launch. It contains the SHA-256 of the staged boot media, the original VBlank number and the full dispatch coordinate, including opcode, tick, delay-slot state and all register banks. To start a recording there, run `emucap inspect-psp-save /absolute/path/to/state.ppst`. Supply its JSON output as `save_start` to `debug.record_window` with `external_save_alignment`, zero alignment frames, `frame_boundary`, `psp_allegrex_instruction`, `psp_allegrex_save_fence` and `frame_completed`. The native recorder restores a private copy of the verified bytes, compares the restored CPU with the marker, and opens the partial frame with the saved VBlank number. The producer and bundle reader check the actual ordinal-zero instruction against the declaration. Subsequent windows use the ordinary VBlank fence. A standalone `load_state` with `expected_sha256` also checks marked bytes and restored CPU state. [Saved dispatch test](../../_tests/live/ppsspp/saved_dispatch.py)
 
 The baseline adds joint Allegrex and controller windows to the repeatable headless profile. Select `psp_controller_event` and `psp_controller_fence` along with all four CPU and frame classes. Start at a marked PPST or at the next VBlank boundary. Each frame carries the opening and closing counters for all controller events and for ring publications. Subtract publications from total events to count guest copies. The native recorder retains up to 65,536 controller rows per frame, independently of the 64-row interactive history.
 

@@ -209,10 +209,10 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
             "max_rows_per_frame": PROFILE.rows,
             "max_native_bytes_per_frame": 268435456
         });
-        v["device_observation_capability"] = super::device_events::capability(
-            self.state_environment.host_build.patchset_sha256
-                == crate::bundle::xbox_launch::PIC_IRQ3_PATCH,
-        );
+        v["device_observation_capability"] =
+            super::device_events::capability(crate::bundle::xbox_launch::supports_pic_irq3(
+                &self.state_environment.host_build.patchset_sha256,
+            ));
         v["recording"] = if hello {
             json!(cap)
         } else {

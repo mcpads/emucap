@@ -1,3 +1,93 @@
+diff --git a/src/cpu/CPUCore.cc b/src/cpu/CPUCore.cc
+index 6ce77a52301cad393b44592756f33fc6bd4976a2..9183aaac00d21aadaeb691ee7a3485ac57339c8f 100644
+--- a/src/cpu/CPUCore.cc
++++ b/src/cpu/CPUCore.cc
+@@ -329,6 +329,7 @@ template<typename T> EmuTime CPUCore<T>::getCurrentTime() const
+ 
+ template<typename T> void CPUCore<T>::doReset(EmuTime time)
+ {
++	if constexpr (!T::IS_R800) emucapTrace.newEpoch();
+ 	// AF and SP are 0xFFFF
+ 	// PC, R, IFF1, IFF2, HALT and IM are 0x0
+ 	// all others are random
+@@ -808,6 +809,12 @@ template<typename T> inline void CPUCore<T>::irq2()
+ template<typename T>
+ void CPUCore<T>::executeInstructions()
+ {
++	auto beginDispatch = [&]() {
++		if constexpr (!T::IS_R800) emucapTrace.begin(*this, T::getTimeFast().toUint64());
++	};
++	auto fetchedOpcode = [&](uint8_t opcode) {
++		if constexpr (!T::IS_R800) emucapTrace.fetched(opcode);
++	};
+ 	checkNoCurrentFlags();
+ #ifdef USE_COMPUTED_GOTO
+ 	// Addresses of all main-opcode routines,
+@@ -854,6 +861,7 @@ void CPUCore<T>::executeInstructions()
+ 	T::add(ii.cycles); \
+ 	T::R800Refresh(*this); \
+ 	if (!T::limitReached()) [[likely]] { \
++		beginDispatch(); \
+ 		incR(1); \
+ 		unsigned address = getPC(); \
+ 		const uint8_t* line = readCacheLine[address >> CacheLine::BITS]; \
+@@ -861,6 +869,7 @@ void CPUCore<T>::executeInstructions()
+ 			T::template PRE_MEM<false, false>(address); \
+ 			T::template POST_MEM<      false>(address); \
+ 			uint8_t op = line[address]; \
++			fetchedOpcode(op); \
+ 			goto *(opcodeTable[op]); \
+ 		} else { \
+ 			goto fetchSlow; \
+@@ -919,7 +928,9 @@ void CPUCore<T>::executeInstructions()
+ start:
+ #endif
+ 	unsigned ixy; // for dd_cb/fd_cb
++	beginDispatch();
+ 	uint8_t opcodeMain = RDMEM_OPCODE<0>(T::CC_MAIN);
++	fetchedOpcode(opcodeMain);
+ 	incR(1);
+ #ifdef USE_COMPUTED_GOTO
+ 	goto *(opcodeTable[opcodeMain]);
+@@ -927,6 +938,7 @@ start:
+ fetchSlow: {
+ 	unsigned address = getPC();
+ 	uint8_t opcodeSlow = RDMEMslow<false, false>(address, T::CC_MAIN);
++	fetchedOpcode(opcodeSlow);
+ 	goto *(opcodeTable[opcodeSlow]);
+ }
+ #endif
+@@ -4348,6 +4360,7 @@ template<typename T> template<Reg16 REG> II CPUCore<T>::muluw_hl_SS() {
+ template<typename T> template<typename Archive>
+ void CPUCore<T>::serialize(Archive& ar, unsigned version)
+ {
++	if constexpr (Archive::IS_LOADER && !T::IS_R800) emucapTrace.newEpoch();
+ 	T::serialize(ar, version);
+ 	ar.serialize("regs", static_cast<CPURegs&>(*this));
+ 	if (ar.versionBelow(version, 2)) {
+diff --git a/src/cpu/CPUCore.hh b/src/cpu/CPUCore.hh
+index 2701cb191569360930d7914d9a0aefa2a1b94dd7..99f89697e559c99a77ce67ec142e1f36c72fcddd 100644
+--- a/src/cpu/CPUCore.hh
++++ b/src/cpu/CPUCore.hh
+@@ -2,6 +2,7 @@
+ #define CPUCORE_HH
+ 
+ #include "CPURegs.hh"
++#include "EmucapZ80Trace.hh"
+ #include "CacheLine.hh"
+ 
+ #include "BooleanSetting.hh"
+@@ -64,6 +65,7 @@ public:
+ 	 * Reset the CPU.
+ 	 */
+ 	void doReset(EmuTime time);
++	EmucapZ80Trace emucapTrace;
+ 
+ 	void execute(bool fastForward);
+ 
+diff --git a/src/cpu/EmucapZ80Trace.hh b/src/cpu/EmucapZ80Trace.hh
+new file mode 100644
+index 0000000000000000000000000000000000000000..cafe8cba18c693f49362de02dfc824251ca544bd
 --- /dev/null
 +++ b/src/cpu/EmucapZ80Trace.hh
 @@ -0,0 +1,136 @@
@@ -137,129 +227,25 @@
 +} // namespace openmsx
 +
 +#endif
---- a/src/cpu/CPUCore.hh
-+++ b/src/cpu/CPUCore.hh
-@@ -2,6 +2,7 @@
- #define CPUCORE_HH
- 
- #include "CPURegs.hh"
-+#include "EmucapZ80Trace.hh"
- #include "CacheLine.hh"
- #include "Probe.hh"
- #include "EmuTime.hh"
-@@ -64,6 +65,7 @@
- 	 * Reset the CPU.
- 	 */
- 	void doReset(EmuTime time);
-+	EmucapZ80Trace emucapTrace;
- 
- 	void execute(bool fastForward);
- 
---- a/src/cpu/CPUCore.cc
-+++ b/src/cpu/CPUCore.cc
-@@ -339,6 +339,7 @@
- 
- template<typename T> void CPUCore<T>::doReset(EmuTime time)
- {
-+	if constexpr (!T::IS_R800) emucapTrace.newEpoch();
- 	// AF and SP are 0xFFFF
- 	// PC, R, IFF1, IFF2, HALT and IM are 0x0
- 	// all others are random
-@@ -820,6 +821,12 @@
- template<typename T>
- void CPUCore<T>::executeInstructions()
- {
-+	auto beginDispatch = [&]() {
-+		if constexpr (!T::IS_R800) emucapTrace.begin(*this, (T::getTimeFast() - EmuTime::zero()).length());
-+	};
-+	auto fetchedOpcode = [&](uint8_t opcode) {
-+		if constexpr (!T::IS_R800) emucapTrace.fetched(opcode);
-+	};
- 	checkNoCurrentFlags();
- #ifdef USE_COMPUTED_GOTO
- 	// Addresses of all main-opcode routines,
-@@ -866,6 +873,7 @@
- 	T::add(ii.cycles); \
- 	T::R800Refresh(*this); \
- 	if (!T::limitReached()) [[likely]] { \
-+		beginDispatch(); \
- 		incR(1); \
- 		unsigned address = getPC(); \
- 		const uint8_t* line = readCacheLine[address >> CacheLine::BITS]; \
-@@ -873,6 +881,7 @@
- 			T::template PRE_MEM<false, false>(address); \
- 			T::template POST_MEM<      false>(address); \
- 			uint8_t op = line[address]; \
-+			fetchedOpcode(op); \
- 			goto *(opcodeTable[op]); \
- 		} else { \
- 			goto fetchSlow; \
-@@ -931,7 +940,9 @@
- start:
- #endif
- 	unsigned ixy; // for dd_cb/fd_cb
-+	beginDispatch();
- 	uint8_t opcodeMain = RDMEM_OPCODE<0>(T::CC_MAIN);
-+	fetchedOpcode(opcodeMain);
- 	incR(1);
- #ifdef USE_COMPUTED_GOTO
- 	goto *(opcodeTable[opcodeMain]);
-@@ -939,6 +950,7 @@
- fetchSlow: {
- 	unsigned address = getPC();
- 	uint8_t opcodeSlow = RDMEMslow<false, false>(address, T::CC_MAIN);
-+	fetchedOpcode(opcodeSlow);
- 	goto *(opcodeTable[opcodeSlow]);
- }
- #endif
-@@ -4394,6 +4406,7 @@
- template<typename T> template<typename Archive>
- void CPUCore<T>::serialize(Archive& ar, unsigned version)
- {
-+	if constexpr (Archive::IS_LOADER && !T::IS_R800) emucapTrace.newEpoch();
- 	T::serialize(ar, version);
- 	ar.serialize("regs", static_cast<CPURegs&>(*this));
- 	if (ar.versionBelow(version, 2)) {
---- a/src/cpu/MSXCPU.hh
-+++ b/src/cpu/MSXCPU.hh
-@@ -135,6 +135,7 @@
- 	void setZ80Freq(unsigned freq);
- 
- 	void setInterface(MSXCPUInterface* interface);
-+	void emucapVdpFence(int frame);
- 
- 	/** (un)pause CPU. During pause the CPU executes NOP instructions
- 	  * continuously (just like during HALT). Used by turbor hw pause. */
-@@ -192,6 +193,11 @@
- 			     TclObject& result) const override;
- 		[[nodiscard]] std::string help(std::span<const TclObject> tokens) const override;
- 	} timeInfo;
-+	struct TraceInfoTopic final : InfoTopic {
-+		explicit TraceInfoTopic(InfoCommand& info);
-+		void execute(std::span<const TclObject> tokens, TclObject& result) const override;
-+		[[nodiscard]] std::string help(std::span<const TclObject>) const override;
-+	} traceInfo;
- 
- 	class CPUFreqInfoTopic final : public InfoTopic {
- 	public:
+diff --git a/src/cpu/MSXCPU.cc b/src/cpu/MSXCPU.cc
+index db10cd5042e206c0d5fdca371140ea1a06504b03..3f6d618727beeff4898a6be46178699df9f32adb 100644
 --- a/src/cpu/MSXCPU.cc
 +++ b/src/cpu/MSXCPU.cc
-@@ -43,6 +43,7 @@
- 			diHaltCallback, EmuTime::zero())
+@@ -38,6 +38,7 @@ MSXCPU::MSXCPU(MSXMotherBoard& motherboard_)
+ 			motherboard, "r800", diHaltCallback, EmuTime::zero())
  		: nullptr)
  	, timeInfo(motherboard.getMachineInfoCommand())
 +	, traceInfo(motherboard.getMachineInfoCommand())
  	, z80FreqInfo(motherboard.getMachineInfoCommand(), "z80_freq", *z80)
  	, r800FreqInfo(r800
  		? std::make_unique<CPUFreqInfoTopic>(
-@@ -369,6 +370,39 @@
- 
+@@ -370,6 +371,39 @@ void MSXCPU::setPaused(bool paused)
  
  // class TimeInfoTopic
-+
+ 
 +void MSXCPU::emucapVdpFence(int frame)
 +{
-+	if (!r800) z80->emucapTrace.fence(frame, (z80->getCurrentTime() - EmuTime::zero()).length());
++	if (!r800) z80->emucapTrace.fence(frame, z80->getCurrentTime().toUint64());
 +}
 +
 +MSXCPU::TraceInfoTopic::TraceInfoTopic(InfoCommand& info)
@@ -275,7 +261,7 @@
 +	const auto& cpu = OUTER(MSXCPU, traceInfo);
 +	if (cpu.r800) throw CommandException("Z80-only machine required");
 +	auto& trace = cpu.z80->emucapTrace;
-+	auto now = (cpu.z80->getCurrentTime() - EmuTime::zero()).length();
++	auto now = cpu.z80->getCurrentTime().toUint64();
 +	if (tokens.size() == 3) {
 +		if (tokens[2] == "position") { result = trace.position(now).text(); return; }
 +		if (tokens[2] == "finish") { result = trace.finish(); return; }
@@ -289,12 +275,39 @@
 +	}
 +	throw CommandException("expected position, start frame bound, finish, part offset count, or clear");
 +}
- 
++
  MSXCPU::TimeInfoTopic::TimeInfoTopic(InfoCommand& machineInfoCommand)
  	: InfoTopic(machineInfoCommand, "time")
+ {
+diff --git a/src/cpu/MSXCPU.hh b/src/cpu/MSXCPU.hh
+index 850fdda375c9cd14ee9a9fb099605ba32a6daa77..fd221c4dc477580d453e53862b53a8791ce3de2e 100644
+--- a/src/cpu/MSXCPU.hh
++++ b/src/cpu/MSXCPU.hh
+@@ -136,6 +136,7 @@ public:
+ 	void setZ80Freq(unsigned freq);
+ 
+ 	void setInterface(MSXCPUInterface* interface);
++	void emucapVdpFence(int frame);
+ 
+ 	/** (un)pause CPU. During pause the CPU executes NOP instructions
+ 	  * continuously (just like during HALT). Used by turbor hw pause. */
+@@ -192,6 +193,11 @@ private:
+ 			     TclObject& result) const override;
+ 		[[nodiscard]] std::string help(std::span<const TclObject> tokens) const override;
+ 	} timeInfo;
++	struct TraceInfoTopic final : InfoTopic {
++		explicit TraceInfoTopic(InfoCommand& info);
++		void execute(std::span<const TclObject> tokens, TclObject& result) const override;
++		[[nodiscard]] std::string help(std::span<const TclObject>) const override;
++	} traceInfo;
+ 
+ 	class CPUFreqInfoTopic final : public InfoTopic {
+ 	public:
+diff --git a/src/video/VDP.cc b/src/video/VDP.cc
+index 945a59b0349dc8359f51d494ccca5bf1cc1cd8fa..7eb6df8a6e572ca8869ea697697f77e80fee01c5 100644
 --- a/src/video/VDP.cc
 +++ b/src/video/VDP.cc
-@@ -634,6 +634,7 @@
+@@ -787,6 +787,7 @@ void VDP::frameStart(EmuTime time)
  	// TODO: Do this via VDPVRAM?
  	renderer->frameStart(time);
  	spriteChecker->frameStart(time);

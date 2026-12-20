@@ -1,4 +1,4 @@
-//! Marked PPST SaveStart v5 in the managed, fixed-RTC Allegrex interpreter.
+//! Marked PPST SaveStart v5 and v8 in the managed, fixed-RTC Allegrex interpreter.
 use std::io::{self, Read};
 
 use anyhow::{ensure, Context, Result};
@@ -83,7 +83,10 @@ pub(super) fn fence_for_manifest(
 impl Boundary {
     pub(crate) fn from_save(bytes: &[u8]) -> Result<Self> {
         const HEADER: usize = 48 + 128;
-        const PREFIX: usize = 16 + 4 + 1 + 64 + 4 + 888;
+        const MARKER: usize = 1 + 64 + 4 + 888;
+        const MIN_PREFIX: usize = 16 + 4 + MARKER;
+        // PPSSPP 2.0.1 puts the disc ID, disc version and boot type before our RTC flag.
+        const BOOT_INFO: usize = 16 + 8 + 1;
         ensure!(bytes.len() >= HEADER, "truncated PPST header");
         let word = |i| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
         let stored = &bytes[HEADER..];
@@ -91,14 +94,16 @@ impl Boundary {
         ensure!(
             word(0) == 5
                 && stored.len() == word(8) as usize
-                && (PREFIX..=128 << 20).contains(&size),
+                && (MIN_PREFIX..=128 << 20).contains(&size),
             "invalid PPST size or revision"
         );
-        let mut prefix = [0u8; PREFIX];
+        let mut buffer = [0u8; MIN_PREFIX + BOOT_INFO];
+        let len = size.min(buffer.len());
+        let prefix = &mut buffer[..len];
         match word(4) {
             0 => {
                 ensure!(size == stored.len(), "invalid uncompressed PPST");
-                prefix.copy_from_slice(&stored[..PREFIX]);
+                prefix.copy_from_slice(&stored[..len]);
             }
             2 => {
                 ensure!(
@@ -109,26 +114,33 @@ impl Boundary {
                 );
                 let mut decoder = zstd::stream::read::Decoder::new(stored)?;
                 decoder.window_log_max(27)?;
-                decoder.read_exact(&mut prefix)?;
+                decoder.read_exact(prefix)?;
                 ensure!(
-                    io::copy(
-                        &mut decoder.take((size - PREFIX + 1) as u64),
-                        &mut io::sink()
-                    )? == (size - PREFIX) as u64,
+                    io::copy(&mut decoder.take((size - len + 1) as u64), &mut io::sink())?
+                        == (size - len) as u64,
                     "PPST decompressed length mismatch"
                 );
             }
             _ => anyhow::bail!("unsupported marked PPST compression"),
         }
         ensure!(
-            &prefix[..16] == b"SaveStart\0\0\0\0\0\0\0" && prefix[16..21] == [5, 0, 0, 0, 1],
-            "missing fixed-profile PPST v5 CPU coordinate"
+            &prefix[..16] == b"SaveStart\0\0\0\0\0\0\0",
+            "missing PPST SaveStart"
         );
-        let row = &prefix[89..];
+        let offset = match u32::from_le_bytes(prefix[16..20].try_into()?) {
+            5 => 20,
+            8 => 20 + BOOT_INFO,
+            _ => anyhow::bail!("missing marked PPST CPU coordinate"),
+        };
+        let marker = prefix
+            .get(offset..offset + MARKER)
+            .context("truncated marked PPST CPU coordinate")?;
+        ensure!(marker[0] == 1, "missing fixed-profile PPST clock");
+        let row = &marker[69..];
         ensure!(row[..8] == [0; 8], "invalid saved first ordinal");
         let result = Self {
-            content_sha256: std::str::from_utf8(&prefix[21..85])?.to_owned(),
-            saved_vblank: u32::from_le_bytes(prefix[85..89].try_into()?),
+            content_sha256: std::str::from_utf8(&marker[1..65])?.to_owned(),
+            saved_vblank: u32::from_le_bytes(marker[65..69].try_into()?),
             tick: u64::from_le_bytes(row[8..16].try_into()?),
             pc: u32::from_le_bytes(row[16..20].try_into()?),
             opcode: u32::from_le_bytes(row[20..24].try_into()?),

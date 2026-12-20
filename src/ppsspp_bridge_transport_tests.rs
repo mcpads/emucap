@@ -654,8 +654,8 @@ fn cancellation_interrupts_a_continuously_readable_fragmented_message() {
         frame_protocol_capability(socket);
         let step = read_json(socket);
         // Keep the producer busy until it sees cancel, but bound the backlog
-        // of two-byte frames queued ahead of its terminal reply on Linux.
-        #[cfg(target_os = "linux")]
+        // of two-byte frames queued ahead of its terminal reply.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
             use std::os::fd::AsRawFd;
             let limit: libc::c_int = 128 * 1024;

@@ -54,3 +54,74 @@ fn first_dispatch_binds_delay_slot_control_and_every_register_bank_to_the_saved_
     }
     assert!(saved.check_dispatch(CPU, CLOCK, 988, &payload).is_err());
 }
+
+fn ppst(body: &[u8], compressed: bool) -> Vec<u8> {
+    let stored = if compressed {
+        zstd::bulk::compress(body, 1).unwrap()
+    } else {
+        body.to_vec()
+    };
+    let mut file = vec![0; 176];
+    for (field, value) in [
+        5,
+        if compressed { 2 } else { 0 },
+        stored.len() as u32,
+        body.len() as u32,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        file[field * 4..field * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    file.extend(stored);
+    file
+}
+
+#[test]
+fn reads_only_complete_marked_software_versions_with_their_own_boot_layout() {
+    for version in [5u32, 8] {
+        let mut body = b"SaveStart\0\0\0\0\0\0\0".to_vec();
+        body.extend(version.to_le_bytes());
+        if version == 8 {
+            body.extend([b'X'; 16]);
+            body.extend([b'B'; 8]);
+            body.push(1);
+        }
+        let rtc = body.len();
+        body.push(1);
+        body.extend("ab".repeat(32).as_bytes());
+        body.extend(42u32.to_le_bytes());
+        body.extend(0u64.to_le_bytes());
+        body.extend(987u64.to_le_bytes());
+        body.extend(0x08804010u32.to_le_bytes());
+        body.extend(0x1234abcd_u32.to_le_bytes());
+        body.extend([0x42; 864]);
+        let end = body.len();
+        for compressed in [false, true] {
+            for tail in [0, 37] {
+                let mut stream = body.clone();
+                stream.resize(end + tail, 0x88);
+                let saved = Boundary::from_save(&ppst(&stream, compressed)).unwrap();
+                assert_eq!(saved.content_sha256, "ab".repeat(32));
+                assert_eq!((saved.saved_vblank, saved.tick), (42, 987));
+                assert_eq!((saved.pc, saved.opcode), (0x08804010, 0x1234abcd));
+                assert_eq!(
+                    saved.allegrex_registers_sha256,
+                    hex::encode(Sha256::digest([0x42; 864]))
+                );
+            }
+            assert!(Boundary::from_save(&ppst(&body[..end - 1], compressed)).is_err());
+            for other in [4, 5, 6, 7, 8, 9, 10] {
+                if other == version {
+                    continue;
+                }
+                let mut wrong = body.clone();
+                wrong[16..20].copy_from_slice(&other.to_le_bytes());
+                assert!(Boundary::from_save(&ppst(&wrong, compressed)).is_err());
+            }
+            let mut wrong_clock = body.clone();
+            wrong_clock[rtc] = 0;
+            assert!(Boundary::from_save(&ppst(&wrong_clock, compressed)).is_err());
+        }
+    }
+}

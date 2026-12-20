@@ -175,6 +175,10 @@ def main():
         subprocess.run(["git", "init", "-q", origin], check=True)
         git = ["git", "-C", str(origin)]
         (origin / "probe").write_bytes(b"upstream\n")
+        (origin / "UI").mkdir()
+        (origin / "UI/app.manifest").write_text(
+            '<assembly xmlns="urn:schemas-microsoft-com:asm.v1"></assembly>\n'
+        )
         (origin / "Source/Core/Core").mkdir(parents=True)
         (origin / "Source/Core/Core/tracked.h").write_text("tracked\n")
         (origin / ".gitmodules").write_text(
@@ -219,6 +223,9 @@ def main():
         if shell:
             recipe = root / "pwsh"
             recipe.mkdir()
+            shutil.copyfile(
+                MESEN / "windows-app-manifest.ps1", recipe / "windows-app-manifest.ps1"
+            )
             script = recipe / "build.ps1"
             prefix, marker, rest = (
                 (MESEN / "build.ps1").read_text().partition("    $VsWhere = ")
@@ -233,7 +240,10 @@ def main():
                 origin,
                 revision,
             )
-            print("Mesen PowerShell patch order and drift rejection passed")
+            manifest = root / "ps-work/mesen/UI/app.manifest"
+            assert ">UTF-8</activeCodePage>" in manifest.read_text(encoding="utf-8-sig")
+            assert "activeCodePage" not in (origin / "UI/app.manifest").read_text()
+            print("Mesen PowerShell patch order, UTF-8 manifest and drift rejection passed")
         check_dolphin(root, origin, revision, shell)
         check_ppsspp(root, origin, revision, shell)
 

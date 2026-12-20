@@ -1,7 +1,8 @@
 diff --git a/build.sh b/build.sh
+index 997baa28de3dcdc6f170f92b12228f17a7e28b2c..979550c5f8fd4877b7e9941f6485015a4dd4f261 100755
 --- a/build.sh
 +++ b/build.sh
-@@ -36,7 +36,7 @@
+@@ -43,7 +43,7 @@ package_macos() {
      dylibbundler -cd -of -b -x dist/xemu.app/Contents/MacOS/xemu \
          -d ${lib_path}/ \
          -p "@executable_path/${lib_rpath}/" \
@@ -10,7 +11,7 @@ diff --git a/build.sh b/build.sh
  
      # Fixup some paths dylibbundler missed
      for dep in $(otool -L "$exe_path" | grep -e '/opt/local/' | cut -d' ' -f1); do
-@@ -76,7 +76,7 @@
+@@ -83,7 +83,7 @@ package_macos() {
      plutil -replace CFBundleVersion            -string "${xemu_version}" dist/xemu.app/Contents/Info.plist
  
      codesign --force --deep --preserve-metadata=entitlements,requirements,flags,runtime --sign - "${exe_path}"
@@ -19,7 +20,7 @@ diff --git a/build.sh b/build.sh
  }
  
  package_linux() {
-@@ -216,8 +216,14 @@
+@@ -229,8 +229,14 @@ case "$platform" in # Adjust compilation options based on platform
            exit 1
          fi
  
@@ -35,7 +36,7 @@ diff --git a/build.sh b/build.sh
          export CFLAGS="${CFLAGS} \
                         -arch ${target_arch} \
                         -target ${target_arch}-apple-macos${macos_min_ver} \
-@@ -227,7 +233,7 @@
+@@ -240,7 +246,7 @@ case "$platform" in # Adjust compilation options based on platform
          export LDFLAGS="${LDFLAGS} \
                          -arch ${target_arch} \
                          -isysroot ${sdk}"
@@ -44,7 +45,7 @@ diff --git a/build.sh b/build.sh
          export PKG_CONFIG_LIBDIR="${lib_prefix}/lib/pkgconfig"
          opts="$opts --disable-cocoa --cross-prefix="
          postbuild='package_macos'
-@@ -260,12 +266,12 @@
+@@ -273,12 +279,12 @@ configure="${project_source_dir}/configure"
  set -x # Print commands from now on
  
  "${configure}" \
@@ -55,16 +56,17 @@ diff --git a/build.sh b/build.sh
      ${opts} \
      "$@"
  
--time make -j"${job_count}" ${target} 2>&1 | tee build.log
-+time make -j"${job_count}" ${target} 2>&1 | tee build/host-build.log
+-time "${MAKE_CMD}" -j"${job_count}" ${target} 2>&1 | tee build.log
++time "${MAKE_CMD}" -j"${job_count}" ${target} 2>&1 | tee build/host-build.log
  
  "${postbuild}" # call post build functions
 diff --git a/scripts/download-macos-libs.py b/scripts/download-macos-libs.py
+index 1a4695617630fcf1b4a42e4f1917ad69afb109bb..f8ef5aff462a149c3a90e07720baa41d3209ff89 100755
 --- a/scripts/download-macos-libs.py
 +++ b/scripts/download-macos-libs.py
-@@ -6,11 +6,54 @@
- # which is based on https://github.com/maci0/pmmacports
- from urllib.request import urlopen
+@@ -7,12 +7,55 @@ Downloads required libraries for xemu builds on macOS from MacPorts repositories
+ from urllib.request import Request, urlopen
+ import gzip
  import re
 +import hashlib
 +from pathlib import Path
@@ -73,7 +75,7 @@ diff --git a/scripts/download-macos-libs.py b/scripts/download-macos-libs.py
  import subprocess
  
  MIRROR = 'https://packages.macports.org'
-+
+ 
 +# Avoid a live directory listing. Pin the complete Darwin 23 ARM64 closure
 +# and check its contents in addition to the MacPorts detached signatures.
 +ARM64_PACKAGES = {
@@ -114,10 +116,11 @@ diff --git a/scripts/download-macos-libs.py b/scripts/download-macos-libs.py
 +	'zlib': ('zlib-1.4_0.darwin_23.arm64.tbz2',
 +		'c18c5ebd58b379a19e5b22992e327423c4f6d5b7716a5b0191652405301d16e9'),
 +}
- 
++
  # FIXME: Inline macports key
  # FIXME: Move packages to archive directory to track used vs unused
-@@ -31,16 +74,19 @@
+ # FIXME: Support multiple mirrors
+@@ -32,16 +75,19 @@ class LibInstaller:
  			assert False, "Add arch"
  		self._arch = arch
  
@@ -136,10 +139,10 @@ diff --git a/scripts/download-macos-libs.py b/scripts/download-macos-libs.py
 +		if self._arch == 'arm64':
 +			filename, _ = ARM64_PACKAGES[pkg_name]
 +			return filename, f'{pkg_base_url}/{filename}'
- 		pkg_list = urlopen(pkg_base_url).read().decode('utf-8')
- 		pkgs = re.findall(pkg_name + r'[\w\.\-\_\+]*?\.(?:any_any|darwin_any|' + self._darwin_target + r')\.(?:noarch|' + self._arch + r')\.tbz2', pkg_list)
- 		if len(pkgs) < 1:
-@@ -68,8 +114,10 @@
+ 		req = Request(f'{pkg_base_url}/', headers={'Accept-Encoding': 'gzip'})
+ 		with urlopen(req) as response:
+ 			pkg_list = response.read()
+@@ -74,8 +120,10 @@ class LibInstaller:
  			print(f'    [+] Already have {desc}')
  		else:
  			print(f'    [+] Downloading {desc}')
@@ -152,7 +155,7 @@ diff --git a/scripts/download-macos-libs.py b/scripts/download-macos-libs.py
  
  	def verify_pkg(self, pkg_path, sig_path):
  		PUBKEYURL="https://svn.macports.org/repository/macports/trunk/base/macports-pubkey.pem"
-@@ -110,6 +158,10 @@
+@@ -116,6 +164,10 @@ class LibInstaller:
  		print(f'    [*] Found package {pkg_filename}')
  		self.download_file(pkg_filename, pkg_url, dst_pkg_filename)
  

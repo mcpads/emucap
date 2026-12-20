@@ -187,16 +187,30 @@ does not expose the native halt service events and is rejected with `mesen-patch
 adapters/mesen2/build.sh
 ```
 
-On Windows, run `adapters/mesen2/build.ps1` from PowerShell with Visual Studio 2022
-(or Build Tools with C++ and .NET SDK components) and the .NET 8 SDK installed. The
-POSIX build needs the upstream Mesen prerequisites (C++ toolchain, SDL2, and .NET 8). On macOS the
-script uses Homebrew's keg-only `dotnet@8` automatically when present.
+The adapter targets [.NET 10 LTS](https://dotnet.microsoft.com/en-us/platform/support/policy/dotnet-core)
+on the MesenCE 2.2.1 sources. Install a stable .NET 10 SDK. The POSIX build also
+needs a C++ toolchain and SDL2. On macOS the script tries the SDK on `PATH`
+first, then Homebrew's `dotnet@10`. On Windows, run `adapters/mesen2/build.ps1`
+from PowerShell with Visual Studio 2026 or its Build Tools, the MSVC v143
+C++ toolset and a Windows SDK.
 
-The Linux and Windows outputs require the .NET 8 runtime for the target architecture.
+The Linux and Windows outputs require the .NET 10 runtime for the target
+architecture. The macOS app includes the runtime. Rebuild the host when
+moving from the .NET 8 patch set. The launcher checks the patch digest even
+when the MesenCE version and host API stay the same. Trimming, Native AOT
+and single-file publishing are incompatible with this build.
 Keep the publish directory together, including `Mesen.dll` and the build sidecar.
 The launcher verifies the assembly and the embedded core before it accepts the running host.
 The Linux core links `libSDL2-2.0.so.0` and `libX11.so.6` even in headless mode.
 The headless host runs without an X server, Wayland compositor or virtual framebuffer.
+
+To test how a local build distinguishes IPS, UPS and BPS headers from short
+files, run the [patch header checks](../../_tests/native/mesen-patch-headers.cs)
+against its trusted assembly with the .NET 10 SDK.
+
+```sh
+dotnet run --file _tests/native/mesen-patch-headers.cs -- path/to/Mesen.dll
+```
 
 The build scripts check the patch digest, fetch the pinned commit and apply patches in filename order
 after `git apply --check`, remove old native objects, and build only inside ignored

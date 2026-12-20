@@ -203,7 +203,7 @@ def main():
         )
     bins = args.bin.resolve()
     with tempfile.TemporaryDirectory(prefix="emucap-psp-vblank-") as scratch:
-        top = Path(scratch)
+        top = Path(scratch).resolve()
         rom = top / "wait.prx"
         subprocess.run(
             [

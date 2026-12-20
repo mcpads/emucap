@@ -1,3 +1,5 @@
+diff --git a/src/MSXMotherBoard.hh b/src/MSXMotherBoard.hh
+index c3260e20456b10d132a7ece7e5dadaa8aa9d3d03..6545addbe3f1d3c071e893accc4035bcb9945bc3 100644
 --- a/src/MSXMotherBoard.hh
 +++ b/src/MSXMotherBoard.hh
 @@ -9,6 +9,7 @@
@@ -8,7 +10,7 @@
  #include <array>
  #include <cassert>
  #include <cstdint>
-@@ -270,6 +271,13 @@
+@@ -270,6 +271,13 @@ public:
  		return keyboards.empty() ? nullptr : keyboards.front();
  	}
  
@@ -22,6 +24,8 @@
  	template<typename Archive>
  	void serialize(Archive& ar, unsigned version);
  
+diff --git a/src/Reactor.cc b/src/Reactor.cc
+index d38a94330127adb89bb54095d1a4faeb7341c4bc..a95f29f73004dd7fadebffa95be8dea77889e11b 100644
 --- a/src/Reactor.cc
 +++ b/src/Reactor.cc
 @@ -1,4 +1,5 @@
@@ -30,7 +34,7 @@
  
  #include "AfterCommand.hh"
  #include "AviRecorder.hh"
-@@ -1063,14 +1064,25 @@
+@@ -1072,14 +1073,25 @@ RestoreMachineCommand::RestoreMachineCommand(
  void RestoreMachineCommand::execute(std::span<const TclObject> tokens,
                                      TclObject& result)
  {
@@ -57,21 +61,32 @@
  	} catch (XMLException& e) {
  		throw CommandException("Cannot load state, bad file format: ",
  		                       e.getMessage());
---- a/src/fdc/DiskChanger.hh
-+++ b/src/fdc/DiskChanger.hh
-@@ -86,6 +86,7 @@
- 	void stopReplay(EmuTime time) noexcept override;
+diff --git a/src/fdc/DSKDiskImage.cc b/src/fdc/DSKDiskImage.cc
+index f4a32a0f20af339ee7a7488975f4bb0a26d25c7a..e442f5cfd2556533c8451f88526b7808c63bb6a3 100644
+--- a/src/fdc/DSKDiskImage.cc
++++ b/src/fdc/DSKDiskImage.cc
+@@ -41,10 +41,10 @@ bool DSKDiskImage::isWriteProtectedImpl() const
  
- private:
-+	MSXMotherBoard* motherBoard = nullptr;
- 	Reactor& reactor;
- 	CommandController& controller;
- 	StateChangeDistributor* stateChangeDistributor;
+ Sha1Sum DSKDiskImage::getSha1SumImpl(FilePool& filePool)
+ {
+-	if (hasPatches()) {
+-		return SectorAccessibleDisk::getSha1SumImpl(filePool);
+-	}
+-	return filePool.getSha1Sum(*file, getName().getResolved());
++	// Writable DSKs can have buffered writes and multiple writes within one
++	// file-pool timestamp tick. Hash the device bytes; the sector-level cache
++	// is already invalidated by every guest write.
++	return SectorAccessibleDisk::getSha1SumImpl(filePool);
+ }
+ 
+ } // namespace openmsx
+diff --git a/src/fdc/DiskChanger.cc b/src/fdc/DiskChanger.cc
+index ca8b8abfa340c499a8051866a40183fc17fca2ea..b054bc8fab70aaf177abdf33d260ebd60347c0b6 100644
 --- a/src/fdc/DiskChanger.cc
 +++ b/src/fdc/DiskChanger.cc
-@@ -39,7 +39,8 @@
-                          bool createCmd,
+@@ -40,7 +40,8 @@ DiskChanger::DiskChanger(MSXMotherBoard& board,
                           bool doubleSidedDrive_,
+                          unsigned nominalTracks_,
                           std::function<void()> preChangeCallback_)
 -	: reactor(board.getReactor())
 +	: motherBoard(&board)
@@ -79,7 +94,7 @@
  	, controller(board.getCommandController())
  	, stateChangeDistributor(&board.getStateChangeDistributor())
  	, scheduler(&board.getScheduler())
-@@ -329,7 +330,17 @@
+@@ -332,7 +333,17 @@ void DiskChanger::serialize(Archive& ar, unsigned version)
  	ar.serialize("checksum", oldChecksum);
  
  	if constexpr (Archive::IS_LOADER) {
@@ -98,39 +113,34 @@
  		if (std::string name = diskName.getResolved(); // TODO use Filename
  		    !name.empty()) {
  			// Only when the original file doesn't exist on this
-@@ -338,7 +349,7 @@
+@@ -341,7 +352,7 @@ void DiskChanger::serialize(Archive& ar, unsigned version)
  			// sha1sum (the original file may have changed). An
  			// alternative is to prefer the exact sha1sum match.
  			// I'm not sure which alternative is better.
 -			if (!FileOperations::exists(name)) {
 +			if (!relocation && !FileOperations::exists(name)) {
  				assert(!oldChecksum.empty());
- 				auto file = filePool.getFile(
- 					FileType::DISK, Sha1Sum(oldChecksum));
-@@ -365,6 +376,9 @@
+ 				auto [file, filename] = filePool.getFile(
+ 					FileType::DISK, oldChecksum);
+@@ -368,6 +379,9 @@ void DiskChanger::serialize(Archive& ar, unsigned version)
  		}
  
- 		std::string newChecksum = calcSha1(getSectorAccessibleDisk(), filePool);
+ 		auto newChecksum = calcSha1(getSectorAccessibleDisk(), filePool);
 +		if (relocation && oldChecksum != newChecksum) {
 +			throw MSXException("Managed disk snapshot checksum mismatch");
 +		}
  		if (oldChecksum != newChecksum && scheduler && scheduler->getCurrentTime() != EmuTime::zero()) {
  			controller.getCliComm().printWarning(
  				"The content of the disk image ",
---- a/src/fdc/DSKDiskImage.cc
-+++ b/src/fdc/DSKDiskImage.cc
-@@ -39,10 +39,10 @@
+diff --git a/src/fdc/DiskChanger.hh b/src/fdc/DiskChanger.hh
+index 0485c186af451985237577de67be0badfb790adf..369b220c7e83bba676bacbe71c8a6af0eef54cc8 100644
+--- a/src/fdc/DiskChanger.hh
++++ b/src/fdc/DiskChanger.hh
+@@ -90,6 +90,7 @@ private:
+ 	void stopReplay(EmuTime time) noexcept override;
  
- Sha1Sum DSKDiskImage::getSha1SumImpl(FilePool& filePool)
- {
--	if (hasPatches()) {
--		return SectorAccessibleDisk::getSha1SumImpl(filePool);
--	}
--	return filePool.getSha1Sum(*file);
-+	// Writable DSKs can have buffered writes and multiple writes within one
-+	// file-pool timestamp tick. Hash the device bytes; the sector-level cache
-+	// is already invalidated by every guest write.
-+	return SectorAccessibleDisk::getSha1SumImpl(filePool);
- }
- 
- } // namespace openmsx
+ private:
++	MSXMotherBoard* motherBoard = nullptr;
+ 	Reactor& reactor;
+ 	CommandController& controller;
+ 	StateChangeDistributor* stateChangeDistributor;

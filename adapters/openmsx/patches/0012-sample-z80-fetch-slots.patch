@@ -1,6 +1,27 @@
+diff --git a/src/cpu/CPUCore.cc b/src/cpu/CPUCore.cc
+index 9183aaac00d21aadaeb691ee7a3485ac57339c8f..1ccfa02eda1123692bd7b6c66ef8ee2d989b01e5 100644
+--- a/src/cpu/CPUCore.cc
++++ b/src/cpu/CPUCore.cc
+@@ -810,7 +810,13 @@ template<typename T>
+ void CPUCore<T>::executeInstructions()
+ {
+ 	auto beginDispatch = [&]() {
+-		if constexpr (!T::IS_R800) emucapTrace.begin(*this, T::getTimeFast().toUint64());
++		if constexpr (!T::IS_R800) {
++			emucapTrace.begin(*this, T::getTimeFast().toUint64(), [&](unsigned page) {
++				auto primary = interface->getPrimarySlot(page);
++				auto secondary = interface->isExpanded(primary) ? interface->getSecondarySlot(page) : uint8_t(0xff);
++				return std::pair{primary, secondary};
++			});
++		}
+ 	};
+ 	auto fetchedOpcode = [&](uint8_t opcode) {
+ 		if constexpr (!T::IS_R800) emucapTrace.fetched(opcode);
+diff --git a/src/cpu/EmucapZ80Trace.hh b/src/cpu/EmucapZ80Trace.hh
+index cafe8cba18c693f49362de02dfc824251ca544bd..c661fd687805776b4c1b14c6495d824463645b7c 100644
 --- a/src/cpu/EmucapZ80Trace.hh
 +++ b/src/cpu/EmucapZ80Trace.hh
-@@ -17,6 +17,7 @@
+@@ -17,6 +17,7 @@ class EmucapZ80Trace
  {
  public:
  	static constexpr unsigned ROW_BYTES = 46;
@@ -8,7 +29,7 @@
  	static constexpr unsigned MAX_ROWS = 65536;
  	struct Fence {
  		int frame = -1;
-@@ -36,7 +37,8 @@
+@@ -36,7 +37,8 @@ public:
  	}
  
  	// Reserve before fetching: a non-cached opcode read can run a VDP callback.
@@ -18,7 +39,7 @@
  		const auto n = ordinal;
  		if (ordinal < std::numeric_limits<uint64_t>::max()) ++ordinal;
  		if (state != State::ARMED) return;
-@@ -58,6 +60,8 @@
+@@ -58,6 +60,8 @@ public:
  		                       cpu.getIX(), cpu.getIY(), cpu.getSP()}) put(value, 2);
  		for (uint8_t value : {cpu.getI(), cpu.getR(), cpu.getIM(),
  		                      uint8_t(cpu.getIFF1()), uint8_t(cpu.getIFF2())}) put(value, 1);
@@ -27,7 +48,7 @@
  		pendingByte = true;
  	}
  	void fetched(uint8_t opcode) {
-@@ -77,7 +81,9 @@
+@@ -77,7 +81,9 @@ public:
  		}
  	}
  	const Fence& position(uint64_t now) const {
@@ -38,7 +59,7 @@
  		    epoch == std::numeric_limits<uint64_t>::max() ||
  		    ordinal == std::numeric_limits<uint64_t>::max()) {
  			throw CommandException("Z80 is not at the retained VDP dispatch fence");
-@@ -99,15 +105,17 @@
+@@ -99,15 +105,17 @@ public:
  			throw CommandException("Z80 trace incomplete or record bound exceeded");
  		return closing.text() + " " + std::to_string(rows.size());
  	}
@@ -59,7 +80,7 @@
  				result.push_back(hex[b >> 4]);
  				result.push_back(hex[b & 15]);
  			}
-@@ -128,7 +136,7 @@
+@@ -128,7 +136,7 @@ private:
  	State state = State::IDLE;
  	unsigned capacity = 0;
  	bool pendingByte = false;
@@ -68,26 +89,11 @@
  };
  
  } // namespace openmsx
---- a/src/cpu/CPUCore.cc
-+++ b/src/cpu/CPUCore.cc
-@@ -822,7 +822,13 @@
- void CPUCore<T>::executeInstructions()
- {
- 	auto beginDispatch = [&]() {
--		if constexpr (!T::IS_R800) emucapTrace.begin(*this, (T::getTimeFast() - EmuTime::zero()).length());
-+		if constexpr (!T::IS_R800) {
-+			emucapTrace.begin(*this, (T::getTimeFast() - EmuTime::zero()).length(), [&](unsigned page) {
-+				auto primary = interface->getPrimarySlot(page);
-+				auto secondary = interface->isExpanded(primary) ? interface->getSecondarySlot(page) : uint8_t(0xff);
-+				return std::pair{primary, secondary};
-+			});
-+		}
- 	};
- 	auto fetchedOpcode = [&](uint8_t opcode) {
- 		if constexpr (!T::IS_R800) emucapTrace.fetched(opcode);
+diff --git a/src/cpu/MSXCPU.cc b/src/cpu/MSXCPU.cc
+index 3f6d618727beeff4898a6be46178699df9f32adb..6e1f787e3e378b28d41876b5c4de5208fbff6581 100644
 --- a/src/cpu/MSXCPU.cc
 +++ b/src/cpu/MSXCPU.cc
-@@ -398,7 +398,9 @@
+@@ -398,7 +398,9 @@ void MSXCPU::TraceInfoTopic::execute(std::span<const TclObject> tokens, TclObjec
  		auto x = tokens[3].getOptionalInt(), y = tokens[4].getOptionalInt();
  		if (x && y) {
  			if (tokens[2] == "start") { result = trace.start(*x, *y, now); return; }

@@ -239,8 +239,10 @@ int main() {
 with tempfile.TemporaryDirectory(prefix="mednafen-restore-") as temporary:
     directory = Path(temporary)
     adapter = root / "adapters/mednafen"
-    cache = Path(os.environ.get("EMUCAP_MEDNAFEN_WORK", adapter / "work")) / "emucap-json-3.11.3.hpp"
-    subprocess.run(["bash", str(adapter / "fetch-json.sh"), str(cache)], check=True)
+    work = os.environ.get("EMUCAP_MEDNAFEN_WORK", adapter / "work")
+    cache = subprocess.check_output(
+        ["bash", adapter / "fetch-json.sh", "--cache", work], text=True
+    ).rstrip("\n")
     shutil.copyfile(cache, directory / "emucap_json.hpp")
     cpp = directory / "test.cpp"
     cpp.write_text(code + transaction + '\nvoid probe(long id,const std::string& line) {\n' + probe + '\n}\n' + checks)

@@ -1,6 +1,8 @@
+diff --git a/build/3rdparty.mk b/build/3rdparty.mk
+index da3cc0dbda13da18a81fd2279dcaf67439dc7734..c28a5aa9c0ee6fe39887641649fab0e0dbebd77e 100644
 --- a/build/3rdparty.mk
 +++ b/build/3rdparty.mk
-@@ -157,17 +157,18 @@
+@@ -157,12 +157,13 @@ $(BUILD_TARGETS): $(TIMESTAMP_DIR)/build-%: $(BUILD_DIR)/%/Makefile
  	mkdir -p $(@D)
  	touch $@
  
@@ -16,15 +18,11 @@
  		--disable-host-tool \
  		--program-prefix=$(TARGET_TRIPLE)- \
  		--prefix=$(PWD)/$(TOOLS_DIR) \
- 		--libdir=$(PWD)/$(INSTALL_DIR)/lib \
--		CFLAGS="-Wno-error=int-conversion" \
-+		CFLAGS="-std=gnu17 -Wno-error=int-conversion" \
- 		CC= LD= AR= RANLIB= STRIP=
- 
- # Configure SDL2.
+diff --git a/build/libraries.py b/build/libraries.py
+index 951530f99d0618bdddaf7f37be92a34d2bf2d4a0..23d191aa9edaecc9c30445ad15433082d952c594 100644
 --- a/build/libraries.py
 +++ b/build/libraries.py
-@@ -23,7 +23,7 @@
+@@ -23,7 +23,7 @@ def _get_pkg_config(distroRoot):
  	elif distroRoot.startswith('derived/'):
  		toolsDir = '%s/../tools/bin' % distroRoot
  		for name in listdir(toolsDir):
@@ -33,7 +31,7 @@
  				return toolsDir + '/' + name
  		raise RuntimeError('No cross-pkg-config found in 3rdparty build')
  	else:
-@@ -169,6 +169,7 @@
+@@ -169,6 +169,7 @@ class FreeType(Library):
  	makeName = 'FREETYPE'
  	header = ('<ft2build.h>', 'FT_FREETYPE_H')
  	configScriptName = 'freetype-config'
@@ -41,11 +39,11 @@
  	function = 'FT_Open_Face'
  
  	@classmethod
-@@ -189,7 +190,8 @@
+@@ -189,7 +190,8 @@ class FreeType(Library):
  	@classmethod
  	def getVersion(cls, platform, linkStatic, distroRoot):
  		configScript = cls.getConfigScript(platform, linkStatic, distroRoot)
--		return '`%s --ftversion`' % configScript
+-		return '`%s --version`' % configScript
 +		option = '--modversion' if 'pkg-config' in configScript else '--ftversion'
 +		return '`%s %s`' % (configScript, option)
  

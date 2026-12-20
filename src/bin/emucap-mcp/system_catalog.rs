@@ -50,7 +50,7 @@ pub(super) fn build_supported_systems_value() -> serde_json::Value {
             "aliases": ["msx2+", "msx2plus", "openmsx"],
             "adapter": "openmsx",
             "content": ["rom", "mx1", "mx2", "ri", "sg"],
-            "notes": "Pinned openMSX 21.0 C-BIOS MSX2+ cartridge profile. It exposes Z80 exec/read/write breakpoints with atomic evidence and disassembly in addition to frame/instruction control, memory, state, input, and visible frozen screenshots. Generic .rom files require system=msx."
+            "notes": "Pinned openMSX 22.0 C-BIOS MSX2+ cartridge profile. It exposes Z80 exec/read/write breakpoints with atomic evidence and disassembly in addition to frame/instruction control, memory, state, input, and visible frozen screenshots. Generic .rom files require system=msx."
         },
         {
             "system": "msx1",

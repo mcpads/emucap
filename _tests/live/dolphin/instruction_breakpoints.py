@@ -12,7 +12,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / '_tests/live'))
 from observation_speed import Witness, free_port
-from dolphin_frame_restore import runtime_binary
+from dolphin_frame_restore import CPU_ENGINES, runtime_binary
 
 
 def sha(path):
@@ -92,7 +92,7 @@ def main():
     parser.add_argument('--content', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--system', choices=['wii', 'gamecube'], required=True)
-    parser.add_argument('--cpu', type=int, choices=[0, 4, 5], required=True)
+    parser.add_argument('--cpu', type=int, choices=CPU_ENGINES, required=True)
     parser.add_argument('--address', type=lambda value: int(value, 0), action='append', required=True)
     parser.add_argument('--display', action='store_true')
     parser.add_argument('--video-backend', help='Require this native graphics backend')
@@ -157,7 +157,7 @@ def main():
         w.call('step', {'count': 120, 'unit': 'frames'})
         state = w.call('get_state', {'groups': ['cpu']})
         components = state['runtime_components']
-        assert components['cpu_engine'] == {0: 'Interpreter64', 4: 'JITARM64', 5: 'Cached Interpreter'}[args.cpu]
+        assert components['cpu_engine'] == CPU_ENGINES[args.cpu], components
         assert not components['dual_core']
         if args.video_backend:
             assert components['video_backend'] == args.video_backend, components

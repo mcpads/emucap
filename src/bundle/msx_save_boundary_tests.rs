@@ -18,13 +18,18 @@ fn xml() -> String {
         .filter(|(k, _)| !matches!(k.as_str(), "ordinal" | "opcode" | "epoch"))
         .map(|(k, v)| format!("<{k}>{v}</{k}>"))
         .collect::<String>();
-    format!("<serial openmsx_version=\"openMSX 21.0\"><machine version=\"5\"><name>Philips_VG_8020</name><config><config><msxconfig><devices><primary slot=\"0\"><ROM id=\"MSX BIOS with BASIC ROM\"><rom><filename>vg8020_basic-bios1.rom</filename><resolvedSha1>829c00c3114f25b3dae5157c0a238b52a3ac37db</resolvedSha1></rom></ROM></primary></devices></msxconfig></config><device type=\"VDP\"><frameCount>7</frameCount></device></config><extensions><item><config><extension><devices><primary><secondary><ROM><rom><resolvedSha1>{}</resolvedSha1></rom></ROM></secondary></primary></devices></extension></config></item></extensions><cpu version=\"3\"><z80Active>true</z80Active><newZ80Active>true</newZ80Active><z80 version=\"5\"><clock version=\"2\"><lastTick><time>400</time></lastTick></clock><regs version=\"3\">{regs}<halt>0</halt></regs></z80></cpu></machine></serial>","e".repeat(40))
+    format!("<serial openmsx_version=\"openMSX 22.0\"><machine version=\"5\"><name>Philips_VG_8020</name><config><config><msxconfig><devices><primary slot=\"0\"><ROM id=\"MSX BIOS with BASIC ROM\"><rom><filename>vg8020_basic-bios1.rom</filename><resolvedSha1>829c00c3114f25b3dae5157c0a238b52a3ac37db</resolvedSha1></rom></ROM></primary></devices></msxconfig></config><device type=\"VDP\"><frameCount>7</frameCount></device></config><extensions><item><config><extension><devices><primary><secondary><ROM><rom><resolvedSha1>{}</resolvedSha1></rom></ROM></secondary></primary></devices></extension></config></item></extensions><cpu version=\"3\"><z80Active>true</z80Active><newZ80Active>true</newZ80Active><z80 version=\"5\"><clock version=\"2\"><lastTick><time>400</time></lastTick></clock><regs version=\"3\">{regs}<halt>0</halt></regs></z80></cpu></machine></serial>","e".repeat(40))
 }
 #[test]
 fn serialized_coordinate_and_cartridge_are_bound() {
     let a = Z80Boundary::from_dispatch("msx1", &"d".repeat(64), 7, 400, &row()).unwrap();
     let source = xml();
     let blob = gzip(&source);
+    a.check_bytes(&gzip(&source.replace("openMSX 22.0", "openMSX 21.0")))
+        .unwrap();
+    assert!(a
+        .check_bytes(&gzip(&source.replace("openMSX 22.0", "openMSX 23.0")))
+        .is_err());
     a.check_cartridge_bytes(&blob, &"e".repeat(40)).unwrap();
     a.check_runtime_bytes(
         &blob,

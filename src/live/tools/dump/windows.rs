@@ -126,7 +126,9 @@ fn relative_file(
 }
 
 fn delete_handle(file: &File) -> io::Result<()> {
-    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let info = FILE_DISPOSITION_INFO {
+        DeleteFile: u8::from(true),
+    };
     let ok = unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle(),
@@ -208,7 +210,7 @@ impl Directory {
         let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
         // SAFETY: buffer is aligned and large enough for the header and complete wide name.
         unsafe {
-            (*info).Anonymous.ReplaceIfExists = false;
+            (*info).Anonymous.ReplaceIfExists = u8::from(false);
             (*info).RootDirectory = parent.file.as_raw_handle();
             (*info).FileNameLength = (name.len() * 2) as u32;
             std::ptr::copy_nonoverlapping(name.as_ptr(), (*info).FileName.as_mut_ptr(), name.len());

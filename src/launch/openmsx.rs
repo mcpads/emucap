@@ -40,7 +40,9 @@ pub struct BuildMetadata {
     pub version: String,
     pub host_api: u32,
     pub archive_sha256: String,
-    pub sdl2_compat_patch_sha256: String,
+    // 21.0 needed a separate backport. 22.0 includes it in the archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdl2_compat_patch_sha256: Option<String>,
     pub emucap_patch_sha256: String,
     pub frame_probe_patch_sha256: String,
     pub raster_patch_sha256: String,
@@ -66,11 +68,11 @@ pub struct BuildMetadata {
 impl BuildMetadata {
     // Keep the build script's patch order. The binary digest identifies the linked executable.
     fn patches(&self) -> impl Iterator<Item = (&str, &str)> {
-        [
-            (
-                "OPENMSX_SDL2_COMPAT_PATCH_SHA256",
-                &self.sdl2_compat_patch_sha256,
-            ),
+        let backport = self
+            .sdl2_compat_patch_sha256
+            .as_deref()
+            .map(|sha| ("OPENMSX_SDL2_COMPAT_PATCH_SHA256", sha));
+        let required = [
             ("OPENMSX_EMUCAP_PATCH_SHA256", &self.emucap_patch_sha256),
             (
                 "OPENMSX_FRAME_PROBE_PATCH_SHA256",
@@ -99,37 +101,40 @@ impl BuildMetadata {
             ("OPENMSX_DISPATCH_PATCH_SHA256", &self.dispatch_patch_sha256),
         ]
         .into_iter()
-        .map(|(key, digest)| (key, digest.as_str()))
-        .chain(
-            self.fetch_slots_patch_sha256
-                .as_deref()
-                .map(|digest| ("OPENMSX_FETCH_SLOTS_PATCH_SHA256", digest)),
-        )
-        .chain(
-            self.rom_fetch_patch_sha256
-                .as_deref()
-                .map(|digest| ("OPENMSX_ROM_FETCH_PATCH_SHA256", digest)),
-        )
-        .chain(
-            self.reset_trace_patch_sha256
-                .as_deref()
-                .map(|digest| ("OPENMSX_RESET_TRACE_PATCH_SHA256", digest)),
-        )
-        .chain(
-            self.saved_trace_patch_sha256
-                .as_deref()
-                .map(|digest| ("OPENMSX_SAVED_TRACE_PATCH_SHA256", digest)),
-        )
-        .chain(
-            self.psg_trace_patch_sha256
-                .as_deref()
-                .map(|digest| ("OPENMSX_PSG_TRACE_PATCH_SHA256", digest)),
-        )
-        .chain(
-            self.program_patch_sha256
-                .as_deref()
-                .map(|digest| ("OPENMSX_PROGRAM_PATCH_SHA256", digest)),
-        )
+        .map(|(key, digest)| (key, digest.as_str()));
+        backport
+            .into_iter()
+            .chain(required)
+            .chain(
+                self.fetch_slots_patch_sha256
+                    .as_deref()
+                    .map(|digest| ("OPENMSX_FETCH_SLOTS_PATCH_SHA256", digest)),
+            )
+            .chain(
+                self.rom_fetch_patch_sha256
+                    .as_deref()
+                    .map(|digest| ("OPENMSX_ROM_FETCH_PATCH_SHA256", digest)),
+            )
+            .chain(
+                self.reset_trace_patch_sha256
+                    .as_deref()
+                    .map(|digest| ("OPENMSX_RESET_TRACE_PATCH_SHA256", digest)),
+            )
+            .chain(
+                self.saved_trace_patch_sha256
+                    .as_deref()
+                    .map(|digest| ("OPENMSX_SAVED_TRACE_PATCH_SHA256", digest)),
+            )
+            .chain(
+                self.psg_trace_patch_sha256
+                    .as_deref()
+                    .map(|digest| ("OPENMSX_PSG_TRACE_PATCH_SHA256", digest)),
+            )
+            .chain(
+                self.program_patch_sha256
+                    .as_deref()
+                    .map(|digest| ("OPENMSX_PROGRAM_PATCH_SHA256", digest)),
+            )
     }
 
     fn recording_host_identity(&self) -> serde_json::Value {
@@ -291,6 +296,8 @@ pub fn require_compatible_build(repo_root: &Path, binary: &Path) -> io::Result<B
         && metadata.host_api == expected_api
         && metadata.host_api == REQUIRED_HOST_API
         && metadata.archive_sha256 == required_lock_value(&lock, "OPENMSX_SHA256")?
+        && metadata.sdl2_compat_patch_sha256
+            == lock_value(&lock, "OPENMSX_SDL2_COMPAT_PATCH_SHA256")
         && metadata.native_patch;
     let patches_match = metadata.patches().all(|(key, digest)| {
         digest.len() == 64
@@ -332,6 +339,26 @@ pub fn resolve_firmware_root(profile: OpenMsxProfile) -> io::Result<Option<PathB
     Ok(Some(root))
 }
 
+fn system_data(repo_root: &Path, binary: &Path) -> Option<PathBuf> {
+    let bin = binary.parent().filter(|p| p.ends_with("bin"))?;
+    let prefix = bin.parent()?;
+    let complete = |share: &Path| share.join("machines").is_dir() && share.join("scripts").is_dir();
+    let adjacent = prefix.join("share");
+    if complete(&adjacent) {
+        return Some(adjacent);
+    }
+
+    // On Linux, the in-tree executable and its build metadata stay under
+    // derived/<platform>/bin. make install puts the data under install/share.
+    let derived = prefix.parent().filter(|p| p.ends_with("derived"))?;
+    let source = derived.parent()?;
+    if source.parent()? != repo_root.join("adapters/openmsx/work") {
+        return None;
+    }
+    let installed = source.join("install/share");
+    complete(&installed).then_some(installed)
+}
+
 pub fn launch_spec(
     launch: &Launch<'_>,
     session_manifest: &Path,
@@ -351,17 +378,8 @@ pub fn launch_spec(
             launch.content.to_string_lossy().into_owned(),
         )
         .env("EMUCAP_SYSTEM", launch.system);
-    if let Some(bin) = launch
-        .binary
-        .parent()
-        .filter(|p| p.file_name().is_some_and(|n| n == "bin"))
-    {
-        if let Some(prefix) = bin.parent() {
-            let share = prefix.join("share");
-            if share.join("machines").is_dir() && share.join("scripts").is_dir() {
-                spec = spec.env("OPENMSX_SYSTEM_DATA", share.to_string_lossy().into_owned());
-            }
-        }
+    if let Some(share) = system_data(launch.repo_root, launch.binary) {
+        spec = spec.env("OPENMSX_SYSTEM_DATA", share.to_string_lossy().into_owned());
     }
     if let Some(name) = launch.name {
         spec = spec.env("EMUCAP_NAME", name);

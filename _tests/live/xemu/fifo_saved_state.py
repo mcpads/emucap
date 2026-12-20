@@ -127,7 +127,7 @@ def main(args):
     )
     devices = json.loads(saved[description:])["devices"]
     (device,) = [d for d in devices if d.get("vmsd_name") == "nv2a"]
-    assert device["version"] == 4 and device["instance_id"] == 0
+    assert device["version"] == 6 and device["instance_id"] == 0
     name = device["name"].encode()
     prefix = (
         bytes([len(name)])

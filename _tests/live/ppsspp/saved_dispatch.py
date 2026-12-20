@@ -45,7 +45,10 @@ def check_marked_restore(w, bins, folder, save, decl, regs):
             else subprocess.check_output(["zstd", "-dc"], input=encoded)
         )
     body = bytearray(encoded)
-    assert body[:9] == b"SaveStart" and body[16:21] == bytes([5, 0, 0, 0, 1])
+    # Section header followed by disc ID, disc version and boot type.
+    rtc = 20 + 16 + 8 + 1
+    row = rtc + 1 + 64 + 4
+    assert body[:9] == b"SaveStart" and unpack_from("<I", body, 16)[0] == 8 and body[rtc] == 1
     # The generated dispatch guest has never opened either utility dialog.
     # PPST stores a 16-byte section name, its version, then a guest pointer.
     for section in (b"PSPPlaceholderDi", b"PSPHtmlViewerDia"):
@@ -65,7 +68,7 @@ def check_marked_restore(w, bins, folder, save, decl, regs):
         path.write_bytes(header + packed)
 
     bad = folder / "mismatched.ppst"
-    body[89 + 56 + 4] ^= 1  # Witness register r1.
+    body[row + 56 + 4] ^= 1  # Witness register r1.
     write_ppst(bad, body)
     altered = json.loads(
         subprocess.check_output([bins / "emucap", "inspect-psp-save", bad])
@@ -81,10 +84,10 @@ def check_marked_restore(w, bins, folder, save, decl, regs):
     error = record(w, folder, 1, altered, error=True)
     assert "untouched marked Allegrex" in json.dumps(error), error
 
-    # Legacy fixed-RTC saves use the same remaining sections, with no v5 witness.
+    # Unmarked software saves retain the RTC and boot records.
     legacy = folder / "legacy.ppst"
-    body[16] = 4
-    del body[21 : 89 + 888]
+    body[16] = 7
+    del body[rtc + 1 : row + 888]
     write_ppst(legacy, body)
     old = hashlib.sha256(legacy.read_bytes()).hexdigest()
     w.call("load_state", dict(path=str(legacy), expected_sha256=old), error=True)
@@ -233,7 +236,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     bins = args.bin.resolve()
     with tempfile.TemporaryDirectory() as tmp:
-        base = Path(tmp)
+        base = Path(tmp).resolve()
         rom = base / "dispatch.prx"
         fixture = [
             sys.executable,

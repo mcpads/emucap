@@ -9,7 +9,7 @@ Xbox-aware disc changes. Build products remain under the ignored `work/` directo
 ```
 
 The macOS build needs Xcode command-line tools and `dylibbundler`. xemu's dependency extraction
-currently needs Python 3.8 through 3.13; set `EMUCAP_XEMU_PYTHON` if no compatible `python3` is first
+needs Python 3.8 through 3.13 with PyYAML. Set `EMUCAP_XEMU_PYTHON` if no compatible `python3` is first
 on `PATH`. Linux uses xemu's normal source-build prerequisites. This repository does not publish
 platform binaries.
 
@@ -96,9 +96,13 @@ The native LPC v2 snapshot also saves the phase of the alternating field-pin bit
 read from the power-management GPIO port. Reset starts in the low phase. An LPC
 v1 snapshot has no recorded phase, so its first read after load returns bit 5
 set. The managed generation and host identity checks above still apply.
-NV2A snapshot format 4 preserves PGRAPH command attributes and active inline vertices,
-rebuilds renderer cache state, and releases FIFO ownership on decode failures. Earlier
-native NV2A formats omit required command state and are rejected. Host API 4 mutually
+The v0.8.141 build uses NV2A snapshot format 6. It preserves the PTIMER timer,
+vertex shader fog state, PGRAPH command attributes and active inline vertices,
+rebuilds renderer cache state, and releases FIFO ownership on decode failures.
+The PGRAPH payload uses revision 2. The native loader rejects older NV2A formats.
+Keep the original host for existing snapshots and start a fresh session after upgrading.
+
+Host API 4 mutually
 authenticates both native control transports before QMP sends its greeting or GDB attaches.
 The negotiated debug `probe` operation validates its bounded frame and memory request before
 mutation, then loads one such container, advances by exact NV2A boundaries, and reads the resulting

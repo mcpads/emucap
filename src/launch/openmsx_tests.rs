@@ -17,15 +17,13 @@ fn make_runnable(path: &Path) {
 
 fn write_pinned_build(repo: &Path) -> PathBuf {
     let adapter = repo.join("adapters/openmsx");
-    let binary_dir = adapter.join("work/openmsx-21.0/derived/test/openMSX.app/Contents/MacOS");
+    let binary_dir = adapter.join("work/openmsx-22.0/derived/test/openMSX.app/Contents/MacOS");
     std::fs::create_dir_all(&binary_dir).unwrap();
     std::fs::write(
         adapter.join("upstream.lock"),
-        "OPENMSX_VERSION=21.0\n\
+        "OPENMSX_VERSION=22.0\n\
          OPENMSX_URL=https://example.invalid/openmsx.tar.gz\n\
          OPENMSX_SHA256=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n\
-         OPENMSX_SDL2_COMPAT_PATCH_URL=https://example.invalid/compat.patch\n\
-         OPENMSX_SDL2_COMPAT_PATCH_SHA256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n\
          OPENMSX_EMUCAP_PATCH_SHA256=cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\n\
          OPENMSX_FRAME_PROBE_PATCH_SHA256=dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\n\
          OPENMSX_RASTER_PATCH_SHA256=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\n\
@@ -51,10 +49,10 @@ fn write_pinned_build(repo: &Path) -> PathBuf {
         binary_dir.join("emucap-openmsx-build.json"),
         serde_json::to_vec(&BuildMetadata {
             upstream: "https://example.invalid/openmsx.tar.gz".into(),
-            version: "21.0".into(),
+            version: "22.0".into(),
             host_api: REQUIRED_HOST_API,
             archive_sha256: "a".repeat(64),
-            sdl2_compat_patch_sha256: "b".repeat(64),
+            sdl2_compat_patch_sha256: None,
             emucap_patch_sha256: "c".repeat(64),
             frame_probe_patch_sha256: "d".repeat(64),
             raster_patch_sha256: "e".repeat(64),
@@ -107,6 +105,15 @@ fn recording_host_identity_binds_binary_and_every_pinned_patch() {
         format!("{}@sha256:{}", build.version, build.archive_sha256)
     );
     assert_eq!(identity["fetch_slots"], true);
+    let sidecar = binary.parent().unwrap().join("emucap-openmsx-build.json");
+    let mut with_backport = build.clone();
+    with_backport.sdl2_compat_patch_sha256 = Some("b".repeat(64));
+    std::fs::write(&sidecar, serde_json::to_vec(&with_backport).unwrap()).unwrap();
+    assert!(require_compatible_build(repo.path(), &binary).is_err());
+    assert_ne!(
+        with_backport.recording_host_identity()["patchset_sha256"],
+        identity["patchset_sha256"]
+    );
     let mut old = build.clone();
     old.fetch_slots_patch_sha256 = None;
     assert_eq!(old.recording_host_identity()["fetch_slots"], false);
@@ -120,7 +127,6 @@ fn recording_host_identity_binds_binary_and_every_pinned_patch() {
         identity["patchset_sha256"],
         changed.recording_host_identity()["patchset_sha256"]
     );
-    let sidecar = binary.parent().unwrap().join("emucap-openmsx-build.json");
     std::fs::write(&sidecar, serde_json::to_vec(&changed).unwrap()).unwrap();
     assert!(require_compatible_build(repo.path(), &binary).is_err());
     let binary = write_pinned_build(repo.path());
@@ -145,6 +151,24 @@ fn resolver_finds_only_repo_build_or_explicit_override() {
     make_runnable(&override_binary);
     std::env::set_var("EMUCAP_OPENMSX_BIN", &override_binary);
     assert_eq!(resolve_binary(repo.path()), Some(override_binary));
+}
+
+#[test]
+fn in_tree_openmsx_uses_only_its_own_complete_install_data() {
+    let repo = tempfile::tempdir().unwrap();
+    let source = repo.path().join("adapters/openmsx/work/openmsx-22.0");
+    let build = source.join("derived/x86_64-linux-opt");
+    let binary = build.join("bin/openmsx");
+    let installed = source.join("install/share");
+    std::fs::create_dir_all(installed.join("machines")).unwrap();
+    assert_eq!(system_data(repo.path(), &binary), None);
+    std::fs::create_dir_all(installed.join("scripts")).unwrap();
+    assert_eq!(system_data(repo.path(), &binary), Some(installed));
+    assert_eq!(system_data(&repo.path().join("other"), &binary), None);
+    let adjacent = build.join("share");
+    std::fs::create_dir_all(adjacent.join("machines")).unwrap();
+    std::fs::create_dir_all(adjacent.join("scripts")).unwrap();
+    assert_eq!(system_data(repo.path(), &binary), Some(adjacent));
 }
 
 #[test]

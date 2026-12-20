@@ -1,8 +1,8 @@
-diff --git i/src/cpu/CPUCore.cc w/src/cpu/CPUCore.cc
-index 7994b01..5161e26 100644
---- i/src/cpu/CPUCore.cc
-+++ w/src/cpu/CPUCore.cc
-@@ -536,10 +536,16 @@ template<typename T> void CPUCore<T>::doSetFreq()
+diff --git a/src/cpu/CPUCore.cc b/src/cpu/CPUCore.cc
+index c3a2c3ffcdfff406de83af3c5268adf324bff052..d71956864a5643f72960d3ce638904b6a0b236ff 100644
+--- a/src/cpu/CPUCore.cc
++++ b/src/cpu/CPUCore.cc
+@@ -524,10 +524,16 @@ template<typename T> void CPUCore<T>::doSetFreq()
  }
  
  
@@ -13,14 +13,14 @@ index 7994b01..5161e26 100644
  	scheduler.schedule(time);
 +	if constexpr (!T::IS_R800) {
 +		if (uint8_t(port) == 0xa2) {
-+			return emucapTrace.withPsgBusRead(port, (time - EmuTime::zero()).length(), mode,
++			return emucapTrace.withPsgBusRead(port, time.toUint64(), mode,
 +				[&] { return interface->readIO(port, time); });
 +		}
 +	}
  	uint8_t result = interface->readIO(port, time);
  	// note: no forced page-break after IO
  	return result;
-@@ -4041,7 +4047,7 @@ template<typename T> template<Reg16 REG, int EE> II CPUCore<T>::ex_xsp_SS() {
+@@ -3995,7 +4001,7 @@ template<typename T> template<Reg16 REG, int EE> II CPUCore<T>::ex_xsp_SS() {
  template<typename T> template<Reg8 REG> II CPUCore<T>::in_R_c() {
  	if constexpr (T::IS_R800) T::waitForEvenCycle(T::CC_IN_R_C_1);
  	T::setMemPtr(getBC() + 1);
@@ -29,7 +29,7 @@ index 7994b01..5161e26 100644
  	uint8_t f = 0;
  	if constexpr (T::IS_R800) {
  		f |= uint8_t(getF() & (C_FLAG | X_FLAG | Y_FLAG));
-@@ -4060,7 +4066,7 @@ template<typename T> II CPUCore<T>::in_a_byte() {
+@@ -4014,7 +4020,7 @@ template<typename T> II CPUCore<T>::in_a_byte() {
  	unsigned y = RDMEM_OPCODE<1>(T::CC_IN_A_N_1) + 256 * getA();
  	T::setMemPtr(y + 1);
  	if constexpr (T::IS_R800) T::waitForEvenCycle(T::CC_IN_A_N_2);
@@ -38,7 +38,7 @@ index 7994b01..5161e26 100644
  	return {2, T::CC_IN_A_N};
  }
  
-@@ -4160,7 +4166,7 @@ template<typename T> inline II CPUCore<T>::BLOCK_IN(int increase, bool repeat) {
+@@ -4114,7 +4120,7 @@ template<typename T> inline II CPUCore<T>::BLOCK_IN(int increase, bool repeat) {
  	if constexpr (T::IS_R800) T::waitForEvenCycle(T::CC_INI_1);
  	T::setMemPtr(getBC() + increase);
  	setBC(getBC() - 0x100); // decr before use
@@ -47,23 +47,23 @@ index 7994b01..5161e26 100644
  	WRMEM(getHL(), val, T::CC_INI_2);
  	setHL(narrow_cast<uint16_t>(getHL() + increase));
  	unsigned k = val + ((getC() + increase) & 0xFF);
-diff --git i/src/cpu/CPUCore.hh w/src/cpu/CPUCore.hh
-index ee4644a..1f971fc 100644
---- i/src/cpu/CPUCore.hh
-+++ w/src/cpu/CPUCore.hh
-@@ -179,7 +179,7 @@ private:
- 	inline void cpuTracePost();
- 	void cpuTracePost_slow();
+diff --git a/src/cpu/CPUCore.hh b/src/cpu/CPUCore.hh
+index 6ffe358455446800dada74a5fba227eae8bdacb4..18afb1d3c2147e0c57dff211f09b84368bc5eea7 100644
+--- a/src/cpu/CPUCore.hh
++++ b/src/cpu/CPUCore.hh
+@@ -171,7 +171,7 @@ private:
+ 	const bool isCMOS;
  
+ private:
 -	inline uint8_t READ_PORT(uint16_t port, unsigned cc);
 +	inline uint8_t READ_PORT(uint16_t port, unsigned cc, EmucapZ80Trace::PsgAddressMode mode);
  	inline void WRITE_PORT(uint16_t port, uint8_t value, unsigned cc);
  
  	template<bool PRE_PB, bool POST_PB>
-diff --git i/src/cpu/EmucapZ80Trace.hh w/src/cpu/EmucapZ80Trace.hh
-index 35ec678..077aa03 100644
---- i/src/cpu/EmucapZ80Trace.hh
-+++ w/src/cpu/EmucapZ80Trace.hh
+diff --git a/src/cpu/EmucapZ80Trace.hh b/src/cpu/EmucapZ80Trace.hh
+index 35ec678e80bacc68e37ffc1c3bdd552e42b9354d..077aa03cd1e80dc31b87ba2eff3bbfd662fc99ad 100644
+--- a/src/cpu/EmucapZ80Trace.hh
++++ b/src/cpu/EmucapZ80Trace.hh
 @@ -3,11 +3,13 @@
  
  #include "CPURegs.hh"
@@ -233,18 +233,18 @@ index 35ec678..077aa03 100644
  	uint8_t romMapper = 0;
  	uintptr_t romBase = 0;
  	size_t rawSize = 0, totalSize = 0;
-diff --git i/src/cpu/MSXCPU.cc w/src/cpu/MSXCPU.cc
-index c14b6a7..79f262d 100644
---- i/src/cpu/MSXCPU.cc
-+++ w/src/cpu/MSXCPU.cc
+diff --git a/src/cpu/MSXCPU.cc b/src/cpu/MSXCPU.cc
+index c683b0af36d03682d534427ce6bb5426e83a65b6..d60de7cc09516c4584c68d9d6e9cf095465add80 100644
+--- a/src/cpu/MSXCPU.cc
++++ b/src/cpu/MSXCPU.cc
 @@ -378,6 +378,12 @@ void MSXCPU::emucapVdpFence(int frame)
- 	if (!r800) z80->emucapTrace.fence(frame, (z80->getCurrentTime() - EmuTime::zero()).length());
+ 	if (!r800) z80->emucapTrace.fence(frame, z80->getCurrentTime().toUint64());
  }
  
 +uint8_t MSXCPU::emucapPsgInput(uint16_t address, EmuTime time, unsigned port, uint8_t pins, uint8_t overlay)
 +{
 +	if (r800) return pins | overlay;
-+	return z80->emucapTrace.psgInput(address, (time - EmuTime::zero()).length(), port, pins, overlay);
++	return z80->emucapTrace.psgInput(address, time.toUint64(), port, pins, overlay);
 +}
 +
  MSXCPU::TraceInfoTopic::TraceInfoTopic(InfoCommand& info)
@@ -253,7 +253,7 @@ index c14b6a7..79f262d 100644
 @@ -392,6 +398,28 @@ void MSXCPU::TraceInfoTopic::execute(std::span<const TclObject> tokens, TclObjec
  	if (cpu.r800) throw CommandException("Z80-only machine required");
  	auto& trace = cpu.z80->emucapTrace;
- 	auto now = (cpu.z80->getCurrentTime() - EmuTime::zero()).length();
+ 	auto now = cpu.z80->getCurrentTime().toUint64();
 +	if (tokens.size() >= 5 && tokens[2] == "psg_arm") {
 +		auto bound = tokens[3].getOptionalInt();
 +		bool replay = tokens[4] == "replay";
@@ -287,11 +287,11 @@ index c14b6a7..79f262d 100644
  		if (tokens[2] == "reset_position") { result = trace.resetPosition(now).text(); return; }
  		if (tokens[2] == "position") { result = trace.position(now).text(); return; }
  		if (tokens[2] == "finish") { result = trace.finish(); return; }
-diff --git i/src/cpu/MSXCPU.hh w/src/cpu/MSXCPU.hh
-index be81c46..23b46f8 100644
---- i/src/cpu/MSXCPU.hh
-+++ w/src/cpu/MSXCPU.hh
-@@ -136,6 +136,7 @@ public:
+diff --git a/src/cpu/MSXCPU.hh b/src/cpu/MSXCPU.hh
+index fd221c4dc477580d453e53862b53a8791ce3de2e..997c248c5f2ecb5787bc7b6541128d6995002076 100644
+--- a/src/cpu/MSXCPU.hh
++++ b/src/cpu/MSXCPU.hh
+@@ -137,6 +137,7 @@ public:
  
  	void setInterface(MSXCPUInterface* interface);
  	void emucapVdpFence(int frame);
@@ -299,11 +299,11 @@ index be81c46..23b46f8 100644
  
  	/** (un)pause CPU. During pause the CPU executes NOP instructions
  	  * continuously (just like during HALT). Used by turbor hw pause. */
-diff --git i/src/sound/AY8910.cc w/src/sound/AY8910.cc
-index 1a36466..11ca2e9 100644
---- i/src/sound/AY8910.cc
-+++ w/src/sound/AY8910.cc
-@@ -535,13 +535,13 @@ void AY8910::reset(EmuTime time)
+diff --git a/src/sound/AY8910.cc b/src/sound/AY8910.cc
+index 71568138e699cffb04b03a74377419789951a615..ffc56a4d97bc5ca806ea32c824c1f287b9f82b86 100644
+--- a/src/sound/AY8910.cc
++++ b/src/sound/AY8910.cc
+@@ -532,13 +532,13 @@ void AY8910::reset(EmuTime time)
  }
  
  
@@ -319,10 +319,10 @@ index 1a36466..11ca2e9 100644
  		}
  		break;
  	case AY_PORTB:
-diff --git i/src/sound/AY8910.hh w/src/sound/AY8910.hh
-index 0ff8bdd..f5c6cfd 100644
---- i/src/sound/AY8910.hh
-+++ w/src/sound/AY8910.hh
+diff --git a/src/sound/AY8910.hh b/src/sound/AY8910.hh
+index c873ac92c3243ced0eadf1c4396e833247c73a52..c9b18bc6c606f86dd1f8e875f7256a6d72721ff3 100644
+--- a/src/sound/AY8910.hh
++++ b/src/sound/AY8910.hh
 @@ -8,6 +8,7 @@
  
  #include <array>
@@ -331,8 +331,8 @@ index 0ff8bdd..f5c6cfd 100644
  
  namespace openmsx {
  
-@@ -25,7 +26,7 @@ public:
- 	       const DeviceConfig& config, EmuTime time);
+@@ -32,7 +33,7 @@ public:
+ 	       float frequency = 3579545.0f / 2.0f);
  	~AY8910();
  
 -	[[nodiscard]] uint8_t readRegister(unsigned reg, EmuTime time);
@@ -340,31 +340,31 @@ index 0ff8bdd..f5c6cfd 100644
  	[[nodiscard]] uint8_t peekRegister(unsigned reg, EmuTime time) const;
  	void writeRegister(unsigned reg, uint8_t value, EmuTime time);
  	void reset(EmuTime time);
-diff --git i/src/sound/AY8910Periphery.hh w/src/sound/AY8910Periphery.hh
-index a9aeda1..7fdd8c0 100644
---- i/src/sound/AY8910Periphery.hh
-+++ w/src/sound/AY8910Periphery.hh
-@@ -24,6 +24,7 @@ public:
- 	  * @return the value read; unconnected bits should be 1
- 	  */
- 	[[nodiscard]] virtual uint8_t readA(EmuTime time);
+diff --git a/src/sound/AY8910Periphery.hh b/src/sound/AY8910Periphery.hh
+index b30f4ea7b0356d250879b87edd401e340f30f620..3a1d2c3525cd090066a1096c9197a061bf1b12be 100644
+--- a/src/sound/AY8910Periphery.hh
++++ b/src/sound/AY8910Periphery.hh
+@@ -26,6 +26,7 @@ public:
+ 	[[nodiscard]] virtual uint8_t readA(EmuTime /*time*/) {
+ 		return 0xff;
+ 	}
 +	virtual uint8_t readAForIO(uint16_t /*port*/, EmuTime time) { return readA(time); }
  
  	/** Similar to readA, but reads port B. */
- 	[[nodiscard]] virtual uint8_t readB(EmuTime time);
-diff --git i/src/sound/MSXPSG.cc w/src/sound/MSXPSG.cc
-index 85567d4..a75b29d 100644
---- i/src/sound/MSXPSG.cc
-+++ w/src/sound/MSXPSG.cc
-@@ -2,6 +2,7 @@
- #include "LedStatus.hh"
- #include "CassettePort.hh"
- #include "MSXMotherBoard.hh"
-+#include "MSXCPU.hh"
+ 	[[nodiscard]] virtual uint8_t readB(EmuTime /*time*/) {
+diff --git a/src/sound/MSXPSG.cc b/src/sound/MSXPSG.cc
+index c9c9bfb541071a9de47d03b91a22f9cdbbc8062b..8efc4a0fde2154acbf8535461e30e131c9800883 100644
+--- a/src/sound/MSXPSG.cc
++++ b/src/sound/MSXPSG.cc
+@@ -4,6 +4,7 @@
+ #include "GlobalSettings.hh"
  #include "JoystickPort.hh"
+ #include "LedStatus.hh"
++#include "MSXCPU.hh"
+ #include "MSXMotherBoard.hh"
  #include "RenShaTurbo.hh"
- #include "StringOp.hh"
-@@ -61,7 +62,7 @@ byte MSXPSG::readIO(uint16_t port, EmuTime time)
+ #include "serialize.hh"
+@@ -79,7 +80,7 @@ byte MSXPSG::readIO(uint16_t port, EmuTime time)
  {
  	switch (port & 0x03) {
  	case 2:
@@ -373,7 +373,7 @@ index 85567d4..a75b29d 100644
  	default:
  		// nothing for 0, 1 and 3
  		return 0xFF;
-@@ -89,8 +90,18 @@ void MSXPSG::writeIO(uint16_t port, byte value, EmuTime time)
+@@ -107,8 +108,18 @@ void MSXPSG::writeIO(uint16_t port, byte value, EmuTime time)
  // AY8910Periphery
  byte MSXPSG::readA(EmuTime time)
  {
@@ -394,7 +394,7 @@ index 85567d4..a75b29d 100644
  
  #if 0
  	This breaks NinjaTap test programs.
-@@ -103,7 +114,11 @@ byte MSXPSG::readA(EmuTime time)
+@@ -121,7 +132,11 @@ byte MSXPSG::readA(EmuTime time)
  #endif
  
  	byte cassetteInput = cassette.cassetteIn(time) ? 0x80 : 0x00;
@@ -407,16 +407,16 @@ index 85567d4..a75b29d 100644
  }
  
  void MSXPSG::writeB(byte value, EmuTime time)
-diff --git i/src/sound/MSXPSG.hh w/src/sound/MSXPSG.hh
-index 6115ca9..39aebb4 100644
---- i/src/sound/MSXPSG.hh
-+++ w/src/sound/MSXPSG.hh
-@@ -31,6 +31,8 @@ public:
+diff --git a/src/sound/MSXPSG.hh b/src/sound/MSXPSG.hh
+index 5fdcd98f1abef0a260984cd7d52e68901b910b72..abed576cff1239c345eb41fc367287c8618e90a6 100644
+--- a/src/sound/MSXPSG.hh
++++ b/src/sound/MSXPSG.hh
+@@ -34,6 +34,8 @@ public:
  private:
  	// AY8910Periphery: port A input, port B output
  	[[nodiscard]] byte readA(EmuTime time) override;
 +	byte readAForIO(uint16_t port, EmuTime time) override;
 +	byte joystickInputs(EmuTime time, std::optional<uint16_t> ioPort);
  	void writeB(byte value, EmuTime time) override;
+ 	uint8_t adjustDirectionBits(uint8_t reg7) override;
  
- private:

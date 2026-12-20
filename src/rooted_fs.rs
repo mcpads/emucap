@@ -707,7 +707,7 @@ mod platform {
         let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
         // SAFETY: the aligned buffer holds the header and complete UTF-16 destination.
         unsafe {
-            (*info).Anonymous.ReplaceIfExists = replace_if_exists;
+            (*info).Anonymous.ReplaceIfExists = u8::from(replace_if_exists);
             (*info).RootDirectory = parent.as_raw_handle();
             (*info).FileNameLength = (name.len() * 2) as u32;
             std::ptr::copy_nonoverlapping(name.as_ptr(), (*info).FileName.as_mut_ptr(), name.len());
@@ -732,7 +732,9 @@ mod platform {
     }
 
     fn delete_handle(file: &File) -> io::Result<()> {
-        let information = FILE_DISPOSITION_INFO { DeleteFile: true };
+        let information = FILE_DISPOSITION_INFO {
+            DeleteFile: u8::from(true),
+        };
         // SAFETY: the handle is live and owns DELETE access; the information buffer has the
         // documented size and layout for FileDispositionInfo.
         let ok = unsafe {

@@ -1,6 +1,6 @@
 # openMSX adapter
 
-This directory pins openMSX 21.0 for the `msx`, `msx1`, `msx2`, and `msx2p`
+This directory pins openMSX 22.0 for the `msx`, `msx1`, `msx2`, and `msx2p`
 system profiles.
 `emucap-openmsx-bridge` remains a separate Rust process that owns the emulator's XML stdio
 control channel. The pinned host patches provide readback-checked joystick ownership, a renderer-independent
@@ -22,8 +22,9 @@ Build the pinned source and the bridge
 cargo build --locked --release --bin emucap-openmsx-bridge --bin emucap-mcp --bin emucap-broker
 ```
 
-The script downloads the exact release archive, applies the pinned upstream SDL2 compatibility
-backport and the emucap patches, builds only inside the ignored `work/` tree, verifies the
+The [22.0 release](https://github.com/openMSX/openMSX/releases/tag/RELEASE_22_0) includes the SDL2 compatibility fix.
+The script verifies the release archive, applies the emucap patches, builds inside the ignored
+`work/` tree, verifies the
 generated executable with `-testconfig`, and writes the binary hash, every patch hash and host API 8 next to
 the binary. Linux builds install runtime resources inside the selected work directory.
 macOS builds include them in the app bundle and use existing Homebrew development libraries. No generated source,
@@ -65,7 +66,7 @@ Pacing waits share the event queue's mutex and predicate. A queued command retur
 wait immediately; a command arriving during the wait wakes it. The wait reports a completed
 delay only if its deadline expires with an empty queue. Dispatch remains on the native main
 thread, and an early wake preserves the remaining guest-time lead for the next pacing sync.
-Run `bash _tests/adapters/openmsx/event-wait-test.sh adapters/openmsx/work/openmsx-21.0`
+Run `bash _tests/adapters/openmsx/event-wait-test.sh adapters/openmsx/work/openmsx-22.0`
 to exercise the actual native event queue and wait with isolated dispatcher dependencies.
 
 Launch through the MCP tool:

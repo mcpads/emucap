@@ -1,8 +1,8 @@
 diff --git a/src/MSXMotherBoard.cc b/src/MSXMotherBoard.cc
-index 6df728bf4..4b77abe31 100644
+index f69e532147459fdb8fc0eb5a164d3fd4f9f8c232..d22c2529d4ab802dad259b33b848095d04b572f7 100644
 --- a/src/MSXMotherBoard.cc
 +++ b/src/MSXMotherBoard.cc
-@@ -203,6 +203,14 @@ public:
+@@ -202,6 +202,14 @@ public:
  	void write(unsigned address, uint8_t value) override;
  };
  
@@ -71,10 +71,10 @@ index 6df728bf4..4b77abe31 100644
  
  SettingObserver::SettingObserver(MSXMotherBoard& motherBoard_)
 diff --git a/src/MSXMotherBoard.hh b/src/MSXMotherBoard.hh
-index fe6198a4c..4062b82c6 100644
+index 5b9e643365e5b063aee322214fcee0f415e6b16e..c3260e20456b10d132a7ece7e5dadaa8aa9d3d03 100644
 --- a/src/MSXMotherBoard.hh
 +++ b/src/MSXMotherBoard.hh
-@@ -24,6 +24,7 @@ class CommandController;
+@@ -25,6 +25,7 @@ class CommandController;
  class Debugger;
  class DeviceInfo;
  class EventDelay;
@@ -91,18 +91,18 @@ index fe6198a4c..4062b82c6 100644
  	std::unique_ptr<LedStatus> ledStatus;
  	VideoSourceSetting videoSourceSetting;
 diff --git a/src/input/JoystickPort.cc b/src/input/JoystickPort.cc
-index 0c29cae31..a9c199773 100644
+index c8139c27985634cda13cf38cde30c5f1b98cddeb..1f180a51b82ce84e32c1ea97f09701624100ca97 100644
 --- a/src/input/JoystickPort.cc
 +++ b/src/input/JoystickPort.cc
-@@ -4,6 +4,7 @@
- #include "PluggingController.hh"
+@@ -8,6 +8,7 @@
+ 
  #include "checked_cast.hh"
- #include "serialize.hh"
+ 
 +#include <cassert>
  #include <memory>
  
  namespace openmsx {
-@@ -38,7 +39,22 @@ void JoystickPort::plug(Pluggable& device, EmuTime time)
+@@ -42,7 +43,22 @@ void JoystickPort::plug(Pluggable& device, EmuTime time)
  
  uint8_t JoystickPort::read(EmuTime time)
  {
@@ -127,10 +127,10 @@ index 0c29cae31..a9c199773 100644
  
  void JoystickPort::write(uint8_t value, EmuTime time)
 diff --git a/src/input/JoystickPort.hh b/src/input/JoystickPort.hh
-index 3d621b988..471793010 100644
+index f405e9d1420224fa7c3f08193dab2f8bf438be8b..59461851383fd0fb36d18c9862ad1cf73e944887 100644
 --- a/src/input/JoystickPort.hh
 +++ b/src/input/JoystickPort.hh
-@@ -35,6 +35,13 @@ public:
+@@ -36,6 +36,13 @@ public:
  	[[nodiscard]] uint8_t read(EmuTime time) override;
  	void write(uint8_t value, EmuTime time) override;
  
@@ -144,7 +144,7 @@ index 3d621b988..471793010 100644
  	template<typename Archive>
  	void serialize(Archive& ar, unsigned version);
  
-@@ -43,6 +49,8 @@ private:
+@@ -44,6 +51,8 @@ private:
  
  private:
  	uint8_t lastValue = 255; // != 0

@@ -131,7 +131,7 @@ execution and reconstruction of the CD-to-RAM transfer require additional eviden
 ### Build dependencies (the agent installs these — the user does nothing here)
 - brew: `flac libsndfile lzo musepack sdl2-compat zstd gettext`, `pkg-config`, clang.
 - `build.sh` fetches and builds Mednafen itself, so there is no separate emulator install for the user.
-- Request decoding uses the MIT-licensed nlohmann JSON header pinned by URL and SHA-256 in `json.lock`; the build downloads and verifies it automatically.
+- Request decoding uses the MIT-licensed nlohmann JSON 3.12.0 header pinned by URL and SHA-256 in `json.lock`; the build downloads and verifies it automatically.
 
 ### BIOS files — the USER must supply these (agent: relay this as a checklist)
 

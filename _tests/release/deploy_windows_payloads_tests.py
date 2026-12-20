@@ -48,6 +48,22 @@ class DeploymentTests(unittest.TestCase):
                 deploy(base / 'deployed', plan)
             self.assertFalse((base / 'escape.exe').exists())
 
+    def test_stored_backslash_is_rejected_before_writing_any_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            archive = base / 'runtime.zip'
+            with zipfile.ZipFile(archive, 'w') as zipped:
+                zipped.writestr('bin/first.exe', b'valid')
+                entry = zipfile.ZipInfo()
+                entry.filename = r'bin\second.exe'
+                zipped.writestr(entry, b'invalid')
+            plan = base / 'plan.json'
+            plan.write_text(json.dumps({'archives': [dict(path='runtime.zip', sha256=sha(archive),
+                                                         destination='native/test')]}))
+            with self.assertRaisesRegex(ValueError, 'unsafe payload path'):
+                deploy(base / 'deployed', plan)
+            self.assertFalse((base / 'deployed').exists())
+
 
 if __name__ == '__main__':
     unittest.main()

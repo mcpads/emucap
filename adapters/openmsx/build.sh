@@ -73,12 +73,7 @@ for tool in curl patch perl python3 make; do
 done
 
 ARCHIVE="$WORK/openmsx-$OPENMSX_VERSION.tar.gz"
-SDL_PATCH="$WORK/openmsx-sdl2-compat.patch"
 download_checked "$OPENMSX_URL" "$OPENMSX_SHA256" "$ARCHIVE"
-download_checked \
-  "$OPENMSX_SDL2_COMPAT_PATCH_URL" \
-  "$OPENMSX_SDL2_COMPAT_PATCH_SHA256" \
-  "$SDL_PATCH"
 EMUCAP_PATCH="$HERE/patches/0001-add-emucap-joystick-override.patch"
 FRAME_PROBE_PATCH="$HERE/patches/0002-add-emucap-vdp-frame-probe.patch"
 [ -f "$EMUCAP_PATCH" ] || {
@@ -107,12 +102,6 @@ fi
   exit 1
 }
 
-if patch -d "$SRC" -p1 --forward --dry-run <"$SDL_PATCH" >/dev/null 2>&1; then
-  patch -d "$SRC" -p1 --forward <"$SDL_PATCH"
-elif ! patch -d "$SRC" -p1 --reverse --dry-run <"$SDL_PATCH" >/dev/null 2>&1; then
-  echo "ERROR: SDL2 compatibility patch is neither applicable nor already applied" >&2
-  exit 1
-fi
 if patch -d "$SRC" -p1 --forward --dry-run <"$EMUCAP_PATCH" >/dev/null 2>&1; then
   patch -d "$SRC" -p1 --forward <"$EMUCAP_PATCH"
 elif ! patch -d "$SRC" -p1 --reverse --dry-run <"$EMUCAP_PATCH" >/dev/null 2>&1; then
@@ -432,7 +421,6 @@ SIDECAR="$BUILD_DIR/emucap-openmsx-build.json"
   printf '  "version": "%s",\n' "$OPENMSX_VERSION"
   printf '  "host_api": %s,\n' "$OPENMSX_HOST_API"
   printf '  "archive_sha256": "%s",\n' "$OPENMSX_SHA256"
-  printf '  "sdl2_compat_patch_sha256": "%s",\n' "$OPENMSX_SDL2_COMPAT_PATCH_SHA256"
   printf '  "emucap_patch_sha256": "%s",\n' "$OPENMSX_EMUCAP_PATCH_SHA256"
   printf '  "frame_probe_patch_sha256": "%s",\n' "$OPENMSX_FRAME_PROBE_PATCH_SHA256"
   printf '  "raster_patch_sha256": "%s",\n' "$OPENMSX_RASTER_PATCH_SHA256"
