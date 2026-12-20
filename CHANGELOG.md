@@ -13,6 +13,9 @@ Release compatibility is defined in [COMPATIBILITY.md](COMPATIBILITY.md).
   Mesen save. Read GBA KEYCNT in little-endian order. Native Lua callbacks
   for physical memory now receive the region offset and the original bus
   address. See the [Mesen callback contract](adapters/mesen2/README.md#native-callbacks-and-saves).
+- Clients negotiating MCP 2025-11-25 should read top-level arrays such
+  as Mesen disassembly from the first text block as JSON when
+  `structuredContent` is absent. Object responses keep `structuredContent`.
 - Keep the previous PSP and Xbox hosts for older native saves. PPSSPP
   uses `SaveStart` revisions 7–9. Offline `inspect-psp-save` still reads
   marked revisions 5 and 8. The new xemu loader requires NV2A format 6.

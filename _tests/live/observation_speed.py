@@ -16,7 +16,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / '_tests/live/mesen2'))
-from support import McpProcess  # noqa: E402
+from support import McpProcess, tool_payload  # noqa: E402
 
 
 def core_binary(directory, name):
@@ -46,7 +46,7 @@ class Witness:
         failed = bool(response.get('error') or response.get('result', {}).get('isError'))
         if not failed and name in ('launch', 'reset', 'load_state'):
             self.revision = None
-        return response.get('result', {}).get('structuredContent', response), failed
+        return tool_payload(response.get('result', {}), response), failed
 
     def call(self, name, arguments=None, error=False):
         content, failed = self.call_result(name, arguments)

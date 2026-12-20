@@ -1,4 +1,4 @@
-"""Closing a controller must not wait on a child that retained its output pipe."""
+"""Mesen live-test paths, MCP results and controller lifetime."""
 
 import io
 import json
@@ -83,6 +83,33 @@ class StagedCoreTests(unittest.TestCase):
             (dependencies / "Mesen.dll").touch()
             with self.assertRaises(ValueError):
                 staged_core(session, name)
+
+
+class ControllerResultTests(unittest.TestCase):
+    @staticmethod
+    def decode(result):
+        client = Mock()
+        client.request.return_value = {"result": result}
+        return McpProcess.tool(client, "disassemble", {})
+
+    def test_legacy_text_arrays_and_structured_results(self):
+        for rows in ([], [{"addr": "0x0400", "bytes": "E8 11"}]):
+            blocks = [{"type": "text", "text": json.dumps(rows)}]
+            self.assertEqual(self.decode({"content": blocks}), rows)
+            self.assertEqual(self.decode({"structuredContent": rows}), rows)
+            self.assertEqual(self.decode({"structuredContent": {}, "content": blocks}), {})
+
+    def test_rejects_errors_and_unstructured_objects(self):
+        text = [{"type": "text", "text": "[]"}]
+        for result in (
+            {"isError": True, "content": text},
+            {"structuredContent": None, "content": text},
+            {"content": [{"type": "text", "text": "{}"}]},
+            {"content": [{"type": "text", "text": "[broken"}]},
+            {"content": [{"type": "image", "text": "[]"}]},
+        ):
+            with self.subTest(result=result), self.assertRaises(RuntimeError):
+                self.decode(result)
 
 
 class ControllerCloseTests(unittest.TestCase):

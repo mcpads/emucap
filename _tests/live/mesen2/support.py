@@ -223,6 +223,25 @@ def with_file_roots(env: dict[str, str], run_directory: Path | None = None) -> d
     }
 
 
+def tool_payload(result: dict, fallback=None):
+    """Read object results and the array representation used with MCP 2025-11-25."""
+    if "structuredContent" in result:
+        return result["structuredContent"]
+    # With this protocol version rmcp can only send objects as structuredContent.
+    # A top-level list (e.g. SPC disassembly) is JSON in the first text block.
+    blocks = result.get("content")
+    if not result.get("isError") and isinstance(blocks, list) and blocks:
+        first = blocks[0]
+        if isinstance(first, dict) and first.get("type") == "text":
+            try:
+                rows = json.loads(first.get("text"))
+            except (TypeError, ValueError):
+                return fallback
+            if isinstance(rows, list):
+                return rows
+    return fallback
+
+
 class McpProcess:
     def __init__(self, binary: Path, env: dict[str, str], stderr_path: Path | None = None,
                  *, run_directory: Path | None = None):
@@ -305,7 +324,7 @@ class McpProcess:
         result = response.get("result", {})
         if "error" in response or result.get("isError"):
             raise RuntimeError(f"MCP {name} failed: {response}")
-        structured = result.get("structuredContent")
+        structured = tool_payload(result)
         if not isinstance(structured, (dict, list)):
             raise RuntimeError(f"MCP {name} returned no structured content: {response}")
         return structured
