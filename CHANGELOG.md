@@ -4,6 +4,43 @@ Release compatibility is defined in [COMPATIBILITY.md](COMPATIBILITY.md).
 
 ## Unreleased
 
+### 1.2.0 highlights since 1.1.0
+
+- Run Mesen headless with `display=false`, start supported Game Boy and
+  Game Boy Color games with `execution_profile="repeatable"`, and collect
+  up to 64 CPU breakpoint hits in one `observe_breakpoint` call.
+- Record instruction sequences on Nintendo 64, Nintendo DS, Neo Geo and
+  MSX. Compare runs with `emucap compare-instruction-campaigns` and archive
+  recordings with `emucap pack-recording` and `emucap restore-recording`.
+- Windows packages improve handling of non-ASCII paths, controller
+  reconnection and recording under load. See the
+  [release candidate notes](#120-rc0) for adapter-specific changes.
+
+### Before upgrading
+
+- **MCP file access** — Set `EMUCAP_EXPORT_ROOT` to an existing absolute
+  directory before using `save_state` or exporting files. Set
+  `EMUCAP_MEMORY_IMPORT_ROOT` for file inputs such as `write_memory.input_file`
+  and `launch.battery_path`. See the [agent guide](AGENT_GUIDE.md) for
+  the affected operations.
+- Keep the previous emulator builds and matching game files for native
+  save states you need to reopen. The following limits apply to emulator
+  snapshots. In-game saves use separate formats.
+  - **PSP** — PPSSPP accepts `SaveStart` revisions 7–9. The offline
+    `inspect-psp-save` command can read marked revisions 5 and 8 but cannot
+    convert them. See the [PSP restore notes](adapters/ppsspp/README.md#operational-notes).
+  - **Xbox** — xemu requires NV2A format 6 and rejects older formats.
+    See the [Xbox state requirements](adapters/xemu/README.md).
+  - **SNES** — Older Mesen snapshots taken while the sound CPU was in
+    STOP or SLEEP can load and then incorrectly resume that CPU. To
+    reproduce the halt, replay from a checkpoint taken before it.
+- **Linux x86-64** — The packaged Mesen host ran on Ubuntu 24.04 with
+  .NET 10. Its bundled `libstdc++.so.6` requires `GLIBC_2.38`, so the
+  loader fails on Debian 12 with glibc 2.36. Use a distribution with
+  current security updates. Other adapters may have different requirements.
+
+### Changes since 1.2.0-rc.0
+
 - Update the native adapters to PPSSPP 2.0.1, Dolphin 2609b, openMSX 22.0
   and xemu 0.8.141. Rebuild each changed adapter with its matching source
   and patch stack. Rebuild MesenCE 2.2.1 with the .NET 10 SDK. Linux and
@@ -16,16 +53,20 @@ Release compatibility is defined in [COMPATIBILITY.md](COMPATIBILITY.md).
 - Clients negotiating MCP 2025-11-25 should read top-level arrays such
   as Mesen disassembly from the first text block as JSON when
   `structuredContent` is absent. Object responses keep `structuredContent`.
-- Keep the previous PSP and Xbox hosts for older native saves. PPSSPP
-  uses `SaveStart` revisions 7–9. Offline `inspect-psp-save` still reads
-  marked revisions 5 and 8. The new xemu loader requires NV2A format 6.
-  See the [PSP restore notes](adapters/ppsspp/README.md#operational-notes)
-  and [Xbox state requirements](adapters/xemu/README.md).
 - Source builds now require Rust 1.89 or newer. Update bundled SQLite
   through rusqlite 0.44.0 to address [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html).
   Update the ZIP reader to 9.10.0.
   The PSP desktop build uses SDL 3.4.22. Mednafen uses nlohmann JSON 3.12.0
   to parse control requests.
+
+### Known issues on Windows
+
+- **PSP** — One launch timed out while waiting for the adapter to report
+  readiness. Three retries succeeded. The cause remains unknown.
+- **Xbox** — Restoring the same snapshot reproduced the saved image and
+  CPU registers in testing. After 30 frames, register values varied
+  across runs and one run also produced a different image. Allow for
+  this variation when comparing replays.
 
 ## 1.2.0-rc.0
 
