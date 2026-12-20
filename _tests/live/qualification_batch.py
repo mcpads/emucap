@@ -6,6 +6,9 @@ Manifest: {"rows": [{"id": "guest", "profile": "guest.json",
 "artifacts": [{"path": "runtime/emucap-mcp.exe", "sha256": "..."}]}.
 Paths are relative to the manifest. Profiles contain operator-owned launch inputs.
 A resume requires identical manifest, profiles, harnesses and artifact bytes.
+Repeat --focus ROW/CHECK to run a subset in manifest order. The exit status
+then covers the selection. batch.json reports success only for the full matrix.
+Omit --focus on the next invocation to finish the same output directory.
 """
 import argparse
 import hashlib
@@ -91,15 +94,25 @@ def run_check(script, profile, out):
             'result': record, 'stop': stopped}
 
 
-def execute(rows, inputs, output):
+def execute(rows, inputs, output, *, focus=None):
+    expected = {row['id'] + '/' + check for row in rows for check in row['checks']}
+    selected = expected if focus is None else set(focus)
+    if not selected:
+        raise ValueError('select at least one ROW/CHECK')
+    if not selected <= expected:
+        raise ValueError(f'unknown ROW/CHECK: {sorted(selected - expected)}')
     output.mkdir(parents=True, exist_ok=True)
     ledger_path = output / 'batch.json'
     ledger = json.loads(ledger_path.read_bytes()) if ledger_path.exists() else {'inputs': inputs, 'checks': {}}
     if ledger['inputs'] != inputs:
         raise ValueError('batch inputs changed; use a new output directory')
+    if ledger['checks'].keys() - expected:
+        raise ValueError('batch contains checks outside the manifest')
     for row in rows:
         for check in row['checks']:
             key = row['id'] + '/' + check
+            if key not in selected:
+                continue
             history = ledger['checks'].setdefault(key, [])
             if history and history[-1].get('passed'):
                 continue
@@ -115,20 +128,27 @@ def execute(rows, inputs, output):
                 result = {'passed': False, 'error': str(error)}
             result.update(started=started, seconds=time.time() - started, output=str(attempt))
             history.append(result)
+            ledger['passed'] = False
             persist(ledger_path, ledger)
             print(json.dumps({'check': key, 'passed': result['passed'], 'seconds': result['seconds']}), flush=True)
-    ledger['passed'] = all(history[-1]['passed'] for history in ledger['checks'].values())
+    passed = {key for key, history in ledger['checks'].items() if history and history[-1]['passed']}
+    ledger['passed'] = passed == expected
     persist(ledger_path, ledger)
-    return ledger['passed']
+    if focus is not None:
+        print(json.dumps({'selected': len(selected), 'selected_passed': len(selected & passed),
+                          'matrix_total': len(expected), 'matrix_passed': ledger['passed']}), flush=True)
+    return selected <= passed
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--manifest', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--focus', action='append', metavar='ROW/CHECK',
+                        help='run only this check (repeatable), retaining the full matrix checkpoint')
     args = parser.parse_args()
     rows, inputs = prepare(args.manifest.resolve(strict=True))
-    raise SystemExit(0 if execute(rows, inputs, args.output.resolve()) else 1)
+    raise SystemExit(0 if execute(rows, inputs, args.output.resolve(), focus=args.focus) else 1)
 
 
 if __name__ == '__main__':
