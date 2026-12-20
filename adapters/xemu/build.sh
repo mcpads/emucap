@@ -163,7 +163,17 @@ export PATH="$(dirname "$PYTHON"):$PATH"
 JOBS="${EMUCAP_BUILD_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
 (
   cd "$SRC"
+  . "$HERE/stage-dsp.sh"
+  target="$(xemu_dsp_target "$BUILD_PLATFORM" "$(uname -s)" "$(uname -m)")"
+  dsp_archive=""
+  if [ -n "$target" ]; then
+    dsp_archive="$(xemu_stage_dsp "$SRC/subprojects/dsp56300" "$target")"
+  fi
+  cp "$HERE/LICENSE.dsp56300" "$SRC/LICENSE.dsp56300"
   ./build.sh ${PLATFORM_ARGS[@]+"${PLATFORM_ARGS[@]}"} -j"$JOBS"
+  if [ -n "$dsp_archive" ]; then
+    rm -f -- "$dsp_archive"
+  fi
 )
 
 if [ "$(uname -s)" = "Darwin" ] && [ "$BUILD_PLATFORM" = native ]; then

@@ -10,8 +10,10 @@ Xbox-aware disc changes. Build products remain under the ignored `work/` directo
 
 The macOS build needs Xcode command-line tools and `dylibbundler`. xemu's dependency extraction
 needs Python 3.8 through 3.13 with PyYAML. Set `EMUCAP_XEMU_PYTHON` if no compatible `python3` is first
-on `PATH`. Linux uses xemu's normal source-build prerequisites. This repository does not publish
-platform binaries.
+on `PATH`. Linux uses xemu's normal source-build prerequisites. The build script verifies
+the [DSP56300 0.1.3 archive](https://github.com/xemu-project/dsp56300/releases/tag/v0.1.3)
+for the target platform against its SHA-256 before running Meson. The Windows cross build
+uses the x86-64 GNU archive even when the build host runs Linux.
 
 Managed launch requires an operator-owned firmware inventory. Set `EMUCAP_XEMU_FIRMWARE` to an
 absolute directory containing `mcpx_1.0.bin`, `Complex_4627.bin`, and `xbox_hdd.qcow2`. The launcher

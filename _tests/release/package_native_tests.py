@@ -193,6 +193,36 @@ class PackageBoundaries(unittest.TestCase):
             original.rename(root / 'unavailable')
             subprocess.run([str(binary)], check=True)
 
+    @unittest.skipUnless(sys.platform == 'darwin', 'Mach-O signature fixture')
+    def test_keep_verified_dylib_signature_only_when_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            stage = root / 'package'
+            stage.mkdir()
+            (root / 'leaf.c').write_text('int leaf(void) { return 42; }')
+            (root / 'main.c').write_text('int main(void) { return 0; }')
+            app = stage / 'app'
+            subprocess.run(['cc', str(root / 'main.c'), '-o', str(app)], check=True)
+            keep, change, unsigned = (stage / (n + '.dylib') for n in ('keep', 'change', 'unsigned'))
+            for lib in (keep, change, unsigned):
+                ident = str(lib) if lib == change else '@rpath/' + lib.name
+                subprocess.run(['cc', '-dynamiclib', str(root / 'leaf.c'), '-o', str(lib),
+                                '-Wl,-install_name,' + ident], check=True)
+                subprocess.run(['codesign', '--force', '--sign', '-', '--identifier', 'test.' + lib.stem,
+                                str(lib)], check=True)
+            subprocess.run(['codesign', '--remove-signature', str(unsigned)], check=True)
+            before = sha(keep)
+            with patch.object(subprocess, 'run', wraps=subprocess.run) as calls:
+                macho_dependencies(stage, app)
+            signed = {args.args[0][-1] for args in calls.call_args_list
+                      if args.args[0][0] == 'codesign' and '--sign' in args.args[0]}
+            self.assertNotIn(str(keep), signed)
+            self.assertEqual(sha(keep), before)
+            self.assertIn(str(change), signed)
+            self.assertIn(str(unsigned), signed)
+            for lib in (keep, change, unsigned):
+                subprocess.run(['codesign', '--verify', '--strict', str(lib)], check=True)
+
     @unittest.skipUnless(sys.platform == 'darwin', 'Mach-O loader fixture')
     def test_standalone_headless_relative_rpath_resolves_before_packaging(self):
         with tempfile.TemporaryDirectory() as directory:

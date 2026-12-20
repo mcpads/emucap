@@ -306,6 +306,13 @@ def macho_dependencies(stage, executable, *, build_executable=None):
         # until nested code has been signed, then sign through the bundle path.
         if binary.resolve() in app_mains:
             continue
+        # Keep a verified vendor signature when relocation left the library
+        # untouched. Re-signing .NET 10's libclrgc can fail on macOS 15 when
+        # the original signing time and timestamp differ.
+        if (binary.suffix == '.dylib' and origins.get(binary.resolve()) == sha(binary)
+                and subprocess.run(['codesign', '--verify', '--strict', str(binary)],
+                                   capture_output=True).returncode == 0):
+            continue
         command = ['codesign', '--force', '--sign', '-']
         if subprocess.run(['codesign', '-dv', str(binary)], capture_output=True).returncode == 0:
             command += ['--preserve-metadata=entitlements,requirements,flags,runtime']
