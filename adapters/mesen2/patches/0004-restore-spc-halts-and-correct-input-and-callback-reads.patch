@@ -1,0 +1,81 @@
+diff --git a/Core/Debugger/ScriptingContext.cpp b/Core/Debugger/ScriptingContext.cpp
+index ce9e56314bcebd80f3e9b8a04debc5533be2eedd..f3e564548664c8e4d6c4daae2a7554cd7be15e55 100644
+--- a/Core/Debugger/ScriptingContext.cpp
++++ b/Core/Debugger/ScriptingContext.cpp
+@@ -382,14 +382,10 @@ void ScriptingContext::InternalCallMemoryCallback(AddressInfo relAddr, T& value,
+ 			continue;
+ 		}
+ 
+-		if(DebugUtilities::IsRelativeMemory(callback.MemType)) {
+-			if(!IsAddressMatch(callback, relAddr)) {
+-				continue;
+-			}
+-		} else {
+-			if(!IsAddressMatch(callback, _debugger->GetAbsoluteAddress(relAddr))) {
+-				continue;
+-			}
++		const bool relative = DebugUtilities::IsRelativeMemory(callback.MemType);
++		const auto address = relative ? relAddr : _debugger->GetAbsoluteAddress(relAddr);
++		if(!IsAddressMatch(callback, address)) {
++			continue;
+ 		}
+ 
+ 		if(needTimerReset) {
+@@ -399,11 +395,20 @@ void ScriptingContext::InternalCallMemoryCallback(AddressInfo relAddr, T& value,
+ 
+ 		int top = lua_gettop(_lua);
+ 		lua_rawgeti(_lua, LUA_REGISTRYINDEX, callback.Reference);
+-		lua_pushinteger(_lua, relAddr.Address);
++		lua_pushinteger(_lua, address.Address);
+ 		lua_pushinteger(_lua, value);
+ 		const bool fetch = type == CallbackType::OpcodeFetch || type == CallbackType::OperandFetch;
+-		if(fetch) lua_pushinteger(_lua, sizeof(T));
+-		if(lua_pcall(_lua, fetch ? 3 : 2, LUA_MULTRET, 0) != 0) {
++		int arguments = 2;
++		if(fetch) {
++			lua_pushinteger(_lua, sizeof(T));
++			arguments++;
++		}
++		if(!relative) {
++			// Preserve the exact bus alias for physical execution breakpoints.
++			lua_pushinteger(_lua, relAddr.Address);
++			arguments++;
++		}
++		if(lua_pcall(_lua, arguments, LUA_MULTRET, 0) != 0) {
+ 			ProcessLuaError();
+ 		} else {
+ 			int returnParamCount = lua_gettop(_lua) - top;
+diff --git a/Core/GBA/GbaControlManager.cpp b/Core/GBA/GbaControlManager.cpp
+index b548bf5465e29886d0a452d29aaef9617eaf851d..5e25c31477b728d06d2a68482275089b8a4523ef 100644
+--- a/Core/GBA/GbaControlManager.cpp
++++ b/Core/GBA/GbaControlManager.cpp
+@@ -100,11 +100,7 @@ uint8_t GbaControlManager::ReadInputPort(uint32_t addr)
+ uint8_t GbaControlManager::PeekInputPort(uint32_t addr) const
+ {
+ 	if(addr & 0x02) {
+-		if(addr & 0x01) {
+-			return BitUtilities::GetBits<0>(_state.KeyControl);
+-		} else {
+-			return BitUtilities::GetBits<8>(_state.KeyControl);
+-		}
++		return (addr & 0x01) ? BitUtilities::GetBits<8>(_state.KeyControl) : BitUtilities::GetBits<0>(_state.KeyControl);
+ 	} else {
+ 		return (addr & 0x01) ? (_state.ActiveKeys >> 8) : (uint8_t)_state.ActiveKeys;
+ 	}
+diff --git a/Core/SNES/Spc.cpp b/Core/SNES/Spc.cpp
+index b0836f8baa2c1a3f6569c96d2ec2fb779c573a09..53961fdf7053c84de6b0aeca5a2216bf48c827f5 100644
+--- a/Core/SNES/Spc.cpp
++++ b/Core/SNES/Spc.cpp
+@@ -496,6 +496,12 @@ void Spc::Serialize(Serializer& s)
+ 	SV(_state.TimersEnabled);
+ 	SV(_state.DspReg);
+ 	SV(_state.RomEnabled);
++	// Older MSS files lack this field. Never inherit STOP or SLEEP from
++	// the running session when restoring a pre-halt checkpoint.
++	if(!s.IsSaving() && s.GetFormat() == SerializeFormat::Binary) {
++		_state.StopState = SnesCpuStopState::Running;
++	}
++	SV(_state.StopState);
+ 	SV(_clockRatio);
+ 	SV(_state.TimersDisabled);
+ 

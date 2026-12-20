@@ -5,6 +5,26 @@ It contains the former patches 0001 through 0082. Numbered references below
 identify when a capability first appeared in that series. For a current host,
 build the complete series pinned by `upstream.lock`.
 
+## Native callbacks and saves
+
+Rebuild the host with the full patch series. Physical Lua memory callbacks
+receive `(offset, value, bus_address)`. For fetch callbacks the width precedes
+the bus address. The first argument uses the same memory view as the range
+passed to `emu.addMemoryCallback`. The last argument identifies the actual
+CPU address when multiple addresses map to one byte. Bus callbacks keep
+their existing arguments. The bridge already reported physical offsets and
+continues to use the original bus address for the execution PC.
+
+New SNES saves preserve whether the SPC700 was running, stopped or asleep.
+Older binary saves lack this field and load with the SPC700 running. An
+older save made during STOP or SLEEP cannot recover that halt reliably.
+GBA KEYCNT reads now return the low byte at `0x04000132` and the high byte
+at `0x04000133`, including through the non-polling debugger path.
+
+Run `python3 _tests/live/mesen2/stable-fixes.py` with the built host,
+`wla-65816` and `wlalink`. The test generates its own cartridges and GBA
+boot stub.
+
 ## Controller poll history and replay
 
 When `status.input_poll_capability` advertises port 0, `debug.read_input_polls` returns committed native samples after an exclusive sequence cursor. NES and SNES sample the serial controller latch. GB/GBC sample guest P1 reads, GBA samples individual KEYINPUT bytes, and GG/SMS sample the controller I/O port. Check the advertised encoding and selector before interpreting the word. A latch can feed several serial bit reads.

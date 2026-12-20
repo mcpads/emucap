@@ -2998,7 +2998,7 @@ local function install_breakpoint(p, id)
   if not target.default then bp.callback_memory_type = bp_region.memory_type end
   -- A region other than the CPU bus view is matched by its own offset at every bus address
   -- that reaches it, unless a bus-window or reconstruction route below owns that region.
-  -- Mesen still supplies a bus address to the callback; on_access converts it.
+  -- Physical callbacks also carry the bus alias used by the CPU.
   local access_kind = p.kind == "read" or p.kind == "write"
   local routed = access_kind and ((SYS.bp_bus_base and SYS.bp_bus_base[bp.memory_type])
     or (SYS.non_bus_write_memtypes and SYS.non_bus_write_memtypes[bp.memory_type]))
@@ -3052,16 +3052,23 @@ local function install_breakpoint(p, id)
         .. " is not on the CPU bus and cannot be observed by a memory " .. p.kind .. " breakpoint; reconstruction is unavailable"
     end
   end
-  local function on_access(addr, value, width)
+  local function on_access(addr, value, detail)
     local bus_addr = addr
-    if fetch_kind then record_hit(bp, addr, value, bus_addr, width); return end
+    -- Fetch callbacks always use the bus view and carry the fetch width.
+    if fetch_kind then record_hit(bp, addr, value, bus_addr, detail); return end
     -- DSP sample/echo traffic shares Mesen's SPC callback dispatcher. A CPU
     -- breakpoint reports CPU accesses; DSP transfer observation is a separate domain.
     if bp.target.state_prefix and emu.getControlState(bp.target.native).dspAccess then return end
     if bp.physical then
-      local physical = emu.convertAddress(addr, emu.memType[bp.target.memory_type], bp.target.native)
-      if not physical or physical.memType ~= bp.callback_memory_type then return end
-      addr = physical.address
+      if detail ~= nil then
+        -- The native dispatcher already matched addr in the requested region.
+        bus_addr = detail
+      else
+        -- Older two-argument callbacks supplied only the bus address.
+        local physical = emu.convertAddress(addr, emu.memType[bp.target.memory_type], bp.target.native)
+        if not physical or physical.memType ~= bp.callback_memory_type then return end
+        addr = physical.address
+      end
     end
     if bp.has_value then
       local v = access_value(bp, addr, value)
