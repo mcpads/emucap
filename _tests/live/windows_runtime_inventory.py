@@ -58,7 +58,8 @@ def check_software_gl(record, installed, required_directories):
 def freeze(root, layout, media, firmware, draft, *, software_gl=None):
     root = root.resolve(strict=True)
     files = set()
-    need_core_gl = False
+    gl_hosts = set()
+    core = relative_path(root, layout['core_directory'])
     ready = {row['id']: row for row in media['rows'] if row['status'] == 'media_ready'}
     if {row['id'] for row in draft['rows']} != set(ready):
         raise ValueError('batch rows differ from prepared media inventory')
@@ -68,9 +69,13 @@ def freeze(root, layout, media, firmware, draft, *, software_gl=None):
             files.add(check_bytes(root, f"media/{item['id']}/{entry['member']}", entry))
         profile_path = relative_path(root, row['profile'])
         profile = json.loads(profile_path.read_text(encoding='utf-8'))
-        # The Rice plugin is loaded by emucap-mupen64plus.exe in the core directory.
-        if item['adapter'] == 'mupen64plus' and profile['env'].get('GALLIUM_DRIVER') == 'llvmpipe':
-            need_core_gl = True
+        if software_gl is not None and item['adapter'] == 'mupen64plus':
+            # Windows environment keys are case insensitive. An explicit host
+            # overrides the executable adjacent to emucap-mcp.
+            env = {key.upper(): value for key, value in profile['env'].items()}
+            if env.get('GALLIUM_DRIVER') == 'llvmpipe':
+                host = Path(env.get('EMUCAP_M64P_BIN', core / 'emucap-mupen64plus.exe'))
+                gl_hosts.add(host)
         expected_content = root / 'media' / item['id'] / item['content']
         if Path(profile['launch_plan']['content_path']).resolve(strict=True) != expected_content.resolve():
             raise ValueError(f'profile content differs from inventory: {row["id"]}')
@@ -81,7 +86,6 @@ def freeze(root, layout, media, firmware, draft, *, software_gl=None):
                 raise ValueError(f'profile deployment differs: {row["id"]}/{key}')
     for entry in firmware['files']:
         files.add(check_bytes(root, f"firmware/{entry['group']}/{entry['member']}", entry))
-    core = relative_path(root, layout['core_directory'])
     cargo = relative_path(root, 'repo/Cargo.toml')
     with cargo.open('rb') as stream:
         binaries = tomllib.load(stream)['bin']
@@ -104,7 +108,10 @@ def freeze(root, layout, media, firmware, draft, *, software_gl=None):
                 files.add(path)
     installed = {path: sha(path) for path in sorted(files)}
     if software_gl is not None:
-        check_software_gl(software_gl, installed, {core} if need_core_gl else set())
+        for host in gl_hosts:
+            if host not in installed or host.suffix.lower() != '.exe':
+                raise ValueError(f'N64 host outside the installed executables: {host}')
+        check_software_gl(software_gl, installed, {host.parent for host in gl_hosts})
     return {'rows': draft['rows'], 'artifacts': [
         {'path': path.relative_to(root).as_posix(), 'sha256': digest}
         for path, digest in installed.items()],

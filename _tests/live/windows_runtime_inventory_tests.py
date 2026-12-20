@@ -54,9 +54,9 @@ class InventoryTests(unittest.TestCase):
             media = {'rows': [{'id': 'game', 'adapter': 'mupen64plus', 'content': 'test.rom',
                                'status': 'media_ready', 'files': [rom]}]}
             layout = {'core_directory': 'repo/target/release', 'native_directory': 'native',
-                      'adapter_env': {'mupen64plus': {'EMUCAP_M64P_BIN': native.relative_to(root).as_posix()}}}
+                      'adapter_env': {'mupen64plus': {'EMUCAP_M64P_ROOT': plugin.relative_to(root).as_posix()}}}
             profile = {'launch_plan': {'content_path': str(root / 'media/game/test.rom')},
-                       'env': {'EMUCAP_M64P_BIN': str(native), 'GALLIUM_DRIVER': 'llvmpipe'}}
+                       'env': {'EMUCAP_M64P_ROOT': str(plugin), 'GALLIUM_DRIVER': 'llvmpipe'}}
             (root / 'game.json').write_text(json.dumps(profile))
             draft = {'rows': [{'id': 'game', 'profile': 'game.json', 'checks': ['capture']}]}
             args = (root, layout, media, {'files': []}, draft)
@@ -76,6 +76,28 @@ class InventoryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'required host directory'):
                 freeze(*args, software_gl=install(plugin))
             receipt = install(core)
+
+            # A receipt for the default directory cannot vouch for a
+            # different process selected through the launch profile.
+            alternate = plugin / 'emucap-mupen64plus.exe'
+            alternate.write_bytes(b'host')
+            for override in ('EMUCAP_M64P_BIN', 'emucap_m64p_bin'):
+                with self.subTest(override=override):
+                    profile['env'][override] = str(alternate)
+                    (root / 'game.json').write_text(json.dumps(profile))
+                    with self.assertRaisesRegex(ValueError, 'required host directory'):
+                        freeze(*args, software_gl=receipt)
+                    freeze(*args, software_gl=install(plugin))
+                    profile['env'].pop(override)
+
+            outside = root / 'old-host.exe'
+            outside.write_bytes(b'old')
+            profile['env']['EMUCAP_M64P_BIN'] = str(outside)
+            (root / 'game.json').write_text(json.dumps(profile))
+            with self.assertRaisesRegex(ValueError, 'outside the installed executables'):
+                freeze(*args, software_gl=receipt)
+            profile['env']['EMUCAP_M64P_BIN'] = str(core / 'emucap-mupen64plus.exe')
+            (root / 'game.json').write_text(json.dumps(profile))
             manifest = freeze(*args, software_gl=receipt)
             frozen = {item['path']: item['sha256'] for item in manifest['artifacts']}
             for item in receipt['files']:

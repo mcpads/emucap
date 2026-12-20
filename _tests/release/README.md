@@ -83,7 +83,10 @@ To check a completed installation before freezing the batch, pass
 `windows_software_gl.ps1` for this deployment. The inventory checks each
 recorded DLL against its installed hash and requires a complete pair per
 directory. A Mupen64Plus profile with `GALLIUM_DRIVER=llvmpipe` also
-requires the pair in the core directory when this option is used.
+requires the pair beside the executable it launches. If the profile sets
+`EMUCAP_M64P_BIN`, use the absolute path to an installed executable and
+include its directory in the installer's `directories`. Otherwise the
+check uses the core directory.
 
 Use a separate installation for these local DLLs. Package release hosts
 from clean inputs and confirm their file lists against the native manifests.
