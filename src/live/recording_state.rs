@@ -229,18 +229,6 @@ fn read_receipt(path: &Path) -> Result<StateSnapshotReceipt, RecordingStateError
         .map_err(|error| RecordingStateError::InvalidReceipt(error.to_string()))
 }
 
-fn same_runtime_generation(saved: &RuntimeIdentity, live: &RuntimeIdentity) -> bool {
-    saved.system == live.system
-        && saved.adapter_id == live.adapter_id
-        && saved.adapter_build == live.adapter_build
-        && saved.emulator_id == live.emulator_id
-        && saved.emulator_build == live.emulator_build
-        && saved.emulator_upstream_revision == live.emulator_upstream_revision
-        && saved.emulator_patchset_sha256 == live.emulator_patchset_sha256
-        && saved.launch_id == live.launch_id
-        && saved.content == live.content
-}
-
 pub fn acquire_managed_recording_state(
     store: &RuntimeStore,
     port: u16,
@@ -269,7 +257,7 @@ pub fn acquire_managed_recording_state(
     {
         return Err(RecordingStateError::UnsafeBoundary);
     }
-    if !same_runtime_generation(&receipt.source, live) {
+    if !receipt.source.can_restore_into(live) {
         return Err(RecordingStateError::RuntimeMismatch);
     }
     let relative_state = format!("{snapshot_id}/state.bin");

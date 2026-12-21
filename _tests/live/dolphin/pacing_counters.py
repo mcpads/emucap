@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import struct
 import shutil
@@ -13,7 +14,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / '_tests/live'))
 from observation_speed import Witness, free_port
-from dolphin_frame_restore import runtime_binary
+from dolphin_frame_restore import CPU_ENGINES, runtime_binary
 
 
 def sha(path):
@@ -24,7 +25,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--content', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--cpu', type=int, choices=[0,4,5], default=4)
+    # The Windows package also runs x64 Dolphin on Windows ARM.
+    default_cpu = 1 if sys.platform == 'win32' or platform.machine().lower() in ('amd64', 'x86_64') else 4
+    parser.add_argument('--cpu', type=int, choices=CPU_ENGINES, default=default_cpu)
     parser.add_argument('--single-core', action='store_true')
     parser.add_argument('--display', action='store_true')
     parser.add_argument('--sound', action='store_true')
@@ -41,7 +44,7 @@ def main():
     port = free_port()
     home = out / 'home'
     config = f'[Core]\nCPUCore = {args.cpu}\nCPUThread = {not args.single_core}\nDSPHLE = {args.dsp == "hle"}\nGPUDeterminismMode = auto\n'
-    cfg = home / 'dolphin' / str(port) / 'user/Config/Dolphin.ini'
+    cfg = out / 'native-profile/Config/Dolphin.ini'
     cfg.parent.mkdir(parents=True)
     cfg.write_text(config)
     (out / 'native-config.ini').write_text(config)
@@ -56,7 +59,8 @@ def main():
             shutil.copy2(source, gc/name)
             bound.append(source)
     hashes = {str(p):sha(p) for p in bound}
-    w = Witness(out, dict(os.environ, EMUCAP_REPO_ROOT=str(ROOT), EMUCAP_EMU_HOME=str(home), EMUCAP_PORT=str(port)))
+    w = Witness(out, dict(os.environ, EMUCAP_REPO_ROOT=str(ROOT), EMUCAP_EMU_HOME=str(home),
+                          EMUCAP_PORT=str(port), EMUCAP_DOLPHIN_CONFIG_DIR=str(cfg.parent)))
     launch = None
     rows = []
     def record():
@@ -64,9 +68,11 @@ def main():
         return list(struct.unpack('>6I',bytes.fromhex(raw['hex'])))
     try:
         w.process.initialize()
+        w.call('bootstrap')
         plan = w.call('launch_plan', {'content_path':str(content),'system':'gamecube'})
         assert plan['ready_to_launch'], plan
         launch = w.call('launch', {**plan['preferred_launcher']['args'],'display':args.display,'sound':args.sound})
+        assert w.call('status')['runtime_instance']['launch_id'] == launch['launch_id']
         native = Path(launch['binary'])
         assert sha(native) == sha(runtime_binary(launch)), 'runtime producer bytes'
         hashes[str(native)] = sha(native)
@@ -101,7 +107,7 @@ def main():
             assert components['dual_core'] == (not args.single_core), components
             assert not components['deterministic_gpu_thread'], components
             assert components['dsp_engine']==args.dsp, components
-            assert components['cpu_engine']=={0:'Interpreter64',4:'JITARM64',5:'Cached Interpreter'}[args.cpu], components
+            assert components['cpu_engine'] == CPU_ENGINES[args.cpu], components
             if held:
                 result=w.call('tap',{'buttons':['a'],'press_frames':2,'after_frames':3})
             else:

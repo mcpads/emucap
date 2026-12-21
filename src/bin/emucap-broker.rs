@@ -19,9 +19,13 @@ fn mint_and_publish_session_token(emu_port: u16) -> std::io::Result<String> {
             "broker session token is empty, oversized, or contains whitespace/control bytes",
         ));
     }
+    let controller = broker_link::controller_key(token.clone(), emu_port)?;
     store.write_broker_controller_token(emu_port, &token)?;
-    store.write_compatibility_token(emu_port, &broker::producer_token_from_controller(&token))?;
-    Ok(token)
+    store.write_compatibility_token(
+        emu_port,
+        &broker::producer_token_from_controller(&controller),
+    )?;
+    Ok(controller)
 }
 
 fn configured_ports() -> (u16, u16) {

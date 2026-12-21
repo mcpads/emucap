@@ -1,0 +1,169 @@
+diff --git i/pcsx2/Interpreter.cpp w/pcsx2/Interpreter.cpp
+index ef710b1..43189b3 100644
+--- i/pcsx2/Interpreter.cpp
++++ w/pcsx2/Interpreter.cpp
+@@ -1,5 +1,6 @@
+ #include <atomic>
+ #include <cstdlib>
++#include <cstring>
+ // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
+ // SPDX-License-Identifier: GPL-3.0+
+ 
+@@ -44,16 +45,16 @@ static u32 s_ee_row_count;
+ static u64 s_ee_count, s_ee_frame, s_ee_frame_count, s_ee_frame_tick;
+ static u32 s_ee_limit, s_ee_delay_pc;
+ static bool s_ee_source_vsync;
+-// A launch can issue exactly one ELF entry. EE epochs invalidate the parked edge.
+-static bool s_elf_entry_issued;
++// A launch can issue exactly one controlled boot entry. EE epochs invalidate the parked edge.
++static bool s_boot_entry_issued;
+ // The coordinate still belongs to the loader after a debugger write revokes entry admission.
+ // It may only become an ordinary VSync coordinate at the next native VSync callback.
+-static bool s_ee_loader_origin;
+-static std::atomic<bool> s_elf_entry_parked{false};
+-static u32 s_elf_entry_pc, s_elf_entry_word;
++static bool s_ee_boot_origin;
++static std::atomic<bool> s_boot_entry_parked{false};
++static u32 s_boot_entry_pc, s_boot_entry_word;
+ void EmuCapEEInvalidateEntry()
+ {
+-    s_elf_entry_parked.store(false);
++    s_boot_entry_parked.store(false);
+ }
+ 
+ static bool s_ee_fenced, s_ee_open, s_ee_lost, s_ee_delay_pending;
+@@ -153,7 +154,7 @@ void EmuCapEERecordInvalidateDelay()
+ 
+ static void EERecordEpoch()
+ {
+-    s_ee_loader_origin = false;
++    s_ee_boot_origin = false;
+     EmuCapEEInvalidateEntry();
+     Sio2Clear();
+     s_sio_count = 0;
+@@ -168,7 +169,7 @@ static void EERecordEpoch()
+ 
+ static void EERecordDispatch(u32 pc, const OPCODE& opcode)
+ {
+-    if (s_elf_entry_parked.load(std::memory_order_relaxed)) EmuCapEEInvalidateEntry();
++    if (s_boot_entry_parked.load(std::memory_order_relaxed)) EmuCapEEInvalidateEntry();
+ 	const bool delay = s_ee_delay_pending && s_ee_delay_pc == pc;
+ 	const u32 branch_type = opcode.flags & BRANCHTYPE_MASK;
+ 	s_ee_delay_pending = (opcode.flags & IS_BRANCH) && branch_type != BRANCHTYPE_ERET &&
+@@ -220,7 +221,7 @@ static void EERecordDispatch(u32 pc, const OPCODE& opcode)
+ 
+ void EmuCapEERecordVSync(u64 frame, bool original)
+ {
+-    s_ee_loader_origin = false;
++    s_ee_boot_origin = false;
+ 	s_ee_source_vsync = original;
+ 	s_ee_frame = frame;
+ 	s_ee_frame_count = s_ee_count;
+@@ -230,7 +231,7 @@ void EmuCapEERecordVSync(u64 frame, bool original)
+ 
+ bool EmuCapEECanMark(bool require_original)
+ {
+-	return !s_ee_loader_origin && !s_ee_open && EmuCapHasEEClock() && (!require_original || s_ee_source_vsync);
++	return !s_ee_boot_origin && !s_ee_open && EmuCapHasEEClock() && (!require_original || s_ee_source_vsync);
+ }
+ 
+ static bool EEFrozenPosition(u64 frame, u64* p)
+@@ -243,35 +244,52 @@ static bool EEFrozenPosition(u64 frame, u64* p)
+ 
+ bool EmuCapEERecordPosition(u64 frame, u64* p)
+ {
+-    return !s_ee_loader_origin && EEFrozenPosition(frame, p);
++    return !s_ee_boot_origin && EEFrozenPosition(frame, p);
+ }
+ 
+ bool EmuCapEEEntryPosition(u64 frame, u64* p)
+ {
+-    if (!s_elf_entry_parked.load() || cpuRegs.pc != s_elf_entry_pc ||
+-        memRead32(cpuRegs.pc) != s_elf_entry_word || !EEFrozenPosition(frame, p))
++    if (!s_boot_entry_parked.load() || cpuRegs.pc != s_boot_entry_pc ||
++        memRead32(cpuRegs.pc) != s_boot_entry_word || !EEFrozenPosition(frame, p))
+         return false;
+-    p[4] = s_elf_entry_pc;
+-    p[5] = s_elf_entry_word;
++    p[4] = s_boot_entry_pc;
++    p[5] = s_boot_entry_word;
+     return true;
+ }
+ 
++static bool EEParkBeforeBootDispatch(u32 pc)
++{
++    s_boot_entry_issued = true;
++    s_boot_entry_pc = pc;
++    s_boot_entry_word = memRead32(pc); // qualified boot RAM or the BIOS reset vector
++    EmuCapEERecordVSync(VMManager::GetEmucapFrameBoundaryCount(), false);
++    s_ee_boot_origin = true;
++    s_boot_entry_parked.store(true);
++    VMManager::SetPaused(true);
++    return true;
++}
++
++// A new VM enters this interpreter after cpuReset installed the physical BIOS reset vector.
++static bool EEParkAtBiosReset()
++{
++    const char* reset = std::getenv("EMUCAP_PCSX2_BIOS_RESET");
++    if (!reset || std::strcmp(reset, "1") != 0 || s_boot_entry_issued || !EmuCapHasEEClock() ||
++        s_ee_count != 0 || VMManager::GetEmucapFrameBoundaryCount() != 0 ||
++        cpuRegs.pc != 0xbfc00000 || cpuRegs.CP0.n.Status.val != 0x70400004 ||
++        cpuRegs.CP0.n.PRid != 0x2e20 || s_ee_open)
++        return false;
++    return EEParkBeforeBootDispatch(cpuRegs.pc);
++}
++
+ static bool EEParkAtELF(u32 entry)
+ {
+     const char* expected = std::getenv("EMUCAP_PCSX2_ELF_ENTRY");
+-    if (s_elf_entry_issued || !expected || !*expected ||
++    if (s_boot_entry_issued || !expected || !*expected ||
+         !EmuCapHasEEClock() || !VMManager::GetDiscPath().empty() ||
+         VMManager::Internal::GetELFOverride() != expected ||
+         entry != cpuRegs.pc || entry < 0x80000 || entry > 0x1fffffc || (entry & 3))
+         return false;
+-    s_elf_entry_issued = true;
+-    s_elf_entry_pc = entry;
+-    s_elf_entry_word = memRead32(entry); // limited to the direct ELF's low EE RAM.
+-    EmuCapEERecordVSync(VMManager::GetEmucapFrameBoundaryCount(), false);
+-    s_ee_loader_origin = true;
+-    s_elf_entry_parked.store(true);
+-    VMManager::SetPaused(true);
+-    return true;
++    return EEParkBeforeBootDispatch(cpuRegs.pc);
+ }
+ 
+ bool EmuCapEERecordStart(u64 frame, u32 limit, u64* p, bool blocks, bool entry)
+@@ -357,7 +375,7 @@ void EmuCapEEGetPhase(u32* phase)
+     phase[1] = intLastBranchTo;
+     phase[2] = s_ee_delay_pc;
+     phase[3] = s_ee_delay_pending;
+-    phase[4] = !s_ee_loader_origin && s_ee_fenced && s_ee_frame_tick == EERecordTick();
++    phase[4] = !s_ee_boot_origin && s_ee_fenced && s_ee_frame_tick == EERecordTick();
+ }
+ 
+ void EmuCapEERestorePhase(const u32* phase, u64 frame)
+@@ -966,6 +984,9 @@ static void intExecute()
+ 	if (fastjmp_set(&intJmpBuf) != 0)
+ 		return;
+ 
++	if (EEParkAtBiosReset())
++		return;
++
+ 	for (;;)
+ 	{
+ 		if (!VMManager::Internal::HasBootedELF())
+diff --git i/pcsx2/PINE.cpp w/pcsx2/PINE.cpp
+index a94910f..f4714ce 100644
+--- i/pcsx2/PINE.cpp
++++ w/pcsx2/PINE.cpp
+@@ -91,7 +91,7 @@
+ #endif
+ 
+ #define PINE_EMULATOR_NAME "pcsx2"
+-#define EMUCAP_HOST_API 15
++#define EMUCAP_HOST_API 16
+ #define EMUCAP_EE_RAM_SIZE 0x02000000
+ #define EMUCAP_MAX_MEMORY_TRANSFER 0x20000
+ #define EMUCAP_MAX_FRAME_ADVANCE 5000

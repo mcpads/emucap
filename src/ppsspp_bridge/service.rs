@@ -162,13 +162,14 @@ impl<T: WsTransport> PpssppBridge<T> {
         // is stopped at a breakpoint (verified empirically). `cpu.status.stepping` is the real
         // debugger-halt indicator pause/resume/step_instructions act on, so `state` is derived from
         // that, not from `game.status`.
-        let stepping = self.cpu_is_stepping()?;
+        let cpu = self.ws.call("cpu.status", json!({}))?;
+        let stepping = Self::cpu_stepping_from_reply(&cpu)?;
         let pacing = self.native_pacing(json!({})).ok();
         let ppsspp_version = version
             .get("version")
             .and_then(Value::as_str)
             .unwrap_or("unknown");
-        Ok(json!({
+        let mut result = json!({
             "connected": true,
             "system": "psp",
             "adapter": "ppsspp-rust-ws",
@@ -211,7 +212,37 @@ impl<T: WsTransport> PpssppBridge<T> {
                     "authority": "unavailable_until_bridge_input",
                 }),
             },
-        }))
+        });
+        self.advertise_recording(&mut result);
+        if let Some(rec) = &self.recording {
+            result["capability_notes"]["controller_history"] = json!({
+                "method":"get_state", "field":"psp_controller", "boundary":"frozen",
+                "clock_domain":"ppsspp.core_timing", "capacity":64,
+                "kinds":["vblank_sample","timer_sample","peek","read","wake_read"]
+            });
+            result["recording"] = json!({"capability_revision":rec.cap.revision,"active":false,"capture_id":null,
+                "frame":result["frame"],"frame_domain":"display_start_vblank","last":self.last_recording});
+        }
+        if self.recording.as_ref().is_some_and(|r| r.fixed) {
+            let native = self
+                .ws
+                .call("emucap.allegrexTrace", json!({"command":"available"}))?;
+            if !recording::fixed_profile_matches(&native) {
+                return Err(BridgeError::BadState(
+                    "PSP RTC profile no longer matches".into(),
+                ));
+            }
+            result["fixed_rtc"] = json!({"profile":crate::launch::ppsspp::REPEATABLE_PROFILE_ID,"conditions_sha256":native["rtc_conditions_sha256"],
+                "unix_seconds":native["rtc_base_seconds"],"microseconds":native["rtc_base_microseconds"],"local_time_zone":"UTC",
+                "power_on_timeline":native["power_on_timeline"],"next_ordinal":native["next_ordinal"],"ticks":native["ticks"],"frame":native["frame"]});
+        }
+        if cpu["processor_clock_version"].as_u64() == Some(1) {
+            result["processor_clock_capability"] = json!({
+                "cpu":"allegrex", "domain":"ppsspp.core_timing", "unit":"cpu_cycle",
+                "boundaries":["frozen"], "frequency":"sampled_at_boundary"
+            });
+        }
+        Ok(result)
     }
 
     /// Identity-guard handshake — the connect-time surface a caller inspects before trusting the
@@ -254,6 +285,7 @@ impl<T: WsTransport> PpssppBridge<T> {
             "memory_batch_capability": Self::memory_batch_capability(),
             "execution_speed_capability": Self::execution_speed_capability(),
         });
+        self.advertise_recording(&mut result);
         let obj = result.as_object_mut().expect("hello is an object");
         if let Some(name) = &self.name {
             obj.insert("name".into(), json!(name));

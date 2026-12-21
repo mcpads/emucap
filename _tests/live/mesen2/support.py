@@ -18,6 +18,18 @@ ROOT = Path(__file__).resolve().parents[3]
 LAUNCHER = ROOT / "adapters/mesen2/launch.sh"
 
 
+def campaign_member_path(bundle: Path, output: Path) -> str:
+    """Return a portable index entry below the actual output directory."""
+    bundle = bundle.resolve(strict=True)
+    owner = output.resolve(strict=True)
+    # A Windows verbatim path and an ordinary path can name the same directory.
+    # Compare the directory identities before taking a lexical relative path.
+    for parent in bundle.parents:
+        if parent.samefile(owner):
+            return bundle.relative_to(parent).as_posix()
+    raise ValueError("recording bundle is outside the campaign directory")
+
+
 def default_binary() -> Path:
     machine = platform.machine().lower()
     if sys.platform == "darwin":
@@ -30,6 +42,60 @@ def default_binary() -> Path:
         rid = "linux-arm64" if machine in {"arm64", "aarch64"} else "linux-x64"
         return ROOT / f"adapters/mesen2/work/mesen/bin/{rid}/Release/{rid}/publish/Mesen"
     return ROOT / "adapters/mesen2/work/mesen/bin/win-x64/Release/Mesen.exe"
+
+
+def staged_core(session: Path, name: str) -> Path:
+    """Locate the runtime pair checked by the Mesen launcher.
+
+    The Windows package may include a second core in Dependencies. Only the
+    copy beside the managed assembly belongs to the portable runtime.
+    """
+    cores = [p for p in session.rglob(name) if p.is_file() and p.with_name("Mesen.dll").is_file()]
+    if len(cores) != 1:
+        raise ValueError(f"expected a single staged Mesen runtime pair, found {len(cores)}")
+    return cores[0]
+
+
+def _shared_read(path, _flags):
+    """Share the observed file for read, write and delete on Windows."""
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                       wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create.restype = wintypes.HANDLE
+    generic_read, open_existing = 0x80000000, 3
+    share_read_write_delete = 1 | 2 | 4
+    handle = create(os.fspath(path), generic_read, share_read_write_delete, None, open_existing, 0, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        return msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        kernel.CloseHandle(wintypes.HANDLE(handle))
+        raise
+
+
+def read_runtime_record(path: Path) -> dict:
+    """Read one published JSON record while Control may replace it."""
+    opener = _shared_read if os.name == "nt" else None
+    deadline = time.monotonic() + 0.5
+    while True:
+        try:
+            with open(path, "rb", opener=opener) as stream:
+                data = stream.read()
+            # MoveFileEx can still refuse to replace an open destination even
+            # when it was opened with FILE_SHARE_DELETE. Decode after closing.
+            return json.loads(data)
+        except OSError as error:
+            # MoveFileEx can briefly deny an open while switching generations.
+            # Never retry malformed JSON or treat an unreadable record as idle.
+            if getattr(error, "winerror", None) not in (5, 32, 33) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.005)
 
 
 class Session:
@@ -140,8 +206,46 @@ class RecordingSink:
         return self.events
 
 
+def with_file_roots(env: dict[str, str], run_directory: Path | None = None) -> dict[str, str]:
+    """Use the test's run directory without overriding an explicit file policy."""
+    home = env.get("EMUCAP_EMU_HOME")
+    if home:
+        run_directory = Path(home).parent
+    if run_directory is None:
+        return env
+    # Preserve the spelling used for requests. Control accepts both its configured
+    # root and the root's canonical path (e.g. a temporary directory on macOS).
+    root = str(run_directory.absolute())
+    return {
+        "EMUCAP_EXPORT_ROOT": root,
+        "EMUCAP_MEMORY_IMPORT_ROOT": root,
+        **env,
+    }
+
+
+def tool_payload(result: dict, fallback=None):
+    """Read object results and the array representation used with MCP 2025-11-25."""
+    if "structuredContent" in result:
+        return result["structuredContent"]
+    # With this protocol version rmcp can only send objects as structuredContent.
+    # A top-level list (e.g. SPC disassembly) is JSON in the first text block.
+    blocks = result.get("content")
+    if not result.get("isError") and isinstance(blocks, list) and blocks:
+        first = blocks[0]
+        if isinstance(first, dict) and first.get("type") == "text":
+            try:
+                rows = json.loads(first.get("text"))
+            except (TypeError, ValueError):
+                return fallback
+            if isinstance(rows, list):
+                return rows
+    return fallback
+
+
 class McpProcess:
-    def __init__(self, binary: Path, env: dict[str, str], stderr_path: Path | None = None):
+    def __init__(self, binary: Path, env: dict[str, str], stderr_path: Path | None = None,
+                 *, run_directory: Path | None = None):
+        env = with_file_roots(env, run_directory)
         self.stderr_log = stderr_path.open("w+", encoding="utf-8") if stderr_path else None
         try:
             self.process = subprocess.Popen(
@@ -165,16 +269,29 @@ class McpProcess:
 
     def _read_stdout(self) -> None:
         assert self.process.stdout is not None
-        for line in self.process.stdout:
-            self.responses.put(line)
+        # Only the reader closes this buffered stream. Calling close on another
+        # thread can block on its read lock if a detached process kept the pipe.
+        with self.process.stdout as stream:
+            for line in stream:
+                self.responses.put(line)
 
-    def request(self, method: str, params: dict, timeout: float = 90) -> dict:
+    def _send(self, message: dict) -> None:
+        assert self.process.stdin is not None
+        self.process.stdin.write(json.dumps(message, separators=(",", ":")) + "\n")
+        self.process.stdin.flush()
+
+    def notify(self, method: str, params: dict) -> None:
+        self._send({"jsonrpc": "2.0", "method": method, "params": params})
+
+    def begin_request(self, method: str, params: dict) -> int:
+        """Send without waiting so a live check can interrupt in-flight work."""
         request_id = self.next_id
         self.next_id += 1
-        wire = {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params}
-        assert self.process.stdin is not None
-        self.process.stdin.write(json.dumps(wire, separators=(",", ":")) + "\n")
-        self.process.stdin.flush()
+        self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+        return request_id
+
+    def request(self, method: str, params: dict, timeout: float = 90) -> dict:
+        request_id = self.begin_request(method, params)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
@@ -198,25 +315,27 @@ class McpProcess:
         )
         if "error" in response:
             raise RuntimeError(f"MCP initialize failed: {response}")
-        assert self.process.stdin is not None
-        self.process.stdin.write(
-            '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}\n'
-        )
-        self.process.stdin.flush()
+        self.notify("notifications/initialized", {})
 
-    def tool(self, name: str, arguments: dict, timeout: float = 90) -> dict:
+    def tool(self, name: str, arguments: dict, timeout: float = 90) -> dict | list:
         response = self.request(
             "tools/call", {"name": name, "arguments": arguments}, timeout=timeout
         )
         result = response.get("result", {})
         if "error" in response or result.get("isError"):
             raise RuntimeError(f"MCP {name} failed: {response}")
-        structured = result.get("structuredContent")
-        if not isinstance(structured, dict):
+        structured = tool_payload(result)
+        if not isinstance(structured, (dict, list)):
             raise RuntimeError(f"MCP {name} returned no structured content: {response}")
         return structured
 
-    def close(self) -> None:
+    def close(self, *, abrupt: bool = False) -> None:
+        """Close this controller and its streams, optionally simulating process loss."""
+        expected = 0
+        already_exited = abrupt and self.process.poll() is not None
+        if abrupt and not already_exited:
+            self.process.kill()
+            expected = -signal.SIGKILL if os.name == "posix" else 1
         if self.process.stdin is not None:
             self.process.stdin.close()
         try:
@@ -225,17 +344,22 @@ class McpProcess:
             self.process.kill()
             self.process.wait()
         self.reader.join(timeout=2)
+        waiting_for_eof = self.reader.is_alive()
         error = ""
         try:
-            if self.process.returncode not in {0, None}:
+            if self.process.returncode != expected:
                 if self.stderr_log:
                     self.stderr_log.seek(0)
                     error = self.stderr_log.read()[-8192:]
-                elif self.process.stderr:
+                elif self.process.stderr and not waiting_for_eof:
                     error = self.process.stderr.read()[-8192:]
         finally:
-            for stream in (self.process.stdout, self.process.stderr, self.stderr_log):
+            for stream in (self.process.stderr, self.stderr_log):
                 if stream:
                     stream.close()
-        if self.process.returncode not in {0, None}:
+        if self.process.returncode != expected:
             raise RuntimeError(f"MCP process exited with {self.process.returncode}: {error}")
+        if waiting_for_eof:
+            raise RuntimeError("MCP stdout remained open after the controller exited")
+        if already_exited:
+            raise RuntimeError("MCP process exited before the requested interruption")

@@ -1,0 +1,333 @@
+diff --git a/src/cpu/CPUCore.cc b/src/cpu/CPUCore.cc
+index 1ccfa02eda1123692bd7b6c66ef8ee2d989b01e5..fb4ac0cce0f1d22e8bd9e3031e77178bd486b9e8 100644
+--- a/src/cpu/CPUCore.cc
++++ b/src/cpu/CPUCore.cc
+@@ -541,7 +541,7 @@ template<typename T> inline void CPUCore<T>::WRITE_PORT(uint16_t port, uint8_t v
+ }
+ 
+ template<typename T> template<bool PRE_PB, bool POST_PB>
+-NEVER_INLINE uint8_t CPUCore<T>::RDMEMslow(unsigned address, unsigned cc)
++NEVER_INLINE uint8_t CPUCore<T>::RDMEMslow(unsigned address, unsigned cc, const uint8_t** source)
+ {
+ 	interface->tick(CacheLineCounters::NonCachedRead);
+ 	// not cached
+@@ -554,6 +554,7 @@ NEVER_INLINE uint8_t CPUCore<T>::RDMEMslow(unsigned address, unsigned cc)
+ 			T::template PRE_MEM<PRE_PB, POST_PB>(address);
+ 			T::template POST_MEM<       POST_PB>(address);
+ 			readCacheLine[high] = line - addrBase;
++			if (source) *source = &readCacheLine[high][address];
+ 			return readCacheLine[high][address];
+ 		}
+ 	}
+@@ -818,8 +819,23 @@ void CPUCore<T>::executeInstructions()
+ 			});
+ 		}
+ 	};
+-	auto fetchedOpcode = [&](uint8_t opcode) {
+-		if constexpr (!T::IS_R800) emucapTrace.fetched(opcode);
++	auto fetchedOpcode = [&](uint8_t opcode, const uint8_t* source) {
++		if constexpr (!T::IS_R800) emucapTrace.fetched(opcode, source);
++	};
++	auto firstOpcode = [&](unsigned address) {
++		const uint8_t* line = readCacheLine[address >> CacheLine::BITS];
++		const uint8_t* source = nullptr;
++		uint8_t opcode;
++		if (uintptr_t(line) > 1) {
++			T::template PRE_MEM<false, false>(address);
++			T::template POST_MEM<false>(address);
++			source = &line[address];
++			opcode = *source;
++		} else {
++			opcode = RDMEMslow<false, false>(address, T::CC_MAIN, &source);
++		}
++		fetchedOpcode(opcode, source);
++		return opcode;
+ 	};
+ 	checkNoCurrentFlags();
+ #ifdef USE_COMPUTED_GOTO
+@@ -875,7 +891,7 @@ void CPUCore<T>::executeInstructions()
+ 			T::template PRE_MEM<false, false>(address); \
+ 			T::template POST_MEM<      false>(address); \
+ 			uint8_t op = line[address]; \
+-			fetchedOpcode(op); \
++			fetchedOpcode(op, &line[address]); \
+ 			goto *(opcodeTable[op]); \
+ 		} else { \
+ 			goto fetchSlow; \
+@@ -935,16 +951,16 @@ start:
+ #endif
+ 	unsigned ixy; // for dd_cb/fd_cb
+ 	beginDispatch();
+-	uint8_t opcodeMain = RDMEM_OPCODE<0>(T::CC_MAIN);
+-	fetchedOpcode(opcodeMain);
++	uint8_t opcodeMain = firstOpcode(getPC());
+ 	incR(1);
+ #ifdef USE_COMPUTED_GOTO
+ 	goto *(opcodeTable[opcodeMain]);
+ 
+ fetchSlow: {
+ 	unsigned address = getPC();
+-	uint8_t opcodeSlow = RDMEMslow<false, false>(address, T::CC_MAIN);
+-	fetchedOpcode(opcodeSlow);
++	const uint8_t* source = nullptr;
++	uint8_t opcodeSlow = RDMEMslow<false, false>(address, T::CC_MAIN, &source);
++	fetchedOpcode(opcodeSlow, source);
+ 	goto *(opcodeTable[opcodeSlow]);
+ }
+ #endif
+diff --git a/src/cpu/CPUCore.hh b/src/cpu/CPUCore.hh
+index 99f89697e559c99a77ce67ec142e1f36c72fcddd..6ffe358455446800dada74a5fba227eae8bdacb4 100644
+--- a/src/cpu/CPUCore.hh
++++ b/src/cpu/CPUCore.hh
+@@ -175,7 +175,7 @@ private:
+ 	inline void WRITE_PORT(uint16_t port, uint8_t value, unsigned cc);
+ 
+ 	template<bool PRE_PB, bool POST_PB>
+-	uint8_t RDMEMslow(unsigned address, unsigned cc);
++	uint8_t RDMEMslow(unsigned address, unsigned cc, const uint8_t** source = nullptr);
+ 	template<bool PRE_PB, bool POST_PB>
+ 	inline uint8_t RDMEM_impl2(unsigned address, unsigned cc);
+ 	template<bool PRE_PB, bool POST_PB>
+diff --git a/src/cpu/EmucapZ80Trace.hh b/src/cpu/EmucapZ80Trace.hh
+index c661fd687805776b4c1b14c6495d824463645b7c..47982908d70f529497ce67a35cc5a63140bcee27 100644
+--- a/src/cpu/EmucapZ80Trace.hh
++++ b/src/cpu/EmucapZ80Trace.hh
+@@ -18,6 +18,7 @@ class EmucapZ80Trace
+ public:
+ 	static constexpr unsigned ROW_BYTES = 46;
+ 	static constexpr unsigned SLOT_ROW_BYTES = ROW_BYTES + 2;
++	static constexpr unsigned ROM_ROW_BYTES = SLOT_ROW_BYTES + 6;
+ 	static constexpr unsigned MAX_ROWS = 65536;
+ 	struct Fence {
+ 		int frame = -1;
+@@ -64,9 +65,22 @@ public:
+ 		put(primary, 1); put(secondary, 1);
+ 		pendingByte = true;
+ 	}
+-	void fetched(uint8_t opcode) {
++	void bindRom(const uint8_t* base, size_t raw, size_t total, unsigned mapper) {
++		romBase = uintptr_t(base); rawSize = raw; totalSize = total; romMapper = uint8_t(mapper);
++	}
++	void fetched(uint8_t opcode, const uint8_t* source = nullptr) {
+ 		if (pendingByte) {
+-			rows.back()[18] = opcode;
++			auto& row = rows.back();
++			row[18] = opcode;
++			if (romBase) {
++				row[ROM_ROW_BYTES - 1] = romMapper;
++				uintptr_t delta = uintptr_t(source) - romBase;
++				// 0 = other cached backing, 1 = file byte, 2 = padding, 3 = device read.
++				row[SLOT_ROW_BYTES] = !source ? 3 : delta < rawSize ? 1 : delta < totalSize ? 2 : 0;
++				uint32_t offset = row[SLOT_ROW_BYTES] == 1 ? uint32_t(delta) : 0;
++				for (unsigned j = 0; j != 4; ++j)
++					row[SLOT_ROW_BYTES + 1 + j] = uint8_t(offset >> (8 * j));
++			}
+ 			pendingByte = false;
+ 		}
+ 	}
+@@ -105,13 +119,14 @@ public:
+ 			throw CommandException("Z80 trace incomplete or record bound exceeded");
+ 		return closing.text() + " " + std::to_string(rows.size());
+ 	}
+-	std::string part(int offset, int count, bool slots = false) const {
++	std::string part(int offset, int count, bool slots = false, bool rom = false) const {
+ 		if (state != State::SEALED || pendingByte || offset < 0 || count < 1 || count > 1024 ||
+ 		    size_t(offset) > rows.size() || size_t(count) > rows.size() - size_t(offset))
+ 			throw CommandException("invalid Z80 trace range");
+ 		constexpr char hex[] = "0123456789abcdef";
+ 		std::string result;
+-		const unsigned width = slots ? SLOT_ROW_BYTES : ROW_BYTES;
++		if (rom && !romBase) throw CommandException("no ROM source was armed");
++		const unsigned width = rom ? ROM_ROW_BYTES : slots ? SLOT_ROW_BYTES : ROW_BYTES;
+ 		result.reserve(size_t(count) * 2 * width);
+ 		for (int n = 0; n < count; ++n) {
+ 			for (unsigned j = 0; j < width; ++j) {
+@@ -124,6 +139,7 @@ public:
+ 	}
+ 	void clear() {
+ 		rows.clear();
++		romBase = 0;
+ 		pendingByte = false;
+ 		state = State::IDLE;
+ 	}
+@@ -136,7 +152,10 @@ private:
+ 	State state = State::IDLE;
+ 	unsigned capacity = 0;
+ 	bool pendingByte = false;
+-	std::vector<std::array<uint8_t, SLOT_ROW_BYTES>> rows;
++	uint8_t romMapper = 0;
++	uintptr_t romBase = 0;
++	size_t rawSize = 0, totalSize = 0;
++	std::vector<std::array<uint8_t, ROM_ROW_BYTES>> rows;
+ };
+ 
+ } // namespace openmsx
+diff --git a/src/cpu/MSXCPU.cc b/src/cpu/MSXCPU.cc
+index 6e1f787e3e378b28d41876b5c4de5208fbff6581..0b8afc15f8d4eddd20e0644a2d3d5dd9025ce413 100644
+--- a/src/cpu/MSXCPU.cc
++++ b/src/cpu/MSXCPU.cc
+@@ -8,6 +8,7 @@
+ #include "Debugger.hh"
+ #include "IntegerSetting.hh"
+ #include "MSXMotherBoard.hh"
++#include "MSXRom.hh"
+ #include "Scheduler.hh"
+ #include "TclObject.hh"
+ #include "serialize.hh"
+@@ -390,6 +391,39 @@ void MSXCPU::TraceInfoTopic::execute(std::span<const TclObject> tokens, TclObjec
+ 	if (cpu.r800) throw CommandException("Z80-only machine required");
+ 	auto& trace = cpu.z80->emucapTrace;
+ 	auto now = cpu.z80->getCurrentTime().toUint64();
++	if (tokens.size() >= 4 && (tokens[2] == "rom_info" || tokens[2] == "rom_part" ||
++	                          tokens[2] == "start_rom")) {
++		auto* device = dynamic_cast<MSXRom*>(cpu.motherboard.findDevice(tokens[3].getString()));
++		if (!device || !device->emucapMapper()) throw CommandException("unsupported cartridge mapper");
++		const auto& rom = device->emucapRom();
++		size_t raw = rom.rawFileSize();
++		if (!raw || raw > rom.size() || raw > UINT32_MAX) throw CommandException("raw cartridge file required");
++		if (tokens.size() == 4 && tokens[2] == "rom_info") {
++			result = std::to_string(device->emucapInstance()) + " " + std::to_string(raw) +
++			         " " + std::to_string(device->emucapMapper());
++			return;
++		}
++		if (tokens.size() >= 6) {
++			auto x = tokens[4].getOptionalInt(), y = tokens[5].getOptionalInt();
++			if (x && y && tokens.size() == 6 && tokens[2] == "rom_part" &&
++			    *x >= 0 && *y > 0 && *y <= 16384 && size_t(*x) <= raw && size_t(*y) <= raw - *x) {
++				constexpr char hex[] = "0123456789abcdef";
++				std::string out;
++				out.reserve(2 * unsigned(*y));
++				for (auto byte : rom.data().subspan(size_t(*x), size_t(*y))) {
++					out += hex[byte >> 4]; out += hex[byte & 15];
++				}
++				result = std::move(out); return;
++			}
++			if (x && y && tokens.size() == 7 && tokens[2] == "start_rom" &&
++			    tokens[6].getString() == std::to_string(device->emucapInstance())) {
++				result = trace.start(*x, *y, now);
++				trace.bindRom(rom.data().data(), raw, rom.size(), device->emucapMapper());
++				return;
++			}
++		}
++		throw CommandException("invalid raw cartridge source or range");
++	}
+ 	if (tokens.size() == 3) {
+ 		if (tokens[2] == "position") { result = trace.position(now).text(); return; }
+ 		if (tokens[2] == "finish") { result = trace.finish(); return; }
+@@ -398,8 +432,8 @@ void MSXCPU::TraceInfoTopic::execute(std::span<const TclObject> tokens, TclObjec
+ 		auto x = tokens[3].getOptionalInt(), y = tokens[4].getOptionalInt();
+ 		if (x && y) {
+ 			if (tokens[2] == "start") { result = trace.start(*x, *y, now); return; }
+-			if (tokens[2] == "part" || tokens[2] == "part_slots") {
+-				result = trace.part(*x, *y, tokens[2] == "part_slots"); return;
++			if (tokens[2] == "part" || tokens[2] == "part_slots" || tokens[2] == "part_rom") {
++				result = trace.part(*x, *y, tokens[2] == "part_slots", tokens[2] == "part_rom"); return;
+ 			}
+ 		}
+ 	}
+diff --git a/src/memory/MSXRom.cc b/src/memory/MSXRom.cc
+index 6a000164b66f333360d06f0ca136f3b8d2cae4a1..3667f2f3ce75b41ddf0f604caa46fcea78d95ae8 100644
+--- a/src/memory/MSXRom.cc
++++ b/src/memory/MSXRom.cc
+@@ -39,6 +39,27 @@ RomType MSXRom::getRomType() const
+ 	return result;
+ }
+ 
++// Only immutable cartridge configurations with direct RomBlocks backing.
++unsigned MSXRom::emucapMapper() const
++{
++	switch (getRomType()) {
++	case RomType::NORMAL: case RomType::NORMAL0000: case RomType::NORMAL4000:
++	case RomType::NORMAL8000: case RomType::NORMALC000:
++	case RomType::MIRRORED: case RomType::MIRRORED0000: case RomType::MIRRORED4000:
++	case RomType::MIRRORED8000: case RomType::MIRROREDC000:
++	case RomType::PAGE0: case RomType::PAGE1: case RomType::PAGE01: case RomType::PAGE2:
++	case RomType::PAGE12: case RomType::PAGE012: case RomType::PAGE3:
++	case RomType::PAGE23: case RomType::PAGE123: case RomType::PAGE0123: return 1;
++	case RomType::GENERIC_8KB: return 2;
++	case RomType::GENERIC_16KB: return 3;
++	case RomType::ASCII8: return 4;
++	case RomType::ASCII16: return 5;
++	case RomType::KONAMI: return 6;
++	case RomType::KONAMI_SCC: return 7;
++	default: return 0;
++	}
++}
++
+ void MSXRom::getInfo(TclObject& result) const
+ {
+ 	std::array<char, 40> buf1;
+diff --git a/src/memory/MSXRom.hh b/src/memory/MSXRom.hh
+index 8476806fce4bdcc59e6b2aae5cb8ec2f6029c499..885efada631177b6c4c7f0719752e7f5eab783d8 100644
+--- a/src/memory/MSXRom.hh
++++ b/src/memory/MSXRom.hh
+@@ -21,6 +21,9 @@ public:
+ 	void getInfo(TclObject& result) const;
+ 
+ 	RomType getRomType() const;
++	const Rom& emucapRom() const { return rom; }
++	unsigned emucapMapper() const;
++	uint64_t emucapInstance() const { return instance; }
+ 
+ protected:
+ 	MSXRom(const DeviceConfig& config, Rom&& rom);
+@@ -30,6 +33,9 @@ private:
+ 
+ protected:
+ 	Rom rom;
++private:
++	inline static uint64_t lastInstance = 0;
++	const uint64_t instance = ++lastInstance;
+ };
+ 
+ } // namespace openmsx
+diff --git a/src/memory/Rom.cc b/src/memory/Rom.cc
+index 5fdfc0cbc449878a309a9160749df80da76fc97f..5f7756e8d07e1a36d5a36929bcc97d14a2fd9435 100644
+--- a/src/memory/Rom.cc
++++ b/src/memory/Rom.cc
+@@ -87,6 +87,7 @@ Rom::Rom(std::string name_, static_string_view description_,
+ void Rom::init(MSXMotherBoard& motherBoard, XMLElement& config,
+                const FileContext& context)
+ {
++	rawSize = 0; // Each alternative <rom> has its own source.
+ 	// (Only) if the content of this ROM depends on state that is not part
+ 	// of a savestate, we want to compare the sha1sum of the ROM from the
+ 	// time the savestate was created with the one from the loaded
+@@ -195,6 +196,7 @@ void Rom::init(MSXMotherBoard& motherBoard, XMLElement& config,
+ 		try {
+ 			mmap = file.mmap<uint8_t>();
+ 			rom = *mmap;
++			if (!config.findChild("patches") && !config.findChild("window")) rawSize = rom.size();
+ 		} catch (FileException&) {
+ 			throw MSXException("Error reading ROM image: ", filename);
+ 		}
+@@ -337,6 +339,7 @@ bool Rom::checkSHA1(const XMLElement& config) const
+ Rom::Rom(Rom&& r) noexcept
+ 	: rom          (r.rom)
+ 	, extendedRom  (std::move(r.extendedRom))
++	, rawSize      (r.rawSize)
+ 	, filename     (std::move(r.filename))
+ 	, mmap         (std::move(r.mmap))
+ 	, originalSha1 (r.originalSha1)
+diff --git a/src/memory/Rom.hh b/src/memory/Rom.hh
+index dfc7f69679a5cdcc7ea7ae753a6db661c39a52b3..041a48015ecc2791d03a27c798dd7e84d02a1356 100644
+--- a/src/memory/Rom.hh
++++ b/src/memory/Rom.hh
+@@ -46,6 +46,9 @@ public:
+ 	[[nodiscard]] const Sha1Sum& getOriginalSHA1() const;
+ 	[[nodiscard]] const Sha1Sum& getSHA1() const;
+ 
++	size_t rawFileSize() const { return rawSize; }
++	std::span<const uint8_t> data() const { return rom; }
++
+ 	void addPadding(size_t newSize, uint8_t filler = 0xff);
+ 
+ 	/**
+@@ -62,6 +65,7 @@ private:
+ 	// !! update the move constructor when changing these members !!
+ 	std::span<const uint8_t> rom;
+ 	MemBuffer<uint8_t> extendedRom;
++	size_t rawSize = 0;
+ 
+ 	std::string filename;
+ 	std::optional<MappedFile<uint8_t>> mmap; // non-const to allow patching

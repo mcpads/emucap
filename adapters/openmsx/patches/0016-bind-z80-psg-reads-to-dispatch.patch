@@ -1,0 +1,422 @@
+diff --git a/src/cpu/CPUCore.cc b/src/cpu/CPUCore.cc
+index c3a2c3ffcdfff406de83af3c5268adf324bff052..d71956864a5643f72960d3ce638904b6a0b236ff 100644
+--- a/src/cpu/CPUCore.cc
++++ b/src/cpu/CPUCore.cc
+@@ -524,10 +524,16 @@ template<typename T> void CPUCore<T>::doSetFreq()
+ }
+ 
+ 
+-template<typename T> inline uint8_t CPUCore<T>::READ_PORT(uint16_t port, unsigned cc)
++template<typename T> inline uint8_t CPUCore<T>::READ_PORT(uint16_t port, unsigned cc, EmucapZ80Trace::PsgAddressMode mode)
+ {
+ 	EmuTime time = T::getTimeFast(cc);
+ 	scheduler.schedule(time);
++	if constexpr (!T::IS_R800) {
++		if (uint8_t(port) == 0xa2) {
++			return emucapTrace.withPsgBusRead(port, time.toUint64(), mode,
++				[&] { return interface->readIO(port, time); });
++		}
++	}
+ 	uint8_t result = interface->readIO(port, time);
+ 	// note: no forced page-break after IO
+ 	return result;
+@@ -3995,7 +4001,7 @@ template<typename T> template<Reg16 REG, int EE> II CPUCore<T>::ex_xsp_SS() {
+ template<typename T> template<Reg8 REG> II CPUCore<T>::in_R_c() {
+ 	if constexpr (T::IS_R800) T::waitForEvenCycle(T::CC_IN_R_C_1);
+ 	T::setMemPtr(getBC() + 1);
+-	uint8_t res = READ_PORT(getBC(), T::CC_IN_R_C_1);
++	uint8_t res = READ_PORT(getBC(), T::CC_IN_R_C_1, EmucapZ80Trace::PsgAddressMode::Register);
+ 	uint8_t f = 0;
+ 	if constexpr (T::IS_R800) {
+ 		f |= uint8_t(getF() & (C_FLAG | X_FLAG | Y_FLAG));
+@@ -4014,7 +4020,7 @@ template<typename T> II CPUCore<T>::in_a_byte() {
+ 	unsigned y = RDMEM_OPCODE<1>(T::CC_IN_A_N_1) + 256 * getA();
+ 	T::setMemPtr(y + 1);
+ 	if constexpr (T::IS_R800) T::waitForEvenCycle(T::CC_IN_A_N_2);
+-	setA(READ_PORT(narrow_cast<uint16_t>(y), T::CC_IN_A_N_2));
++	setA(READ_PORT(narrow_cast<uint16_t>(y), T::CC_IN_A_N_2, EmucapZ80Trace::PsgAddressMode::Immediate));
+ 	return {2, T::CC_IN_A_N};
+ }
+ 
+@@ -4114,7 +4120,7 @@ template<typename T> inline II CPUCore<T>::BLOCK_IN(int increase, bool repeat) {
+ 	if constexpr (T::IS_R800) T::waitForEvenCycle(T::CC_INI_1);
+ 	T::setMemPtr(getBC() + increase);
+ 	setBC(getBC() - 0x100); // decr before use
+-	uint8_t val = READ_PORT(getBC(), T::CC_INI_1);
++	uint8_t val = READ_PORT(getBC(), T::CC_INI_1, EmucapZ80Trace::PsgAddressMode::Block);
+ 	WRMEM(getHL(), val, T::CC_INI_2);
+ 	setHL(narrow_cast<uint16_t>(getHL() + increase));
+ 	unsigned k = val + ((getC() + increase) & 0xFF);
+diff --git a/src/cpu/CPUCore.hh b/src/cpu/CPUCore.hh
+index 6ffe358455446800dada74a5fba227eae8bdacb4..18afb1d3c2147e0c57dff211f09b84368bc5eea7 100644
+--- a/src/cpu/CPUCore.hh
++++ b/src/cpu/CPUCore.hh
+@@ -171,7 +171,7 @@ private:
+ 	const bool isCMOS;
+ 
+ private:
+-	inline uint8_t READ_PORT(uint16_t port, unsigned cc);
++	inline uint8_t READ_PORT(uint16_t port, unsigned cc, EmucapZ80Trace::PsgAddressMode mode);
+ 	inline void WRITE_PORT(uint16_t port, uint8_t value, unsigned cc);
+ 
+ 	template<bool PRE_PB, bool POST_PB>
+diff --git a/src/cpu/EmucapZ80Trace.hh b/src/cpu/EmucapZ80Trace.hh
+index 35ec678e80bacc68e37ffc1c3bdd552e42b9354d..077aa03cd1e80dc31b87ba2eff3bbfd662fc99ad 100644
+--- a/src/cpu/EmucapZ80Trace.hh
++++ b/src/cpu/EmucapZ80Trace.hh
+@@ -3,11 +3,13 @@
+ 
+ #include "CPURegs.hh"
+ #include "CommandException.hh"
++#include "ScopedAssign.hh"
+ 
+ #include <array>
+ #include <cstdint>
+ #include <limits>
+ #include <string>
++#include <span>
+ #include <vector>
+ 
+ namespace openmsx {
+@@ -20,6 +22,7 @@ public:
+ 	static constexpr unsigned SLOT_ROW_BYTES = ROW_BYTES + 2;
+ 	static constexpr unsigned ROM_ROW_BYTES = SLOT_ROW_BYTES + 6;
+ 	static constexpr unsigned MAX_ROWS = 65536;
++	static constexpr unsigned MAX_PSG = 1024;
+ 	struct Fence {
+ 		int frame = -1;
+ 		uint64_t ordinal = 0, tick = 0, epoch = 0;
+@@ -33,7 +36,7 @@ public:
+ 		resetReady = savedReady = false;
+ 		clear();
+ 		last = {};
+-		ordinal = 0;
++		ordinal = psgCount = lastPsgCount = 0;
+ 		if (nextEpoch < std::numeric_limits<uint64_t>::max()) ++nextEpoch;
+ 		epoch = nextEpoch;
+ 	}
+@@ -88,10 +91,12 @@ public:
+ 	}
+ 	void fence(int frame, uint64_t tick) {
+ 		last = {frame, ordinal, tick, epoch};
++		lastPsgCount = psgCount;
+ 		if (state == State::ARMED) {
+ 			bool valid = frame > 0 && opening.frame == frame - 1 && opening.epoch == epoch &&
+ 			             tick >= opening.tick && ordinal >= opening.ordinal &&
+ 			             ordinal - opening.ordinal == rows.size();
++			if (psgArmed && !psgRows.empty() && psgRows.back().tick > tick) valid = false;
+ 			state = valid && (!savedArmed || !rows.empty()) ? State::SEALED : State::FAILED;
+ 			closing = last;
+ 		}
+@@ -153,7 +158,89 @@ private:
+ 		return opening.text();
+ 	}
+ public:
++	// A debugger PSG register read can reach readA(), too. Only a guest read
++	// made by READ_PORT and dispatched through MSXPSG::readIO owns an entry.
++	enum class PsgAddressMode : uint8_t { Immediate, Register, Block };
++	template<typename ReadIO>
++	uint8_t withPsgBusRead(uint16_t address, uint64_t tick, PsgAddressMode mode, ReadIO readIO) {
++		PsgBus bus{address, tick, mode};
++		ScopedAssign owner(currentPsgBus, &bus);
++		uint8_t result = readIO();
++		if (bus.recorded) {
++			if (state != State::ARMED || psgRows.empty() || result != psgRows.back().response) {
++				state = State::FAILED;
++			}
++		}
++		return result;
++	}
++
++	uint8_t psgInput(uint16_t address, uint64_t tick, unsigned port, uint8_t pins, uint8_t overlay) {
++		const auto natural = uint8_t(pins | overlay);
++		if (!currentPsgBus || currentPsgBus->address != address || currentPsgBus->tick != tick) return natural;
++		if (psgCount == std::numeric_limits<uint64_t>::max()) {
++			if (psgArmed) state = State::FAILED;
++			return natural;
++		}
++		const uint64_t sequence = psgCount++;
++		if (!psgArmed) return natural;
++		size_t index = psgRows.size();
++		if (state != State::ARMED || rows.empty() || pendingByte || currentPsgBus->recorded ||
++		    ordinal <= opening.ordinal || tick < opening.tick || index >= psgBound) {
++			state = State::FAILED;
++			return natural;
++		}
++		if (psgReplay && (index >= psgPlan.size() || unsigned(psgPlan[index] >> 6) != port)) {
++			psgPlanFailed = true;
++			state = State::FAILED;
++			return natural;
++		}
++		uint8_t supplied = psgReplay ? uint8_t(psgPlan[index] & 63) : uint8_t(pins & 63);
++		uint8_t fixed = uint8_t((pins & 0xc0) | overlay);
++		uint8_t response = supplied | fixed;
++		psgRows.push_back({sequence, ordinal - 1, tick, address, uint8_t(port), pins, supplied, fixed, response, currentPsgBus->mode});
++		currentPsgBus->recorded = true;
++		return response;
++	}
++
++	uint64_t psgFenceCount() const { return lastPsgCount; }
++	std::string armPsg(unsigned bound, bool replay, std::vector<uint8_t> plan) {
++		if (state != State::ARMED || psgArmed || ordinal != opening.ordinal || !rows.empty() ||
++		    psgCount != lastPsgCount || !bound || bound > MAX_PSG || plan.size() > MAX_PSG ||
++		    psgCount == std::numeric_limits<uint64_t>::max()) {
++			throw CommandException("PSG capture needs a fresh Z80 opening with an unchanged read count");
++		}
++		psgRows.reserve(bound);
++		psgOpening = psgCount;
++		psgBound = bound;
++		psgReplay = replay;
++		psgPlan = std::move(plan);
++		psgArmed = true;
++		return std::to_string(psgOpening);
++	}
++	std::string finishPsg(bool final) const {
++		if (state != State::SEALED || pendingByte || !psgArmed || lastPsgCount != psgCount ||
++		    psgCount - psgOpening != psgRows.size() || (final && psgReplay && psgPlan.size() != psgRows.size())) {
++			throw CommandException("PSG interval incomplete or replay plan differs");
++		}
++		return std::to_string(psgOpening) + " " + std::to_string(psgCount) + " " +
++		       std::to_string(psgReplay ? psgPlan.size() - psgRows.size() : 0);
++	}
++	std::string partPsg(int offset, int count) const {
++		(void)finishPsg(false);
++		if (offset < 0 || count < 1 || count > 128 || size_t(offset) > psgRows.size() ||
++		    size_t(count) > psgRows.size() - size_t(offset)) throw CommandException("invalid PSG row range");
++		std::string result;
++		for (const auto& r : std::span(psgRows).subspan(size_t(offset), size_t(count))) {
++			result += std::to_string(r.sequence) + " " + std::to_string(r.owner) + " " +
++			          std::to_string(r.tick) + " " + std::to_string(r.address) + " " +
++			          std::to_string(r.port) + " " + std::to_string(r.pins) + " " +
++			          std::to_string(r.supplied) + " " + std::to_string(r.fixed) + " " +
++			          std::to_string(r.response) + " " + std::to_string(uint8_t(r.mode)) + "\n";
++		}
++		return result;
++	}
+ 	std::string finish() const {
++		if (psgPlanFailed) throw CommandException("PSG replay selector or count differs");
+ 		if (state != State::SEALED || pendingByte)
+ 			throw CommandException("Z80 trace incomplete or record bound exceeded");
+ 		return closing.text() + " " + std::to_string(rows.size());
+@@ -178,6 +265,9 @@ public:
+ 	}
+ 	void clear() {
+ 		rows.clear();
++		psgArmed = psgPlanFailed = false;
++		psgRows.clear();
++		psgPlan.clear();
+ 		savedArmed = false;
+ 		romBase = 0;
+ 		pendingByte = false;
+@@ -195,6 +285,24 @@ private:
+ 	uint64_t resetTick = 0, savedTick = 0;
+ 	uint16_t savedPC = 0;
+ 	bool savedReady = false, savedArmed = false;
++	struct PsgBus {
++		uint16_t address;
++		uint64_t tick;
++		PsgAddressMode mode;
++		bool recorded = false;
++	};
++	struct PsgRow {
++		uint64_t sequence, owner, tick;
++		uint16_t address;
++		uint8_t port, pins, supplied, fixed, response;
++		PsgAddressMode mode;
++	};
++	PsgBus* currentPsgBus = nullptr;
++	uint64_t psgCount = 0, lastPsgCount = 0, psgOpening = 0;
++	unsigned psgBound = 0;
++	bool psgArmed = false, psgReplay = false, psgPlanFailed = false;
++	std::vector<PsgRow> psgRows;
++	std::vector<uint8_t> psgPlan;
+ 	uint8_t romMapper = 0;
+ 	uintptr_t romBase = 0;
+ 	size_t rawSize = 0, totalSize = 0;
+diff --git a/src/cpu/MSXCPU.cc b/src/cpu/MSXCPU.cc
+index c683b0af36d03682d534427ce6bb5426e83a65b6..d60de7cc09516c4584c68d9d6e9cf095465add80 100644
+--- a/src/cpu/MSXCPU.cc
++++ b/src/cpu/MSXCPU.cc
+@@ -378,6 +378,12 @@ void MSXCPU::emucapVdpFence(int frame)
+ 	if (!r800) z80->emucapTrace.fence(frame, z80->getCurrentTime().toUint64());
+ }
+ 
++uint8_t MSXCPU::emucapPsgInput(uint16_t address, EmuTime time, unsigned port, uint8_t pins, uint8_t overlay)
++{
++	if (r800) return pins | overlay;
++	return z80->emucapTrace.psgInput(address, time.toUint64(), port, pins, overlay);
++}
++
+ MSXCPU::TraceInfoTopic::TraceInfoTopic(InfoCommand& info)
+ 	: InfoTopic(info, "emucap_z80_trace") {}
+ 
+@@ -392,6 +398,28 @@ void MSXCPU::TraceInfoTopic::execute(std::span<const TclObject> tokens, TclObjec
+ 	if (cpu.r800) throw CommandException("Z80-only machine required");
+ 	auto& trace = cpu.z80->emucapTrace;
+ 	auto now = cpu.z80->getCurrentTime().toUint64();
++	if (tokens.size() >= 5 && tokens[2] == "psg_arm") {
++		auto bound = tokens[3].getOptionalInt();
++		bool replay = tokens[4] == "replay";
++		if (!bound || *bound < 1 || *bound > int(EmucapZ80Trace::MAX_PSG) ||
++		    (!replay && (tokens[4] != "observe" || tokens.size() != 5)) ||
++		    tokens.size() - 5 > EmucapZ80Trace::MAX_PSG) throw CommandException("invalid PSG capture or plan");
++		std::vector<uint8_t> plan;
++		for (const auto& token : tokens.subspan(5)) {
++			auto word = token.getOptionalInt();
++			if (!word || *word < 0 || *word > 127) throw CommandException("expected connector and six active-low pins");
++			plan.push_back(uint8_t(*word));
++		}
++		result = trace.armPsg(unsigned(*bound), replay, std::move(plan));
++		return;
++	}
++	if (tokens.size() == 4 && tokens[2] == "psg_finish" && (tokens[3] == "more" || tokens[3] == "final")) {
++		result = trace.finishPsg(tokens[3] == "final"); return;
++	}
++	if (tokens.size() == 5 && tokens[2] == "psg_part") {
++		auto x = tokens[3].getOptionalInt(), n = tokens[4].getOptionalInt();
++		if (x && n) { result = trace.partPsg(*x, *n); return; }
++	}
+ 	if ((tokens.size() == 3 && tokens[2] == "saved_position") ||
+ 	    (tokens.size() == 5 && tokens[2] == "start_saved")) {
+ 		auto* vdp = dynamic_cast<VDP*>(cpu.motherboard.findDevice("VDP"));
+@@ -437,6 +465,7 @@ void MSXCPU::TraceInfoTopic::execute(std::span<const TclObject> tokens, TclObjec
+ 		throw CommandException("invalid raw cartridge source or range");
+ 	}
+ 	if (tokens.size() == 3) {
++		if (tokens[2] == "psg_position") { (void)trace.position(now); result = std::to_string(trace.psgFenceCount()); return; }
+ 		if (tokens[2] == "reset_position") { result = trace.resetPosition(now).text(); return; }
+ 		if (tokens[2] == "position") { result = trace.position(now).text(); return; }
+ 		if (tokens[2] == "finish") { result = trace.finish(); return; }
+diff --git a/src/cpu/MSXCPU.hh b/src/cpu/MSXCPU.hh
+index fd221c4dc477580d453e53862b53a8791ce3de2e..997c248c5f2ecb5787bc7b6541128d6995002076 100644
+--- a/src/cpu/MSXCPU.hh
++++ b/src/cpu/MSXCPU.hh
+@@ -137,6 +137,7 @@ public:
+ 
+ 	void setInterface(MSXCPUInterface* interface);
+ 	void emucapVdpFence(int frame);
++	uint8_t emucapPsgInput(uint16_t address, EmuTime time, unsigned port, uint8_t pins, uint8_t overlay);
+ 
+ 	/** (un)pause CPU. During pause the CPU executes NOP instructions
+ 	  * continuously (just like during HALT). Used by turbor hw pause. */
+diff --git a/src/sound/AY8910.cc b/src/sound/AY8910.cc
+index 71568138e699cffb04b03a74377419789951a615..ffc56a4d97bc5ca806ea32c824c1f287b9f82b86 100644
+--- a/src/sound/AY8910.cc
++++ b/src/sound/AY8910.cc
+@@ -532,13 +532,13 @@ void AY8910::reset(EmuTime time)
+ }
+ 
+ 
+-uint8_t AY8910::readRegister(unsigned reg, EmuTime time)
++uint8_t AY8910::readRegister(unsigned reg, EmuTime time, std::optional<uint16_t> ioPort)
+ {
+ 	if (reg >= 16) return 255;
+ 	switch (reg) {
+ 	case AY_PORTA:
+ 		if (!(regs[AY_ENABLE] & PORT_A_DIRECTION)) { // input
+-			regs[reg] = periphery.readA(time);
++			regs[reg] = ioPort ? periphery.readAForIO(*ioPort, time) : periphery.readA(time);
+ 		}
+ 		break;
+ 	case AY_PORTB:
+diff --git a/src/sound/AY8910.hh b/src/sound/AY8910.hh
+index c873ac92c3243ced0eadf1c4396e833247c73a52..c9b18bc6c606f86dd1f8e875f7256a6d72721ff3 100644
+--- a/src/sound/AY8910.hh
++++ b/src/sound/AY8910.hh
+@@ -8,6 +8,7 @@
+ 
+ #include <array>
+ #include <cstdint>
++#include <optional>
+ 
+ namespace openmsx {
+ 
+@@ -32,7 +33,7 @@ public:
+ 	       float frequency = 3579545.0f / 2.0f);
+ 	~AY8910();
+ 
+-	[[nodiscard]] uint8_t readRegister(unsigned reg, EmuTime time);
++	[[nodiscard]] uint8_t readRegister(unsigned reg, EmuTime time, std::optional<uint16_t> ioPort = {});
+ 	[[nodiscard]] uint8_t peekRegister(unsigned reg, EmuTime time) const;
+ 	void writeRegister(unsigned reg, uint8_t value, EmuTime time);
+ 	void reset(EmuTime time);
+diff --git a/src/sound/AY8910Periphery.hh b/src/sound/AY8910Periphery.hh
+index b30f4ea7b0356d250879b87edd401e340f30f620..3a1d2c3525cd090066a1096c9197a061bf1b12be 100644
+--- a/src/sound/AY8910Periphery.hh
++++ b/src/sound/AY8910Periphery.hh
+@@ -26,6 +26,7 @@ public:
+ 	[[nodiscard]] virtual uint8_t readA(EmuTime /*time*/) {
+ 		return 0xff;
+ 	}
++	virtual uint8_t readAForIO(uint16_t /*port*/, EmuTime time) { return readA(time); }
+ 
+ 	/** Similar to readA, but reads port B. */
+ 	[[nodiscard]] virtual uint8_t readB(EmuTime /*time*/) {
+diff --git a/src/sound/MSXPSG.cc b/src/sound/MSXPSG.cc
+index c9c9bfb541071a9de47d03b91a22f9cdbbc8062b..8efc4a0fde2154acbf8535461e30e131c9800883 100644
+--- a/src/sound/MSXPSG.cc
++++ b/src/sound/MSXPSG.cc
+@@ -4,6 +4,7 @@
+ #include "GlobalSettings.hh"
+ #include "JoystickPort.hh"
+ #include "LedStatus.hh"
++#include "MSXCPU.hh"
+ #include "MSXMotherBoard.hh"
+ #include "RenShaTurbo.hh"
+ #include "serialize.hh"
+@@ -79,7 +80,7 @@ byte MSXPSG::readIO(uint16_t port, EmuTime time)
+ {
+ 	switch (port & 0x03) {
+ 	case 2:
+-		return ay8910.readRegister(registerLatch, time);
++		return ay8910.readRegister(registerLatch, time, port);
+ 	default:
+ 		// nothing for 0, 1 and 3
+ 		return 0xFF;
+@@ -107,8 +108,18 @@ void MSXPSG::writeIO(uint16_t port, byte value, EmuTime time)
+ // AY8910Periphery
+ byte MSXPSG::readA(EmuTime time)
+ {
+-	byte joystick = ports[selectedPort]->read(time) |
+-	                ((renShaTurbo.getSignal(time)) ? 0x10 : 0x00);
++	return joystickInputs(time, {});
++}
++
++byte MSXPSG::readAForIO(uint16_t port, EmuTime time)
++{
++	return joystickInputs(time, port);
++}
++
++byte MSXPSG::joystickInputs(EmuTime time, std::optional<uint16_t> ioPort)
++{
++	byte joystick = ports[selectedPort]->read(time);
++	byte turboInput = renShaTurbo.getSignal(time) ? 0x10 : 0;
+ 
+ #if 0
+ 	This breaks NinjaTap test programs.
+@@ -121,7 +132,11 @@ byte MSXPSG::readA(EmuTime time)
+ #endif
+ 
+ 	byte cassetteInput = cassette.cassetteIn(time) ? 0x80 : 0x00;
+-	return joystick | keyLayout | cassetteInput;
++	byte overlay = turboInput | keyLayout | cassetteInput;
++	if (ioPort) {
++		return getMotherBoard().getCPU().emucapPsgInput(*ioPort, time, selectedPort, joystick, overlay);
++	}
++	return joystick | overlay;
+ }
+ 
+ void MSXPSG::writeB(byte value, EmuTime time)
+diff --git a/src/sound/MSXPSG.hh b/src/sound/MSXPSG.hh
+index 5fdcd98f1abef0a260984cd7d52e68901b910b72..abed576cff1239c345eb41fc367287c8618e90a6 100644
+--- a/src/sound/MSXPSG.hh
++++ b/src/sound/MSXPSG.hh
+@@ -34,6 +34,8 @@ public:
+ private:
+ 	// AY8910Periphery: port A input, port B output
+ 	[[nodiscard]] byte readA(EmuTime time) override;
++	byte readAForIO(uint16_t port, EmuTime time) override;
++	byte joystickInputs(EmuTime time, std::optional<uint16_t> ioPort);
+ 	void writeB(byte value, EmuTime time) override;
+ 	uint8_t adjustDirectionBits(uint8_t reg7) override;
+ 

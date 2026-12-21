@@ -98,6 +98,7 @@ fn retryable(error: &io::Error) -> bool {
 impl Candidate {
     fn new(stream: TcpStream, role: Role) -> io::Result<Self> {
         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        stream.set_nodelay(true)?;
         stream.set_nonblocking(true)?;
         let (stage, output) = match role {
             Role::Producer => {

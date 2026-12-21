@@ -1,0 +1,191 @@
+diff --git a/desmume/src/MMU.cpp b/desmume/src/MMU.cpp
+index 7f48540..c45265f 100644
+--- a/desmume/src/MMU.cpp
++++ b/desmume/src/MMU.cpp
+@@ -1689,6 +1689,10 @@ static void validateIF_arm9()
+ {
+ }
+ 
++#ifdef GDB_STUB
++void emucap_dma_irq_ack(unsigned cpu,u32 before,u32 after);
++void emucap_dma_irq_stop(unsigned cpu,unsigned channel,bool irq,u32 before,u32 after);
++#endif
+ template<int PROCNUM> static void REG_IF_WriteByte(u32 addr, u8 val)
+ {
+ 	//the following bits are generated from logic and should not be affected here
+@@ -1707,7 +1711,14 @@ template<int PROCNUM> static void REG_IF_WriteByte(u32 addr, u8 val)
+ 	//ZERO 01-dec-2010 : I am no longer sure this approach is correct.. it proved to be wrong for IPC fifo.......
+ 	//it seems as if IF bits should always be cached (only the user can clear them)
+ 	
+-	MMU.reg_IF_bits[PROCNUM] &= (~(((u32)val)<<(addr<<3)));
++#ifdef GDB_STUB
++    const u32 before = MMU.reg_IF_bits[PROCNUM];
++#endif
++    MMU.reg_IF_bits[PROCNUM] &= (~(((u32)val)<<(addr<<3)));
++#ifdef GDB_STUB
++    if ((before ^ MMU.reg_IF_bits[PROCNUM]) & 0x0f00)
++        emucap_dma_irq_ack(PROCNUM,before,MMU.reg_IF_bits[PROCNUM]);
++#endif
+ 	NDS_Reschedule();
+ }
+ 
+@@ -2439,9 +2450,15 @@ void DmaController::doStop()
+ 	//if(procnum==0) printf("%08lld stop type %d dma#%d\n",nds_timer,startmode,chan);
+ 	running = FALSE;
+ 	if(!repeatMode) enable = FALSE;
+-	if(irq) {
+-		NDS_makeIrq(procnum,IRQ_BIT_DMA_0+chan);
+-	}
++#ifdef GDB_STUB
++    const u32 before = MMU.reg_IF_bits[procnum];
++#endif
++    if(irq) {
++        NDS_makeIrq(procnum,IRQ_BIT_DMA_0+chan);
++    }
++#ifdef GDB_STUB
++    emucap_dma_irq_stop(procnum,chan,irq,before,MMU.reg_IF_bits[procnum]);
++#endif
+ }
+ 
+ 
+diff --git a/desmume/src/gdbstub/EmucapDispatch.h b/desmume/src/gdbstub/EmucapDispatch.h
+index 303bafd..cd17dbf 100644
+--- a/desmume/src/gdbstub/EmucapDispatch.h
++++ b/desmume/src/gdbstub/EmucapDispatch.h
+@@ -28,6 +28,7 @@ static bool emucap_fenced, emucap_trace_lost, emucap_trace_closed;
+ static unsigned emucap_mask, emucap_trace_limit, emucap_trace_size;
+ static std::deque<std::array<u8, 220>> emucap_trace_rows[2];
+ 
++static void emucap_clear_dma_irq_archive();
+ static void emucap_clear_dma_archive();
+ static void emucap_clear_irq_archive();
+ 
+@@ -110,6 +111,7 @@ static std::string emucap_trace_command(const char *command, bool parked, bool i
+   if (!strcmp(command, "Version")) return interpreter ? "NDT1" : "NONE";
+   if (!parked || !interpreter) return "OFF_FENCE";
+   if (!strcmp(command, "Clear")) {
++    emucap_clear_dma_irq_archive();
+     emucap_clear_dma_archive();
+     emucap_clear_irq_archive();
+     for (auto &rows : emucap_trace_rows) rows.clear();
+diff --git a/desmume/src/gdbstub/EmucapDmaIrq.h b/desmume/src/gdbstub/EmucapDmaIrq.h
+new file mode 100644
+index 0000000..c6f1af0
+--- /dev/null
++++ b/desmume/src/gdbstub/EmucapDmaIrq.h
+@@ -0,0 +1,69 @@
++// A continuous counter for DMA stops, W1C changes to DMA IF bits, and actual
++// scheduler IRQ entries. A zero source means no uniquely attributable edge.
++static u64 life_epoch, life_count, life_first, life_limit, life_source[2][4];
++static std::deque<std::array<u64,20>> life_rows;
++static void emucap_clear_dma_irq_archive() { life_limit=0; life_rows.clear(); }
++static void life_sync() {
++  if (life_epoch != emucap_scheduler_epoch) {
++    life_epoch=emucap_scheduler_epoch; life_count=0;
++    memset(life_source,0,sizeof(life_source)); emucap_clear_dma_irq_archive();
++  }
++}
++static void life_append(unsigned cpu,unsigned kind,unsigned channel,bool irq,
++                        u32 before,u32 after,u32 ie,u32 ime,u64 link,
++                        u64 tick,u32 vector,u32 opcode,u32 pc,u32 cpsr) {
++  if (life_count==UINT64_MAX) { if(life_limit) emucap_trace_lost=true; return; }
++  const u64 seq=life_count++;
++  if (!life_limit || emucap_trace_closed || emucap_trace_lost) return;
++  if (life_rows.size() >= life_limit || life_epoch!=emucap_open.epoch) {emucap_trace_lost=true;return;}
++  emucap_dma_sync();
++  life_rows.push_back({{seq, emucap_global_ordinal,emucap_cpu_ordinals[0],emucap_cpu_ordinals[1],
++    nds_timer,cpu,kind,channel,irq,before,after,ie,ime,link,tick,vector,opcode,dma_count,pc,cpsr}});
++}
++void emucap_dma_irq_stop(unsigned cpu,unsigned channel,bool irq,u32 before,u32 after) {
++  life_sync();
++  const u32 bit=1u<<(8+channel);
++  if (irq) life_source[cpu][channel]=(before&bit) || life_count==UINT64_MAX ? 0 : life_count+1;
++  life_append(cpu,0,channel,irq,before,after,MMU.reg_IE[cpu],MMU.reg_IME[cpu],0,0,0,0,0,0);
++}
++void emucap_dma_irq_ack(unsigned cpu,u32 before,u32 after) {
++  life_sync();
++  for(unsigned i=0;i<4;i++) if((before^after)&(1u<<(8+i))) life_source[cpu][i]=0;
++  life_append(cpu,1,4,false,before,after,MMU.reg_IE[cpu],MMU.reg_IME[cpu],0,0,0,0,0,0);
++}
++static void emucap_dma_irq_accept(unsigned cpu,u32 pc,u32 cpsr,u32 pending,u32 ie,u32 ime,const armcpu_t &core) {
++  life_sync();
++  u64 link=0; const u32 mask=pending & ie;
++  for(unsigned i=0;i<4;i++) if(mask==(1u<<(8+i))) link=life_source[cpu][i];
++  life_append(cpu,2,4,false,pending,pending,ie,ime,link,cpu==0?nds_arm9_timer:nds_arm7_timer,core.instruct_adr,core.instruction,pc,cpsr);
++}
++static std::string emucap_dma_irq_command(const char* cmd,bool parked,bool interpreter) {
++  if (!strcmp(cmd,"Version")) return interpreter ? "NDIRQ1" : "NONE";
++  if (!parked || !interpreter) return "OFF_FENCE";
++  life_sync();
++  if (!strcmp(cmd,"Cursor")) return std::to_string(life_epoch)+" "+std::to_string(life_count);
++  if (!strncmp(cmd,"Start:",6)) {
++    const char* args = cmd + 6;
++    u64 frame, instructions, limit;
++    if (!emucap_read_decimal(args,frame,',') || !emucap_read_decimal(args,instructions,',') ||
++        !emucap_read_decimal(args,limit,0) || !limit || limit > 65536 || life_count == UINT64_MAX) return "BAD_ARGS";
++    const std::string start = "Start:"+std::to_string(frame)+",3,"+std::to_string(instructions);
++    const auto pos = emucap_trace_command(start.c_str(), parked, interpreter);
++    if (!emucap_mask || pos != emucap_position_string()) return pos;
++    life_first = life_count; life_limit = limit; life_rows.clear();
++    return pos + " " + std::to_string(life_first);
++  }
++  if (!life_limit || !emucap_fenced || !emucap_trace_closed || emucap_trace_lost ||
++      life_epoch != emucap_open.epoch || life_count - life_first != life_rows.size()) return "TRACE_LOST";
++  if (!strcmp(cmd,"Finish")) return std::to_string(life_epoch)+" "+std::to_string(life_first)+" "+std::to_string(life_count);
++  if (strncmp(cmd,"Read:",5)) return "BAD_ARGS";
++  const char* args = cmd+5;
++  u64 epoch, index, count;
++  if (!emucap_read_decimal(args,epoch,',') || !emucap_read_decimal(args,index,',') ||
++      !emucap_read_decimal(args,count,0) || epoch != life_epoch || index < life_first ||
++      index > life_count || !count || count > 128 || count > life_count-index) return "BAD_ARGS";
++  std::string out;
++  for (u64 i=index; i<index+count; ++i)
++    for (u64 value : life_rows[i-life_first]) { if (!out.empty()) out += ' '; out += std::to_string(value); }
++  return out;
++}
+diff --git a/desmume/src/gdbstub/EmucapIrq.h b/desmume/src/gdbstub/EmucapIrq.h
+index 826344d..a170ca1 100644
+--- a/desmume/src/gdbstub/EmucapIrq.h
++++ b/desmume/src/gdbstub/EmucapIrq.h
+@@ -39,6 +39,7 @@ static void emucap_append_irq(const EmucapIrqTransition &row) {
+ void emucap_irq_taken(unsigned cpu, unsigned pc, unsigned cpsr,
+                       unsigned pending, unsigned enabled, unsigned ime) {
+   const armcpu_t &core = cpu == 0 ? NDS_ARM9 : NDS_ARM7;
++  emucap_dma_irq_accept(cpu, pc, cpsr, pending, enabled, ime, core);
+   emucap_append_irq({cpu, 0, emucap_global_ordinal, emucap_cpu_ordinals[cpu],
+     cpu == 0 ? nds_arm9_timer : nds_arm7_timer, pc, core.instruct_adr, core.instruction,
+     cpsr, core.CPSR.val, core.SPSR.val, core.R[14], pending, enabled, ime});
+diff --git a/desmume/src/gdbstub/gdbstub.cpp b/desmume/src/gdbstub/gdbstub.cpp
+index 1655df7..bc947f4 100644
+--- a/desmume/src/gdbstub/gdbstub.cpp
++++ b/desmume/src/gdbstub/gdbstub.cpp
+@@ -82,8 +82,9 @@ struct EmucapDecoderInput {
+ static EmucapDecoderInput emucap_decoder_input[2];
+ static char emucap_instruction_stop[2][256];
+ #include "EmucapKeyReads.h"
+-#include "EmucapIrq.h"
+ #include "EmucapDma.h"
++#include "EmucapDmaIrq.h"
++#include "EmucapIrq.h"
+ void emucap_gdbstub_decoder_done(unsigned cpu) {
+   emucap_irq_decode_done(cpu);
+   key_executing[cpu] = false;
+@@ -220,6 +221,7 @@ static bool emucap_running_safe_packet(const uint8_t *packet) {
+   if (strcmp((const char *)packet, "qEmucap,savedVersion") == 0 ||
+       strcmp((const char *)packet, "qEmucap,keysPlanVersion") == 0 ||
+       strcmp((const char *)packet, "qEmucap,irqArchiveVersion") == 0) return true;
++  if (strcmp((const char *)packet, "qEmucap,dmaIrqVersion") == 0) return true;
+   if (strcmp((const char *)packet, "qEmucap,dmaVersion") == 0) return true;
+   if (strcmp((const char *)packet, "qEmucap,irqVersion") == 0) return true;
+   if (strcmp((const char *)packet, "qEmucap,keysVersion") == 0) return true;
+@@ -1461,6 +1463,10 @@ processPacket_gdb( SOCKET_TYPE sock, const uint8_t *packet,
+           emucap_shared_halt_verified() ? "parked" : "running",
+           (unsigned long long)emucap_vblank_clock.load());
+     }
++    else if (!strncmp((const char *)packet, "qEmucap,dmaIrq", 14)) {
++      emucap_big_reply = emucap_dma_irq_command((const char *)packet + 14, emucap_shared_halt_verified(), emucap_interpreter_active());
++      emucap_have_big_reply = true; send_reply = 0;
++    }
+     else if (!strncmp((const char *)packet, "qEmucap,dma", 11)) {
+       emucap_big_reply = emucap_dma_command((const char *)packet + 11, emucap_shared_halt_verified(), emucap_interpreter_active());
+       emucap_have_big_reply = true; send_reply = 0;

@@ -76,6 +76,9 @@ $pythonDirectory = Split-Path -Parent $python
 $env:Path = "$pythonDirectory;$cmakeDirectory;$ninjaDirectory;$gitDirectory;$env:Path"
 $toolchain = Join-Path $PSScriptRoot 'windows-x64.cmake'
 $env:CMAKE_TOOLCHAIN_FILE = $toolchain
+# Apply the same source and PDB path policy to Qt and the emulator.
+$env:CL = ($env:CL + ' /FC /d1trimfile:"' + $Source + '"').Trim()
+$env:LINK = ($env:LINK + ' /PDBALTPATH:%_PDB%').Trim()
 $dependencies = Join-Path $Source "deps"
 $dependencyScript = Join-Path $Source ".github/workflows/scripts/windows/build-dependencies.bat"
 $batchText = [IO.File]::ReadAllText($dependencyScript)

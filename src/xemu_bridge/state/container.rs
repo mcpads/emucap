@@ -72,6 +72,24 @@ impl Default for StateControllerTopology {
     }
 }
 
+/// Native NV2A stop and the next TCG dispatch at that exact stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SavedVblank {
+    pub(super) frame: u64,
+    pub(super) epoch: u64,
+    pub(super) next_ordinal: u64,
+    pub(super) tcg_icount: u64,
+}
+
+impl SavedVblank {
+    pub(super) fn matches_position(self, observed: Self) -> bool {
+        observed.frame == self.frame
+            && observed.next_ordinal == self.next_ordinal
+            && observed.tcg_icount == self.tcg_icount
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct XemuStateContainer {
@@ -83,6 +101,30 @@ pub(super) struct XemuStateContainer {
     pub(super) storage: StateStorage,
     pub(super) media: Option<StateFileIdentity>,
     controller: StateControllerTopology,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) vblank: Option<SavedVblank>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) execution: Option<super::image::Execution>,
+}
+
+impl XemuStateContainer {
+    pub(super) fn has_managed_controller(&self) -> bool {
+        self.controller == StateControllerTopology::default()
+    }
+
+    pub(super) fn checked_eeprom(&self) -> XemuResult<Vec<u8>> {
+        let eeprom = hex::decode(&self.storage.eeprom_hex).map_err(|_| {
+            XemuBridgeError::BadParams("Xbox state contains invalid EEPROM bytes".into())
+        })?;
+        if eeprom.len() != EEPROM_BYTES
+            || hex::encode(Sha256::digest(&eeprom)) != self.storage.eeprom_sha256
+        {
+            return Err(XemuBridgeError::BadParams(
+                "Xbox state EEPROM length or digest is invalid".into(),
+            ));
+        }
+        Ok(eeprom)
+    }
 }
 
 impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
@@ -146,6 +188,7 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
         layout: &BlockLayout,
         media: Option<StateFileIdentity>,
         eeprom: &[u8],
+        vblank: Option<SavedVblank>,
     ) -> XemuResult<XemuStateContainer> {
         Ok(XemuStateContainer {
             format: STATE_FORMAT.into(),
@@ -169,6 +212,13 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
             },
             media,
             controller: StateControllerTopology::default(),
+            vblank,
+            execution: self.recording_runtime_images.as_ref().map(|images| {
+                super::image::Execution {
+                    clock_profile: self.state_environment.clock_profile.clone(),
+                    runtime_images_sha256: images.clone(),
+                }
+            }),
         })
     }
 
@@ -199,7 +249,7 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
         if container.storage.hdd_path != self.state_environment.hdd.display().to_string()
             || container.storage.hdd_node != layout.hdd_node
             || container.storage.eeprom_path != self.state_environment.eeprom.display().to_string()
-            || container.controller != StateControllerTopology::default()
+            || !container.has_managed_controller()
         {
             return Err(XemuBridgeError::BadState(
                 "Xbox state storage or controller topology does not match this generation".into(),
@@ -210,16 +260,7 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
                 "Xbox state contains an invalid internal snapshot identifier".into(),
             ));
         }
-        let eeprom = hex::decode(&container.storage.eeprom_hex).map_err(|_| {
-            XemuBridgeError::BadParams("Xbox state contains invalid EEPROM bytes".into())
-        })?;
-        if eeprom.len() != EEPROM_BYTES
-            || hex::encode(Sha256::digest(&eeprom)) != container.storage.eeprom_sha256
-        {
-            return Err(XemuBridgeError::BadParams(
-                "Xbox state EEPROM length or digest is invalid".into(),
-            ));
-        }
+        let eeprom = container.checked_eeprom()?;
         if self.current_media_identity()? != container.media {
             return Err(XemuBridgeError::BadState(
                 "Xbox state requires the exact disc that was mounted when it was saved; change_media while frozen before retrying"

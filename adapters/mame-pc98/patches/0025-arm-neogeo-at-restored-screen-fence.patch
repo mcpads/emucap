@@ -1,0 +1,153 @@
+diff --git i/src/devices/cpu/m68000/m68000.cpp w/src/devices/cpu/m68000/m68000.cpp
+index 288a77e..9ba4234 100644
+--- i/src/devices/cpu/m68000/m68000.cpp
++++ w/src/devices/cpu/m68000/m68000.cpp
+@@ -146,6 +146,9 @@ u16 m68000_device::get_fc() const noexcept
+ 
+ void m68000_device::execute_run()
+ {
++	// Partial handlers, STOP polls and exception entry may consume cycles
++	// without incrementing the opcode counter.
++	m_emucap_trace.invalidate_restore();
+ 	m_icount -= m_count_before_instruction_step;
+ 	if(m_icount < 0) {
+ 		m_count_before_instruction_step = -m_icount;
+@@ -362,6 +365,7 @@ void m68000_device::device_start()
+ 
+ void m68000_device::state_import(const device_state_entry &entry)
+ {
++	m_emucap_trace.invalidate_restore();
+ 	switch(entry.index()) {
+ 	case STATE_GENPC:
+ 		m_ipc = m_pc;
+diff --git i/src/emu/emucap_cpu_trace.h w/src/emu/emucap_cpu_trace.h
+index 95aa713..bd97910 100644
+--- i/src/emu/emucap_cpu_trace.h
++++ w/src/emu/emucap_cpu_trace.h
+@@ -104,6 +104,24 @@ public:
+ 		return "BAD_TRACE_REQUEST";
+ 	}
+ 
++protected:
++	// Only the 68000 file-restore gate uses this origin. Ordinary position
++	// continues to require a screen callback actually observed in this epoch.
++	std::string restored_origin(bool arm, uint64_t frame, uint64_t tick, uint64_t limit)
++	{
++		if (!m_position_allowed || !m_epoch || m_epoch == max64() || m_ordinal || m_state != IDLE)
++			return "OFF_FENCE";
++		const fence restored{frame, 0, tick, m_epoch, true};
++		if (arm) {
++			if (!limit || limit > MAX_ROWS) return "BAD_TRACE_REQUEST";
++			m_rows.reserve(size_t(limit));
++			m_bound = unsigned(limit);
++			m_start = m_last = restored;
++			m_state = ARMED;
++		}
++		return restored.text();
++	}
++
+ private:
+ 	struct fence {
+ 		uint64_t frame = 0, ordinal = 0, tick = 0, epoch = 0;
+diff --git i/src/emu/emucap_m68k_trace.h w/src/emu/emucap_m68k_trace.h
+index e33068d..e766d93 100644
+--- i/src/emu/emucap_m68k_trace.h
++++ w/src/emu/emucap_m68k_trace.h
+@@ -19,7 +19,30 @@ public:
+ 		return first;
+ 	}
+ 
+-	void new_epoch() { emucap_cpu_trace::new_epoch(); if (joint) joint->new_epoch(); reset_stop_phase(); }
++	void new_epoch() { invalidate_restore(); emucap_cpu_trace::new_epoch(); if (joint) joint->new_epoch(); reset_stop_phase(); }
++	// A mark belongs to a successful, scheduler-quiescent file load, never
++	// to the temporary rollback image used internally by failed loads.
++	void file_restored(uint64_t frame, uint64_t tick)
++	{
++		m_restored = true;
++		m_restored_frame = frame;
++		m_restored_tick = tick;
++	}
++	void invalidate_restore() { m_restored = false; }
++	std::string saved_command(const std::string &cmd, uint64_t arg, uint64_t count,
++	                          uint64_t frame, uint64_t tick)
++	{
++		if (cmd == "savedavailable") return "OK";
++		if (cmd == "savedinvalidate") { invalidate_restore(); return "OK"; }
++		if (!m_restored || frame != m_restored_frame || tick != m_restored_tick)
++			return "OFF_FENCE";
++		const bool arm = cmd == "savedstart";
++		if (!arm && cmd != "savedposition") return "BAD_TRACE_REQUEST";
++		if (arm && arg != frame) return "BAD_TRACE_REQUEST";
++		auto result = restored_origin(arm, frame, tick, count);
++		if (arm && collecting()) invalidate_restore();
++		return result;
++	}
+ 	void dispatch(uint64_t tick, uint32_t pc, uint16_t opcode, uint16_t sr,
+ 	              const uint32_t (&regs)[17], unsigned active_sp)
+ 	{
+@@ -44,5 +67,7 @@ public:
+ 	}
+ 
+ private:
++	bool m_restored = false;
++	uint64_t m_restored_frame = 0, m_restored_tick = 0;
+ 	enum { FRESH, WAITING, UNKNOWN } m_stop = FRESH;
+ };
+diff --git i/src/emu/machine.cpp w/src/emu/machine.cpp
+index 43a5e4d..1494c48 100644
+--- i/src/emu/machine.cpp
++++ w/src/emu/machine.cpp
+@@ -20,6 +20,7 @@
+ #include "emucap_m68k_trace.h"
+ #include "emucap_i386_trace.h"
+ #include "softlist.h"
++#include "screen.h"
+ #include "lzma/C/Sha256.h"
+ #include "fileio.h"
+ #include "http.h"
+@@ -771,8 +772,15 @@ std::string running_machine::state_file_io(bool load, std::string const &filenam
+ 	try { loaded = m_save.read_file(file) == STATERR_NONE; }
+ 	catch (...) { }
+ 	file.close();
+-	if (loaded)
++	if (loaded) {
++		auto *cpu = root_device().subdevice(":maincpu");
++		auto *trace = static_cast<emucap_m68k_trace *>(emucap_m68k_trace::find(cpu));
++		if (trace && !trace->rom_identity.empty()) {
++			if (auto *screen = screen_device_enumerator(root_device()).first())
++				trace->file_restored(screen->frame_number(), cpu->execute().total_cycles());
++		}
+ 		return "completed";
++	}
+ 	try
+ 	{
+ 		if (m_save.read_buffer(previous.data(), previous.size()) == STATERR_NONE)
+diff --git i/src/frontend/mame/luaengine_debug.cpp w/src/frontend/mame/luaengine_debug.cpp
+index 3a20cb8..949a80c 100644
+--- i/src/frontend/mame/luaengine_debug.cpp
++++ w/src/frontend/mame/luaengine_debug.cpp
+@@ -19,6 +19,7 @@
+ #include "debug/textbuf.h"
+ #include "debugger.h"
+ #include "emucap_m68k_trace.h"
++#include "screen.h"
+ #include "emucap_neogeo_z80.h"
+ #include "emucap_i386_trace.h"
+ #include "emucap_media_generation.h"
+@@ -443,6 +444,16 @@ void lua_engine::initialize_debug(sol::table &emu)
+ 		auto *trace = emucap_m68k_trace::find(&debug.device());
+ 		if (!trace) return "UNAVAILABLE";
+ 		if (cmd == "available") return "OK";
++		if (cmd.compare(0, 5, "saved") == 0) {
++			auto &machine = debug.device().machine();
++			if (trace->rom_identity.empty()) return "UNAVAILABLE";
++			auto *screen = screen_device_enumerator(machine.root_device()).first();
++			if (!screen) return "UNAVAILABLE";
++			if (cmd != "savedavailable" && cmd != "savedinvalidate" && !machine.state_io_ready())
++				return "OFF_FENCE";
++			return static_cast<emucap_m68k_trace *>(trace)->saved_command(
++				cmd, arg, count, screen->frame_number(), debug.device().execute().total_cycles());
++		}
+ 		if (cmd == "romidentity") return trace->rom_identity.empty() ? "UNAVAILABLE" : trace->rom_identity;
+ 		return trace->command(cmd, arg, count, debug.device().execute().total_cycles());
+ 	});

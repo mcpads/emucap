@@ -1,0 +1,67 @@
+diff --git a/Common/MemArenaPosix.cpp b/Common/MemArenaPosix.cpp
+index 38598a2d7ee1480b2a7f5497a1195fa10603b471..0ddb883fc125e7c6e6719481b417a55a81a44e3b 100644
+--- a/Common/MemArenaPosix.cpp
++++ b/Common/MemArenaPosix.cpp
+@@ -24,6 +24,7 @@
+ #include <fcntl.h>
+ #include <unistd.h>
+ #include <cerrno>
++#include <cstdlib>
+ #include <cstring>
+ #include <string>
+ 
+@@ -58,7 +59,20 @@ bool MemArena::GrabMemSpace(size_t size) {
+ 	// Try a few times in case multiple instances are started near each other.
+ 	char ram_temp_filename[128]{};
+ 	bool is_shm = false;
+-	for (int i = 0; i < 256; ++i) {
++#if defined(__linux__)
++	const char *stick = std::getenv("EMUCAP_PPSSPP_MEMSTICK");
++	const char *token = std::getenv("EMUCAP_NATIVE_DEBUG_TOKEN");
++	const bool managed = stick && *stick && token && *token;
++#if defined(MFD_CLOEXEC)
++	if (managed) {
++		// Keep alias mappings without charging a small container /dev/shm mount.
++		fd = memfd_create("ppsspp-ram", MFD_CLOEXEC);
++		is_shm = fd >= 0;
++	}
++#endif
++	const bool reserveShm = managed && !is_shm;
++#endif
++	for (int i = 0; !is_shm && i < 256; ++i) {
+ 		snprintf(ram_temp_filename, sizeof(ram_temp_filename), "/ppsspp_%d.ram", i);
+ 		// This opens atomically, so will fail if another process is starting.
+ 		fd = shm_open(ram_temp_filename, O_RDWR | O_CREAT | O_EXCL, mode);
+@@ -73,6 +87,13 @@ bool MemArena::GrabMemSpace(size_t size) {
+ 		}
+ 	}
+ 
++#if defined(__linux__)
++	if (reserveShm && !is_shm) {
++		ERROR_LOG(Log::MemMap, "Could not open private guest RAM: %s", strerror(errno));
++		return false;
++	}
++#endif
++
+ 	// Fall back to old tmpfs behavior.
+ 	if (fd < 0 && File::Exists(Path(tmpfs_location))) {
+ 		fd = open(tmpfs_ram_temp_file.c_str(), O_RDWR | O_CREAT, mode);
+@@ -103,6 +124,18 @@ bool MemArena::GrabMemSpace(size_t size) {
+ 		fd = -1;
+ 		return false;
+ 	}
++#if defined(__linux__)
++	// ftruncate alone can succeed on a full tmpfs. A later save then gets SIGBUS.
++	if (reserveShm) {
++		const int error = posix_fallocate(fd, 0, size);
++		if (error != 0) {
++			ERROR_LOG(Log::MemMap, "Could not reserve %zu bytes for guest RAM: %s", size, strerror(error));
++			close(fd);
++			fd = -1;
++			return false;
++		}
++	}
++#endif
+ #endif
+ 	return true;
+ }

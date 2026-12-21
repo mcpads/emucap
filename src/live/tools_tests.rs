@@ -690,6 +690,14 @@ fn hold_until_stops_on_change() {
             assert_eq!(v["frames"], 2);
             assert_eq!(v["before"], "aa");
             assert_eq!(v["after"], "bb");
+            let advanced: u64 = l
+                .calls
+                .iter()
+                .filter(|(method, _)| method == "step")
+                .map(|(_, params)| params["frames"].as_u64().unwrap())
+                .sum();
+            assert_eq!(advanced, v["frames"].as_u64().unwrap());
+            assert_eq!(l.calls.last().unwrap().1["buttons"], json!([]));
         }
         _ => panic!("Json 기대"),
     }
@@ -738,6 +746,14 @@ fn hold_until_max_frames_when_no_change() {
         ToolOutput::Json(v) => {
             assert_eq!(v["changed"], false);
             assert_eq!(v["frames"], 3);
+            let advanced: u64 = l
+                .calls
+                .iter()
+                .filter(|(method, _)| method == "step")
+                .map(|(_, params)| params["frames"].as_u64().unwrap())
+                .sum();
+            assert_eq!(advanced, 3);
+            assert_eq!(l.calls.last().unwrap().1["buttons"], json!([]));
         }
         _ => panic!("Json 기대"),
     }
@@ -1383,6 +1399,8 @@ fn frozen_save_returns_a_producer_managed_receipt_instead_of_a_caller_digest() {
         event_classes: vec![],
         event_order: None,
         class_accounting: false,
+        poll_replay: None,
+        poll_replay_origins: vec![],
         input_movie: Some(RecordingInputMovieCapability {
             format: INPUT_MOVIE_FORMAT.into(),
             port: 0,
@@ -1469,4 +1487,19 @@ fn frozen_save_returns_a_producer_managed_receipt_instead_of_a_caller_digest() {
         .join(snapshot_id)
         .join("state.bin")
         .is_file());
+}
+
+#[test]
+fn verified_load_rejects_unsupported_or_invalid_digest_without_state_operations() {
+    let mut link = FakeLink::ok(json!({"status": "completed"}));
+    let digest = "a".repeat(64);
+    for (sha, expected) in [(digest.as_str(), "unsupported"), ("0", "bad_params")] {
+        assert!(
+            matches!(load_state_with_digest(&mut link, "/test.state", Some(sha)), Err(LinkError::Emulator{kind,..}) if kind == expected)
+        );
+        assert!(link.last_method.is_none());
+    }
+    load_state_with_digest(&mut link, "/test.state", None).unwrap();
+    assert_eq!(link.last_method.as_deref(), Some("load_state"));
+    assert_eq!(link.last_params, Some(json!({"path":"/test.state"})));
 }

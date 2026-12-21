@@ -16,7 +16,7 @@ support=r'''
 bool g_input_control_unverified=false,g_pacing_control_unverified=false,g_recording=false;
 bool g_renderer_unverified=false,g_failure_active=false;
 std::atomic<bool> g_renderer_failure_pending{false};int g_step_remaining=0;
-namespace EmucapControl {struct InputRequest{};}
+namespace EmucapControl {using Json=json; struct InputRequest{};}
 void handle_abort_recording(long,const std::string&){}
 bool exclude_renderer_writes(long){return true;}
 bool failure_method_allowed(const std::string&){return true;}
@@ -50,10 +50,10 @@ for adapter in ['mednafen','flycast']:
  if adapter=='mednafen':
   start=s.index('void handle_legacy(');end=s.index('  if (method == "hello")',start)
   admission=s[start:end]+effect+'\n } catch(const std::exception&) {}\n}\n'
-  wrapper='void dispatch(const std::string& line){handle_legacy(1,json_str(line,"method"),line,{});}\n'
+  wrapper='void dispatch(const std::string& line){handle_legacy(1,json_str(line,"method"),line,json::parse(line).value("params",json::object()),{});}\n'
  else:
-  start=s.index('void handle(const std::string& line) {');end=s.index('\t\tif (method == "hello")',start)
-  admission=s[start:end]+effect+'\n } catch(const std::exception&) {}\n}\n'
+  start=s.index('void handle(const std::string& line) {');end=s.index('\n',s.index('if (!observation_method(method)) g_boundary_seq++;',start))
+  admission=s[start:end]+'\n try {\n'+effect+'\n } catch(const std::exception&) {}\n}\n'
   wrapper='void dispatch(const std::string& line){handle(line);}\n'
  code=common+support+'\nuint64_t before_effect=0;\n'+classify+batch+admission+wrapper+checks
  with tempfile.TemporaryDirectory() as d:

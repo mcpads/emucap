@@ -16,13 +16,13 @@ pub use build::{
     resolve_binary, resolve_bridge, BuildMetadata, REQUIRED_HOST_API,
 };
 pub use files::{
-    identity_for_regular_file, resolve_firmware, validate_firmware_root, FileIdentity,
-    FirmwareInventory,
+    identity_for_regular_file, resolve_firmware, resolve_firmware_with_snapshot,
+    validate_firmware_root, FileIdentity, FirmwareInventory,
 };
 
 #[cfg(test)]
 use build::lock_value;
-pub(crate) use files::copy_verified;
+pub(crate) use files::{copy_verified, hash_reader, verify_standalone_hdd_header};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedGeneration {
@@ -159,6 +159,8 @@ fn validate_content(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+const SETTINGS_NAME: &str = "xemu.toml";
+
 fn toml_string(path: &Path) -> io::Result<String> {
     serde_json::to_string(&path.to_string_lossy().into_owned())
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
@@ -166,12 +168,13 @@ fn toml_string(path: &Path) -> io::Result<String> {
 
 pub fn prepare_generation(launch: &Launch<'_>) -> io::Result<PreparedGeneration> {
     let runtime_home = super::emu_generation_dir("xemu", launch.port, launch.runtime)?;
-    prepare_generation_in_home(launch, runtime_home)
+    prepare_generation_in_home(launch, runtime_home, false)
 }
 
 fn prepare_generation_in_home(
     launch: &Launch<'_>,
     runtime_home: PathBuf,
+    recording: bool,
 ) -> io::Result<PreparedGeneration> {
     let candidate = std::env::var("EMUCAP_XEMU_QUALIFICATION_SHIFT")
         .map(Some)
@@ -213,22 +216,30 @@ fn prepare_generation_in_home(
         &hdd,
         &launch.firmware.hdd_template_identity,
     )?;
+    if recording {
+        files::verify_standalone_hdd(&hdd)?;
+    }
     if let (Some(source), Some(identity)) = (
         launch.firmware.eeprom_template.as_deref(),
         launch.firmware.eeprom_template_identity.as_ref(),
     ) {
         copy_verified(source, &eeprom, identity)?;
     }
-    let settings = runtime_home.join("xemu.toml");
+    let settings = runtime_home.join(SETTINGS_NAME);
     let log = runtime_home.join("xemu.log");
     let volume_limit = if launch.sound { 1.0 } else { 0.0 };
-    let config = format!(
+    let mut config = format!(
         "[general]\nshow_welcome = false\n\n[general.updates]\ncheck = false\n\n[audio]\nvolume_limit = {volume_limit:.1}\n\n[input.bindings]\nport1 = \"keyboard\"\n\n[sys.files]\nbootrom_path = {}\nflashrom_path = {}\neeprom_path = {}\nhdd_path = {}\n",
         toml_string(&mcpx)?,
         toml_string(&flash)?,
         toml_string(&eeprom)?,
         toml_string(&hdd)?,
     );
+    // The Windows entry point reads narrow argv. TOML preserves UTF-8
+    // and gives query-block the same absolute disc path as the bridge.
+    if cfg!(windows) {
+        config.push_str(&format!("dvd_path = {}\n", toml_string(&dvd)?));
+    }
     crate::private_fs::write_private_file(&settings, config.as_bytes())?;
     for path in [&mcpx, &flash, &dvd] {
         let mut permissions = fs::metadata(path)?.permissions();
@@ -275,18 +286,43 @@ fn reserve_backend_ports() -> io::Result<BackendPorts> {
     })
 }
 
+pub const INSTRUCTION_RECORDING_PROFILE_ID: &str = "xbox_tcg_instruction_recording";
+
+pub fn instruction_recording_profile(
+    clock: &crate::xemu_bridge::XemuClockProfile,
+) -> crate::live::runtime::ExecutionProfileIdentity {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"xbox-macos-hidden-pre-first-instruction-single-insn-tcg-v1\0");
+    hash.update(serde_json::to_vec(clock).expect("fixed xemu clock profile is serializable"));
+    crate::live::runtime::ExecutionProfileIdentity {
+        id: INSTRUCTION_RECORDING_PROFILE_ID.into(),
+        conditions_sha256: hex::encode(hash.finalize()),
+    }
+}
+
 fn emulator_spec(
     launch: &Launch<'_>,
     prepared: &PreparedGeneration,
     qmp_port: u16,
     gdb_port: u16,
     native_debug_token: &str,
+    recording: bool,
 ) -> LaunchSpec {
     let mut spec = LaunchSpec::new(launch.binary, &prepared.log)
-        .arg("-config_path")
-        .arg(prepared.settings.to_string_lossy())
-        .arg("-dvd_path")
-        .arg(prepared.dvd.to_string_lossy())
+        .env(
+            "EMUCAP_XEMU_GUEST_DISPATCH",
+            if recording { "1" } else { "0" },
+        )
+        .arg("-config_path");
+    spec = if cfg!(windows) {
+        spec.cwd(&prepared.runtime_home).arg(SETTINGS_NAME)
+    } else {
+        spec.arg(prepared.settings.to_string_lossy())
+            .arg("-dvd_path")
+            .arg(prepared.dvd.to_string_lossy())
+    };
+    spec = spec
         .arg("-gdb")
         .arg(format!("tcp:127.0.0.1:{gdb_port},emucap-auth=xemu-gdb-v1"))
         .arg("-qmp")
@@ -321,8 +357,21 @@ fn bridge_spec(
     gdb_port: u16,
     eeprom_identity: &FileIdentity,
     native_debug_token: &str,
+    recording: bool,
 ) -> LaunchSpec {
     let mut spec = LaunchSpec::new(launch.bridge, &prepared.log)
+        .env(
+            "EMUCAP_XEMU_SNAPSHOT_SELECTED",
+            if launch.firmware.snapshot_selected {
+                "1"
+            } else {
+                "0"
+            },
+        )
+        .env(
+            "EMUCAP_XEMU_GUEST_DISPATCH",
+            if recording { "1" } else { "0" },
+        )
         .env("EMUCAP_XEMU_CLOCK_SHIFT", prepared.clock_shift.to_string())
         .arg(launch.port.to_string())
         .arg(format!("127.0.0.1:{qmp_port}"))
@@ -425,7 +474,35 @@ fn write_pidfile(runtime_home: &Path, name: &str, pid: u32) {
 }
 
 pub fn launch(launch: &Launch<'_>) -> io::Result<Launched> {
-    let prepared = prepare_generation(launch)?;
+    launch_with_instruction_recording(launch, false).map(|(launched, _)| launched)
+}
+
+pub fn launch_with_instruction_recording(
+    launch: &Launch<'_>,
+    recording: bool,
+) -> io::Result<(
+    Launched,
+    Option<crate::live::runtime::ExecutionProfileIdentity>,
+)> {
+    if recording
+        && (!cfg!(target_os = "macos")
+            || launch.display
+            || !launch.start_frozen
+            || launch.runtime.is_none())
+    {
+        return Err(io::Error::other(
+            "Xbox instruction recording requires a managed hidden macOS start_frozen launch",
+        ));
+    }
+    let home = super::emu_generation_dir("xemu", launch.port, launch.runtime)?;
+    let prepared = prepare_generation_in_home(launch, home, recording)?;
+    let profile = recording
+        .then(|| {
+            crate::xemu_bridge::XemuClockProfile::candidate(prepared.clock_shift)
+                .map(|clock| instruction_recording_profile(&clock))
+        })
+        .transpose()
+        .map_err(io::Error::other)?;
     let ports = reserve_backend_ports()?;
     let qmp_port = ports.qmp_port;
     let gdb_port = ports.gdb_port;
@@ -440,6 +517,7 @@ pub fn launch(launch: &Launch<'_>) -> io::Result<Launched> {
         qmp_port,
         gdb_port,
         &native_debug_token,
+        recording,
     ))?;
     write_pidfile(&prepared.runtime_home, "xemu.pid", xemu_pid);
     let eeprom_initial_identity =
@@ -460,6 +538,7 @@ pub fn launch(launch: &Launch<'_>) -> io::Result<Launched> {
         gdb_port,
         &eeprom_initial_identity,
         &native_debug_token,
+        recording,
     )
     .emulator_dependency(xemu_pid)
     {
@@ -486,23 +565,26 @@ pub fn launch(launch: &Launch<'_>) -> io::Result<Launched> {
         return Err(error);
     }
     write_pidfile(&prepared.runtime_home, "bridge.pid", bridge_pid);
-    Ok(Launched {
-        xemu_pid,
-        bridge_pid,
-        qmp_port,
-        gdb_port,
-        runtime_home: prepared.runtime_home,
-        log: prepared.log,
-        settings: prepared.settings,
-        hdd: prepared.hdd,
-        eeprom: prepared.eeprom,
-        dvd: prepared.dvd,
-        mcpx_identity: prepared.mcpx_identity,
-        flash_identity: prepared.flash_identity,
-        hdd_template_identity: prepared.hdd_template_identity,
-        eeprom_initial_identity,
-        dvd_identity: prepared.dvd_identity,
-    })
+    Ok((
+        Launched {
+            xemu_pid,
+            bridge_pid,
+            qmp_port,
+            gdb_port,
+            runtime_home: prepared.runtime_home,
+            log: prepared.log,
+            settings: prepared.settings,
+            hdd: prepared.hdd,
+            eeprom: prepared.eeprom,
+            dvd: prepared.dvd,
+            mcpx_identity: prepared.mcpx_identity,
+            flash_identity: prepared.flash_identity,
+            hdd_template_identity: prepared.hdd_template_identity,
+            eeprom_initial_identity,
+            dvd_identity: prepared.dvd_identity,
+        },
+        profile,
+    ))
 }
 
 #[cfg(test)]

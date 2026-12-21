@@ -138,6 +138,9 @@ def extract_download(archive_path, output):
             raise ValueError('native download exceeds entry limit')
         aliases, total = set(), 0
         for member in members:
+            # On Windows zipfile can turn an invalid backslash into a separator.
+            if member.orig_filename != member.filename:
+                raise ValueError('unsafe native download member')
             name = member.filename.rstrip('/') if member.is_dir() else member.filename
             portable_path(name)
             mode = member.external_attr >> 16

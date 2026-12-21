@@ -1,0 +1,335 @@
+diff --git a/desmume/src/MMU.cpp b/desmume/src/MMU.cpp
+index c45265f..a0e24c8 100644
+--- a/desmume/src/MMU.cpp
++++ b/desmume/src/MMU.cpp
+@@ -2357,7 +2357,13 @@ void DmaController::doCopy()
+ 			time_elapsed += _MMU_accesstime<PROCNUM,MMU_AT_DMA,32,MMU_AD_READ,TRUE>(src,true);
+ 			time_elapsed += _MMU_accesstime<PROCNUM,MMU_AT_DMA,32,MMU_AD_WRITE,TRUE>(dst,true);
+ 			u32 temp = _MMU_read32(procnum,MMU_AT_DMA,src);
+-			_MMU_write32(procnum,MMU_AT_DMA,dst, temp);
++			#ifdef GDB_STUB
++            if(emucap_ram_word!=0xffffffff) emucap_ram_dma_begin(PROCNUM,chan,src);
++#endif
++            _MMU_write32(procnum,MMU_AT_DMA,dst, temp);
++#ifdef GDB_STUB
++            if(emucap_ram_word!=0xffffffff) emucap_ram_dma_end(PROCNUM);
++#endif
+ #ifdef GDB_STUB
+             if(emucap_dma_plain_ram(PROCNUM,src,sz) && emucap_dma_plain_ram(PROCNUM,dst,sz))
+               emucap_dma_main_ram(PROCNUM,chan,startmode,sz,src,dst,temp,todo-i,todo);
+@@ -2371,7 +2377,13 @@ void DmaController::doCopy()
+ 			time_elapsed += _MMU_accesstime<PROCNUM,MMU_AT_DMA,16,MMU_AD_READ,TRUE>(src,true);
+ 			time_elapsed += _MMU_accesstime<PROCNUM,MMU_AT_DMA,16,MMU_AD_WRITE,TRUE>(dst,true);
+ 			u16 temp = _MMU_read16(procnum,MMU_AT_DMA,src);
+-			_MMU_write16(procnum,MMU_AT_DMA,dst, temp);
++			#ifdef GDB_STUB
++            if(emucap_ram_word!=0xffffffff) emucap_ram_dma_begin(PROCNUM,chan,src);
++#endif
++            _MMU_write16(procnum,MMU_AT_DMA,dst, temp);
++#ifdef GDB_STUB
++            if(emucap_ram_word!=0xffffffff) emucap_ram_dma_end(PROCNUM);
++#endif
+ #ifdef GDB_STUB
+             if(emucap_dma_plain_ram(PROCNUM,src,sz) && emucap_dma_plain_ram(PROCNUM,dst,sz))
+               emucap_dma_main_ram(PROCNUM,chan,startmode,sz,src,dst,temp,todo-i,todo);
+@@ -3918,6 +3930,12 @@ void DESMUME_FASTCALL _MMU_ARM9_write08(u32 adr, u8 val)
+ 
+ 	// Removed the &0xFF as they are implicit with the adr&0x0FFFFFFF [shash]
+ 	MMU.MMU_MEM[ARMCPU_ARM9][adr>>20][adr&MMU.MMU_MASK[ARMCPU_ARM9][adr>>20]]=val;
++#ifdef GDB_STUB
++    if(emucap_ram_word!=0xffffffff && MMU.MMU_MEM[ARMCPU_ARM9][adr>>20]==MMU.MAIN_MEM) {
++      u32 offset=adr & MMU.MMU_MASK[ARMCPU_ARM9][adr>>20];
++      emucap_ram_commit(ARMCPU_ARM9,adr,offset & ~0U,1,val,true,false);
++    }
++#endif
+ }
+ 
+ //================================================= MMU ARM9 write 16
+@@ -4634,6 +4652,12 @@ void DESMUME_FASTCALL _MMU_ARM9_write16(u32 adr, u16 val)
+ 
+ 	// Removed the &0xFF as they are implicit with the adr&0x0FFFFFFF [shash]
+ 	T1WriteWord(MMU.MMU_MEM[ARMCPU_ARM9][adr>>20], adr&MMU.MMU_MASK[ARMCPU_ARM9][adr>>20], val);
++#ifdef GDB_STUB
++    if(emucap_ram_word!=0xffffffff && MMU.MMU_MEM[ARMCPU_ARM9][adr>>20]==MMU.MAIN_MEM) {
++      u32 offset=adr & MMU.MMU_MASK[ARMCPU_ARM9][adr>>20];
++      emucap_ram_commit(ARMCPU_ARM9,adr,offset & ~1U,2,val,true,false);
++    }
++#endif
+ } 
+ 
+ //================================================= MMU ARM9 write 32
+@@ -5177,6 +5201,12 @@ void DESMUME_FASTCALL _MMU_ARM9_write32(u32 adr, u32 val)
+ 
+ 	// Removed the &0xFF as they are implicit with the adr&0x0FFFFFFF [shash]
+ 	T1WriteLong(MMU.MMU_MEM[ARMCPU_ARM9][adr>>20], adr&MMU.MMU_MASK[ARMCPU_ARM9][adr>>20], val);
++#ifdef GDB_STUB
++    if(emucap_ram_word!=0xffffffff && MMU.MMU_MEM[ARMCPU_ARM9][adr>>20]==MMU.MAIN_MEM) {
++      u32 offset=adr & MMU.MMU_MASK[ARMCPU_ARM9][adr>>20];
++      emucap_ram_commit(ARMCPU_ARM9,adr,offset & ~3U,4,val,true,false);
++    }
++#endif
+ }
+ 
+ //================================================= MMU ARM9 read 08
+@@ -5688,6 +5718,12 @@ void DESMUME_FASTCALL _MMU_ARM7_write08(u32 adr, u8 val)
+ 	
+ 	// Removed the &0xFF as they are implicit with the adr&0x0FFFFFFF [shash]
+ 	MMU.MMU_MEM[ARMCPU_ARM7][adr>>20][adr&MMU.MMU_MASK[ARMCPU_ARM7][adr>>20]]=val;
++#ifdef GDB_STUB
++    if(emucap_ram_word!=0xffffffff && MMU.MMU_MEM[ARMCPU_ARM7][adr>>20]==MMU.MAIN_MEM) {
++      u32 offset=adr & MMU.MMU_MASK[ARMCPU_ARM7][adr>>20];
++      emucap_ram_commit(ARMCPU_ARM7,adr,offset & ~0U,1,val,true,false);
++    }
++#endif
+ }
+ 
+ //================================================= MMU ARM7 write 16
+@@ -5874,6 +5910,12 @@ void DESMUME_FASTCALL _MMU_ARM7_write16(u32 adr, u16 val)
+ 
+ 	// Removed the &0xFF as they are implicit with the adr&0x0FFFFFFF [shash]
+ 	T1WriteWord(MMU.MMU_MEM[ARMCPU_ARM7][adr>>20], adr&MMU.MMU_MASK[ARMCPU_ARM7][adr>>20], val);
++#ifdef GDB_STUB
++    if(emucap_ram_word!=0xffffffff && MMU.MMU_MEM[ARMCPU_ARM7][adr>>20]==MMU.MAIN_MEM) {
++      u32 offset=adr & MMU.MMU_MASK[ARMCPU_ARM7][adr>>20];
++      emucap_ram_commit(ARMCPU_ARM7,adr,offset & ~1U,2,val,true,false);
++    }
++#endif
+ }
+ //================================================= MMU ARM7 write 32
+ void DESMUME_FASTCALL _MMU_ARM7_write32(u32 adr, u32 val)
+@@ -5976,6 +6018,12 @@ void DESMUME_FASTCALL _MMU_ARM7_write32(u32 adr, u32 val)
+ 
+ 	// Removed the &0xFF as they are implicit with the adr&0x0FFFFFFF [shash]
+ 	T1WriteLong(MMU.MMU_MEM[ARMCPU_ARM7][adr>>20], adr&MMU.MMU_MASK[ARMCPU_ARM7][adr>>20], val);
++#ifdef GDB_STUB
++    if(emucap_ram_word!=0xffffffff && MMU.MMU_MEM[ARMCPU_ARM7][adr>>20]==MMU.MAIN_MEM) {
++      u32 offset=adr & MMU.MMU_MASK[ARMCPU_ARM7][adr>>20];
++      emucap_ram_commit(ARMCPU_ARM7,adr,offset & ~3U,4,val,true,false);
++    }
++#endif
+ }
+ 
+ //================================================= MMU ARM7 read 08
+diff --git a/desmume/src/MMU.h b/desmume/src/MMU.h
+index 261247b..0ccaaa8 100644
+--- a/desmume/src/MMU.h
++++ b/desmume/src/MMU.h
+@@ -671,6 +671,13 @@ u32 DESMUME_FASTCALL _MMU_ARM7_read32(u32 adr);
+ 
+ extern u32 partie;
+ 
++#ifdef GDB_STUB
++extern u32 emucap_ram_word;
++void emucap_ram_prefetch(unsigned cpu,u32 addr,unsigned width,u32 value);
++void emucap_ram_commit(unsigned cpu,u32 addr,u32 offset,unsigned width,u32 value,bool data,bool dma);
++void emucap_ram_dma_begin(unsigned cpu,unsigned channel,u32 source);
++void emucap_ram_dma_end(unsigned cpu);
++#endif
+ extern u32 _MMU_MAIN_MEM_MASK;
+ extern u32 _MMU_MAIN_MEM_MASK16;
+ extern u32 _MMU_MAIN_MEM_MASK32;
+@@ -922,6 +929,10 @@ FORCEINLINE void _MMU_write08(const int PROCNUM, const MMU_ACCESS_TYPE AT, const
+ 		JIT_COMPILED_FUNC_KNOWNBANK(addr, MAIN_MEM, _MMU_MAIN_MEM_MASK, 0) = 0;
+ #endif
+ 		T1WriteByte( MMU.MAIN_MEM, addr & _MMU_MAIN_MEM_MASK, val);
++#ifdef GDB_STUB
++        if(((addr & _MMU_MAIN_MEM_MASK) & ~3U)==emucap_ram_word)
++          emucap_ram_commit(PROCNUM,addr,addr & _MMU_MAIN_MEM_MASK,1,val,AT==MMU_AT_DATA,AT==MMU_AT_DMA);
++#endif
+ #ifdef HAVE_LUA
+ 		CallRegisteredLuaMemHook(addr, 1, val, LUAMEMHOOK_WRITE);
+ #endif
+@@ -980,6 +991,10 @@ FORCEINLINE void _MMU_write16(const int PROCNUM, const MMU_ACCESS_TYPE AT, const
+ 		JIT_COMPILED_FUNC_KNOWNBANK(addr, MAIN_MEM, _MMU_MAIN_MEM_MASK16, 0) = 0;
+ #endif
+ 		T1WriteWord( MMU.MAIN_MEM, addr & _MMU_MAIN_MEM_MASK16, val);
++#ifdef GDB_STUB
++        if(((addr & _MMU_MAIN_MEM_MASK16) & ~3U)==emucap_ram_word)
++          emucap_ram_commit(PROCNUM,addr,addr & _MMU_MAIN_MEM_MASK16,2,val,AT==MMU_AT_DATA,AT==MMU_AT_DMA);
++#endif
+ #ifdef HAVE_LUA
+ 		CallRegisteredLuaMemHook(addr, 2, val, LUAMEMHOOK_WRITE);
+ #endif
+@@ -1036,6 +1051,10 @@ FORCEINLINE void _MMU_write32(const int PROCNUM, const MMU_ACCESS_TYPE AT, const
+ 		JIT_COMPILED_FUNC_KNOWNBANK(addr, MAIN_MEM, _MMU_MAIN_MEM_MASK32, 1) = 0;
+ #endif
+ 		T1WriteLong( MMU.MAIN_MEM, addr & _MMU_MAIN_MEM_MASK32, val);
++#ifdef GDB_STUB
++        if(((addr & _MMU_MAIN_MEM_MASK32) & ~3U)==emucap_ram_word)
++          emucap_ram_commit(PROCNUM,addr,addr & _MMU_MAIN_MEM_MASK32,4,val,AT==MMU_AT_DATA,AT==MMU_AT_DMA);
++#endif
+ #ifdef HAVE_LUA
+ 		CallRegisteredLuaMemHook(addr, 4, val, LUAMEMHOOK_WRITE);
+ #endif
+diff --git a/desmume/src/armcpu.cpp b/desmume/src/armcpu.cpp
+index 908d553..a67b066 100644
+--- a/desmume/src/armcpu.cpp
++++ b/desmume/src/armcpu.cpp
+@@ -426,6 +426,9 @@ FORCEINLINE static u32 armcpu_prefetch()
+ 		armcpu->next_instruction = curInstruction + 4;
+ 		armcpu->R[15] = curInstruction + 8;
+ 		armcpu->instruction = _MMU_read32<PROCNUM, MMU_AT_CODE>(curInstruction);
++#ifdef GDB_STUB
++	if(emucap_ram_word!=0xffffffff) emucap_ram_prefetch(PROCNUM,curInstruction,32/8,armcpu->instruction);
++#endif
+ //#endif
+ 
+ 		return MMU_codeFetchCycles<PROCNUM,32>(curInstruction);
+@@ -450,6 +453,9 @@ FORCEINLINE static u32 armcpu_prefetch()
+ 	armcpu->next_instruction = curInstruction + 2;
+ 	armcpu->R[15] = curInstruction + 4;
+ 	armcpu->instruction = _MMU_read16<PROCNUM, MMU_AT_CODE>(curInstruction);
++#ifdef GDB_STUB
++	if(emucap_ram_word!=0xffffffff) emucap_ram_prefetch(PROCNUM,curInstruction,16/8,armcpu->instruction);
++#endif
+ //#endif
+ 
+ 	if(PROCNUM==0)
+diff --git a/desmume/src/gdbstub/EmucapRamWord.h b/desmume/src/gdbstub/EmucapRamWord.h
+new file mode 100644
+index 0000000..430f273
+--- /dev/null
++++ b/desmume/src/gdbstub/EmucapRamWord.h
+@@ -0,0 +1,86 @@
++// All mutable state belongs to the scheduler or its authenticated parked owner.
++// A service snapshots byte writers; a later dispatch never rereads current RAM.
++static const u32 no_ram_word = 0xffffffff;
++u32 emucap_ram_word = no_ram_word;
++static u32 ram_target, ram_limit;
++static u64 ram_epoch, ram_count, ram_writers[4], ram_service[2];
++static bool ram_lost, ram_sealed;
++static std::deque<std::array<u64,17>> ram_rows;
++enum { ram_cpu_store=1, ram_dma_store, ram_other_store, ram_code_service, ram_dispatch };
++
++struct RamDma { unsigned channel; u32 source; bool active; };
++static RamDma ram_dma[2];
++static u32 ram_owner_pc[2];
++void emucap_ram_dma_begin(unsigned cpu, unsigned channel, u32 source) {
++  ram_dma[cpu]={channel,source,true};
++}
++void emucap_ram_dma_end(unsigned cpu) { ram_dma[cpu].active=false; }
++static u64 ram_append(std::array<u64,17> row) {
++  row[0]=++ram_count;
++  if (ram_rows.size() < ram_limit) ram_rows.push_back(row);
++  else ram_lost=true;
++  return ram_count;
++}
++void emucap_ram_commit(unsigned cpu,u32 addr,u32 offset,unsigned width,u32 value,bool data,bool dma) {
++  if ((offset & ~3U)!=emucap_ram_word) return;
++  for(unsigned i=0;i<width;i++) if(MMU.MAIN_MEM[offset+i]!=(u8)(value>>(8*i))) ram_lost=true;
++  const bool owned=data && key_executing[cpu];
++  const bool transfer=dma && ram_dma[cpu].active;
++  const unsigned kind=transfer ? ram_dma_store : owned ? ram_cpu_store : ram_other_store;
++  const unsigned delta=owned ? 1 : 0;
++  const auto index=ram_append({{0,kind,cpu,nds_timer,emucap_global_ordinal-delta,emucap_cpu_ordinals[cpu]-delta,
++    addr,offset,width,value,owned ? ram_owner_pc[cpu] : 0U,transfer ? ram_dma[cpu].channel : 0U,
++    transfer ? ram_dma[cpu].source : 0U,0,0,0,0}});
++  for(unsigned i=0;i<width;i++) ram_writers[(offset&3)+i]=index;
++}
++void emucap_ram_prefetch(unsigned cpu,u32 addr,unsigned width,u32 value) {
++  if(emucap_ram_word==no_ram_word) return;
++  ram_service[cpu]=0;
++  // Both standard ARM code-read fast paths use this actual contiguous RAM array.
++  if((addr & 0x0f000000)!=0x02000000 || ((addr&_MMU_MAIN_MEM_MASK)&~3U)!=ram_target) return;
++  const u32 offset=addr&_MMU_MAIN_MEM_MASK;
++  std::array<u64,17> row={{0,ram_code_service,cpu,nds_timer,emucap_global_ordinal,emucap_cpu_ordinals[cpu],
++    addr,offset,width,value,0,0,0,0,0,0,0}};
++  for(unsigned i=0;i<width;i++) row[13+i]=ram_writers[(offset&3)+i];
++  ram_service[cpu]=ram_append(row);
++}
++static void ram_decode(unsigned cpu,const armcpu_t &core) {
++  if(emucap_ram_word==no_ram_word) return;
++  ram_owner_pc[cpu]=core.instruct_adr;
++  const unsigned width=core.CPSR.bits.T ? 2 : 4;
++  const u32 pc=core.instruct_adr,offset=pc&_MMU_MAIN_MEM_MASK;
++  if((pc&0x0f000000)==0x02000000 && (offset&~3U)==ram_target)
++    ram_append({{0,ram_dispatch,cpu,emucap_dispatch_start_tick[cpu],emucap_global_ordinal,emucap_cpu_ordinals[cpu],
++      pc,offset,width,core.instruction,ram_service[cpu],0,0,0,0,0,0}});
++  ram_service[cpu]=0;
++}
++static void ram_clear() {
++  emucap_ram_word=no_ram_word; ram_limit=0; ram_count=0; ram_rows.clear(); ram_lost=ram_sealed=false;
++  std::fill(ram_writers,ram_writers+4,0); std::fill(ram_service,ram_service+2,0);
++}
++static std::string ram_command(const char *cmd,bool parked,bool interpreter) {
++  if(!interpreter) return "UNAVAILABLE";
++  if(!strcmp(cmd,"Version")) return "NWR1";
++  if(!parked) return "NOT_PARKED";
++  if(!strcmp(cmd,"Clear")) { ram_clear(); return "OK"; }
++  if(!strncmp(cmd,"Start:",6)) {
++    const char *p=cmd+6;u64 addr,limit;
++    if(!emucap_read_decimal(p,addr,',') || !emucap_read_decimal(p,limit,0) || !limit || limit>4096 ||
++       addr<0x02000000 || addr>=0x02400000 || (addr&3) || _MMU_MAIN_MEM_MASK!=0x3fffff ||
++       (addr&~0x3fffULL)==MMU.DTCMRegion || ram_limit) return "BAD_ARGS";
++    ram_clear();ram_epoch=emucap_scheduler_epoch; ram_target=addr&_MMU_MAIN_MEM_MASK;
++    emucap_ram_word=ram_target; ram_limit=limit;return std::to_string(ram_epoch);
++  }
++  if(!ram_limit || ram_epoch!=emucap_scheduler_epoch || ram_lost) return "TRACE_LOST";
++  if(!strcmp(cmd,"Finish") && !ram_sealed) {
++    ram_sealed=true;emucap_ram_word=no_ram_word;return std::to_string(ram_count);
++  }
++  if(!strncmp(cmd,"Row:",4) && ram_sealed) {
++    const char *p=cmd+4;u64 i;
++    if(!emucap_read_decimal(p,i,0) || i>=ram_rows.size()) return "BAD_ARGS";
++    std::string result;
++    for(auto n:ram_rows[i]) {if(!result.empty())result+=' ';result+=std::to_string(n);}
++    return result;
++  }
++  return "BAD_ARGS";
++}
+diff --git a/desmume/src/gdbstub/gdbstub.cpp b/desmume/src/gdbstub/gdbstub.cpp
+index bc947f4..bffc67c 100644
+--- a/desmume/src/gdbstub/gdbstub.cpp
++++ b/desmume/src/gdbstub/gdbstub.cpp
+@@ -85,6 +85,7 @@ static char emucap_instruction_stop[2][256];
+ #include "EmucapDma.h"
+ #include "EmucapDmaIrq.h"
+ #include "EmucapIrq.h"
++#include "EmucapRamWord.h"
+ void emucap_gdbstub_decoder_done(unsigned cpu) {
+   emucap_irq_decode_done(cpu);
+   key_executing[cpu] = false;
+@@ -101,6 +102,7 @@ static bool emucap_interpreter_active() {
+ void emucap_gdbstub_decoder_input(unsigned cpu) {
+   const armcpu_t &core = cpu == 0 ? NDS_ARM9 : NDS_ARM7;
+   emucap_irq_decode(cpu, core);
++  ram_decode(cpu, core);
+   emucap_trace_dispatch(cpu, core);
+   key_executing[cpu] = true;
+   if (!emucap_gdb_stubs[cpu] || !emucap_gdb_stubs[cpu]->active) return;
+@@ -230,7 +232,7 @@ static bool emucap_running_safe_packet(const uint8_t *packet) {
+   if (strcmp((const char *)packet, "qEmucap,clockVersion") == 0) return true;
+   if (strcmp((const char *)packet, "qEmucap,haltstate") == 0) return true;
+   static const char *const prefixes[] = {
+-    "qEmucap,rateInfo", "QEmucap,rate:", "qEmucap,batch:", "qEmucap,pacing", "QEmucap,pacing:", "qEmucap,inputstatus", "qEmucap,touchstatus",
++    "qEmucap,ramWord", "qEmucap,rateInfo", "QEmucap,rate:", "qEmucap,batch:", "qEmucap,pacing", "QEmucap,pacing:", "qEmucap,inputstatus", "qEmucap,touchstatus",
+   };
+   for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+     if (strncmp((const char *)packet, prefixes[i], strlen(prefixes[i])) == 0)
+@@ -1463,6 +1465,10 @@ processPacket_gdb( SOCKET_TYPE sock, const uint8_t *packet,
+           emucap_shared_halt_verified() ? "parked" : "running",
+           (unsigned long long)emucap_vblank_clock.load());
+     }
++    else if (!strncmp((const char *)packet, "qEmucap,ramWord", 15)) {
++      emucap_big_reply=ram_command((const char*)packet+15,emucap_shared_halt_verified(),emucap_interpreter_active());
++      emucap_have_big_reply=true; send_reply=0;
++    }
+     else if (!strncmp((const char *)packet, "qEmucap,dmaIrq", 14)) {
+       emucap_big_reply = emucap_dma_irq_command((const char *)packet + 14, emucap_shared_halt_verified(), emucap_interpreter_active());
+       emucap_have_big_reply = true; send_reply = 0;
+@@ -1713,6 +1719,7 @@ processPacket_gdb( SOCKET_TYPE sock, const uint8_t *packet,
+      * Register set
+      */
+   case 'P': {
++    if(emucap_ram_word!=no_ram_word) ram_lost=true;
+     uint32_t reg;
+     uint32_t value;
+     const uint8_t *rx_ptr = &packet[1];
+@@ -1775,6 +1782,7 @@ processPacket_gdb( SOCKET_TYPE sock, const uint8_t *packet,
+ 
+     /* MAA..AA,LLLL: Write LLLL bytes at address AA.AA return OK */
+   case 'M': {
++    if(emucap_ram_word!=no_ram_word) ram_lost=true;
+     /* Try to read '%x,%x:'.  */
+     const uint8_t *rx_ptr = &packet[1];
+     uint32_t addr = 0;

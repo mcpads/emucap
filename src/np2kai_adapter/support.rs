@@ -1,5 +1,5 @@
 use super::*;
-use std::io::Read;
+use std::io::{Read, Write};
 
 pub(super) const INPUT_BUTTONS: &[&str] = &[
     "0",
@@ -419,7 +419,20 @@ pub(super) fn atomic_write(path: &Path, data: &[u8]) -> Np2kaiResult<()> {
     Ok(())
 }
 
-pub(super) fn state_sidecar(path: &Path) -> PathBuf {
+pub(super) fn write_new(path: &Path, data: &[u8]) -> Np2kaiResult<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| Np2kaiError::BadParams("missing output parent".into()))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    temporary.write_all(data)?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist_noclobber(path)
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
+pub fn state_sidecar(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(".emucap.json");
     PathBuf::from(name)

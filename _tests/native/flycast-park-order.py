@@ -18,6 +18,9 @@ code=r'''
 using namespace std::chrono_literals;
 bool g_frozen=false,g_renderer_unverified=false,g_emucap_park_pending=false;
 bool g_pacing_released=false,g_synthetic_fatal_pending=false;
+bool g_recording_at_vblank=false,g_restore_field_sample_only=false;
+struct {bool observing(){return false;}} g_restored_field;
+bool publish_park_observations(bool){return false;}
 long g_step_id=-1,g_step_remaining=0,g_step_requested=0,g_boundary_reply_id=-1,g_test_adapter_exception_id=-1;
 int g_fd=1;uint64_t g_frame=0,g_step_progress_ms=0;
 std::string g_tx,g_boundary_reply;
@@ -57,7 +60,7 @@ void serve_socket_once(){
  // Model an authorized release, or teardown of an unverified session.
  if(g_renderer_unverified)g_failure_shutdown_requested=true;else g_frozen=false;
 }
-'''+function('bool exclude_renderer_writes(')+'\n'+function('void emucap_service()')+'\n'+function('void emucap_park()')+'\n'+function('void emucap_renderer_failed(')+r'''
+'''+function('bool exclude_renderer_writes(')+'\n'+function('void emucap_service()')+'\n'+function('void emucap_park(bool post_opcode)')+'\n'+function('void emucap_renderer_failed(')+r'''
 int main(){
  for(bool timeout : {false,true}) for(bool deadline : {false,true}) {
   ok=0;errors=0;g_renderer_unverified=false;g_failure_shutdown_requested=false;
@@ -67,7 +70,7 @@ int main(){
   emucap_service();
   assert(ok==0 && errors==0 && g_emucap_park_pending && g_boundary_reply_id==7);
   std::promise<void> pending,release;entered=&pending;released=release.get_future().share();
-  auto park=std::async(std::launch::async,[]{emucap_park();});
+  auto park=std::async(std::launch::async,[]{emucap_park(false);});
   pending.get_future().wait();assert(ok==0 && errors==0);
   assert(park.wait_for(10ms)==std::future_status::timeout);
   release.set_value();park.get();

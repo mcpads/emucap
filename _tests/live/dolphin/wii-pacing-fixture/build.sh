@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Build the standalone WPAD observation guest in a pinned open-source toolchain.
 set -euo pipefail
-if [ "$#" -lt 1 ] || [ "$#" -gt 3 ]; then
-  echo "usage: $0 NEW_OUTPUT_DIRECTORY [RETRACES_PER_IMAGE:1|2] [RENDERER:cpu|gx|gx-split|gx-texture|gx-texture-ram|gx-texture-ram-retained|gx-depth-retained]" >&2
+if [ "$#" -lt 1 ] || [ "$#" -gt 4 ]; then
+  echo "usage: $0 NEW_OUTPUT_DIRECTORY [RETRACES_PER_IMAGE:1|2] [RENDERER:cpu|gx|gx-split|gx-texture|gx-texture-ram|gx-texture-ram-retained|gx-depth-retained] [acl|acl-immediate]" >&2
   exit 2
 fi
 image_period="${2:-1}"
@@ -24,6 +24,10 @@ case "$renderer" in
   gx-depth-retained) use_gx=1; gx_parts=1; use_texture=1; texture_copy=0; clear_efb=0; use_depth=1 ;;
   *) echo "RENDERER must be cpu, gx, gx-split, gx-texture, gx-texture-ram, gx-texture-ram-retained or gx-depth-retained" >&2; exit 2 ;;
 esac
+case "${4:-}" in
+  ""|acl|acl-immediate) ;;
+  *) echo "fourth argument must be acl or acl-immediate" >&2; exit 2 ;;
+esac
 source_dir="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$(dirname "$1")"
 mkdir "$1"
@@ -35,7 +39,7 @@ docker run --rm --env "FIXTURE_RETRACES_PER_IMAGE=$image_period" \
   --env "FIXTURE_GX_PARTS=$gx_parts" --env "FIXTURE_TEXTURE=$use_texture" \
   --env "FIXTURE_TEXTURE_COPY=$texture_copy" \
   --env "FIXTURE_CLEAR_EFB=$clear_efb" \
-  --env "FIXTURE_DEPTH=$use_depth" \
+  --env "FIXTURE_DEPTH=$use_depth" --env "FIXTURE_ACL=${4:-}" \
   --mount "type=bind,source=$source_dir,target=/source,readonly" \
   --mount "type=bind,source=$output_dir,target=/build" -w /build \
   "$image" bash -lc '
@@ -53,10 +57,27 @@ docker run --rm --env "FIXTURE_RETRACES_PER_IMAGE=$image_period" \
       -DFIXTURE_CLEAR_EFB="$FIXTURE_CLEAR_EFB" \
       -DFIXTURE_DEPTH="$FIXTURE_DEPTH" \
       -I/opt/devkitpro/libogc/include -c source.c -o fixture.o
+    acl_link=()
+    if [[ "$FIXTURE_ACL" == acl* ]]; then
+      cp /source/acl_guest.c .
+      powerpc-eabi-gcc -g -O2 -Wall -DGEKKO -mrvl -mcpu=750 -meabi -mhard-float \
+        -I/opt/devkitpro/libogc/include -c acl_guest.c -o acl_guest.o
+      acl_link=(acl_guest.o -Wl,--wrap=USB_ReadBlkMsgAsync -Wl,--wrap=VIDEO_WaitVSync)
+      if [[ "$FIXTURE_ACL" == acl-immediate ]]; then
+        cp /source/acl_immediate.c .
+        powerpc-eabi-gcc -g -O2 -Wall -DGEKKO -mrvl -mcpu=750 -meabi -mhard-float \
+          -I/opt/devkitpro/libogc/include -c acl_immediate.c -o acl_immediate.o
+        acl_link+=(acl_immediate.o -Wl,--wrap=USB_ReadIntrMsgAsync -Wl,--wrap=WPAD_ScanPads)
+      fi
+    fi
     powerpc-eabi-gcc -g -DGEKKO -mrvl -mcpu=750 -meabi -mhard-float \
-      -Wl,-Map,fixture.map fixture.o -L/opt/devkitpro/libogc/lib/wii \
+      -Wl,-Map,fixture.map fixture.o "${acl_link[@]}" -L/opt/devkitpro/libogc/lib/wii \
       -lwiiuse -lbte -logc -lm -o fixture.elf
     powerpc-eabi-nm -n fixture.elf > symbols.txt
     powerpc-eabi-objdump -d fixture.elf > disassembly.txt
-    sha256sum source.c fixture.elf > SHA256SUMS.txt
+    if [[ "$FIXTURE_ACL" == acl* ]]; then
+      sha256sum source.c acl_*.c fixture.elf > SHA256SUMS.txt
+    else
+      sha256sum source.c fixture.elf > SHA256SUMS.txt
+    fi
   '

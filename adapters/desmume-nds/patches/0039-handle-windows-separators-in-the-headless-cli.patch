@@ -1,0 +1,21 @@
+diff --git a/desmume/src/path.h b/desmume/src/path.h
+--- a/desmume/src/path.h
++++ b/desmume/src/path.h
+@@ -41,10 +41,16 @@
+ #ifdef HOST_WINDOWS
+ 	#define FILE_EXT_DELIMITER_CHAR		'.'
+ 	#define DIRECTORY_DELIMITER_CHAR	'\\'
+-	#define ALL_DIRECTORY_DELIMITER_STRING "/\\"
+ #else
+ 	#define FILE_EXT_DELIMITER_CHAR		'.'
+ 	#define DIRECTORY_DELIMITER_CHAR	'/'
++#endif
++
++// The MinGW headless CLI uses the POSIX frontend without HOST_WINDOWS.
++// Accept native paths too, so guest argv contains only the ROM basename.
++#if defined(HOST_WINDOWS) || defined(_WIN32)
++	#define ALL_DIRECTORY_DELIMITER_STRING "/\\"
++#else
+ 	#define ALL_DIRECTORY_DELIMITER_STRING "/"
+ #endif
+ 

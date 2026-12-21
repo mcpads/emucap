@@ -1,0 +1,215 @@
+diff --git c/emucap_rsp_blocks.cpp i/emucap_rsp_blocks.cpp
+new file mode 100644
+index 0000000..fde715c
+--- /dev/null
++++ i/emucap_rsp_blocks.cpp
+@@ -0,0 +1,48 @@
++// Bounded EIB1 stream for the cxd4 IMEM lane. Seal at every task handoff.
++#include "emucap_instruction_block.h"
++#include <memory>
++#include <vector>
++
++namespace {
++using Encoder = emucap::instruction_block::Encoder<178>;
++std::unique_ptr<Encoder> encoder;
++std::vector<std::vector<uint8_t>> blocks;
++unsigned budget;
++unsigned sealed;
++}
++extern "C" void emucap_rsp_blocks_clear() {
++    encoder.reset();
++    decltype(blocks){}.swap(blocks);
++    budget = sealed = 0;
++}
++extern "C" int emucap_rsp_blocks_start(unsigned bytes) {
++    if (encoder || !bytes || bytes > 256u*1024*1024) return 0;
++    try { encoder = std::make_unique<Encoder>(); }
++    catch (...) { return 0; }
++    budget = bytes;
++    return 1;
++}
++extern "C" int emucap_rsp_blocks_seal() {
++    if (!encoder) return 0;
++    if (!encoder->rows()) return 1;
++    const auto& data = encoder->bytes();
++    if (data.size() > budget - sealed) return 0;
++    try { blocks.emplace_back(data); }
++    catch (...) { return 0; }
++    sealed += (unsigned)data.size();
++    encoder->clear();
++    return 1;
++}
++extern "C" int emucap_rsp_blocks_append(uint64_t ordinal, const uint32_t* cells) {
++    try {
++        if (!encoder->append(ordinal, ordinal, cells) &&
++            (!emucap_rsp_blocks_seal() || !encoder->append(ordinal, ordinal, cells))) return 0;
++        return encoder->bytes().size() <= budget-sealed;
++    } catch (...) { return 0; }
++}
++extern "C" int emucap_rsp_blocks_part(unsigned index, uint8_t* out, unsigned capacity) {
++    if (!out && !capacity && !index) return (int)blocks.size();
++    if (!out || index >= blocks.size() || capacity < blocks[index].size()) return -1;
++    std::memcpy(out,blocks[index].data(),blocks[index].size());
++    return (int)blocks[index].size();
++}
+diff --git c/emucap_rsp_trace.inc i/emucap_rsp_trace.inc
+index 97963f2..2170170 100644
+--- c/emucap_rsp_trace.inc
++++ i/emucap_rsp_trace.inc
+@@ -16,10 +16,17 @@ extern int (CALL *emucap_rsp_parent_probe)(uint64_t*, unsigned);
+ enum { PARENT_WORDS = 10, TASK_WORDS = PARENT_WORDS + 3 };
+ static uint64_t (*task_spans)[TASK_WORDS];
+ static unsigned task_count;
+-static int task_active;
++static int task_active, compact, compact_sealed;
++static unsigned task_limit;
++extern void emucap_rsp_blocks_clear(void);
++extern int emucap_rsp_blocks_start(unsigned);
++extern int emucap_rsp_blocks_append(uint64_t,const uint32_t*);
++extern int emucap_rsp_blocks_seal(void);
++extern int emucap_rsp_blocks_part(unsigned,uint8_t*,unsigned);
+ 
+ EXPORT void CALL DebugEmucapRspClear(void)
+ {
++    emucap_rsp_blocks_clear(); compact = compact_sealed = 0; task_limit = 0;
+     free(task_spans); task_spans = NULL; task_count = 0; task_active = 0;
+     free(rsp_rows); rsp_rows = NULL; rsp_size = rsp_limit = 0; rsp_lost = 0;
+ }
+@@ -42,7 +49,7 @@ void emucap_rsp_task(unsigned route)
+     else {
+         uint64_t task = rsp_tasks++;
+         if (!task_spans || rsp_lost) return;
+-        if (task_active || task_count >= rsp_limit ||
++        if (task_active || task_count >= task_limit ||
+                 emucap_rsp_parent_probe(task_spans[task_count] + 3, PARENT_WORDS) != 1) {
+             rsp_lost = 1;
+             return;
+@@ -56,6 +63,7 @@ void emucap_rsp_task(unsigned route)
+ void emucap_rsp_task_end(void)
+ {
+     if (task_active && !rsp_lost) {
++        if (compact && !emucap_rsp_blocks_seal()) rsp_lost = 1;
+         task_spans[task_count++][2] = rsp_ordinal;
+         task_active = 0;
+     }
+@@ -71,7 +79,7 @@ EXPORT int CALL DebugEmucapRspPosition(uint64_t* out, unsigned n)
+ 
+ EXPORT int CALL DebugEmucapRspStart(unsigned capacity, uint64_t* out, unsigned n)
+ {
+-    if (!capacity || capacity > RSP_TRACE_MAX || rsp_rows || !DebugEmucapRspPosition(out, n)) return 0;
++    if (!capacity || capacity > RSP_TRACE_MAX || compact || rsp_rows || !DebugEmucapRspPosition(out, n)) return 0;
+     rsp_rows = calloc(capacity, sizeof(*rsp_rows));
+     if (!rsp_rows) return 0;
+     rsp_limit = capacity; rsp_first = rsp_ordinal;
+@@ -82,11 +90,31 @@ EXPORT int CALL DebugEmucapRspStart(unsigned capacity, uint64_t* out, unsigned n
+ EXPORT int CALL DebugEmucapRspStartTasks(unsigned capacity, uint64_t* out, unsigned n)
+ {
+     if (!emucap_rsp_parent_probe || !DebugEmucapRspStart(capacity, out, n)) return 0;
++    task_limit = capacity;
+     task_spans = calloc(capacity, sizeof(*task_spans));
+     if (!task_spans) { DebugEmucapRspClear(); return 0; }
+     return 1;
+ }
+ 
++EXPORT int CALL DebugEmucapRspStartBlocks(unsigned bytes, uint64_t* out, unsigned n)
++{
++    if (!emucap_rsp_parent_probe || rsp_rows || compact || !DebugEmucapRspPosition(out,n)
++            || !emucap_rsp_blocks_start(bytes)) return 0;
++    compact = 1;
++    task_limit = RSP_TRACE_MAX;
++    task_spans = calloc(task_limit,sizeof(*task_spans));
++    if (!task_spans) { DebugEmucapRspClear(); return 0; }
++    rsp_limit = 32000000;
++    rsp_first = rsp_ordinal;
++    return 1;
++}
++
++EXPORT int CALL DebugEmucapRspBlockPart(unsigned index, uint8_t* out, unsigned capacity)
++{
++    if (!compact || !compact_sealed || rsp_lost) return -1;
++    return emucap_rsp_blocks_part(index,out,capacity);
++}
++
+ EXPORT int CALL DebugEmucapRspReadTask(unsigned index, uint64_t* out, unsigned n)
+ {
+     if (!out || n != TASK_WORDS || !task_spans || rsp_lost || task_active || index >= task_count)
+@@ -99,10 +127,12 @@ static void emucap_rsp_dispatch(unsigned pc, unsigned opcode, unsigned slot)
+ {
+     if (rsp_ordinal == UINT64_MAX) { rsp_lost = 1; return; }
+     uint64_t ordinal = rsp_ordinal++;
+-    if (!rsp_rows || rsp_lost) return;
++    if ((!rsp_rows && !compact) || rsp_lost) return;
+     if (task_spans && !task_active) { rsp_lost = 1; return; }
+     if (rsp_size == rsp_limit || ordinal != rsp_first + rsp_size) { rsp_lost = 1; return; }
+-    uint32_t* w = rsp_rows[rsp_size++];
++    uint32_t cells[RSP_TRACE_WORDS];
++    uint32_t* w = compact ? cells : rsp_rows[rsp_size];
++    ++rsp_size;
+     *w++ = 0x04001000 | pc; *w++ = opcode; *w++ = slot;
+     for (unsigned i=0; i<32; ++i) *w++ = SR[i];
+     for (unsigned i=0; i<32; ++i)
+@@ -112,11 +142,13 @@ static void emucap_rsp_dispatch(unsigned pc, unsigned opcode, unsigned slot)
+         for (unsigned k=0; k<8; k+=2)
+             *w++ = (uint16_t)VACC[i][k] | (uint32_t)(uint16_t)VACC[i][k+1]<<16;
+     *w++ = get_VCO(); *w++ = get_VCC(); *w++ = get_VCE();
++    if (compact && !emucap_rsp_blocks_append(ordinal,cells)) rsp_lost = 1;
+ }
+ 
+ EXPORT int CALL DebugEmucapRspFinish(uint64_t* out, unsigned n)
+ {
+-    if (!rsp_rows || !DebugEmucapRspPosition(out,n)) return 0;
++    if ((!rsp_rows && !compact) || !DebugEmucapRspPosition(out,n)) return 0;
++    if (compact && !rsp_lost) { compact_sealed = emucap_rsp_blocks_seal(); if (!compact_sealed) rsp_lost = 1; }
+     return !rsp_lost && !task_active && rsp_ordinal - rsp_first == rsp_size ? 1 : -2;
+ }
+ 
+diff --git c/projects/unix/Makefile i/projects/unix/Makefile
+index 93db03b..c9369b6 100755
+--- c/projects/unix/Makefile
++++ i/projects/unix/Makefile
+@@ -242,11 +242,12 @@ endif
+ 
+ # set base program pointers and flags
+ CC        = $(CROSS_COMPILE)gcc
++CXX       = $(CROSS_COMPILE)g++
+ RM       ?= rm -f
+ INSTALL  ?= install
+ MKDIR ?= mkdir -p
+ COMPILE.c = $(Q_CC)$(CC) $(CFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c
+-LINK.o = $(Q_LD)$(CC) $(CFLAGS) $(LDFLAGS) $(TARGET_ARCH)
++LINK.o = $(Q_LD)$(CXX) $(CFLAGS) $(LDFLAGS) $(TARGET_ARCH)
+ 
+ # set special flags for given Makefile parameters
+ ifeq ($(DEBUG),1)
+@@ -277,7 +278,7 @@ SOURCE = \
+ 	$(SRCDIR)/vu/multiply.c \
+ 	$(SRCDIR)/vu/select.c \
+ 	$(SRCDIR)/vu/vu.c \
+-	$(SRCDIR)/module.c
++	$(SRCDIR)/module.c $(SRCDIR)/emucap_rsp_blocks.cpp
+ 
+ ifeq ($(OS),MINGW)
+ SOURCE += $(SRCDIR)/osal_dynamiclib_win32.c
+@@ -344,6 +345,9 @@ CFLAGS += -MD -MP
+ $(OBJDIR)/%.o: $(SRCDIR)/%.c
+ 	$(COMPILE.c) -o $@ $<
+ 
++$(OBJDIR)/%.o: $(SRCDIR)/%.cpp
++	$(Q_CXX)$(CXX) $(filter-out -std=%,$(CFLAGS)) $(CPPFLAGS) $(TARGET_ARCH) -std=c++17 -c -o $@ $<
++
+ $(TARGET): $(OBJECTS)
+ 	$(LINK.o) $^ $(LOADLIBES) $(LDLIBS) -o $@
+ 
+diff --git c/rsp_api_export.ver i/rsp_api_export.ver
+index 797108c..453f549 100644
+--- c/rsp_api_export.ver
++++ i/rsp_api_export.ver
+@@ -8,6 +8,8 @@ DebugEmucapRspPosition;
+ DebugEmucapRspStart;
+ DebugEmucapRspStartTasks;
+ DebugEmucapRspReadTask;
++DebugEmucapRspStartBlocks;
++DebugEmucapRspBlockPart;
+ DebugEmucapRspFinish;
+ DebugEmucapRspRead;
+ DebugEmucapRspClear;

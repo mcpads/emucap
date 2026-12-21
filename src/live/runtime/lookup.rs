@@ -1,6 +1,37 @@
 use super::*;
 
 impl RuntimeStore {
+    /// Only the exact live generation can supply a launch-approved graph digest.
+    /// Never expand the descriptor reported by an adapter into filesystem reads.
+    pub fn bound_content_identity(
+        &self,
+        endpoint_port: Option<u16>,
+        live_launch_id: Option<&str>,
+        observed_path: Option<&str>,
+    ) -> io::Result<Option<crate::content_identity::ContentIdentity>> {
+        let (Some(port), Some(launch_id)) = (endpoint_port, live_launch_id) else {
+            return Ok(None);
+        };
+        let Some(current) = self
+            .read_current(port)?
+            .filter(|entry| entry.launch_id == launch_id)
+        else {
+            return Ok(None);
+        };
+        let Some(identity) = current.content_identity else {
+            return Ok(None);
+        };
+        if observed_path
+            .is_some_and(|path| !crate::content_identity::same_content_path(&current.content, path))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "managed adapter content path does not match its launch generation",
+            ));
+        }
+        Ok(Some(identity))
+    }
+
     /// Resolve an advertised managed launch without treating a broker port as its capsule port.
     pub(crate) fn current_for_launch(
         &self,

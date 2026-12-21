@@ -1,6 +1,124 @@
 use super::*;
+use std::fmt::Write as _;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControllerReplay {
+    generation: String,
+    clock_epoch: u64,
+    after_sequence: u64,
+    entries: Vec<ControllerSample>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControllerSample {
+    selector: u16,
+    controller_word: u32,
+}
 
 impl<T: WsTransport> PpssppBridge<T> {
+    pub(super) fn read_input_polls(&mut self, params: &Value) -> BridgeResult<Value> {
+        let after = optional_num(params, "after_sequence")?.unwrap_or(0);
+        let limit = optional_num(params, "limit")?.unwrap_or(64);
+        if !(1..=64).contains(&limit) {
+            return Err(BridgeError::BadParams(
+                "PSP poll limit must be in 1..64".into(),
+            ));
+        }
+        let state = self.get_state(&json!({}))?;
+        let history = state.get("psp_controller").ok_or_else(|| {
+            BridgeError::BadState(
+                "PSP controller samples require a parked headless interpreter".into(),
+            )
+        })?;
+        let number = |row: &Value, key: &str| {
+            row[key]
+                .as_str()
+                .and_then(|v| v.parse::<u64>().ok())
+                .ok_or_else(|| BridgeError::Emulator(format!("invalid PSP controller field {key}")))
+        };
+        let last = number(history, "samples")?;
+        if after > last {
+            return Err(BridgeError::BadParams(
+                "PSP poll cursor exceeds current sample count".into(),
+            ));
+        }
+        let rows = history["entries"]
+            .as_array()
+            .ok_or_else(|| BridgeError::Emulator("missing PSP controller history".into()))?;
+        let mut entries = Vec::new();
+        let mut first = None;
+        let mut next = after;
+        for row in rows {
+            let selector = match row["kind"].as_str() {
+                Some("vblank_sample") => 0,
+                Some("timer_sample") => 1,
+                _ => continue,
+            };
+            let sequence = number(row, "sample_sequence")?;
+            first.get_or_insert(sequence);
+            if sequence <= after || entries.len() >= limit as usize {
+                continue;
+            }
+            next = sequence;
+            entries.push(json!({
+                "sequence":sequence,"selector":selector,"port":0,"controller_word":row["buttons"],
+                "native_word":row["native_word"],"replayed":row["replayed"],
+                "slot":row["slot"],"sample_us_low":row["sample_us_low"],"analog_le":row["analog_le"],
+                "next_cpu_ordinal":number(row, "next_cpu_ordinal")?,
+                "clock":{"domain":"ppsspp.core_timing","unit":"cpu_cycle","valid":true,
+                         "value":number(row, "service_tick")?}
+            }));
+        }
+        let first = first.unwrap_or(last.saturating_add(1));
+        Ok(
+            json!({"domain":"psp_controller_sample","port":0,"generation":self.launch_id,
+                  "clock_epoch":number(history, "epoch")?,"last_sequence":last,
+                  "replay_status":history["replay_status"],"replay_consumed":history["replay_consumed"],
+                  "replay_remaining":history["replay_remaining"],
+                  "first_available":first,"dropped_before_cursor":first.saturating_sub(after.saturating_add(1)),
+                  "next_sequence":next.max(first.saturating_sub(1)),"entries":entries}),
+        )
+    }
+
+    pub(super) fn queue_input_poll_replay(&mut self, params: &Value) -> BridgeResult<Value> {
+        let plan: ControllerReplay = serde_json::from_value(params.clone())
+            .map_err(|e| BridgeError::BadParams(e.to_string()))?;
+        if Some(plan.generation.as_str()) != self.launch_id.as_deref() {
+            return Err(BridgeError::BadParams("stale PSP launch generation".into()));
+        }
+        if plan.entries.len() > 1024 {
+            return Err(BridgeError::BadParams(
+                "PSP replay exceeds 1024 samples".into(),
+            ));
+        }
+        let mut packet = String::with_capacity(plan.entries.len() * 5);
+        for sample in &plan.entries {
+            if sample.selector > 1 || sample.controller_word & !0xf3f9 != 0 {
+                return Err(BridgeError::BadParams(
+                    "invalid PSP sample selector or digital button mask".into(),
+                ));
+            }
+            write!(packet, "{}{:04x}", sample.selector, sample.controller_word).unwrap();
+        }
+        let reply = self.ws.call(
+            "emucap.allegrexTrace",
+            json!({
+                "command":"controller_plan","epoch":plan.clock_epoch.to_string(),
+                "after":plan.after_sequence.to_string(),"plan":packet
+            }),
+        )?;
+        if reply["queued"].as_u64() != Some(plan.entries.len() as u64) {
+            return Err(BridgeError::Emulator(
+                "invalid PSP controller replay acknowledgement".into(),
+            ));
+        }
+        Ok(
+            json!({"queued":plan.entries.len(),"after_sequence":plan.after_sequence,"clock_epoch":plan.clock_epoch}),
+        )
+    }
+
     /// Native output readback preserves an existing CPU/debugger halt. Running capture
     /// still uses the native GPU boundary; the bridge never resumes a halted guest.
     pub(super) fn screenshot(&mut self) -> BridgeResult<Value> {
@@ -166,11 +284,20 @@ impl<T: WsTransport> PpssppBridge<T> {
         let path = required_str(params, "path")?.to_string();
         // Dedicated read budget above the fork's 15s save wait (see SAVESTATE_READ_TIMEOUT) — the
         // default 8s would time out mid-save and desync the channel.
-        self.ws.call_with_timeout(
-            "savestate.save",
-            json!({ "path": path.clone() }),
-            SAVESTATE_READ_TIMEOUT,
-        )?;
+        self.ws
+            .call_with_timeout(
+                "savestate.save",
+                json!({ "path": path.clone() }),
+                SAVESTATE_READ_TIMEOUT,
+            )
+            .inspect_err(|error| {
+                let message = error.to_string();
+                if message.contains("emucap memory park unverified")
+                    || message.contains("Timed out saving state")
+                {
+                    self.control_unverified = true;
+                }
+            })?;
         Ok(json!({ "path": path, "status": "completed" }))
     }
 
@@ -186,11 +313,19 @@ impl<T: WsTransport> PpssppBridge<T> {
                 SAVESTATE_READ_TIMEOUT,
             )
             .inspect_err(|error| {
-                if error.to_string().contains("emucap memory park unverified") {
+                // A rejected file has not touched the guest. After native application
+                // begins, a failed restore or an unresolved request retires this owner.
+                let message = error.to_string();
+                if message.contains("emucap memory park unverified")
+                    || message.contains("emucap renderer apply unverified")
+                    || message.contains("Loaded state did not reach CPU stepping")
+                    || message.contains("Timed out loading state")
+                {
                     self.control_unverified = true;
                 }
             })?;
         if result.get("state").and_then(Value::as_str) != Some("frozen") {
+            self.control_unverified = true;
             return Err(BridgeError::BadState(
                 "native savestate.load did not confirm a frozen machine".into(),
             ));
@@ -273,14 +408,25 @@ impl<T: WsTransport> PpssppBridge<T> {
                 content.display()
             )));
         }
+        let (sha1, sha256, bytes) = if let Some(rec) = &self.recording {
+            (
+                rec.content.sha1.clone(),
+                rec.content.sha256.clone(),
+                rec.content.bytes,
+            )
+        } else {
+            let (a, b, n) =
+                crate::content_identity::hash_regular_file(&content.canonicalize()?, u64::MAX)?;
+            (Some(a), Some(b), n)
+        };
         let game_status = self.ws.call("game.status", json!({}))?;
         Ok(json!({
             "system": "psp",
             "adapter": "ppsspp-rust-ws",
             "name": content.file_name().and_then(|s| s.to_str()).unwrap_or(""),
             "path": absolute_display(&content),
-            "sha1": sha1_file(&content)?,
-            "size": content.metadata()?.len(),
+            "sha1": sha1, "sha256":sha256,
+            "size": bytes,
             "media_type": content.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase(),
             "game": game_status.get("game").cloned().unwrap_or(Value::Null),
         }))

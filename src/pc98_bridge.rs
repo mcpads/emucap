@@ -286,6 +286,11 @@ pub struct Bridge<G> {
     /// then no longer presented as healthy.
     control_fatal: Option<String>,
     request_cancellation: Option<crate::live::link::RequestCancellation>,
+    recording: Option<recording::Recorder>,
+    recording_progress: crate::live::reconnect::owned::RecordingProgress,
+    recording_deadline: Option<std::time::Instant>,
+    last_recording: Option<Value>,
+    recording_arm_pending: bool,
     owned_control: bool,
     producer_ownership: Option<crate::live::temporal::owner::ProducerOwnership>,
 }
@@ -310,6 +315,11 @@ impl<G: GdbTransport> Bridge<G> {
             mame_features: None,
             control_fatal: None,
             request_cancellation: None,
+            recording: None,
+            recording_progress: Default::default(),
+            recording_deadline: None,
+            last_recording: None,
+            recording_arm_pending: false,
             owned_control: false,
             producer_ownership: None,
         }
@@ -336,6 +346,8 @@ impl<G: GdbTransport> Bridge<G> {
             "execution_speed" => self.execution_speed(&req.params),
             "find_pattern" => self.find_pattern(&req.params),
             "dump_memory" => self.dump_memory(&req.params),
+            "record_window" if self.recording.is_some() => self.record_window(&req.params),
+            "abort_recording" if self.recording.is_some() => Ok(json!({"status":"not_active"})),
             "get_rom_info" => self.get_rom_info(),
             "change_media" => self.change_media(&req.params),
             "write_memory" => self.write_memory(&req.params),
@@ -398,6 +410,7 @@ mod machine;
 mod media;
 mod observation;
 mod owned_frame;
+mod recording;
 mod service;
 mod support;
 mod temporal_owner;

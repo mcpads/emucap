@@ -1,22 +1,47 @@
-//! Windows socket readiness for bounded synchronous protocol exchanges.
+//! Windows socket lifetime and readiness for synchronous protocol exchanges.
 
 use std::io;
 use std::net::TcpStream;
 use std::os::windows::io::AsRawSocket;
 use std::time::Duration;
 use windows_sys::Win32::Networking::WinSock::{
-    WSAGetLastError, WSAPoll, POLLERR, POLLHUP, POLLNVAL, POLLRDNORM, SOCKET_ERROR, WSAPOLLFD,
+    WSAGetLastError, WSAPoll, POLLERR, POLLHUP, POLLNVAL, POLLRDNORM, POLLWRNORM, SOCKET_ERROR,
+    WSAPOLLFD,
 };
+
+/// A Winsock duplicate can have HANDLE_FLAG_INHERIT even when the source
+/// socket was private. Keep the control connection out of later child processes.
+pub(crate) fn prevent_inheritance(stream: &TcpStream) -> io::Result<()> {
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+    let handle = stream.as_raw_socket() as HANDLE;
+    // SAFETY: stream keeps the socket open. Only the inheritance bit is changed.
+    if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 pub(crate) fn wait_readable(
     stream: &TcpStream,
     timeout: Duration,
     protocol: &str,
 ) -> io::Result<()> {
+    wait_for(stream, timeout, protocol, POLLRDNORM)
+}
+
+pub(crate) fn wait_writable(
+    stream: &TcpStream,
+    timeout: Duration,
+    protocol: &str,
+) -> io::Result<()> {
+    wait_for(stream, timeout, protocol, POLLWRNORM)
+}
+
+fn wait_for(stream: &TcpStream, timeout: Duration, protocol: &str, events: i16) -> io::Result<()> {
     let millis = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
     let mut descriptor = WSAPOLLFD {
         fd: stream.as_raw_socket() as _,
-        events: POLLRDNORM,
+        events,
         revents: 0,
     };
     // SAFETY: descriptor points to one initialized WSAPOLLFD for the live TcpStream.
@@ -45,7 +70,10 @@ pub(crate) fn wait_readable(
             )
         }));
     }
-    if descriptor.revents & (POLLRDNORM | POLLHUP) != 0 {
+    if events == POLLWRNORM && descriptor.revents & POLLHUP != 0 {
+        return Err(io::ErrorKind::BrokenPipe.into());
+    }
+    if descriptor.revents & (events | POLLHUP) != 0 {
         Ok(())
     } else {
         Err(io::Error::from(io::ErrorKind::WouldBlock))

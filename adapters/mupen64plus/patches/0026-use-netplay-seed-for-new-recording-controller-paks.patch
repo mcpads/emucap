@@ -1,0 +1,24 @@
+diff --git a/src/main/main.c b/src/main/main.c
+--- a/src/main/main.c
++++ b/src/main/main.c
+@@ -444,6 +444,7 @@
+     ConfigSetDefaultString(g_CoreConfig, "SaveSRAMPath", "", "Path to directory where SRAM/EEPROM data (in-game saves) are stored. If this is blank, the default value of ${UserDataPath}/save will be used");
+     ConfigSetDefaultString(g_CoreConfig, "SharedDataPath", "", "Path to a directory to search when looking for shared data files");
+     ConfigSetDefaultBool(g_CoreConfig, "EmucapTraceOnVI", 0, "Seal debugger instruction intervals at vertical interrupts");
++    ConfigSetDefaultBool(g_CoreConfig, "EmucapFixedMempak", 0, "Use the netplay seed for new Controller Pak serials");
+     ConfigSetDefaultBool(g_CoreConfig, "RandomizeInterrupt", 1, "Randomize PI/SI Interrupt Timing");
+     ConfigSetDefaultInt(g_CoreConfig, "SiDmaDuration", -1, "Duration of SI DMA (-1: use per game settings)");
+     ConfigSetDefaultString(g_CoreConfig, "GbCameraVideoCaptureBackend1", DEFAULT_VIDEO_CAPTURE_BACKEND, "Gameboy Camera Video Capture backend");
+@@ -1757,8 +1758,10 @@
+             break;
+     }
+ 
+-    /* Seed MPK ID gen using current time */
+-    uint64_t mpk_seed = !netplay_is_init() ? (uint64_t)time(NULL) : 0;
++    /* Only a newly formatted memory pak consumes this stream. A guest
++     * can read the ID block over Joybus before the first rendered task. */
++    uint64_t mpk_seed = (netplay_is_init() || ConfigGetParamBool(g_CoreConfig, "EmucapFixedMempak"))
++        ? 0 : (uint64_t)time(NULL);
+     l_mpk_idgen = xoshiro256pp_seed(mpk_seed);
+ 
+     /* take the r4300 emulator mode from the config file at this point and cache it in a global variable */

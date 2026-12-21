@@ -317,6 +317,7 @@ pub struct WorkingProgress {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkingProgressPhase {
+    Restoring,
     Warming,
     Aligning,
     Recording,
@@ -336,6 +337,16 @@ impl WorkingProgress {
         }
         Ok(progress)
     }
+}
+
+/// The controller supports both scoped overrides and the original button-only tap.
+pub(super) fn is_input_release(params: &Value) -> bool {
+    params["_input_scope"] == "release"
+        || (params.get("_input_scope").is_none()
+            && params["buttons"].as_array().is_some_and(Vec::is_empty)
+            && params
+                .get("axes")
+                .is_none_or(|a| a.as_object().is_some_and(serde_json::Map::is_empty)))
 }
 
 #[derive(Debug, Clone, Default)]
@@ -399,6 +410,8 @@ pub trait EmulatorLink {
     fn call(&mut self, method: &str, params: Value) -> Result<Value, LinkError>;
     /// Bind cancellation to this exact request. Recording mode reports typed progress; temporal
     /// mode consumes plain keepalives internally. Ordinary calls retain `call` behavior.
+    /// With `temporal_stop_ms` set, `LinkError::Cancelled` guarantees that no request bytes
+    /// were sent. After dispatch, return the producer's terminal result or a transport error.
     fn call_with_progress(
         &mut self,
         method: &str,
@@ -474,7 +487,8 @@ pub trait EmulatorLink {
         None
     }
     /// Actual selected port that an emulator connects to in direct mode. Status uses this to tell
-    /// callers the assigned endpoint. Returns `None` before binding and in broker mode.
+    /// callers the assigned endpoint. A shared broker relay has no managed port.
+    /// Dedicated brokers expose one only after a verified probe or local ownership proof.
     fn endpoint_port(&self) -> Option<u16> {
         None
     }
@@ -482,6 +496,15 @@ pub trait EmulatorLink {
     fn session_token(&self) -> Option<&str> {
         None
     }
+    /// Pin an exact generation before starting a producer on a dedicated broker.
+    fn stage_broker_launch(
+        &mut self,
+        _launch_id: &str,
+    ) -> Result<Option<super::broker_link::BrokerBinding>, LinkError> {
+        Ok(None)
+    }
+    fn finish_broker_launch(&mut self, _committed: bool) {}
+
     /// Stage a launch-generation capability without replacing the active generation's token.
     /// Direct listeners may accept this token while launch readiness is being checked, but must
     /// leave the durable compatibility token unchanged until commit.

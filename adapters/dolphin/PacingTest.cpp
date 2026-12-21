@@ -95,6 +95,46 @@ int main()
   assert(apply(3.0f).outcome == Pacing::Outcome::Unverified);
   Config::RemoveConfigChangedCallback(callback);
 
+  // A read-only user of the settings gate can overlap verification. Release it
+  // at the next admission check, without depending on a scheduler delay.
+  auto verify_after_reader = [&](float target, bool still_admitted) {
+    std::promise<void> locked, release_reader;
+    auto released_reader = release_reader.get_future();
+    std::thread reader;
+    const auto notification = Config::AddConfigChangedCallback([&] {
+      reader = std::thread([&] {
+        Config::SettingsTransaction tx;
+        assert(read().speed == target);
+        locked.set_value();
+        released_reader.wait();
+      });
+      locked.get_future().wait();
+    });
+    const auto release = [&] {
+      if (reader.joinable())
+      {
+        release_reader.set_value();
+        reader.join();
+      }
+    };
+    int writes = 0;
+    const auto guard = [&] {
+      release();
+      return writes == 0 || still_admitted;
+    };
+    const auto change = Pacing::Apply(target, guard, read, [&](float value) {
+      ++writes;
+      write(value);
+    });
+    release();
+    Config::RemoveConfigChangedCallback(notification);
+    assert(writes == 1 && read().speed == target);
+    return change;
+  };
+  const auto observed = verify_after_reader(3.5f, true);
+  assert(observed.outcome == Pacing::Outcome::Completed && observed.verified == observed.applied);
+  assert(verify_after_reader(2.5f, false).outcome == Pacing::Outcome::Unverified);
+
   // Hold the gate only after application/notification: this cannot be reported as busy.
   std::promise<void> held, release;
   auto released = release.get_future();

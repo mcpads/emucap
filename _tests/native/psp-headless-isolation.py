@@ -25,11 +25,13 @@ code = r'''
 #include <vector>
 #define PPSSPP_PLATFORM(x) PPSSPP_PLATFORM_##x
 #define PPSSPP_PLATFORM_ANDROID 0
+#define PPSSPP_PLATFORM_IOS 0
 struct Path {
  std::string value;
  Path()=default;Path(const char* s):value(s){}Path(std::string s):value(s){}
  Path operator/(const char* suffix)const{return value+"/"+suffix;}
 };
+Path GetDefaultDesktopMemStickDirectory(){return Path("operator-home/.config/ppsspp");}
 struct {Path memStickDirectory;}g_Config;
 std::vector<std::string> writes;
 namespace File {
@@ -59,7 +61,7 @@ int main(){
 #if PPSSPP_PLATFORM_WINDOWS
   assert(g_Config.memStickDirectory.value=="native/memstick");
 #else
-  assert(g_Config.memStickDirectory.value=="operator-home/.ppsspp");
+  assert(g_Config.memStickDirectory.value=="operator-home/.config/ppsspp");
 #endif
  }
 }

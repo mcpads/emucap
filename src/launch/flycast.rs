@@ -8,6 +8,22 @@
 use super::spec::{flycast_spec, SpecOpts};
 use std::path::{Path, PathBuf};
 
+pub fn instruction_recording_profile() -> crate::live::runtime::ExecutionProfileIdentity {
+    use sha2::{Digest, Sha256};
+    crate::live::runtime::ExecutionProfileIdentity {
+        id: "flycast_sh4_instruction_recording".into(),
+        conditions_sha256: hex::encode(Sha256::digest(b"flycast-sh4-instruction-recording-v1;interpreter;fresh-generation-home;no-imported-config;managed-single-elf-cdi-chd;dreamcast-boot-rtc=0x77000000")),
+    }
+}
+
+pub fn aica_repeatable_profile() -> crate::live::runtime::ExecutionProfileIdentity {
+    use sha2::{Digest, Sha256};
+    crate::live::runtime::ExecutionProfileIdentity{
+        id:"flycast_aica_repeatable".into(),
+        conditions_sha256:hex::encode(Sha256::digest(b"flycast-aica-repeatable-v1;SH4-and-AICA-interpreters;fresh-managed-generation;no-imported-config;single-staged-ELF-CDI-CHD;fixed-boot-RTC=0x77000000;Dreamcast-pad-A-only;no-VMU;neutral-buttons-triggers-axes;next-native-VBlank;no-state-load")),
+    }
+}
+
 const MAX_IMPORTED_CONFIG_BYTES: u64 = 1024 * 1024;
 
 fn imported_config() -> std::io::Result<String> {
@@ -211,6 +227,8 @@ pub fn prepare_runtime_binary(
         binary
     };
 
+    #[cfg(unix)]
+    super::packaged_libraries::stage("flycast", source_binary, &binary, &portable_dir)?;
     Ok(PreparedRuntimeBinary {
         binary,
         portable_dir,
@@ -220,6 +238,47 @@ pub fn prepare_runtime_binary(
 /// Seed the isolated config and launch Flycast detached, pointed at the emucap-owned home so the user's
 /// real Flycast config is untouched. Returns the child pid.
 pub fn launch(l: &Launch) -> std::io::Result<u32> {
+    launch_with_instruction_recording(l, false)
+}
+
+pub fn launch_with_instruction_recording(l: &Launch, fixed_rtc: bool) -> std::io::Result<u32> {
+    launch_recording_at_entry(l, fixed_rtc, false)
+}
+
+pub fn launch_recording_at_entry(
+    l: &Launch,
+    fixed_rtc: bool,
+    start_frozen: bool,
+) -> std::io::Result<u32> {
+    launch_interpreters(l, fixed_rtc, start_frozen, false)
+}
+
+pub fn launch_interpreters(
+    l: &Launch,
+    fixed_rtc: bool,
+    start_frozen: bool,
+    aica: bool,
+) -> std::io::Result<u32> {
+    if aica && (start_frozen || l.runtime.is_none()) {
+        return Err(std::io::Error::other(
+            "AICA observation requires an ordinary fresh managed launch",
+        ));
+    }
+    if start_frozen
+        && (!fixed_rtc
+            || !Path::new(l.content)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("elf")))
+    {
+        return Err(std::io::Error::other(
+            "Flycast title entry requires standalone ELF instruction recording",
+        ));
+    }
+    if fixed_rtc
+        && (l.runtime.is_none() || l.gdb || std::env::var_os("EMUCAP_FLYCAST_CONFIG").is_some())
+    {
+        return Err(std::io::Error::other("Flycast instruction recording requires a fresh managed generation and default interpreter configuration"));
+    }
     let iso_home = super::emu_generation_dir("flycast", l.port, l.runtime)?;
     let runtime = prepare_runtime_binary(l.binary, &iso_home)?;
     let launch_binary = runtime.binary.clone();
@@ -267,6 +326,27 @@ pub fn launch(l: &Launch) -> std::io::Result<u32> {
     );
     std::fs::write(&iso_cfg, text)?;
 
+    let mut staged = if l.runtime.is_some() {
+        recording::stage(
+            l.binary,
+            &launch_binary,
+            Path::new(l.content),
+            &iso_home,
+            fixed_rtc && !aica,
+            start_frozen,
+        )?
+    } else {
+        None
+    };
+    if aica {
+        let (_, id) = staged
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("staged Flycast AICA content required"))?;
+        recording::select_aica(id, fixed_rtc)?;
+    }
+    if fixed_rtc && staged.is_none() {
+        return Err(std::io::Error::other("Flycast instruction recording requires the pinned build and single-file ELF, CDI or CHD"));
+    }
     let opts = SpecOpts {
         content: l.content,
         port: l.port,
@@ -275,7 +355,22 @@ pub fn launch(l: &Launch) -> std::io::Result<u32> {
         runtime: l.runtime,
         headless: false,
     };
-    let mut spec = flycast_spec(&launch_binary, l.log_path, &opts);
+    let mut spec = flycast_spec(&launch_binary, l.log_path, &opts).env(
+        "EMUCAP_FLYCAST_RECORDING",
+        staged
+            .as_ref()
+            .map(|(_, x)| x.to_string())
+            .unwrap_or_default(),
+    );
+    spec = spec.env(
+        "EMUCAP_FLYCAST_AICA_INTERPRETER",
+        if aica { "1" } else { "" },
+    );
+    if let Some((path, _)) = &staged {
+        // Core binds hello.content to the original managed request. Flycast opens the
+        // independently hashed generation copy as its actual guest media.
+        spec.args[0] = path.to_string_lossy().into_owned();
+    }
     for (k, v) in iso_env {
         spec = spec.env(k, v);
     }
@@ -304,6 +399,8 @@ fn set_ini(text: &mut String, key: &str, value: &str) {
         text.push_str(&format!("[config]\n{key} = {value}\n"));
     }
 }
+
+mod recording;
 
 #[cfg(test)]
 #[path = "flycast_tests.rs"]

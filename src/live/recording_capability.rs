@@ -8,43 +8,10 @@ use crate::event_contracts::{EventContractError, EventContractRegistry};
 pub use crate::input_movie::INPUT_MOVIE_FORMAT;
 use crate::live::temporal::{MAX_SYNC_ADVANCE_COUNT, MAX_SYNC_OPERATION_MS};
 
-/// Core admission applies to imported manifests as well as live capabilities.
-pub fn validate_recording_limits(limits: &RecordingLimits) -> Result<(), RecordingCapabilityError> {
-    if limits.max_frames == 0 || limits.max_frames > CORE_MAX_RECORDING_FRAMES {
-        return Err(RecordingCapabilityError::Invalid(
-            "max_frames is outside the Core bound".into(),
-        ));
-    }
-    if limits.max_events < limits.max_frames || limits.max_events > CORE_MAX_RECORDING_EVENTS {
-        return Err(RecordingCapabilityError::Invalid(
-            "max_events is outside the Core bound".into(),
-        ));
-    }
-    if limits.max_bytes == 0 || limits.max_bytes > CORE_MAX_RECORDING_BYTES {
-        return Err(RecordingCapabilityError::Invalid(
-            "max_bytes is outside the Core bound".into(),
-        ));
-    }
-    if limits.max_line_bytes == 0
-        || limits.max_line_bytes > CORE_MAX_RECORDING_LINE_BYTES
-        || limits.max_line_bytes > limits.max_bytes
-    {
-        return Err(RecordingCapabilityError::Invalid(
-            "max_line_bytes is outside the Core bound".into(),
-        ));
-    }
-    if limits.max_host_ms == 0 || limits.max_host_ms > CORE_MAX_RECORDING_HOST_MS {
-        return Err(RecordingCapabilityError::Invalid(
-            "max_host_ms is outside the Core bound".into(),
-        ));
-    }
-    if limits.progress_interval_ms < 10 || limits.progress_interval_ms >= limits.max_host_ms {
-        return Err(RecordingCapabilityError::Invalid(
-            "progress_interval_ms must be in 10..max_host_ms".into(),
-        ));
-    }
-    Ok(())
-}
+pub use super::recording_limits::validate_recording_limits;
+pub(crate) use super::recording_limits::{
+    recording_stream_bounds, validate_recording_class_limits,
+};
 
 /// Recording shares the finite synchronous guest-advance envelope. Adapters still advertise a
 /// conservative per-runtime subset, and callers must explicitly request every captured frame.
@@ -82,6 +49,10 @@ pub struct RecordingCapability {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_movie: Option<RecordingInputMovieCapability>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_replay: Option<crate::bundle::recording_manifest::PollReplayFormat>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub poll_replay_origins: Vec<RecordingCapabilityOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_load: Option<RecordingStateLoadCapability>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_snapshots: Option<RecordingInitialSnapshotCapability>,
@@ -109,7 +80,10 @@ pub struct RecordingRepeatabilityCapability {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecordingCapabilityOrigin {
+    ExternalSaveAlignment,
     NextFrameBoundary,
+    NextVerticalInterrupt,
+    LaunchFirstInstruction,
     ResetRelease,
     StateLoad,
 }
@@ -118,6 +92,7 @@ pub enum RecordingCapabilityOrigin {
 #[serde(rename_all = "snake_case")]
 pub enum RecordingCapabilityUnit {
     Frames,
+    VerticalInterrupts,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -254,6 +229,10 @@ struct RecordingCapabilityRevision<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     input_movie: &'a Option<RecordingInputMovieCapability>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    poll_replay: &'a Option<crate::bundle::recording_manifest::PollReplayFormat>,
+    #[serde(skip_serializing_if = "<[RecordingCapabilityOrigin]>::is_empty")]
+    poll_replay_origins: &'a [RecordingCapabilityOrigin],
+    #[serde(skip_serializing_if = "Option::is_none")]
     state_load: &'a Option<RecordingStateLoadCapability>,
     #[serde(skip_serializing_if = "Option::is_none")]
     initial_snapshots: &'a Option<RecordingInitialSnapshotCapability>,
@@ -288,6 +267,8 @@ impl RecordingCapability {
             event_order: &self.event_order,
             class_accounting: self.class_accounting,
             input_movie: &self.input_movie,
+            poll_replay: &self.poll_replay,
+            poll_replay_origins: &self.poll_replay_origins,
             state_load: &self.state_load,
             initial_snapshots: &self.initial_snapshots,
             terminal_snapshots: &self.terminal_snapshots,
@@ -329,6 +310,386 @@ impl RecordingCapability {
                 "revision does not cover the advertised recording capability".into(),
             ));
         }
+        if !self.poll_replay_origins.is_empty()
+            && (self.poll_replay.is_none()
+                || self
+                    .poll_replay_origins
+                    .iter()
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    != self.poll_replay_origins.len()
+                || self.poll_replay_origins.iter().any(|origin| {
+                    !matches!(
+                        origin,
+                        RecordingCapabilityOrigin::ResetRelease
+                            | RecordingCapabilityOrigin::ExternalSaveAlignment
+                    ) && !(matches!(
+                        self.poll_replay,
+                        Some(
+                            crate::bundle::recording_manifest::PollReplayFormat::NdsKeyV1
+                                | crate::bundle::recording_manifest::PollReplayFormat::MsxPsgV1
+                                | crate::bundle::recording_manifest::PollReplayFormat::MdPort0V1
+                                | crate::bundle::recording_manifest::PollReplayFormat::PspControllerV1
+                                | crate::bundle::recording_manifest::PollReplayFormat::Pcsx2Sio2V1
+                                | crate::bundle::recording_manifest::PollReplayFormat::Np2kaiOpnaV1
+                                | crate::bundle::recording_manifest::PollReplayFormat::DreamcastMapleV1
+                                | crate::bundle::recording_manifest::PollReplayFormat::XboxXidV1
+                                | crate::bundle::recording_manifest::PollReplayFormat::WiiAclRemote1V1
+                                | crate::bundle::recording_manifest::PollReplayFormat::GcSiPad0V1
+                                | crate::bundle::recording_manifest::PollReplayFormat::NeoGeoControllerV1
+                                | crate::bundle::recording_manifest::PollReplayFormat::NgpControllerPortV1
+                                | crate::bundle::recording_manifest::PollReplayFormat::PcfxPadTransferV1
+                                | crate::bundle::recording_manifest::PollReplayFormat::SaturnIntbackV1
+                                | crate::bundle::recording_manifest::PollReplayFormat::PsxDirectPadV1
+                                | crate::bundle::recording_manifest::PollReplayFormat::WsKeypadV1
+                                | crate::bundle::recording_manifest::PollReplayFormat::PcePort0V1
+                        )
+                    ) && *origin == RecordingCapabilityOrigin::NextFrameBoundary)
+                        || !self.origins.contains(origin)
+                }))
+        {
+            return Err(RecordingCapabilityError::Invalid(
+                "invalid declared controller replay origins".into(),
+            ));
+        }
+        if let Some(format) = self.poll_replay {
+            use crate::bundle::recording_manifest::PollReplayFormat::*;
+            let (origin, ids) = match format {
+                NdsKeyV1 => (
+                    RecordingCapabilityOrigin::ExternalSaveAlignment,
+                    [
+                        crate::bundle::nds_save_boundary::OP,
+                        crate::bundle::nds_save_boundary::FENCE,
+                        crate::bundle::nds_key_input::READ,
+                        crate::bundle::nds_key_input::FENCE,
+                    ],
+                ),
+                MsxPsgV1 => (
+                    RecordingCapabilityOrigin::ExternalSaveAlignment,
+                    [
+                        "msx_z80_instruction",
+                        "msx_z80_instruction_fence",
+                        crate::bundle::msx_psg::READ,
+                        crate::bundle::msx_psg::FENCE,
+                    ],
+                ),
+                NesPort0V1 => (
+                    RecordingCapabilityOrigin::ExternalSaveAlignment,
+                    [
+                        "nes_rp2a03_dispatch",
+                        "nes_save_instruction_fence",
+                        "nes_controller_latch_with_cpu",
+                        "nes_controller_latch_fence",
+                    ],
+                ),
+                SmsPortV1 => {
+                    let gg = self
+                        .event_classes
+                        .iter()
+                        .any(|c| c.id == "gg_controller_read_with_cpu");
+                    (
+                        RecordingCapabilityOrigin::ExternalSaveAlignment,
+                        [
+                            "sms_z80_dispatch",
+                            "sms_save_instruction_fence",
+                            if gg {
+                                "gg_controller_read_with_cpu"
+                            } else {
+                                "sms_controller_read_with_cpu"
+                            },
+                            if gg {
+                                "gg_controller_read_fence"
+                            } else {
+                                "sms_controller_read_fence"
+                            },
+                        ],
+                    )
+                }
+                GbP1V1 => (
+                    RecordingCapabilityOrigin::ExternalSaveAlignment,
+                    [
+                        "gb_sm83_dispatch",
+                        "gb_save_instruction_fence",
+                        "gb_p1_read_with_cpu",
+                        "gb_p1_read_fence",
+                    ],
+                ),
+                GbaKeyinputV1 => (
+                    RecordingCapabilityOrigin::ExternalSaveAlignment,
+                    [
+                        "gba_arm7tdmi_dispatch",
+                        "gba_save_instruction_fence",
+                        "gba_keyinput_read_with_cpu",
+                        "gba_keyinput_read_fence",
+                    ],
+                ),
+                SnesPort0V1 => (
+                    RecordingCapabilityOrigin::ResetRelease,
+                    [
+                        "snes_cpu_dispatch",
+                        "snes_instruction_counter_fence",
+                        "snes_controller_poll_with_cpu",
+                        "snes_controller_poll_fence",
+                    ],
+                ),
+                Pcsx2Sio2V1 => (
+                    RecordingCapabilityOrigin::ExternalSaveAlignment,
+                    [
+                        crate::bundle::ps2_save_boundary::CPU,
+                        crate::bundle::ps2_save_boundary::FENCE,
+                        crate::bundle::pcsx2_sio2::READ,
+                        crate::bundle::pcsx2_sio2::FENCE,
+                    ],
+                ),
+                Np2kaiOpnaV1 => (
+                    RecordingCapabilityOrigin::ExternalSaveAlignment,
+                    [
+                        crate::bundle::np2kai_save_boundary::CPU,
+                        crate::bundle::np2kai_save_boundary::NATIVE_PROFILE_FENCE,
+                        crate::bundle::np2kai_opna::READ,
+                        crate::bundle::np2kai_opna::FENCE,
+                    ],
+                ),
+                DreamcastMapleV1 => (
+                    RecordingCapabilityOrigin::ExternalSaveAlignment,
+                    [
+                        crate::bundle::flycast_save_boundary::CPU,
+                        crate::bundle::flycast_save_boundary::FENCE,
+                        crate::bundle::dc_maple::PUBLICATION,
+                        crate::bundle::dc_maple::FENCE,
+                    ],
+                ),
+                WiiAclRemote1V1 => (
+                    RecordingCapabilityOrigin::ExternalSaveAlignment,
+                    [
+                        crate::bundle::dolphin_save_boundary::CPU,
+                        crate::bundle::dolphin_save_boundary::FENCE,
+                        crate::bundle::wii_acl::PUBLICATION,
+                        crate::bundle::wii_acl::FENCE,
+                    ],
+                ),
+                XboxXidV1 => (
+                    RecordingCapabilityOrigin::ExternalSaveAlignment,
+                    [
+                        crate::bundle::xbox_save_boundary::CPU,
+                        crate::bundle::xbox_save_boundary::FENCE,
+                        crate::bundle::xbox_xid::REPORT,
+                        crate::bundle::xbox_xid::FENCE,
+                    ],
+                ),
+                GcSiPad0V1 => (
+                    RecordingCapabilityOrigin::ExternalSaveAlignment,
+                    [
+                        crate::bundle::dolphin_save_boundary::CPU,
+                        crate::bundle::dolphin_save_boundary::FENCE,
+                        crate::bundle::gc_si::PUBLICATION,
+                        crate::bundle::gc_si::FENCE,
+                    ],
+                ),
+                NeoGeoControllerV1 => (
+                    RecordingCapabilityOrigin::ExternalSaveAlignment,
+                    [
+                        crate::bundle::neogeo_save_boundary::CPU,
+                        crate::bundle::neogeo_save_boundary::FENCE,
+                        crate::bundle::neogeo_controller::READ,
+                        crate::bundle::neogeo_controller::FENCE,
+                    ],
+                ),
+                PspControllerV1 => (
+                    RecordingCapabilityOrigin::ExternalSaveAlignment,
+                    [
+                        crate::bundle::psp_save_boundary::CPU,
+                        crate::bundle::psp_save_boundary::FENCE,
+                        crate::bundle::psp_controller::EVENT,
+                        crate::bundle::psp_controller::FENCE,
+                    ],
+                ),
+                NgpControllerPortV1 => (
+                    RecordingCapabilityOrigin::NextFrameBoundary,
+                    [
+                        "ngp_cpu_instruction",
+                        "ngp_instruction_fence",
+                        crate::bundle::ngp_port::READ,
+                        crate::bundle::ngp_port::FENCE,
+                    ],
+                ),
+                PcfxPadTransferV1 => (
+                    RecordingCapabilityOrigin::NextFrameBoundary,
+                    [
+                        crate::bundle::pcfx_save_boundary::CPU,
+                        "pcfx_instruction_fence",
+                        crate::bundle::pcfx_pad::EVENT,
+                        crate::bundle::pcfx_pad::FENCE,
+                    ],
+                ),
+                SaturnIntbackV1 => (
+                    RecordingCapabilityOrigin::NextFrameBoundary,
+                    [
+                        crate::bundle::saturn_save_boundary::CPU,
+                        "saturn_master_instruction_fence",
+                        crate::bundle::saturn_pad::EVENT,
+                        crate::bundle::saturn_pad::FENCE,
+                    ],
+                ),
+                PsxDirectPadV1 => (
+                    RecordingCapabilityOrigin::ResetRelease,
+                    [
+                        "psx_cpu_instruction",
+                        "psx_instruction_fence",
+                        "psx_direct_pad_byte",
+                        "psx_direct_pad_fence",
+                    ],
+                ),
+                WsKeypadV1 => (
+                    RecordingCapabilityOrigin::ResetRelease,
+                    [
+                        "wswan_cartridge_instruction",
+                        "wswan_cartridge_instruction_fence",
+                        "wswan_keypad_latch_with_cpu",
+                        "wswan_keypad_latch_fence",
+                    ],
+                ),
+                PcePort0V1 => (
+                    RecordingCapabilityOrigin::ResetRelease,
+                    [
+                        "pce_cpu_instruction",
+                        "pce_instruction_fence",
+                        "pce_controller_poll_with_cpu",
+                        "pce_controller_poll_fence",
+                    ],
+                ),
+                MdPort0V1 => (
+                    RecordingCapabilityOrigin::ExternalSaveAlignment,
+                    [
+                        "md_cpu_instruction",
+                        "md_save_instruction_fence",
+                        "md_port0_transaction",
+                        "md_port0_transaction_fence",
+                    ],
+                ),
+                N64Port0V1 => (
+                    RecordingCapabilityOrigin::ExternalSaveAlignment,
+                    [
+                        "n64_r4300_instruction",
+                        "n64_r4300_instruction_fence",
+                        "n64_joybus_response",
+                        "n64_joybus_fence",
+                    ],
+                ),
+            };
+            if !self.origins.contains(&origin)
+                || (matches!(format, MsxPsgV1 | NdsKeyV1)
+                    && self.poll_replay_origins
+                        != [origin, RecordingCapabilityOrigin::NextFrameBoundary])
+                || (format == PsxDirectPadV1 && {
+                    let mut valid = vec![origin, RecordingCapabilityOrigin::NextFrameBoundary];
+                    if self
+                        .event_classes
+                        .iter()
+                        .any(|c| c.id == crate::bundle::psx_save_boundary::FENCE)
+                    {
+                        valid.push(RecordingCapabilityOrigin::ExternalSaveAlignment);
+                    }
+                    self.poll_replay_origins != valid
+                })
+                || (format == Pcsx2Sio2V1
+                    && (self.poll_replay_origins
+                        != [origin, RecordingCapabilityOrigin::NextFrameBoundary]
+                        || !self
+                            .event_classes
+                            .iter()
+                            .any(|c| c.id == crate::bundle::pcsx2_sio2::FRAME_FENCE)))
+                || (format == Np2kaiOpnaV1
+                    && (self.poll_replay_origins
+                        != [origin, RecordingCapabilityOrigin::NextFrameBoundary]
+                        || !self
+                            .event_classes
+                            .iter()
+                            .any(|c| c.id == crate::bundle::np2kai_opna::FRAME_FENCE)))
+                || (format == DreamcastMapleV1
+                    && (self.poll_replay_origins
+                        != [origin, RecordingCapabilityOrigin::NextFrameBoundary]
+                        || !self
+                            .event_classes
+                            .iter()
+                            .any(|c| c.id == crate::bundle::dc_maple::FRAME_FENCE)))
+                || (format == XboxXidV1
+                    && (self.poll_replay_origins
+                        != [origin, RecordingCapabilityOrigin::NextFrameBoundary]
+                        || !self
+                            .event_classes
+                            .iter()
+                            .any(|c| c.id == crate::bundle::xbox_xid::FRAME_FENCE)))
+                || (matches!(format, GcSiPad0V1 | WiiAclRemote1V1)
+                    && (self.poll_replay_origins
+                        != [origin, RecordingCapabilityOrigin::NextFrameBoundary]
+                        || !self
+                            .event_classes
+                            .iter()
+                            .any(|c| c.id == crate::bundle::gc_si::FRAME_FENCE)))
+                || (format == NeoGeoControllerV1
+                    && (self.poll_replay_origins
+                        != [origin, RecordingCapabilityOrigin::NextFrameBoundary]
+                        || !self
+                            .event_classes
+                            .iter()
+                            .any(|c| c.id == crate::bundle::neogeo_controller::FRAME_FENCE)))
+                || (format == PspControllerV1
+                    && (self.poll_replay_origins
+                        != [origin, RecordingCapabilityOrigin::NextFrameBoundary]
+                        || !self
+                            .event_classes
+                            .iter()
+                            .any(|c| c.id == crate::bundle::psp_controller::FRAME_FENCE)))
+                || (format == MdPort0V1
+                    && (self.poll_replay_origins
+                        != [origin, RecordingCapabilityOrigin::NextFrameBoundary]
+                        || !self
+                            .event_classes
+                            .iter()
+                            .any(|c| c.id == "md_instruction_fence")))
+                || (format == WsKeypadV1
+                    && (self.poll_replay_origins
+                        != [
+                            origin,
+                            RecordingCapabilityOrigin::NextFrameBoundary,
+                            RecordingCapabilityOrigin::ExternalSaveAlignment,
+                        ]
+                        || !self
+                            .event_classes
+                            .iter()
+                            .any(|c| c.id == crate::bundle::wswan_save_boundary::FENCE)))
+                || (format == PcePort0V1
+                    && self.poll_replay_origins
+                        != [origin, RecordingCapabilityOrigin::NextFrameBoundary]
+                    && !(self
+                        .event_classes
+                        .iter()
+                        .any(|c| c.id == crate::bundle::pce_save_boundary::FENCE)
+                        && self.poll_replay_origins
+                            == [
+                                origin,
+                                RecordingCapabilityOrigin::NextFrameBoundary,
+                                RecordingCapabilityOrigin::ExternalSaveAlignment,
+                            ]))
+                || (matches!(
+                    format,
+                    N64Port0V1 | NesPort0V1 | GbaKeyinputV1 | GbP1V1 | SmsPortV1
+                ) && self.poll_replay_origins != [origin])
+                || (matches!(format, GbaKeyinputV1 | GbP1V1 | SmsPortV1)
+                    && !self
+                        .event_classes
+                        .iter()
+                        .any(|c| c.id == "mesen_controller_poll_context"))
+                || !ids
+                    .iter()
+                    .all(|id| self.event_classes.iter().any(|c| c.id == *id))
+            {
+                return Err(RecordingCapabilityError::Invalid(
+                    "poll replay requires its native joint recording profile".into(),
+                ));
+            }
+        }
         if let Some(repeatability) = &self.repeatability {
             if repeatability.profile.is_empty()
                 || repeatability.profile.len() > 96
@@ -369,18 +730,30 @@ impl RecordingCapability {
                 ));
             }
         }
-        if self.origins.first() != Some(&RecordingCapabilityOrigin::NextFrameBoundary)
-            || self.origins.len() > 3
-            || self.origins.iter().collect::<BTreeSet<_>>().len() != self.origins.len()
+        if self
+            .origins
+            .contains(&RecordingCapabilityOrigin::NextVerticalInterrupt)
         {
-            return Err(RecordingCapabilityError::Invalid(
-                "origins must start with one next_frame_boundary and contain no duplicates".into(),
-            ));
-        }
-        if self.units != [RecordingCapabilityUnit::Frames] {
-            return Err(RecordingCapabilityError::Invalid(
-                "the initial profile requires only frame units".into(),
-            ));
+            if self.origins != [RecordingCapabilityOrigin::NextVerticalInterrupt]
+                || self.units != [RecordingCapabilityUnit::VerticalInterrupts]
+            {
+                return Err(RecordingCapabilityError::Invalid(
+                    "next_vertical_interrupt requires exclusive vertical_interrupts units and origin".into(),
+                ));
+            }
+        } else {
+            if self.origins.first() != Some(&RecordingCapabilityOrigin::NextFrameBoundary)
+                || self.origins.iter().collect::<BTreeSet<_>>().len() != self.origins.len()
+            {
+                return Err(RecordingCapabilityError::Invalid(
+                    "frame origins must start with one next_frame_boundary and contain no duplicates".into(),
+                ));
+            }
+            if self.units != [RecordingCapabilityUnit::Frames] {
+                return Err(RecordingCapabilityError::Invalid(
+                    "frame origins require only frame units".into(),
+                ));
+            }
         }
         if self.event_classes.is_empty() || self.default_event_classes.is_empty() {
             return Err(RecordingCapabilityError::Invalid(
@@ -471,6 +844,115 @@ impl RecordingCapability {
             }
         }
 
+        if self
+            .origins
+            .contains(&RecordingCapabilityOrigin::ExternalSaveAlignment)
+        {
+            let snes = ids.contains("snes_cpu_dispatch")
+                && ids.contains("snes_instruction_fence")
+                && self.input_movie.is_some()
+                && self.class_accounting;
+            let n64 = ids.contains("n64_r4300_instruction")
+                && ids.contains("n64_r4300_instruction_fence");
+            let md = ids.contains(crate::bundle::md_save_boundary::INSTRUCTION)
+                && ids.contains(crate::bundle::md_save_boundary::FENCE)
+                && self.input_movie.is_some()
+                && self.repeatability.as_ref().is_some_and(|r| {
+                    r.profile == crate::bundle::md_save_boundary::PROFILE
+                        && r.requires_input_movie
+                        && r.origins
+                            .contains(&RecordingCapabilityOrigin::ExternalSaveAlignment)
+                });
+            let pce = ids.contains(crate::bundle::pce_save_boundary::FENCE)
+                && ids.contains("pce_hucard_instruction")
+                && self.poll_replay
+                    == Some(crate::bundle::recording_manifest::PollReplayFormat::PcePort0V1)
+                && self
+                    .poll_replay_origins
+                    .contains(&RecordingCapabilityOrigin::ExternalSaveAlignment);
+            let ngp = [
+                "ngp_cpu_instruction",
+                "ngp_instruction_fence",
+                "ngp_input_shadow",
+                "ngp_input_shadow_fence",
+                crate::bundle::ngp_saved_state::FENCE,
+            ]
+            .iter()
+            .all(|id| ids.contains(*id))
+                && self.input_movie.is_some();
+            let pcfx = ids.contains(crate::bundle::pcfx_save_boundary::CPU)
+                && ids.contains(crate::bundle::pcfx_save_boundary::FENCE);
+            let saturn = ids.contains(crate::bundle::saturn_save_boundary::CPU)
+                && ids.contains(crate::bundle::saturn_save_boundary::FENCE);
+            let psx = ids.contains(crate::bundle::psx_save_boundary::FENCE)
+                && self.poll_replay
+                    == Some(crate::bundle::recording_manifest::PollReplayFormat::PsxDirectPadV1);
+            let ws = ids.contains(crate::bundle::wswan_save_boundary::FENCE)
+                && self.poll_replay
+                    == Some(crate::bundle::recording_manifest::PollReplayFormat::WsKeypadV1);
+            let msx = ids.contains(crate::bundle::msx_save_boundary::FENCE)
+                && ids.contains(crate::bundle::msx_save_boundary::INSTRUCTION);
+            let gba = ids.contains(crate::bundle::gba_save_boundary::FENCE)
+                && ids.contains(crate::bundle::gba_save_boundary::INSTRUCTION)
+                && self.input_movie.is_some()
+                && self.class_accounting;
+            let nes = ids.contains(crate::bundle::nes_save_boundary::FENCE)
+                && ids.contains(crate::bundle::nes_save_boundary::INSTRUCTION)
+                && self.input_movie.is_some()
+                && self.class_accounting;
+            let gb = ids.contains(crate::bundle::gb_save_boundary::FENCE)
+                && ids.contains(crate::bundle::gb_save_boundary::INSTRUCTION)
+                && self.input_movie.is_some()
+                && self.class_accounting;
+            let sms = ids.contains(crate::bundle::sms_save_boundary::FENCE)
+                && ids.contains(crate::bundle::sms_save_boundary::OP)
+                && self.class_accounting
+                && self.input_movie.is_some();
+            let nds = ids.contains(crate::bundle::nds_save_boundary::OP)
+                && ids.contains(crate::bundle::nds_save_boundary::FENCE);
+            let psp = ids.contains(crate::bundle::psp_save_boundary::CPU)
+                && ids.contains(crate::bundle::psp_save_boundary::FENCE);
+            let neogeo = ids.contains(crate::bundle::neogeo_save_boundary::CPU)
+                && ids.contains(crate::bundle::neogeo_save_boundary::FENCE);
+            let np2kai = ids.contains(crate::bundle::np2kai_save_boundary::CPU)
+                && ids.contains(crate::bundle::np2kai_save_boundary::NATIVE_PROFILE_FENCE);
+            let flycast = ids.contains(crate::bundle::flycast_save_boundary::CPU)
+                && ids.contains(crate::bundle::flycast_save_boundary::FENCE);
+            let xbox = ids.contains(crate::bundle::xbox_save_boundary::CPU)
+                && ids.contains(crate::bundle::xbox_save_boundary::FENCE);
+            let ps2 = ids.contains(crate::bundle::ps2_save_boundary::CPU)
+                && ids.contains(crate::bundle::ps2_save_boundary::FENCE);
+            let dolphin = ids.contains(crate::bundle::dolphin_save_boundary::CPU)
+                && ids.contains(crate::bundle::dolphin_save_boundary::FENCE);
+            if !(snes
+                || np2kai
+                || saturn
+                || pcfx
+                || flycast
+                || dolphin
+                || xbox
+                || ps2
+                || neogeo
+                || psp
+                || n64
+                || md
+                || pce
+                || psx
+                || ws
+                || ngp
+                || msx
+                || gba
+                || gb
+                || nes
+                || nds
+                || sms)
+                || self.event_order != Some(RecordingEventOrder::GuestEmission)
+            {
+                return Err(RecordingCapabilityError::Invalid(
+                    "external save alignment requires a qualified native dispatch profile".into(),
+                ));
+            }
+        }
         let state_load_origin = self.origins.contains(&RecordingCapabilityOrigin::StateLoad);
         if state_load_origin != self.state_load.is_some() {
             return Err(RecordingCapabilityError::Invalid(
@@ -595,7 +1077,10 @@ impl RecordingCapability {
             }
         }
 
-        validate_recording_limits(&self.limits)
+        validate_recording_class_limits(
+            &self.limits,
+            self.event_classes.iter().map(|class| class.id.as_str()),
+        )
     }
 
     pub fn identities(

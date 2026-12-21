@@ -272,3 +272,49 @@ pub(crate) fn deadline_frames(raw: &str) -> Option<u64> {
 #[cfg(test)]
 #[path = "mame_observation_tests.rs"]
 mod tests;
+
+pub(crate) fn clock_capability() -> Value {
+    json!({"domain":"mame.device_execute","unit":"device_cycle",
+           "boundaries":["pre_instruction","wait"],"observation":"last_debugger_hook"})
+}
+
+/// Registers describe the stopped CPU. The clock describes the last native debugger
+/// hook, which may have been a wait hook or may precede a memory watchpoint.
+pub(crate) fn parse_clock_registers<'a>(
+    packet: &'a str,
+    generation: Option<&str>,
+) -> Result<(&'a str, Value), String> {
+    let invalid = || "invalid MAME clock/register packet".to_owned();
+    let mut parts = packet.split(';');
+    let cpu = parts.next().filter(|s| !s.is_empty()).ok_or_else(invalid)?;
+    let sample = parts.next().ok_or_else(invalid)?;
+    let regs = parts
+        .next()
+        .filter(|s| !s.is_empty() && s.len() % 2 == 0 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(invalid)?;
+    if parts.next().is_some() {
+        return Err(invalid());
+    }
+    if sample == "NO_SAMPLE" {
+        return Ok((regs, Value::Null));
+    }
+    let fields: Vec<_> = sample.split('|').collect();
+    let [phase, epoch, sequence, pc, ticks] = fields.as_slice() else {
+        return Err(invalid());
+    };
+    let boundary = match *phase {
+        "instruction" => "pre_instruction",
+        "wait" => "wait",
+        _ => return Err(invalid()),
+    };
+    let number = |s: &str| s.parse::<u64>().map_err(|_| invalid());
+    let pc = number(pc)?;
+    Ok((
+        regs,
+        json!({"cpu":cpu,"boundary":boundary,"clock_epoch":number(epoch)?,
+            "runtime_generation":generation, "hook_sequence":number(sequence)?,
+            "hook_pc": if boundary == "wait" { None } else { Some(pc) },
+            "clock":{"domain":"mame.device_execute","unit":"device_cycle","valid":true,"value":number(ticks)?}
+        }),
+    ))
+}

@@ -1,0 +1,34 @@
+--- a/core/hw/maple/maple_cfg.cpp
++++ b/core/hw/maple/maple_cfg.cpp
+@@ -76,6 +76,10 @@
+ 
+ void MapleConfigMap::GetInput(PlainJoystickState* pjs)
+ {
++    if (emucap_fixed_aica_profile()) {
++        *pjs = PlainJoystickState{};
++        return;
++    }
+ 	const MapleInputState& inputState = mapleInputState[playerNum()];
+ 
+ 	if (settings.platform.isConsole())
+@@ -381,8 +385,20 @@
+ 	}
+ };
+ 
++bool emucap_aica_fixed_topology() {
++    for (unsigned bus=0; bus<MAPLE_PORTS; ++bus)
++        for (unsigned device=0; device<6; ++device)
++            if ((MapleDevices[bus][device]!=nullptr) != (bus==0 && device==5))
++                return false;
++    return MapleDevices[0][5]->get_device_type()==MDT_SegaController;
++}
++
+ static void createDreamcastDevices()
+ {
++    if (emucap_fixed_aica_profile()) {
++        mcfg_Create(MDT_SegaController, 0, 5);
++        return;
++    }
+ 	for (int bus = 0; bus < MAPLE_PORTS; ++bus)
+ 	{
+ 		switch (config::MapleMainDevices[bus])

@@ -176,7 +176,7 @@ def main():
     parser.add_argument('--profile', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
-    profile = json.loads(args.profile.read_text())
+    profile = json.loads(args.profile.read_bytes())
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
     env = dict(os.environ, EMUCAP_REPO_ROOT=str(ROOT), EMUCAP_PORT=str(free_port()),

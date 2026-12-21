@@ -1,0 +1,209 @@
+diff --git i/src/emu/emucap_cpu_trace.h w/src/emu/emucap_cpu_trace.h
+index bd97910..afef56e 100644
+--- i/src/emu/emucap_cpu_trace.h
++++ w/src/emu/emucap_cpu_trace.h
+@@ -33,6 +33,10 @@ public:
+ 	}
+ 
+ 	uint64_t next_ordinal() const { return m_ordinal; }
++	bool opening_matches(uint64_t frame, uint64_t tick) const
++	{
++		return collecting() && m_start.frame == frame && m_start.tick == tick && m_start.ordinal == m_ordinal;
++	}
+ 	bool collecting() const { return m_state == ARMED; }
+ 	void fail() { if (collecting()) m_state = FAILED; }
+ 	void allow_position(bool allowed) { m_position_allowed = allowed; }
+diff --git i/src/emu/emucap_m68k_trace.h w/src/emu/emucap_m68k_trace.h
+index e766d93..44e4ba3 100644
+--- i/src/emu/emucap_m68k_trace.h
++++ w/src/emu/emucap_m68k_trace.h
+@@ -1,9 +1,11 @@
+ // license:BSD-3-Clause
+ #pragma once
+ #include "emucap_neogeo_joint.h"
++#include "emucap_neogeo_pad.h"
+ class emucap_m68k_trace : public emucap_cpu_trace<96,131072>
+ {
+ public:
++	emucap_neogeo_pad pad;
+ 	emucap_neogeo_joint *joint = nullptr;
+ 	void reset_stop_phase(bool ambiguous = false) { m_stop = ambiguous ? UNKNOWN : FRESH; allow_position(!ambiguous); }
+ 
+@@ -19,7 +21,7 @@ public:
+ 		return first;
+ 	}
+ 
+-	void new_epoch() { invalidate_restore(); emucap_cpu_trace::new_epoch(); if (joint) joint->new_epoch(); reset_stop_phase(); }
++	void new_epoch() { pad.new_epoch(); invalidate_restore(); emucap_cpu_trace::new_epoch(); if (joint) joint->new_epoch(); reset_stop_phase(); }
+ 	// A mark belongs to a successful, scheduler-quiescent file load, never
+ 	// to the temporary rollback image used internally by failed loads.
+ 	void file_restored(uint64_t frame, uint64_t tick)
+diff --git i/src/emu/emucap_neogeo_pad.h w/src/emu/emucap_neogeo_pad.h
+new file mode 100644
+index 0000000..970e40f
+--- /dev/null
++++ w/src/emu/emucap_neogeo_pad.h
+@@ -0,0 +1,100 @@
++// license:BSD-3-Clause
++#pragma once
++#include "emucap_cpu_trace.h"
++#include <charconv>
++
++// Read taps run after the mapped device has answered, on the 68000 scheduler thread.
++class emucap_neogeo_pad : public emucap_cpu_trace<40, 8192>
++{
++public:
++	bool enabled = false, arcade = false;
++
++	void reset_plan() { m_plan.clear(); m_consumed = 0; m_replay = false; }
++	void new_epoch() { emucap_cpu_trace::new_epoch(); reset_plan(); m_fenced = false; }
++
++	void read(uint8_t selector, uint32_t address, uint16_t &data, uint16_t lanes,
++	          uint64_t tick, uint64_t next_cpu)
++	{
++		if (!(lanes & 0xff00) || (arcade && !selector && (address & 0x80))) return;
++		uint64_t index;
++		auto *row = append(index);
++		if (!row) return;
++		if (lanes != 0xff00 && lanes != 0xffff) { fail(); return; }
++		const uint16_t mask = replay_mask(selector);
++		const uint16_t native = data;
++		uint16_t supplied = 0;
++		if (m_replay) {
++			if (m_consumed == m_plan.size() || m_plan[m_consumed].first != selector) { fail(); return; }
++			supplied = m_plan[m_consumed++].second;
++			data = (native & ~mask) | supplied;
++		}
++		unsigned cursor = 0;
++		auto put = [&](uint64_t value, unsigned bytes) {
++			for (unsigned i = 0; i < bytes; ++i, value >>= 8) (*row)[cursor++] = uint8_t(value);
++		};
++		put(index,8); put(next_cpu,8); put(tick,8); put(address,4); put(lanes,2);
++		put(mask,2); put(native,2); put(supplied,2); put(data,2); put(selector,1); put(m_replay,1);
++	}
++
++	std::string packet(const std::string &cmd, uint64_t arg, uint64_t count, const std::string &plan,
++	                   uint64_t frame, uint64_t tick, uint64_t cpu, bool cpu_open, bool restored)
++	{
++		if (!enabled) return "UNAVAILABLE";
++		if (cmd == "available") return "OK";
++		if (cmd == "clear") { reset_plan(); return command("clear",0,0,tick); }
++		if (cmd == "fence") {
++			if (arg != frame) return "OFF_FENCE";
++			const auto status = command(cmd, arg, 0, tick);
++			if (m_frame != frame || !m_fenced) { m_frame = frame; m_fence_cpu = cpu; m_fenced = true; }
++			return status;
++		}
++		if (cmd == "part") return command(cmd,arg,count,tick);
++		if (cmd == "finish") {
++			const auto closed = command(cmd,0,0,tick);
++			const auto split = closed.rfind(' ');
++			if (split == std::string::npos) return closed;
++			return closed.substr(0,split) + " " + std::to_string(m_fence_cpu) +
++				closed.substr(split) + " " + std::to_string(m_consumed);
++		}
++		const bool saved = cmd == "savedstart" || cmd == "savedposition";
++		const bool start = cmd == "start" || cmd == "savedstart";
++		if (!saved && !start && cmd != "position") return "BAD_TRACE_REQUEST";
++		if (saved && !(restored || cpu_open)) return "OFF_FENCE";
++		std::vector<std::pair<uint8_t,uint16_t>> parsed;
++		if (start) {
++			if (arg != frame || !cpu_open) return "OFF_FENCE";
++			if (plan != "-" && !parse_plan(plan, parsed)) return "BAD_TRACE_REQUEST";
++		}
++		const auto result = saved ? restored_origin(start, frame, tick, count) : command(cmd,arg,count,tick);
++		if (result.empty() || result[0] < '0' || result[0] > '9') return result;
++		if (start) {
++			m_replay = plan != "-";
++			m_consumed = 0;
++			m_plan = std::move(parsed);
++			if (saved) { m_frame = frame; m_fence_cpu = cpu; m_fenced = true; }
++		}
++		return result + " " + std::to_string(saved ? cpu : m_fence_cpu);
++	}
++
++private:
++	uint16_t replay_mask(uint8_t selector) const { return selector != 2 ? 0xff00 : arcade ? 0x0500 : 0x0f00; }
++	bool parse_plan(const std::string &packet, std::vector<std::pair<uint8_t,uint16_t>> &result) const
++	{
++		if (packet.size() > 5120 || packet.size() % 5) return false;
++		for (size_t off = 0; off < packet.size(); off += 5) {
++			const char digit = packet[off];
++			if (digit < '0' || digit > '2') return false;
++			const auto selector = uint8_t(digit - '0');
++			const char *end = packet.data() + off + 5;
++			uint16_t bits = 0;
++			const auto parsed = std::from_chars(end - 4, end, bits, 16);
++			if (parsed.ec != std::errc{} || parsed.ptr != end || (bits & ~replay_mask(selector))) return false;
++			result.emplace_back(selector,bits);
++		}
++		return true;
++	}
++	bool m_replay = false, m_fenced = false;
++	uint64_t m_frame = 0, m_fence_cpu = 0;
++	size_t m_consumed = 0;
++	std::vector<std::pair<uint8_t,uint16_t>> m_plan;
++};
+diff --git i/src/emu/machine.cpp w/src/emu/machine.cpp
+index 1494c48..73d7c52 100644
+--- i/src/emu/machine.cpp
++++ w/src/emu/machine.cpp
+@@ -339,6 +339,31 @@ void running_machine::start()
+ 			(neo ? m68k->rom_identity : i386->rom_identity) = buffer.GetString();
+ 		}
+ 	}
++	// Install only after arcade slot devices have selected their input handlers.
++	if (neo && m68k) {
++		auto &trace = *static_cast<emucap_m68k_trace *>(m68k);
++		auto &cpu = downcast<cpu_device &>(*maincpu);
++		auto slot_card = [this](const char *tag) -> std::string_view {
++			auto *slot = dynamic_cast<device_slot_interface *>(root_device().subdevice(tag));
++			auto *card = slot ? slot->get_card_device() : nullptr;
++			return card ? card->shortname() : "";
++		};
++		trace.pad.arcade = std::string_view(profile) == "neogeo_mvs";
++		trace.pad.enabled = trace.pad.arcade
++			? (slot_card(":edge") == "neogeo_joyac" && slot_card(":ctrl1").empty() && slot_card(":ctrl2").empty())
++			: (slot_card(":edge").empty() && slot_card(":ctrl1") == "neogeo_joy" && slot_card(":ctrl2") == "neogeo_joy");
++		if (trace.pad.enabled) {
++			for (u8 selector = 0; selector < 3; ++selector) {
++				const offs_t start = 0x300000 + selector * 0x40000;
++				cpu.space(AS_PROGRAM).install_read_tap(start, start + 0x1ffff, "emucap controller",
++					[this,&cpu,&trace,selector](offs_t offset, u16 &data, u16 mem_mask) {
++						if (scheduler().currently_executing() == &cpu && !side_effects_disabled() &&
++								!cpu.access_to_be_redone_noclear())
++							trace.pad.read(selector, offset, data, mem_mask, cpu.total_cycles(), trace.next_ordinal());
++					});
++			}
++		}
++	}
+ 	m_sound->after_devices_init();
+ 	save().register_postload(save_prepost_delegate(FUNC(running_machine::postload_all_devices), this));
+ 
+diff --git i/src/frontend/mame/luaengine_debug.cpp w/src/frontend/mame/luaengine_debug.cpp
+index 949a80c..d6f2ec2 100644
+--- i/src/frontend/mame/luaengine_debug.cpp
++++ w/src/frontend/mame/luaengine_debug.cpp
+@@ -440,9 +440,22 @@ void lua_engine::initialize_debug(sol::table &emu)
+ 			std::to_string(exec.suspended(SUSPEND_REASON_HALT)) + " " + std::to_string(exec.suspended(SUSPEND_REASON_RESET)) + " " + std::to_string(*trace.halted != 0);
+ 		return trace.command(cmd, arg, count, exec.total_cycles());
+ 	});
++	device_debug_type.set_function("emucap_neopad_trace", [] (device_debug &debug, std::string cmd, u64 arg, u64 count, std::string plan) -> std::string {
++		auto *main = static_cast<emucap_m68k_trace *>(emucap_m68k_trace::find(&debug.device()));
++		if (!main || !main->pad.enabled) return "UNAVAILABLE";
++		auto &machine = debug.device().machine();
++		auto *screen = screen_device_enumerator(machine.root_device()).first();
++		if (!screen) return "UNAVAILABLE";
++		const u64 frame = screen->frame_number(), tick = debug.device().execute().total_cycles();
++		if (cmd != "clear" && cmd != "available" && cmd != "fence" && !machine.paused()) return "OFF_FENCE";
++		const bool saved = cmd == "savedposition" || cmd == "savedstart";
++		const bool restored = saved && machine.state_io_ready() && main->saved_command("savedposition",0,0,frame,tick) != "OFF_FENCE";
++		return main->pad.packet(cmd,arg,count,plan,frame,tick,main->next_ordinal(),main->opening_matches(frame,tick),restored);
++	});
+ 	device_debug_type.set_function("emucap_m68k_trace", [] (device_debug &debug, std::string cmd, u64 arg, u64 count) -> std::string {
+ 		auto *trace = emucap_m68k_trace::find(&debug.device());
+ 		if (!trace) return "UNAVAILABLE";
++		if (cmd == "clear") static_cast<emucap_m68k_trace *>(trace)->pad.packet("clear",0,0,"",0,0,0,false,false);
+ 		if (cmd == "available") return "OK";
+ 		if (cmd.compare(0, 5, "saved") == 0) {
+ 			auto &machine = debug.device().machine();

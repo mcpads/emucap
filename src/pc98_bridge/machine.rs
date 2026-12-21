@@ -2,16 +2,21 @@ use super::*;
 
 impl<G: GdbTransport> Bridge<G> {
     pub(super) fn get_rom_info(&self) -> BridgeResult<Value> {
-        let content = self.env.content.as_ref().ok_or_else(|| {
-            BridgeError::BadParams("EMUCAP_CONTENT is not set for get_rom_info".into())
-        })?;
+        let content = self
+            .recording
+            .as_ref()
+            .map(|r| &r.drives[0].path)
+            .or(self.env.content.as_ref())
+            .ok_or_else(|| {
+                BridgeError::BadParams("EMUCAP_CONTENT is not set for get_rom_info".into())
+            })?;
         if !content.is_file() {
             return Err(BridgeError::BadParams(format!(
                 "content image not found: {}",
                 content.display()
             )));
         }
-        Ok(json!({
+        let mut result = json!({
             "system": "pc98",
             "adapter": "mame-pc98-rust-gdb",
             "name": content.file_name().and_then(|s| s.to_str()).unwrap_or(""),
@@ -19,7 +24,12 @@ impl<G: GdbTransport> Bridge<G> {
             "sha1": sha1_file(content)?,
             "size": content.metadata()?.len(),
             "media_type": content.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase(),
-        }))
+        });
+        if let Some(r) = &self.recording {
+            result["loaded_rom_regions"] = r.table.clone();
+            result["loaded_rom_regions_sha256"] = r.host["loaded_rom_regions_sha256"].clone();
+        }
+        Ok(result)
     }
 
     pub(super) fn pause(&mut self) -> BridgeResult<Value> {
@@ -219,6 +229,7 @@ impl<G: GdbTransport> Bridge<G> {
         METHODS
             .iter()
             .copied()
+            .chain(self.recording.is_some().then_some("record_window"))
             .filter(|method| match *method {
                 "move_pointer" => self.pointer_relative_available(),
                 "read_memory_batch" => {

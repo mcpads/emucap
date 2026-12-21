@@ -1,0 +1,762 @@
+--- a/include/exec/cputlb.h
++++ b/include/exec/cputlb.h
+@@ -26,6 +26,7 @@
+ #include "exec/vaddr.h"
+ 
+ #if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
++bool xemu_dispatch_phys(CPUState *cpu, vaddr addr, uint64_t *phys);
+ void tlb_protect_code(ram_addr_t ram_addr);
+ void tlb_unprotect_code(ram_addr_t ram_addr);
+ #endif
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -1568,6 +1568,24 @@
+     return qemu_ram_addr_from_host_nofail(p);
+ }
+ 
++/* Read the current execute TLB without a refill, a side effect, or a data-space lookup. */
++bool xemu_dispatch_phys(CPUState *cpu, vaddr addr, uint64_t *phys)
++{
++    int mmu = cpu_mmu_index(cpu, true);
++    CPUTLBDesc *d = &cpu->neg.tlb.d[mmu];
++    if (tlb_hit(tlb_read_idx(tlb_entry(cpu, mmu, addr), MMU_INST_FETCH), addr)) {
++        *phys = d->fulltlb[tlb_index(cpu, mmu, addr)].phys_addr | (addr & ~TARGET_PAGE_MASK);
++        return true;
++    }
++    for (unsigned i = 0; i < CPU_VTLB_SIZE; ++i) {
++        if (tlb_hit(tlb_read_idx(&d->vtable[i], MMU_INST_FETCH), addr)) {
++            *phys = d->vfulltlb[i].phys_addr | (addr & ~TARGET_PAGE_MASK);
++            return true;
++        }
++    }
++    return false;
++}
++
+ /* Load/store with atomicity primitives. */
+ #include "ldst_atomicity.c.inc"
+ 
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -23,6 +23,7 @@
+ #include "qapi/type-helpers.h"
+ #include "hw/core/cpu.h"
+ #include "accel/tcg/cpu-ops.h"
++#include "ui/xemu-emucap-dispatch.h"
+ #include "accel/tcg/helper-retaddr.h"
+ #include "trace.h"
+ #include "disas/disas.h"
+@@ -255,6 +256,11 @@
+     /* we should never be trying to look up an INVALID tb */
+     tcg_debug_assert(!(s.cflags & CF_INVALID));
+ 
++    /* A virtual jump-cache hit need not retain an instruction TLB entry.
++     * Resolve this TB through its actual code pages for physical fetch proof. */
++    if (xemu_dispatch_enabled()) {
++        return tb_htable_lookup(cpu, s);
++    }
+     hash = tb_jmp_cache_hash_func(s.pc);
+     jc = cpu->tb_jmp_cache;
+ 
+--- a/target/i386/helper.h
++++ b/target/i386/helper.h
+@@ -4,6 +4,7 @@
+ 
+ DEF_HELPER_3(write_eflags, void, env, tl, i32)
+ DEF_HELPER_1(read_eflags, tl, env)
++DEF_HELPER_4(emucap_dispatch, void, env, i64, i64, i32)
+ DEF_HELPER_2(divb_AL, void, env, tl)
+ DEF_HELPER_2(idivb_AL, void, env, tl)
+ DEF_HELPER_2(divw_AX, void, env, tl)
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -1882,6 +1882,9 @@
+     uint64_t msr_bndcfgs;
+     uint64_t efer;
+ 
++    uint64_t emucap_ordinal, emucap_interrupts, emucap_frame, emucap_tick;
++    bool emucap_saved_fence, emucap_saved_position;
++    uint32_t emucap_vector, emucap_kind, emucap_error;
+     /* Beginning of state preserved by INIT (dummy marker).  */
+     struct {} start_init_save;
+ 
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -8662,6 +8662,8 @@
+     return false;
+ }
+ 
++#include "ui/xemu-emucap-dispatch.h"
++
+ static void x86_cpu_reset_hold(Object *obj, ResetType type)
+ {
+     CPUState *cs = CPU(obj);
+@@ -8672,6 +8674,7 @@
+     uint64_t xcr0;
+     int i;
+ 
++    xemu_dispatch_new_epoch(0);
+     if (xcc->parent_phases.hold) {
+         xcc->parent_phases.hold(obj, type);
+     }
+@@ -9323,6 +9326,10 @@
+ #if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
+     /* Use pc-relative instructions in system-mode */
+     tcg_cflags_set(cs, CF_PCREL);
++    /* Mark the true native one-instruction TB, including the SMC retry check. */
++    if (xemu_dispatch_enabled()) {
++        tcg_cflags_set(cs, CF_NO_GOTO_TB | CF_NO_GOTO_PTR | 1);
++    }
+ #endif
+ 
+     /*
+--- a/target/i386/machine.c
++++ b/target/i386/machine.c
+@@ -215,6 +215,8 @@
+         VMSTATE_END_OF_LIST()
+     }
+ };
++
++#include "ui/xemu-emucap-dispatch.h"
+ 
+ static int cpu_pre_save(void *opaque)
+ {
+@@ -307,9 +309,14 @@
+         }
+     }
+ 
++    if (xemu_dispatch_enabled()) {
++        xemu_dispatch_save_fence(&env->emucap_frame, &env->emucap_tick, &env->emucap_saved_fence);
++        env->emucap_saved_position = true;
++    }
+     return 0;
+ }
+ 
++
+ static int cpu_post_load(void *opaque, int version_id)
+ {
+     X86CPU *cpu = opaque;
+@@ -317,6 +324,11 @@
+     CPUX86State *env = &cpu->env;
+     int i;
+ 
++    xemu_dispatch_new_epoch(env->emucap_ordinal);
++    if (xemu_dispatch_enabled() && env->emucap_saved_position) {
++        xemu_emucap_restore_frame_counter(env->emucap_frame);
++        xemu_dispatch_restore_fence(env->emucap_frame, env->emucap_tick, env->emucap_saved_fence);
++    }
+     if (env->tsc_khz && env->user_tsc_khz &&
+         env->tsc_khz != env->user_tsc_khz) {
+         error_report("Mismatch between user-specified TSC frequency and "
+@@ -1668,11 +1680,43 @@
+     }
+ };
+ 
++static bool emucap_trace_needed(void *opaque)
++{
++    return xemu_dispatch_enabled();
++}
++
++static int emucap_cpu_pre_load(void *opaque)
++{
++    CPUX86State *env = &((X86CPU *)opaque)->env;
++    env->emucap_saved_position = env->emucap_saved_fence = false;
++    env->emucap_ordinal = env->emucap_interrupts = 0;
++    env->emucap_vector = env->emucap_kind = env->emucap_error = 0;
++    return 0;
++}
++
++static const VMStateDescription vmstate_emucap_dispatch = {
++    .name = "cpu/xemu-emucap-dispatch", .version_id = 1, .minimum_version_id = 1,
++    .needed = emucap_trace_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_BOOL(env.emucap_saved_position, X86CPU),
++        VMSTATE_BOOL(env.emucap_saved_fence, X86CPU),
++        VMSTATE_UINT64(env.emucap_frame, X86CPU),
++        VMSTATE_UINT64(env.emucap_tick, X86CPU),
++        VMSTATE_UINT64(env.emucap_ordinal, X86CPU),
++        VMSTATE_UINT64(env.emucap_interrupts, X86CPU),
++        VMSTATE_UINT32(env.emucap_vector, X86CPU),
++        VMSTATE_UINT32(env.emucap_kind, X86CPU),
++        VMSTATE_UINT32(env.emucap_error, X86CPU),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ const VMStateDescription vmstate_x86_cpu = {
+     .name = "cpu",
+     .version_id = 12,
+     .minimum_version_id = 11,
+     .pre_save = cpu_pre_save,
++    .pre_load = emucap_cpu_pre_load,
+     .post_load = cpu_post_load,
+     .fields = (const VMStateField[]) {
+         VMSTATE_UINTTL_ARRAY(env.regs, X86CPU, CPU_NB_REGS),
+@@ -1816,6 +1860,7 @@
+         &vmstate_amx_xtile,
+ #endif
+         &vmstate_arch_lbr,
++        &vmstate_emucap_dispatch,
+         &vmstate_triple_fault,
+         NULL
+     }
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -34,6 +34,8 @@
+ #include "decode-new.h"
+ 
+ #include "exec/log.h"
++
++#include "ui/xemu-emucap-dispatch.h"
+ 
+ static int g_use_hard_fpu;
+ 
+@@ -178,6 +180,9 @@
+ 
+     target_ulong pc;       /* pc = eip + cs_base */
+     target_ulong cs_base;  /* base of CS segment */
++    bool emucap;
++    uint8_t emucap_bytes[16];
++    uint16_t emucap_mask;
+     target_ulong pc_save;
+ 
+     MemOp aflag;
+@@ -2165,23 +2170,59 @@
+ 
+ static inline uint8_t x86_ldub_code(CPUX86State *env, DisasContext *s)
+ {
+-    return translator_ldub(env, &s->base, advance_pc(env, s, 1));
++    uint64_t pc = advance_pc(env, s, 1);
++    uint8_t value = translator_ldub(env, &s->base, pc);
++    if (s->emucap) {
++        unsigned offset = pc - s->base.pc_next;
++        for (unsigned i = 0; i < 1; ++i) {
++            s->emucap_bytes[offset+i] = value >> (i*8);
++            s->emucap_mask |= 1u << (offset+i);
++        }
++    }
++    return value;
+ }
+ 
+ static inline uint16_t x86_lduw_code(CPUX86State *env, DisasContext *s)
+ {
+-    return translator_lduw(env, &s->base, advance_pc(env, s, 2));
++    uint64_t pc = advance_pc(env, s, 2);
++    uint16_t value = translator_lduw(env, &s->base, pc);
++    if (s->emucap) {
++        unsigned offset = pc - s->base.pc_next;
++        for (unsigned i = 0; i < 2; ++i) {
++            s->emucap_bytes[offset+i] = value >> (i*8);
++            s->emucap_mask |= 1u << (offset+i);
++        }
++    }
++    return value;
+ }
+ 
+ static inline uint32_t x86_ldl_code(CPUX86State *env, DisasContext *s)
+ {
+-    return translator_ldl(env, &s->base, advance_pc(env, s, 4));
++    uint64_t pc = advance_pc(env, s, 4);
++    uint32_t value = translator_ldl(env, &s->base, pc);
++    if (s->emucap) {
++        unsigned offset = pc - s->base.pc_next;
++        for (unsigned i = 0; i < 4; ++i) {
++            s->emucap_bytes[offset+i] = value >> (i*8);
++            s->emucap_mask |= 1u << (offset+i);
++        }
++    }
++    return value;
+ }
+ 
+ #ifdef TARGET_X86_64
+ static inline uint64_t x86_ldq_code(CPUX86State *env, DisasContext *s)
+ {
+-    return translator_ldq(env, &s->base, advance_pc(env, s, 8));
++    uint64_t pc = advance_pc(env, s, 8);
++    uint64_t value = translator_ldq(env, &s->base, pc);
++    if (s->emucap) {
++        unsigned offset = pc - s->base.pc_next;
++        for (unsigned i = 0; i < 8; ++i) {
++            s->emucap_bytes[offset+i] = value >> (i*8);
++            s->emucap_mask |= 1u << (offset+i);
++        }
++    }
++    return value;
+ }
+ #endif
+ 
+@@ -4228,7 +4269,7 @@
+                                    offsetof(CPUX86State, fpstt), "fpstt");
+ 
+ #if defined(XBOX) && defined(__x86_64__)
+-    g_use_hard_fpu = g_config.perf.hard_fpu;
++    g_use_hard_fpu = g_config.perf.hard_fpu && !xemu_dispatch_enabled();
+ #endif
+ }
+ 
+@@ -4241,6 +4282,12 @@
+     int cpl = (flags >> HF_CPL_SHIFT) & 3;
+     int iopl = (flags >> IOPL_SHIFT) & 3;
+ 
++    dc->emucap = xemu_dispatch_enabled() && (cflags & CF_USE_ICOUNT);
++    if (dc->emucap) {
++        /* GPR/CC/FPU globals must be coherent before each runtime call.
++         * One guest instruction per TB also makes QEMU's precharged icount exact. */
++        dc->base.max_insns = 1;
++    }
+     dc->cs_base = dc->base.tb->cs_base;
+     dc->pc_save = dc->base.pc_next;
+     dc->flags = flags;
+@@ -4314,6 +4361,10 @@
+ {
+     DisasContext *dc = container_of(dcbase, DisasContext, base);
+     bool orig_cc_op_dirty = dc->cc_op_dirty;
++    if (dc->emucap) {
++        memset(dc->emucap_bytes, 0, sizeof(dc->emucap_bytes));
++        dc->emucap_mask = 0;
++    }
+     CCOp orig_cc_op = dc->cc_op;
+     target_ulong orig_pc_save = dc->pc_save;
+ 
+@@ -4354,6 +4405,21 @@
+      * Instruction decoding completed (possibly with #GP if the
+      * 15-byte boundary was exceeded).
+      */
++    if (dc->emucap) {
++        unsigned length = dc->pc - dc->base.pc_next;
++        bool valid = length > 0 && length <= 15 &&
++                     (dc->emucap_mask & ((1u << length)-1)) == ((1u << length)-1);
++        /* Decoder lookahead can rewind its cursor. Keep only consumed bytes.
++         * Insert the call ahead of guest effects, after native insn_start. */
++        if (!valid) length = 0;
++        memset(dc->emucap_bytes + length, 0, sizeof(dc->emucap_bytes)-length);
++        tcg_ctx->emit_before_op = QTAILQ_NEXT(dc->base.insn_start, link);
++        gen_helper_emucap_dispatch(tcg_env, tcg_constant_i64(ldq_le_p(dc->emucap_bytes)),
++            tcg_constant_i64(ldq_le_p(dc->emucap_bytes+8)),
++            tcg_constant_i32(length | ((dc->dflag == MO_32) << 8) |
++                             ((dc->aflag == MO_32) << 9) | (dc->prefix << 16)));
++        tcg_ctx->emit_before_op = NULL;
++    }
+     dc->base.pc_next = dc->pc;
+     if (dc->base.is_jmp == DISAS_NEXT) {
+         if (dc->flags & (HF_TF_MASK | HF_INHIBIT_IRQ_MASK)) {
+--- a/target/i386/tcg/seg_helper.c
++++ b/target/i386/tcg/seg_helper.c
+@@ -1189,11 +1189,19 @@
+  * the int instruction. next_eip is the env->eip value AFTER the interrupt
+  * instruction. It is only relevant if is_int is TRUE.
+  */
++#include "ui/xemu-emucap-dispatch.h"
++
+ void do_interrupt_all(X86CPU *cpu, int intno, int is_int,
+                       int error_code, target_ulong next_eip, int is_hw)
+ {
+     CPUX86State *env = &cpu->env;
+     uint64_t last_pc = env->eip + env->segs[R_CS].base;
++    if (xemu_dispatch_enabled()) {
++        ++env->emucap_interrupts;
++        env->emucap_vector = intno;
++        env->emucap_kind = is_hw ? 3 : is_int ? 2 : 1;
++        env->emucap_error = error_code;
++    }
+ 
+     if (qemu_loglevel_mask(CPU_LOG_INT)) {
+         if ((env->cr[0] & CR0_PE_MASK)) {
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -547,3 +547,56 @@
+         helper_hlt(env);
+     }
+ }
++
++#include "ui/xemu-emucap-dispatch.h"
++#include "exec/icount.h"
++#include "qemu/timer.h"
++
++void helper_emucap_dispatch(CPUX86State *env, uint64_t first, uint64_t second, uint32_t meta)
++{
++    uint32_t s[XEMU_DISPATCH_CELLS] = {0};
++    unsigned n = 0;
++#define ADD(v) do { s[n++] = (uint32_t)(v); } while (0)
++#define WIDE(v) do { uint64_t w = (v); ADD(w); ADD(w >> 32); } while (0)
++    CPUState *cpu = env_cpu(env);
++    uint32_t pc = env->eip + env->segs[R_CS].base, len = meta & 255;
++    uint32_t last = pc + (len ? len - 1 : 0);
++    uint64_t phys0 = 0, physn = 0;
++    bool valid = xemu_dispatch_phys(cpu, pc, &phys0);
++    if (((pc ^ last) >> 12) == 0) {
++        physn = phys0 + (last-pc);
++    } else {
++        valid &= xemu_dispatch_phys(cpu, last, &physn);
++    }
++    ADD(pc); ADD(env->eip); WIDE(phys0); WIDE(physn); ADD(len);
++    WIDE(first); WIDE(second);
++    ADD(meta & 256 ? 32 : 16); ADD(meta & 512 ? 32 : 16);
++    ADD(env->hflags & HF_CS32_MASK ? 32 : 16); ADD(env->hflags & HF_CPL_MASK);
++    ADD(meta >> 16); ADD(cpu_compute_eflags(env));
++    WIDE(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++    for (unsigned i = 0; i < 8; i++) ADD(env->regs[i]);
++    for (unsigned i = 0; i < 8; i++) {
++        SegmentCache *r = i < 6 ? &env->segs[i] : i == 6 ? &env->tr : &env->ldt;
++        ADD(r->selector); ADD(r->base); ADD(r->limit); ADD(r->flags);
++    }
++    ADD(env->gdt.base); ADD(env->gdt.limit); ADD(env->idt.base); ADD(env->idt.limit);
++    ADD(env->cr[0]); ADD(env->cr[2]); ADD(env->cr[3]); ADD(env->cr[4]);
++    for (unsigned i=0;i<8;i++) if (i!=4 && i!=5) ADD(env->dr[i]);
++    ADD(env->a20_mask); ADD(env->mxcsr); ADD(env->fpuc);
++    ADD((env->fpus & ~(7u << 11)) | ((env->fpstt & 7u) << 11));
++    unsigned empty = 0;
++    for (unsigned i=0;i<8;i++) empty |= (unsigned)env->fptags[i] << i;
++    ADD(empty);
++    for (unsigned i=0;i<8;i++) {
++        CPU_LDoubleU v = {.d=env->fpregs[i].d};
++        WIDE(v.l.lower); ADD(v.l.upper);
++    }
++    for (unsigned i=0;i<8;i++) for (unsigned j=0;j<4;j++) ADD(env->xmm_regs[i].ZMM_L(j));
++    ADD(env->sysenter_cs); ADD(env->sysenter_esp); ADD(env->sysenter_eip); WIDE(env->efer);
++    WIDE(env->emucap_interrupts); ADD(env->emucap_vector); ADD(env->emucap_kind); ADD(env->emucap_error);
++    ADD(valid);
++    assert(n == XEMU_DISPATCH_CELLS);
++    xemu_dispatch_row(env->emucap_ordinal++, icount_get_raw(), s);
++#undef WIDE
++#undef ADD
++}
+--- a/ui/meson.build
++++ b/ui/meson.build
+@@ -23,6 +23,7 @@
+ xemu_ss.add(files(
+   'xemu-emucap.c',
+   'xemu-emucap-pacing.c',
++  'xemu-emucap-dispatch.cpp',
+   'xemu-input.c',
+   'xemu-monitor.c',
+   'xemu-net.c',
+--- a/ui/xemu-emucap.c
++++ b/ui/xemu-emucap.c
+@@ -23,6 +23,7 @@
+ #include "system/system.h"
+ #include "system/tcg.h"
+ #include "xemu-emucap.h"
++#include "xemu-emucap-dispatch.h"
+ #include "xemu-emucap-pacing.h"
+ #include "xemu-input.h"
+ #include "xui/xemu-hud.h"
+@@ -303,6 +304,13 @@
+     G_UNLOCK(xemu_emucap);
+ }
+ 
++void xemu_emucap_restore_frame_counter(uint64_t frame)
++{
++    G_LOCK(xemu_emucap);
++    frame_boundary = frame;
++    G_UNLOCK(xemu_emucap);
++}
++
+ void xemu_emucap_frame_boundary(void)
+ {
+     bool should_stop = false;
+@@ -320,6 +328,9 @@
+             frame_step_active = false;
+             should_stop = true;
+         }
++    }
++    if (xemu_dispatch_enabled()) {
++        xemu_dispatch_boundary(frame_boundary, icount_get_raw(), should_stop);
+     }
+     G_UNLOCK(xemu_emucap);
+ 
+@@ -433,3 +444,16 @@
+ {
+     xemu_load_disc(path, errp);
+ }
++
++XemuEmucapDispatchReply *qmp_xemu_emucap_dispatch(const char *operation, uint64_t argument,
++                                                   uint64_t limit, Error **errp)
++{
++    if (runstate_is_running() || !tcg_enabled() || icount_enabled() != ICOUNT_PRECISE ||
++        current_machine->smp.cpus != 1) {
++        error_setg(errp, "dispatch requires frozen single-vCPU precise TCG");
++        return NULL;
++    }
++    XemuEmucapDispatchReply *r = g_new0(XemuEmucapDispatchReply, 1);
++    r->text = xemu_dispatch_command(operation, argument, limit);
++    return r;
++}
+--- /dev/null
++++ b/ui/xemu-emucap-dispatch.h
+@@ -0,0 +1,22 @@
++#ifndef XEMU_EMUCAP_DISPATCH_H
++#define XEMU_EMUCAP_DISPATCH_H
++#include <stdbool.h>
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++#define XEMU_DISPATCH_CELLS 145
++bool xemu_dispatch_enabled(void);
++void xemu_dispatch_new_epoch(uint64_t ordinal);
++void xemu_dispatch_save_fence(uint64_t *frame, uint64_t *tick, bool *exact);
++void xemu_dispatch_restore_fence(uint64_t frame, uint64_t tick, bool exact);
++void xemu_emucap_restore_frame_counter(uint64_t frame);
++
++void xemu_dispatch_row(uint64_t ordinal, uint64_t icount,
++                       const uint32_t state[XEMU_DISPATCH_CELLS]);
++void xemu_dispatch_boundary(uint64_t frame, uint64_t icount, bool exact);
++char *xemu_dispatch_command(const char *op, uint64_t arg, uint64_t limit);
++#ifdef __cplusplus
++}
++#endif
++#endif
+--- /dev/null
++++ b/ui/xemu-emucap-dispatch.cpp
+@@ -0,0 +1,225 @@
++#include "xemu-emucap-dispatch.h"
++#include "emucap_instruction_block.h"
++// Pinned native encoder SHA-256: 5834a4cdc92133e336ac7e45ae4e2b83b2329054ed9da7783d1ad6befea807fb
++#include <glib.h>
++#include <array>
++#include <cstdlib>
++#include <cstring>
++#include <cinttypes>
++#include <cstdio>
++#include <map>
++#ifdef __APPLE__
++#include <mach-o/dyld.h>
++#endif
++#include <mutex>
++#include <string>
++#include <vector>
++
++namespace {
++using Encoder = emucap::instruction_block::Encoder<XEMU_DISPATCH_CELLS>;
++using Cells = std::array<uint32_t, XEMU_DISPATCH_CELLS>;
++struct Row {
++    uint64_t ordinal, tick;
++    Cells cells;
++};
++std::mutex gate;
++std::array<Row, 64> ring;
++uint64_t next_ordinal, epoch, frame, tick, ring_size;
++bool exact, armed, lost;
++const char *lost_reason;
++uint64_t lost_ordinal;
++uint32_t lost_pc;
++void loss(const char *reason, uint64_t ordinal, uint32_t pc) {
++    if (!lost) {
++        lost = true;
++        lost_reason = reason;
++        lost_ordinal = ordinal;
++        lost_pc = pc;
++    }
++}
++uint64_t first, open_frame, limit, bytes;
++Encoder encoder;
++std::vector<std::vector<uint8_t>> blocks;
++constexpr uint64_t byte_limit = 256ull * 1024 * 1024;
++void clear() {
++    armed = lost = false;
++    encoder.clear();
++    blocks.clear();
++    bytes = 0;
++}
++void flush() {
++    if (!encoder.rows())
++        return;
++    if (encoder.bytes().size() > byte_limit - bytes) {
++        loss("byte-budget", next_ordinal, 0);
++        return;
++    }
++    bytes += encoder.bytes().size();
++    blocks.push_back(encoder.bytes());
++    encoder.clear();
++}
++char *hex(const uint8_t *data, size_t len) {
++    constexpr char digits[] = "0123456789abcdef";
++    char *s = (char *)g_malloc(len * 2 + 1);
++    for (size_t i = 0; i < len; i++) {
++        s[2 * i] = digits[data[i] >> 4];
++        s[2 * i + 1] = digits[data[i] & 15];
++    }
++    s[len * 2] = 0;
++    return s;
++}
++// Identify the host libraries actually loaded from outside the macOS system image.
++char *runtime_images() {
++#ifdef __APPLE__
++    std::map<std::string, std::string> modules;
++    for (uint32_t i = 1; i < _dyld_image_count(); ++i) {
++        const char *path = _dyld_get_image_name(i);
++        if (!path)
++            return g_strdup("unavailable");
++        if (g_str_has_prefix(path, "/System/") || g_str_has_prefix(path, "/usr/lib/") ||
++            g_str_has_prefix(path, "/Library/Apple/"))
++            continue;
++        FILE *file = std::fopen(path, "rb");
++        if (!file)
++            return g_strdup("unavailable");
++        GChecksum *hash = g_checksum_new(G_CHECKSUM_SHA256);
++        uint8_t data[32768];
++        size_t got;
++        while ((got = std::fread(data, 1, sizeof(data), file)) != 0)
++            g_checksum_update(hash, data, got);
++        bool ok = !std::ferror(file);
++        std::fclose(file);
++        std::string digest = g_checksum_get_string(hash);
++        g_checksum_free(hash);
++        const char *name = std::strrchr(path, '/');
++        if (!ok || !name || !modules.emplace(name + 1, digest).second)
++            return g_strdup("unavailable");
++    }
++    GChecksum *hash = g_checksum_new(G_CHECKSUM_SHA256);
++    for (const auto &[name, digest] : modules) {
++        g_checksum_update(hash, (const guchar *)name.c_str(), name.size() + 1);
++        g_checksum_update(hash, (const guchar *)digest.c_str(), digest.size() + 1);
++    }
++    char *result =
++        modules.empty() ? g_strdup("unavailable") : g_strdup(g_checksum_get_string(hash));
++    g_checksum_free(hash);
++    return result;
++#else
++    return g_strdup("unavailable");
++#endif
++}
++char *position() {
++    return g_strdup_printf("%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64, frame, epoch,
++                           next_ordinal, tick);
++}
++} // namespace
++extern "C" bool xemu_dispatch_enabled() {
++    static const bool on = g_strcmp0(g_getenv("EMUCAP_XEMU_GUEST_DISPATCH"), "1") == 0;
++    return on;
++}
++extern "C" void xemu_dispatch_new_epoch(uint64_t ordinal) {
++    if (!xemu_dispatch_enabled())
++        return;
++    std::lock_guard<std::mutex> guard(gate);
++    ++epoch;
++    next_ordinal = ordinal;
++    ring_size = 0;
++    exact = false;
++    clear();
++}
++extern "C" void xemu_dispatch_save_fence(uint64_t *f, uint64_t *t, bool *valid) {
++    std::lock_guard<std::mutex> guard(gate);
++    *f = frame;
++    *t = tick;
++    *valid = exact && !armed;
++}
++extern "C" void xemu_dispatch_restore_fence(uint64_t f, uint64_t t, bool valid) {
++    std::lock_guard<std::mutex> guard(gate);
++    frame = f;
++    tick = t;
++    exact = valid;
++}
++extern "C" void xemu_dispatch_row(uint64_t ordinal, uint64_t raw,
++                                  const uint32_t state[XEMU_DISPATCH_CELLS]) {
++    std::lock_guard<std::mutex> guard(gate);
++    if (ordinal != next_ordinal || ordinal == UINT64_MAX)
++        loss("ordinal", ordinal, state[0]);
++    next_ordinal = ordinal + 1;
++    exact = false;
++    Row &r = ring[ordinal % ring.size()];
++    r.ordinal = ordinal;
++    r.tick = raw;
++    std::memcpy(r.cells.data(), state, sizeof(r.cells));
++    if (ring_size < ring.size())
++        ++ring_size;
++    if (!armed || lost)
++        return;
++    if (next_ordinal - first > limit || !state[6] || !state[144]) {
++        loss(next_ordinal - first > limit ? "row-budget" : !state[6] ? "fetch-length" : "fetch-physical", ordinal, state[0]);
++        return;
++    }
++    if (!encoder.append(ordinal, raw, state)) {
++        flush();
++        if (lost || !encoder.append(ordinal, raw, state))
++            loss("encoder", ordinal, state[0]);
++    }
++}
++extern "C" void xemu_dispatch_boundary(uint64_t f, uint64_t raw, bool stopped) {
++    if (!xemu_dispatch_enabled())
++        return;
++    std::lock_guard<std::mutex> guard(gate);
++    frame = f;
++    tick = raw;
++    exact = stopped;
++    if (armed && (f != open_frame + 1 || !stopped))
++        loss("frame-fence", next_ordinal, 0);
++}
++extern "C" char *xemu_dispatch_command(const char *op, uint64_t arg, uint64_t budget) {
++    if (!xemu_dispatch_enabled())
++        return g_strdup("disabled");
++    std::lock_guard<std::mutex> guard(gate);
++    if (!strcmp(op, "images"))
++        return runtime_images();
++    if (!strcmp(op, "status"))
++        return g_strdup_printf("1 %" PRIu64 " %" PRIu64 " %" PRIu64 " %u", epoch, next_ordinal,
++                               ring_size, exact);
++    if (!strcmp(op, "position"))
++        return exact ? position() : g_strdup("off");
++    if (!strcmp(op, "ring") && arg < ring_size) {
++        auto &r = ring[(next_ordinal - ring_size + arg) % ring.size()];
++        std::array<uint32_t, XEMU_DISPATCH_CELLS + 4> wire;
++        wire[0] = GUINT32_TO_LE(uint32_t(r.ordinal));
++        wire[1] = GUINT32_TO_LE(uint32_t(r.ordinal >> 32));
++        wire[2] = GUINT32_TO_LE(uint32_t(r.tick));
++        wire[3] = GUINT32_TO_LE(uint32_t(r.tick >> 32));
++        for (unsigned i = 0; i < r.cells.size(); i++)
++            wire[i + 4] = GUINT32_TO_LE(r.cells[i]);
++        return hex((uint8_t *)wire.data(), sizeof(wire));
++    }
++    if (!strcmp(op, "clear")) {
++        clear();
++        return g_strdup("ok");
++    }
++    if (!strcmp(op, "start") && !armed && blocks.empty() && exact && arg == frame && budget > 0 &&
++        budget <= 8000000) {
++        clear();
++        armed = true;
++        first = next_ordinal;
++        open_frame = frame;
++        limit = budget;
++        return position();
++    }
++    if (!strcmp(op, "finish") && armed && exact && arg == frame && frame == open_frame + 1) {
++        flush();
++        armed = false;
++        if (lost)
++            return g_strdup_printf("loss:%s:%" PRIu64 ":%08x", lost_reason, lost_ordinal, lost_pc);
++        char *pos = position();
++        char *s = g_strdup_printf("%s %zu %" PRIu64, pos, blocks.size(), bytes);
++        g_free(pos);
++        return s;
++    }
++    if (!strcmp(op, "part") && !armed && !lost && arg < blocks.size())
++        return hex(blocks[arg].data(), blocks[arg].size());
++    return g_strdup("refused");
++}
+--- a/qapi/xemu-emucap.json
++++ b/qapi/xemu-emucap.json
+@@ -306,3 +306,23 @@
+   'data': { '*percent': 'uint32', '*unlimited': 'bool' },
+   'returns': 'XemuEmucapPacing' }
+ 
++
++##
++# @XemuEmucapDispatchReply:
++#
++# @text: bounded native dispatch or fence reply
++##
++{ 'struct': 'XemuEmucapDispatchReply', 'data': { 'text': 'str' } }
++
++##
++# @xemu-emucap-dispatch:
++#
++# Query Xbox CPU dispatch while frozen.
++#
++# @operation: status, ring, position, start, finish, part or clear
++# @argument: frame or zero-based record or block index
++# @limit: maximum dispatches for a newly armed native frame
++##
++{ 'command': 'xemu-emucap-dispatch',
++  'data': { 'operation': 'str', 'argument': 'uint64', 'limit': 'uint64' },
++  'returns': 'XemuEmucapDispatchReply' }

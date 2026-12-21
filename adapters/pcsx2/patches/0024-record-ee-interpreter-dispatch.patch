@@ -1,0 +1,481 @@
+--- a/pcsx2/vtlb.cpp
++++ b/pcsx2/vtlb.cpp
+@@ -18,6 +18,7 @@
+ 
+ #include "Common.h"
+ #include "vtlb.h"
++#include "EmuCapEEClock.h"
+ #include "COP0.h"
+ #include "Cache.h"
+ #include "IopMem.h"
+@@ -554,6 +555,7 @@
+ // time of the exception.
+ static __ri void vtlb_BusError(u32 addr, u32 mode)
+ {
++	if (!mode) EmuCapEERecordFetchFault();
+ 	const std::string message(fmt::format("Bus Error, addr=0x{:x} [{}]", addr, mode ? "store" : "load"));
+ 	if (EmuConfig.Cpu.Recompiler.PauseOnTLBMiss)
+ 	{
+@@ -629,6 +631,7 @@
+ 
+ static mem32_t vtlbDefaultPhyRead32(u32 addr)
+ {
++	EmuCapEERecordFetchFault();
+ 	pxFail(fmt::format("(VTLB) Attempted read32 from unmapped physical address @ 0x{:08X}.", addr).c_str());
+ 	return 0;
+ }
+--- a/pcsx2/Interpreter.cpp
++++ b/pcsx2/Interpreter.cpp
+@@ -29,9 +29,150 @@
+ 	return Cpu == &intCpu && EmuConfig.Speedhacks.EECycleRate == 0;
+ }
+ 
++// CPU thread only. Record the word returned to the interpreter. A TLB fetch
++// cancelled via intCancelInstruction never reaches this point.
++using EERow = std::array<u64, 148>;
++using EEPage = std::array<EERow, 256>;
++static std::vector<std::unique_ptr<EEPage>> s_ee_pages;
++static u32 s_ee_row_count;
++static u64 s_ee_count, s_ee_frame, s_ee_frame_count, s_ee_frame_tick;
++static u32 s_ee_limit, s_ee_delay_pc;
++static bool s_ee_fenced, s_ee_open, s_ee_lost, s_ee_delay_pending;
++
++static bool s_ee_fetch_fault;
++
++void EmuCapEERecordFetchFault()
++{
++	s_ee_fetch_fault = true;
++}
++
++static u64 EERecordTick()
++{
++	return (cpuRegs.cycle << 3) + cpuBlockCycles;
++}
++
++void EmuCapEERecordInvalidateDelay()
++{
++	s_ee_delay_pending = false;
++}
++
++static void EERecordEpoch()
++{
++	s_ee_count = 0;
++	s_ee_fenced = s_ee_open = s_ee_lost = s_ee_delay_pending = false;
++	s_ee_pages.clear();
++	s_ee_row_count = 0;
++}
++
++static void EERecordDispatch(u32 pc, const OPCODE& opcode)
++{
++	const bool delay = s_ee_delay_pending && s_ee_delay_pc == pc;
++	const u32 branch_type = opcode.flags & BRANCHTYPE_MASK;
++	s_ee_delay_pending = (opcode.flags & IS_BRANCH) && branch_type != BRANCHTYPE_ERET &&
++		branch_type != BRANCHTYPE_SYSCALL;
++	s_ee_delay_pc = pc + 4;
++	if (!EmuCapHasEEClock())
++	{
++		s_ee_fenced = false;
++		s_ee_lost |= s_ee_open;
++		return;
++	}
++	s_ee_fenced = false;
++	const u64 ordinal = s_ee_count++;
++	if (!s_ee_open || s_ee_lost) return;
++	if (s_ee_fetch_fault || s_ee_row_count >= s_ee_limit ||
++		cpuRegs.cycle > ((UINT64_MAX - cpuBlockCycles) >> 3))
++	{
++		s_ee_lost = true;
++		return;
++	}
++	if ((s_ee_row_count % 256) == 0) s_ee_pages.push_back(std::make_unique<EEPage>());
++	auto& r = (*s_ee_pages.back())[s_ee_row_count++ % 256];
++	size_t i = 0;
++	r[i++] = ordinal;
++	r[i++] = EERecordTick();
++	r[i++] = pc;
++	r[i++] = cpuRegs.code;
++	r[i++] = delay;
++	for (const auto& gpr : cpuRegs.GPR.r)
++	{
++		r[i++] = gpr.UD[0];
++		r[i++] = gpr.UD[1];
++	}
++	r[i++] = cpuRegs.HI.UD[0]; r[i++] = cpuRegs.HI.UD[1];
++	r[i++] = cpuRegs.LO.UD[0]; r[i++] = cpuRegs.LO.UD[1];
++	r[i++] = cpuRegs.sa;
++	for (const auto x : cpuRegs.CP0.r) r[i++] = x;
++	for (const auto x : fpuRegs.fpr) r[i++] = x.UL;
++	r[i++] = fpuRegs.fprc[0]; r[i++] = fpuRegs.fprc[31];
++	r[i++] = fpuRegs.ACC.UL; r[i++] = fpuRegs.ACCflag;
++	r[i++] = cpuRegs.PERF.n.pccr.val; r[i++] = cpuRegs.PERF.n.pcr0; r[i++] = cpuRegs.PERF.n.pcr1;
++	r[i++] = cpuRegs.lastCOP0Cycle; r[i++] = cpuRegs.lastPERFCycle[0]; r[i++] = cpuRegs.lastPERFCycle[1];
++	pxAssert(i == r.size());
++}
++
++void EmuCapEERecordVSync(u64 frame)
++{
++	s_ee_frame = frame;
++	s_ee_frame_count = s_ee_count;
++	s_ee_frame_tick = EERecordTick();
++	s_ee_fenced = EmuCapHasEEClock() && cpuRegs.cycle <= ((UINT64_MAX - cpuBlockCycles) >> 3);
++}
++
++bool EmuCapEERecordPosition(u64 frame, u64* p)
++{
++	if (!s_ee_fenced || s_ee_frame != frame || s_ee_frame_count != s_ee_count ||
++		s_ee_frame_tick != EERecordTick() || !EmuCapHasEEClock()) return false;
++	p[0] = frame; p[1] = s_ee_clock_epoch; p[2] = s_ee_count; p[3] = s_ee_frame_tick;
++	return true;
++}
++
++bool EmuCapEERecordStart(u64 frame, u32 limit, u64* p)
++{
++	if (!limit || limit > 1120384 || s_ee_open || !EmuCapEERecordPosition(frame, p)) return false;
++	s_ee_pages.clear();
++	s_ee_row_count = 0;
++	s_ee_limit = limit;
++	s_ee_lost = false;
++	s_ee_open = true;
++	return true;
++}
++
++bool EmuCapEERecordFinish(u64 frame, u64* p)
++{
++	if (!s_ee_open || !EmuCapEERecordPosition(frame, p)) return false;
++	s_ee_open = false;
++	p[4] = s_ee_row_count; p[5] = s_ee_lost;
++	return true;
++}
++
++bool EmuCapEERecordPage(u32 offset, u32 count, void* dst)
++{
++	if (s_ee_open || s_ee_lost || !count || count > 256 || offset > s_ee_row_count ||
++		count > s_ee_row_count - offset) return false;
++	u8* out = static_cast<u8*>(dst);
++	while (count > 0)
++	{
++		const u32 part = std::min(count, 256 - (offset % 256));
++		std::memcpy(out, &(*s_ee_pages[offset / 256])[offset % 256], part * sizeof(EERow));
++		offset += part;
++		count -= part;
++		out += part * sizeof(EERow);
++	}
++	return true;
++}
++
++void EmuCapEERecordClear()
++{
++	s_ee_open = false;
++	s_ee_pages.clear();
++	s_ee_row_count = 0;
++}
++
+ void EmuCapBeginEEClockEpoch()
+ {
+ 	++s_ee_clock_epoch;
++	EERecordEpoch();
+ 	s_ee_stop = {};
+ }
+ 
+@@ -44,6 +185,24 @@
+ static bool intExitExecution = false;
+ static fastjmp_buf intJmpBuf;
+ static u32 intLastBranchTo;
++
++void EmuCapEEGetPhase(u32* phase)
++{
++    phase[0] = cpuBlockCycles;
++    phase[1] = intLastBranchTo;
++    phase[2] = s_ee_delay_pc;
++    phase[3] = s_ee_delay_pending;
++    phase[4] = s_ee_fenced && s_ee_frame_tick == EERecordTick();
++}
++
++void EmuCapEERestorePhase(const u32* phase, u64 frame)
++{
++    cpuBlockCycles = phase[0];
++    intLastBranchTo = phase[1];
++    s_ee_delay_pc = phase[2];
++    s_ee_delay_pending = phase[3] != 0;
++    if (phase[4]) EmuCapEERecordVSync(frame);
++}
+ 
+ void intEventTest();
+ 
+@@ -220,9 +379,11 @@
+ 	cpuRegs.pc += 4;
+ 
+ 	// interprete instruction
++	s_ee_fetch_fault = false;
+ 	cpuRegs.code = memRead32( pc );
+ 
+ 	const OPCODE& opcode = GetCurrentInstruction();
++	EERecordDispatch(pc, opcode);
+ #if 0
+ 	static long int runs = 0;
+ 	//use this to find out what opcodes your game uses. very slow! (rama)
+--- a/pcsx2/SaveState.cpp
++++ b/pcsx2/SaveState.cpp
+@@ -49,6 +49,9 @@
+ 
+ using namespace R5900;
+ 
++static bool s_emucap_loading_ee_phase;
++bool EmuCapEELoadingExactPhase() { return s_emucap_loading_ee_phase; }
++
+ static tlbs s_tlb_backup[std::size(tlb)];
+ 
+ static void PreLoadPrep()
+@@ -67,7 +70,7 @@
+ 	VMManager::Internal::ClearCPUExecutionCaches();
+ }
+ 
+-static void PostLoadPrep()
++static void PostLoadPrep(bool restore_ee_phase)
+ {
+ 	resetCache();
+ //	WriteCP0Status(cpuRegs.CP0.n.Status.val);
+@@ -84,7 +87,7 @@
+ 	CBreakPoints::SetSkipFirst(BREAKPOINT_EE, 0);
+ 	CBreakPoints::SetSkipFirst(BREAKPOINT_IOP, 0);
+ 
+-	UpdateVSyncRate(true);
++	UpdateVSyncRate(!restore_ee_phase);
+ 
+ 	if (VMManager::Internal::HasBootedELF())
+ 		R5900SymbolImporter.OnElfLoadedInMemory();
+@@ -679,6 +682,31 @@
+ 	bool IsRequired() const { return true; }
+ };
+ 
++class SavestateEntry_EEInterpreterPhase final : public BaseSavestateEntry
++{
++	const char* GetFilename() const override { return "EmuCap EE Interpreter Phase v1.bin"; }
++	bool IsRequired() const override { return false; }
++	bool FreezeOut(SaveStateBase& writer) const override
++	{
++		if (!EmuCapHasEEClock()) return true;
++		u32 phase[5]{};
++		EmuCapEEGetPhase(phase);
++		writer.FreezeMem(phase, sizeof(phase));
++		return writer.IsOkay();
++	}
++	bool FreezeIn(zip_file_t* entry) const override
++	{
++		if (!entry || !EmuCapHasEEClock()) return true;
++		u32 phase[5]{};
++		if (zip_fread(entry, phase, sizeof(phase)) != sizeof(phase) || phase[3] > 1 || phase[4] > 1)
++			return false;
++		u8 extra;
++		if (zip_fread(entry, &extra, 1) != 0) return false;
++		EmuCapEERestorePhase(phase, VMManager::GetEmucapFrameBoundaryCount());
++		return true;
++	}
++};
++
+ class SaveStateEntry_Achievements final : public BaseSavestateEntry
+ {
+ 	~SaveStateEntry_Achievements() override = default;
+@@ -733,6 +761,7 @@
+ 	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_PAD),
+ 	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_GS),
+ 	std::unique_ptr<BaseSavestateEntry>(new SaveStateEntry_Achievements),
++	std::unique_ptr<BaseSavestateEntry>(new SavestateEntry_EEInterpreterPhase),
+ };
+ 
+ std::unique_ptr<ArchiveEntryList> SaveState_DownloadState(Error* error)
+@@ -1246,7 +1275,12 @@
+ 
+ 	PreLoadPrep();
+ 
+-	if (!LoadInternalStructuresState(zf.get(), internal_index, error))
++	const bool restore_ee_phase = EmuCapHasEEClock() &&
++		zip_name_locate(zf.get(), "EmuCap EE Interpreter Phase v1.bin", 0) >= 0;
++	s_emucap_loading_ee_phase = restore_ee_phase;
++	const bool loaded = LoadInternalStructuresState(zf.get(), internal_index, error);
++	s_emucap_loading_ee_phase = false;
++	if (!loaded)
+ 	{
+ 		if (!error->IsValid())
+ 			Error::SetString(error, "Save state corruption in internal structures.");
+@@ -1272,7 +1306,7 @@
+ 		}
+ 	}
+ 
+-	PostLoadPrep();
++	PostLoadPrep(restore_ee_phase);
+ 	MTGS::RestoreSnapshot(restored_width, restored_height, std::move(restored_pixels));
+ 	return true;
+ }
+--- a/pcsx2/EmuCapEEClock.h
++++ b/pcsx2/EmuCapEEClock.h
+@@ -13,3 +13,15 @@
+ bool EmuCapHasEEClock();
+ EmuCapEEClock EmuCapGetEEStop(u32 pc);
+ void EmuCapBeginEEClockEpoch();
++
++bool EmuCapEELoadingExactPhase();
++void EmuCapEERecordFetchFault();
++void EmuCapEEGetPhase(u32* phase);
++void EmuCapEERestorePhase(const u32* phase, u64 frame);
++void EmuCapEERecordInvalidateDelay();
++void EmuCapEERecordVSync(u64 frame);
++bool EmuCapEERecordPosition(u64 frame, u64* p);
++bool EmuCapEERecordStart(u64 frame, u32 limit, u64* p);
++bool EmuCapEERecordFinish(u64 frame, u64* p);
++bool EmuCapEERecordPage(u32 offset, u32 count, void* dst);
++void EmuCapEERecordClear();
+--- a/pcsx2/VMManager.cpp
++++ b/pcsx2/VMManager.cpp
+@@ -41,6 +41,7 @@
+ #include "USB/USB.h"
+ #include "Vif_Dynarec.h"
+ #include "VMManager.h"
++#include "EmuCapEEClock.h"
+ #include "ps2/BiosTools.h"
+ 
+ #include "common/Console.h"
+@@ -3026,6 +3027,7 @@
+ void VMManager::Internal::VSyncOnCPUThread()
+ {
+ 	++s_emucap_frame_boundary_count;
++	EmuCapEERecordVSync(s_emucap_frame_boundary_count);
+ 	Pad::UpdateMacroButtons();
+ 
+ 	Patch::ApplyVsyncPatches();
+--- a/pcsx2/R5900.cpp
++++ b/pcsx2/R5900.cpp
+@@ -96,6 +96,7 @@
+ 
+ __ri void cpuException(u32 code, u32 bd)
+ {
++	EmuCapEERecordInvalidateDelay();
+ 	bool errLevel2, checkStatus;
+ 	u32 offset = 0;
+ 
+--- a/pcsx2/PINE.cpp
++++ b/pcsx2/PINE.cpp
+@@ -90,7 +90,7 @@
+ #endif
+ 
+ #define PINE_EMULATOR_NAME "pcsx2"
+-#define EMUCAP_HOST_API 10
++#define EMUCAP_HOST_API 11
+ #define EMUCAP_EE_RAM_SIZE 0x02000000
+ #define EMUCAP_MAX_MEMORY_TRANSFER 0x20000
+ #define EMUCAP_MAX_FRAME_ADVANCE 5000
+@@ -229,6 +229,8 @@
+ 		MsgEmuCapFrameCancel = 0x9B,
+ 		MsgEmuCapFrameFinish = 0x9C,
+ 		MsgEmuCapOwnedPause = 0x9D,
++		MsgEERecordPosition = 0x9E, MsgEERecordStart = 0x9F, MsgEERecordFinish = 0xA0,
++		MsgEERecordPage = 0xA1, MsgEERecordClear = 0xA2, MsgEERecordFrame = 0xA3, MsgEERecordBootPath = 0xA4,
+ 		MsgUnimplemented = 0xFF /**< Unimplemented IPC message. */
+ 	};
+ 
+@@ -1307,6 +1309,67 @@
+ 				}, true);
+ 				ToResultVector(ret_buffer, clock_supported, ret_cnt + 4);
+ 				ret_cnt += 8;
++				break;
++			}
++
++			case MsgEERecordBootPath:
++			{
++				std::string disc, elf;
++				Host::RunOnCPUThread([&]() {
++					disc = VMManager::GetDiscPath();
++					elf = VMManager::Internal::GetELFOverride();
++				}, true);
++				// A separate disc mounted alongside an ELF needs a multi-input identity.
++				const std::string path = !elf.empty() && disc.empty() ? elf : elf.empty() ? disc : std::string();
++				if (path.size() > 32768 || !SafetyChecks(buf_cnt, 0, ret_cnt, 4 + path.size(), buf_size)) goto error;
++				ToResultVector(ret_buffer, static_cast<u32>(path.size()), ret_cnt);
++				ret_cnt += 4;
++				std::memcpy(ret_buffer.data() + ret_cnt, path.data(), path.size());
++				ret_cnt += path.size();
++				break;
++			}
++			case MsgEERecordFrame:
++			case MsgEERecordPosition:
++			case MsgEERecordStart:
++			case MsgEERecordFinish:
++			case MsgEERecordPage:
++			case MsgEERecordClear:
++			{
++				const auto op = static_cast<IPCCommand>(buf[buf_cnt - 1]);
++				const u32 need = op == MsgEERecordStart ? 12 : op == MsgEERecordPage ? 8 : 0;
++				if (!SafetyChecks(buf_cnt, need, ret_cnt, 0, buf_size)) goto error;
++				const u64 requested = op == MsgEERecordStart ? FromSpan<u64>(buf, buf_cnt) : 0;
++				const u32 limit = op == MsgEERecordStart ? FromSpan<u32>(buf, buf_cnt + 8) : 0;
++				const u32 offset = op == MsgEERecordPage ? FromSpan<u32>(buf, buf_cnt) : 0;
++				const u32 count = op == MsgEERecordPage ? FromSpan<u32>(buf, buf_cnt + 4) : 0;
++				if (op == MsgEERecordPage && (!count || count > 256)) goto error;
++				const u32 bytes = op == MsgEERecordPage ? count * 148 * 8 :
++					op == MsgEERecordClear ? 0 : op == MsgEERecordFrame ? 8 : op == MsgEERecordFinish ? 48 : 32;
++				if (!SafetyChecks(buf_cnt, need, ret_cnt, 4 + bytes, buf_size)) goto error;
++				buf_cnt += need;
++				u64 fence[6]{};
++				bool ok = false;
++				Host::RunOnCPUThread([&]() {
++					if (op == MsgEERecordClear) { EmuCapEERecordClear(); ok = true; return; }
++					if (!VMManager::IsEmucapExecutionParkedOnCPUThread()) return;
++					const u64 frame = VMManager::GetEmucapFrameBoundaryCount();
++					switch (op)
++					{
++						case MsgEERecordFrame: fence[0] = frame; ok = true; break;
++						case MsgEERecordPosition: ok = EmuCapEERecordPosition(frame, fence); break;
++						case MsgEERecordStart: ok = requested == frame && EmuCapEERecordStart(frame, limit, fence); break;
++						case MsgEERecordFinish: ok = EmuCapEERecordFinish(frame, fence); break;
++						case MsgEERecordPage: ok = EmuCapEERecordPage(offset, count, ret_buffer.data() + ret_cnt + 4); break;
++						default: break;
++					}
++				}, true);
++				ToResultVector(ret_buffer, u32(ok), ret_cnt);
++				ret_cnt += 4;
++				if (ok)
++				{
++					if (op != MsgEERecordPage && bytes) std::memcpy(ret_buffer.data() + ret_cnt, fence, bytes);
++					ret_cnt += bytes;
++				}
+ 				break;
+ 			}
+ 			case MsgEmuCapFrameProtocol:
+--- a/pcsx2/Counters.cpp
++++ b/pcsx2/Counters.cpp
+@@ -7,6 +7,7 @@
+ #include "Common.h"
+ #include "R3000A.h"
+ #include "Counters.h"
++#include "EmuCapEEClock.h"
+ #include "IopCounters.h"
+ 
+ #include "GS.h"
+@@ -1046,7 +1047,7 @@
+ 	Freeze(gsVideoMode);
+ 	Freeze(gsIsInterlaced);
+ 
+-	if (IsLoading())
++	if (IsLoading() && !EmuCapEELoadingExactPhase())
+ 		cpuRcntSet();
+ 
+ 	return IsOkay();
+--- a/pcsx2/IopCounters.cpp
++++ b/pcsx2/IopCounters.cpp
+@@ -6,6 +6,7 @@
+ // The EventText function will pick it up.
+ 
+ #include "IopCounters.h"
++#include "EmuCapEEClock.h"
+ #include "R3000A.h"
+ #include "Common.h"
+ #include "SPU2/spu2.h"
+@@ -804,7 +805,7 @@
+ 	if (!IsOkay())
+ 		return false;
+ 
+-	if (IsLoading())
++	if (IsLoading() && !EmuCapEELoadingExactPhase())
+ 		psxRcntUpdate();
+ 
+ 	return true;

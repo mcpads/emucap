@@ -136,7 +136,8 @@ python3 _tests/live/dolphin/instruction_breakpoints.py \
   --output out/wii-instruction-halts
 ```
 
-CPU selectors are 0 (Interpreter64), 4 (JITARM64) and 5 (Cached Interpreter).
+For x86-64 builds, replace `--cpu 4` (JITARM64) with `--cpu 1` (JIT64).
+The other selectors are 0 (Interpreter64) and 5 (Cached Interpreter).
 The witness warms translated code before arming, tests clear/re-arm and restored
 PC, resumes without stale hits, and stops its exact managed generation.
 `--display` selects the GUI producer; sound is disabled and CPUThread is false.

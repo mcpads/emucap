@@ -1,39 +1,8 @@
---- a/src/video/Renderer.hh
-+++ b/src/video/Renderer.hh
-@@ -25,6 +25,10 @@
- public:
- 	virtual ~Renderer() = default;
- 
-+	// Native frame whose completed pixels have reached the raw screenshot buffer.
-+	// -1 means no complete frame is available after renderer initialization.
-+	[[nodiscard]] virtual int getEmucapRasterFrame() const { return -1; }
-+
- 	/** See VDP::getPostProcessor. */
- 	[[nodiscard]] virtual PostProcessor* getPostProcessor() const = 0;
- 
---- a/src/video/PixelRenderer.hh
-+++ b/src/video/PixelRenderer.hh
-@@ -32,6 +32,8 @@
- 	PixelRenderer(VDP& vdp, Display& display);
- 	~PixelRenderer() override;
- 
-+	[[nodiscard]] int getEmucapRasterFrame() const override { return emucapRasterFrame; }
-+
- 	// Renderer interface:
- 	[[nodiscard]] PostProcessor* getPostProcessor() const override;
- 	void reInit() override;
-@@ -61,6 +63,8 @@
- 	void updateWindow(bool enabled, EmuTime time) override;
- 
- private:
-+	int emucapCompletedFrame = -1;
-+	int emucapRasterFrame = -1;
- 	/** Indicates whether the area to be drawn is border or display. */
- 	enum DrawType : uint8_t { DRAW_BORDER, DRAW_DISPLAY };
- 
+diff --git a/src/video/PixelRenderer.cc b/src/video/PixelRenderer.cc
+index 331141885c23d9a74dd864ad67d05e8ede53cb96..1822e36228653a1c376265b495c850cfd3245bc4 100644
 --- a/src/video/PixelRenderer.cc
 +++ b/src/video/PixelRenderer.cc
-@@ -146,6 +146,8 @@
+@@ -162,6 +162,8 @@ const RawFrame* PixelRenderer::getLastFrame() const
  
  void PixelRenderer::reInit()
  {
@@ -42,12 +11,13 @@
  	// Don't draw before frameStart() is called.
  	// This for example can happen after a loadstate or after switching
  	// renderer in the middle of a frame.
-@@ -199,13 +201,18 @@
+@@ -220,13 +222,19 @@ void PixelRenderer::frameStart(EmuTime time)
  
  	if (paintFrame) {
  		frameSkipCounter = std::remainder(frameSkipCounter, 1.0f);
--	} else if (!rasterizer->isRecording()) {
-+	} else if (!rasterizer->isRecording() && !renderSettings.getEmucapRasterCapture()) {
+-	} else if (!rasterizer->isRecording() && !display.isRenderAllFramesRequested()) {
++	} else if (!rasterizer->isRecording() && !display.isRenderAllFramesRequested() &&
++	           !renderSettings.getEmucapRasterCapture()) {
  		renderFrame = false;
  		return;
  	}
@@ -62,7 +32,7 @@
  
  	accuracy = renderSettings.getAccuracy();
  
-@@ -225,6 +232,7 @@
+@@ -246,6 +254,7 @@ void PixelRenderer::frameEnd(EmuTime time)
  		// Let underlying graphics system finish rendering this frame.
  		auto time1 = Timer::getTime();
  		rasterizer->frameEnd();
@@ -70,27 +40,33 @@
  		auto time2 = Timer::getTime();
  		auto current = narrow_cast<float>(time2 - time1);
  		const float ALPHA = 0.2f;
---- a/src/video/RenderSettings.hh
-+++ b/src/video/RenderSettings.hh
-@@ -25,6 +25,7 @@
- class RenderSettings final : private Observer<Setting>
- {
- public:
-+	[[nodiscard]] bool getEmucapRasterCapture() const { return emucapRasterCaptureSetting.getBoolean(); }
- 	/** Enumeration of Renderers known to openMSX.
- 	  * This is the full list, the list of available renderers may be smaller.
- 	  */
-@@ -219,6 +220,7 @@
- 	void parseColorMatrix(Interpreter& interp, const TclObject& value);
+diff --git a/src/video/PixelRenderer.hh b/src/video/PixelRenderer.hh
+index c297c4669d3799004f0f1f2767dab691c68223c2..99da9c429d4c1039e5d65bf2b0ed33e1ca4ab73a 100644
+--- a/src/video/PixelRenderer.hh
++++ b/src/video/PixelRenderer.hh
+@@ -33,6 +33,8 @@ public:
+ 	PixelRenderer(VDP& vdp, Display& display);
+ 	~PixelRenderer() override;
+ 
++	[[nodiscard]] int getEmucapRasterFrame() const override { return emucapRasterFrame; }
++
+ 	// Renderer interface:
+ 	[[nodiscard]] PostProcessor* getPostProcessor() const override;
+ 	[[nodiscard]] const RawFrame* getWorkingFrame(EmuTime time) override;
+@@ -65,6 +67,8 @@ public:
+ 	void updateWindow(bool enabled, EmuTime time) override;
  
  private:
-+	BooleanSetting emucapRasterCaptureSetting;
- 	EnumSetting<Accuracy> accuracySetting;
- 	BooleanSetting deinterlaceSetting;
- 	BooleanSetting deflickerSetting;
++	int emucapCompletedFrame = -1;
++	int emucapRasterFrame = -1;
+ 	/** Indicates whether the area to be drawn is border or display. */
+ 	enum DrawType : uint8_t { DRAW_BORDER, DRAW_DISPLAY };
+ 
+diff --git a/src/video/RenderSettings.cc b/src/video/RenderSettings.cc
+index fbc03464c4e9b320ee4358491b41268955bea395..9bbfa484a8b68eea085bf3353e6e03c60b47182a 100644
 --- a/src/video/RenderSettings.cc
 +++ b/src/video/RenderSettings.cc
-@@ -42,7 +42,11 @@
+@@ -42,7 +42,11 @@ EnumSetting<RenderSettings::RendererID>::Map RenderSettings::getRendererMap()
  }
  
  RenderSettings::RenderSettings(CommandController& commandController)
@@ -103,31 +79,46 @@
  		"accuracy", "rendering accuracy", Accuracy::PIXEL,
  		EnumSetting<Accuracy>::Map{
  			{"screen", Accuracy::SCREEN},
---- a/src/video/VDP.hh
-+++ b/src/video/VDP.hh
-@@ -67,6 +67,7 @@
-                 , private Observer<Setting>
+diff --git a/src/video/RenderSettings.hh b/src/video/RenderSettings.hh
+index 240b5b88faa27ce06414724d336b3aff47e00dd5..3ef1dee8ef06a4a3646afdf419e7fba1dfc4d59c 100644
+--- a/src/video/RenderSettings.hh
++++ b/src/video/RenderSettings.hh
+@@ -25,6 +25,7 @@ class Interpreter;
+ class RenderSettings final : private Observer<Setting>
  {
  public:
-+	[[nodiscard]] int getEmucapFrameCount() const { return frameCount; }
- 	/** Number of VDP clock ticks per second.
++	[[nodiscard]] bool getEmucapRasterCapture() const { return emucapRasterCaptureSetting.getBoolean(); }
+ 	/** Enumeration of Renderers known to openMSX.
+ 	  * This is the full list, the list of available renderers may be smaller.
  	  */
- 	static constexpr int TICKS_PER_SECOND = 3579545 * 6; // 21.5MHz;
-@@ -1112,6 +1113,11 @@
- 		[[nodiscard]] int calc(const EmuTime& time) const override;
- 	} cycleInLineInfo;
+@@ -219,6 +220,7 @@ private:
+ 	void parseColorMatrix(Interpreter& interp, const TclObject& value);
  
-+	struct EmucapRasterFrameInfo final : Info {
-+		explicit EmucapRasterFrameInfo(VDP& vdp);
-+		[[nodiscard]] int calc(const EmuTime& time) const override;
-+	} emucapRasterFrameInfo;
+ private:
++	BooleanSetting emucapRasterCaptureSetting;
+ 	EnumSetting<Accuracy> accuracySetting;
+ 	BooleanSetting deinterlaceSetting;
+ 	BooleanSetting deflickerSetting;
+diff --git a/src/video/Renderer.hh b/src/video/Renderer.hh
+index 8676e4f199c2db73dc30e930b94a6b06c5564a18..0558cfc513f2c19ba48ba9542265a5d34c23e483 100644
+--- a/src/video/Renderer.hh
++++ b/src/video/Renderer.hh
+@@ -25,6 +25,10 @@ class Renderer : public VRAMObserver
+ public:
+ 	virtual ~Renderer() = default;
+ 
++	// Native frame whose completed pixels have reached the raw screenshot buffer.
++	// -1 means no complete frame is available after renderer initialization.
++	[[nodiscard]] virtual int getEmucapRasterFrame() const { return -1; }
 +
- 	struct MsxYPosInfo final : Info {
- 		explicit MsxYPosInfo(VDP& vdp);
- 		[[nodiscard]] int calc(const EmuTime& time) const override;
+ 	/** See VDP::getPostProcessor. */
+ 	[[nodiscard]] virtual PostProcessor* getPostProcessor() const = 0;
+ 
+diff --git a/src/video/VDP.cc b/src/video/VDP.cc
+index bb34bd36d5c1ebfa21c69e67048c2bb4e64bbbbc..945a59b0349dc8359f51d494ccca5bf1cc1cd8fa 100644
 --- a/src/video/VDP.cc
 +++ b/src/video/VDP.cc
-@@ -92,6 +92,7 @@
+@@ -125,6 +125,7 @@ VDP::VDP(const DeviceConfig& config)
  	, cycleInFrameInfo (*this)
  	, lineInFrameInfo  (*this)
  	, cycleInLineInfo  (*this)
@@ -135,7 +126,7 @@
  	, msxYPosInfo      (*this)
  	, msxX256PosInfo   (*this)
  	, msxX512PosInfo   (*this)
-@@ -1784,6 +1785,19 @@
+@@ -2095,6 +2096,19 @@ std::string VDP::Info::help(std::span<const TclObject> /*tokens*/) const
  }
  
  
@@ -146,7 +137,7 @@
 +{
 +}
 +
-+int VDP::EmucapRasterFrameInfo::calc(const EmuTime& /*time*/) const
++int VDP::EmucapRasterFrameInfo::calc(EmuTime /*time*/) const
 +{
 +	return vdp.renderer->getEmucapRasterFrame();
 +}
@@ -155,3 +146,27 @@
  // class FrameCountInfo
  
  VDP::FrameCountInfo::FrameCountInfo(VDP& vdp_)
+diff --git a/src/video/VDP.hh b/src/video/VDP.hh
+index b3ba823fc581e325059c441386ba6a0ff6b6f7f4..6993f9f8b92fd40e8c5728ec5c1b257d2611b7b7 100644
+--- a/src/video/VDP.hh
++++ b/src/video/VDP.hh
+@@ -68,6 +68,7 @@ class VDP final : public MSXDevice, private VideoSystemChangeListener
+                 , private Observer<Setting>
+ {
+ public:
++	[[nodiscard]] int getEmucapFrameCount() const { return frameCount; }
+ 	/** Number of VDP clock ticks per second.
+ 	  */
+ 	static constexpr int TICKS_PER_SECOND = 3579545 * 6; // 21.5MHz;
+@@ -1218,6 +1219,11 @@ private:
+ 		[[nodiscard]] int calc(EmuTime time) const override;
+ 	} cycleInLineInfo;
+ 
++	struct EmucapRasterFrameInfo final : Info {
++		explicit EmucapRasterFrameInfo(VDP& vdp);
++		[[nodiscard]] int calc(EmuTime time) const override;
++	} emucapRasterFrameInfo;
++
+ 	struct MsxYPosInfo final : Info {
+ 		explicit MsxYPosInfo(VDP& vdp);
+ 		[[nodiscard]] int calc(EmuTime time) const override;

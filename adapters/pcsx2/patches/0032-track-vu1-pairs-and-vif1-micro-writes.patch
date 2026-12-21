@@ -1,0 +1,435 @@
+diff --git i/pcsx2/EmuCapVU1Window.h w/pcsx2/EmuCapVU1Window.h
+new file mode 100644
+index 000000000..40f8be3d7
+--- /dev/null
++++ w/pcsx2/EmuCapVU1Window.h
+@@ -0,0 +1,16 @@
++// CPU-thread-only VU1 micro-interpreter observation. Ordinals count actual table dispatches.
++#pragma once
++
++#include "common/Pcsx2Defs.h"
++
++bool EmuCapVU1Eligible();
++void EmuCapVU1Epoch();
++void EmuCapVU1VSync(u64 frame);
++bool EmuCapVU1Position(u64 frame, u64* cursor);
++bool EmuCapVU1Start(u64 frame, u32 limit, u64* cursor);
++bool EmuCapVU1Finish(u64 frame, u64* cursor);
++u32 EmuCapVU1Page(u32 index, void* output);
++void EmuCapVU1Clear();
++void EmuCapVU1Disconnect();
++void EmuCapVU1Program(u64 base, u32 pc, bool vif);
++void EmuCapVU1Upload(u32 address, const void* data, u32 bytes);
+diff --git i/pcsx2/EmuCapVU1Window.inl w/pcsx2/EmuCapVU1Window.inl
+new file mode 100644
+index 000000000..eca1d2686
+--- /dev/null
++++ w/pcsx2/EmuCapVU1Window.inl
+@@ -0,0 +1,105 @@
++// The running sum excludes the scheduler rebase between microprogram invocations.
++#include "EmuCapVU1Window.h"
++#include "EmuCapFieldBlocks.h"
++
++namespace
++{
++EmuCapFieldBlocks<203> s_vu1;
++u64 s_vu1_work = 0, s_vu1_program = 0, s_vu1_base = 0;
++bool s_vu1_valid = true;
++struct Uploaded { u64 serial; u32 value; };
++std::array<Uploaded, 4096> s_mpg{};
++u64 s_vif_sequence = 0, s_start_sequence = 0;
++u32 s_start_pc = 0, s_start_cause = 0;
++
++struct VU1Pair
++{
++    std::array<u32,203> cells;
++    u64 ordinal, cycle, upper_stall = 0, lower_stall = 0;
++    bool recording;
++
++    void put64(size_t i, u64 value)
++    {
++        cells[i] = static_cast<u32>(value);
++        cells[i+1] = static_cast<u32>(value >> 32);
++    }
++    void begin(const VURegs& vu, const u32 (&words)[2])
++    {
++        recording = s_vu1.begin(ordinal);
++        cycle = vu.cycle;
++        if (!recording) return;
++        cells[0] = vu.VI[REG_TPC].UL; cells[1] = words[1]; cells[2] = words[0];
++        cells[3] = (words[1] >> 31) & 1; // 0 = lower executes, 1 = immediate, 2 = discarded
++        put64(4, cycle);
++        put64(8, s_vu1_program); put64(10, s_vu1_base);
++        cells[12] = vu.flags; cells[13] = vu.branch; cells[14] = vu.branchpc;
++        cells[15] = vu.delaybranchpc; cells[16] = vu.takedelaybranch; cells[17] = vu.ebit;
++        for (size_t i=0;i<32;++i)
++        {
++            std::copy_n(vu.VF[i].UL, 4, cells.begin()+18+4*i);
++            cells[146+i] = vu.VI[i].UL;
++        }
++        std::copy_n(vu.ACC.UL,4,cells.begin()+178);
++        cells[182]=vu.q.UL; cells[183]=vu.p.UL;
++        cells[191] = s_start_cause;
++        cells[192] = s_start_pc;
++        put64(193, s_start_sequence);
++        const auto& low = s_mpg[cells[0] / 4];
++        const auto& high = s_mpg[cells[0] / 4 + 1];
++        put64(195, low.serial); cells[197] = low.value;
++        put64(198, high.serial); cells[200] = high.value;
++        put64(201, s_vif_sequence);
++        cells[184]=vu.statusflag; cells[185]=vu.macflag; cells[186]=vu.clipflag;
++    }
++    void end(const VURegs& vu)
++    {
++        if (vu.cycle <= cycle || UINT64_MAX - s_vu1_work < vu.cycle - cycle)
++        {
++            s_vu1_valid = false;
++            return;
++        }
++        if (recording)
++        {
++            put64(6,vu.cycle); put64(187,upper_stall); put64(189,lower_stall);
++            s_vu1.append(ordinal,s_vu1_work,cells);
++        }
++        s_vu1_work += vu.cycle - cycle;
++    }
++};
++}
++bool EmuCapVU1Eligible()
++{
++    return s_vu1_valid && s_vu1.has_epoch() && !THREAD_VU1 && !INSTANT_VU1 && CpuVU1 == &CpuIntVU1 && EmuConfig.Speedhacks.EECycleRate == 0;
++}
++void EmuCapVU1Program(u64 base, u32 pc, bool vif)
++{
++    ++s_vu1_program;
++    s_vu1_base = base;
++    s_start_cause = vif ? 1 : 2;
++    s_start_pc = pc;
++    s_start_sequence = ++s_vif_sequence;
++}
++void EmuCapVU1Upload(u32 address, const void* data, u32 bytes)
++{
++    if (CpuVU1 != &CpuIntVU1 || THREAD_VU1 || INSTANT_VU1) return;
++    for (u32 offset = 0; offset < bytes; offset += 4)
++    {
++        auto& entry = s_mpg[((address + offset) & 0x3fff) / 4];
++        entry.serial = ++s_vif_sequence;
++        std::memcpy(&entry.value, static_cast<const u8*>(data) + offset, 4);
++    }
++}
++void EmuCapVU1Epoch()
++{
++    s_vu1.reset();
++    s_vu1_work = s_vu1_program = s_vu1_base = 0;
++    s_vu1_valid = true;
++    s_mpg = {}; s_vif_sequence = s_start_sequence = s_start_pc = s_start_cause = 0;
++}
++void EmuCapVU1Clear() { s_vu1.clear(); }
++void EmuCapVU1Disconnect() { s_vu1.disconnect(); }
++void EmuCapVU1VSync(u64 frame) { s_vu1.vsync(EmuCapVU1Eligible(),frame,s_vu1_work); }
++bool EmuCapVU1Position(u64 frame,u64* p) { return s_vu1.position(EmuCapVU1Eligible(),frame,s_vu1_work,p); }
++bool EmuCapVU1Start(u64 frame,u32 n,u64* p) { return s_vu1.start(EmuCapVU1Eligible(),frame,s_vu1_work,n,p); }
++bool EmuCapVU1Finish(u64 frame,u64* p) { return s_vu1.finish(EmuCapVU1Eligible(),frame,s_vu1_work,p); }
++u32 EmuCapVU1Page(u32 i,void* p) { return s_vu1.page(i,p); }
+diff --git i/pcsx2/PINE.cpp w/pcsx2/PINE.cpp
+index c83d9ebba..d8ac48f89 100644
+--- i/pcsx2/PINE.cpp
++++ w/pcsx2/PINE.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "EmuCapIOPWindow.h"
+ #include "EmuCapVU0Window.h"
++#include "EmuCapVU1Window.h"
+ #include "BuildVersion.h"
+ #include "Common.h"
+ #include "DebugTools/Breakpoints.h"
+@@ -93,7 +94,7 @@
+ #endif
+ 
+ #define PINE_EMULATOR_NAME "pcsx2"
+-#define EMUCAP_HOST_API 18
++#define EMUCAP_HOST_API 19
+ #define EMUCAP_EE_RAM_SIZE 0x02000000
+ #define EMUCAP_MAX_MEMORY_TRANSFER 0x20000
+ #define EMUCAP_MAX_FRAME_ADVANCE 5000
+@@ -243,6 +244,7 @@ namespace PINEServer
+ 		MsgIOPFinish = 0xB4, MsgIOPPage = 0xB5, MsgIOPClear = 0xB6,
+ 		MsgVU0Eligible = 0xB7, MsgVU0Position = 0xB8, MsgVU0Start = 0xB9,
+ 		MsgVU0Finish = 0xBA, MsgVU0Page = 0xBB, MsgVU0Clear = 0xBC,
++		MsgVU1Eligible = 0xBD, MsgVU1Position, MsgVU1Start, MsgVU1Finish, MsgVU1Page, MsgVU1Clear,
+ 		MsgUnimplemented = 0xFF /**< Unimplemented IPC message. */
+ 	};
+ 
+@@ -955,6 +957,7 @@ void PINEServer::MainLoop()
+ 			ClientLoop();
+ 			EmuCapIOPDisconnect();
+ 			EmuCapVU0Disconnect();
++	EmuCapVU1Disconnect();
+ 			EmuCapSio2Cancel();
+ 			Console.WriteLn("PINE: Client disconnected.");
+ 			ClearEmuCapState();
+@@ -1387,11 +1390,17 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
+                 }
+                 break;
+             }
++            case MsgVU1Eligible:
+             case MsgVU0Eligible:
++            case MsgVU1Position:
+             case MsgVU0Position:
++            case MsgVU1Start:
+             case MsgVU0Start:
++            case MsgVU1Finish:
+             case MsgVU0Finish:
++            case MsgVU1Page:
+             case MsgVU0Page:
++            case MsgVU1Clear:
+             case MsgVU0Clear:
+             case MsgIOPEligible:
+             case MsgIOPPosition:
+@@ -1401,8 +1410,9 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
+             case MsgIOPClear:
+             {
+                 const auto command = buf[buf_cnt - 1];
++                const bool vu1 = command >= MsgVU1Eligible;
+                 const bool vu = command >= MsgVU0Eligible;
+-                const auto op = static_cast<IPCCommand>(vu ? command - MsgVU0Eligible + MsgIOPEligible : command);
++                const auto op = static_cast<IPCCommand>(vu ? command - (vu1 ? MsgVU1Eligible : MsgVU0Eligible) + MsgIOPEligible : command);
+                 const u32 input = op == MsgIOPStart ? 12 : op == MsgIOPPage ? 4 : 0;
+                 const u32 output = op == MsgIOPPage ? 24576 : op == MsgIOPFinish ? 56 :
+                     (op == MsgIOPStart || op == MsgIOPPosition) ? 32 : 0;
+@@ -1415,16 +1425,16 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
+                 u64 cursor[7]{};
+                 u32 size = output;
+                 Host::RunOnCPUThread([&]() {
+-                    if (op == MsgIOPClear) { (vu ? EmuCapVU0Clear : EmuCapIOPClear)(); ok = true; return; }
+-                    if (op == MsgIOPEligible) { ok = (vu ? EmuCapVU0Eligible : EmuCapIOPEligible)(); return; }
++                    if (op == MsgIOPClear) { (vu1 ? EmuCapVU1Clear : vu ? EmuCapVU0Clear : EmuCapIOPClear)(); ok = true; return; }
++                    if (op == MsgIOPEligible) { ok = (vu1 ? EmuCapVU1Eligible : vu ? EmuCapVU0Eligible : EmuCapIOPEligible)(); return; }
+                     if (!VMManager::IsEmucapExecutionParkedOnCPUThread()) return;
+                     const u64 frame = VMManager::GetEmucapFrameBoundaryCount();
+-                    if (op == MsgIOPPosition) ok = (vu ? EmuCapVU0Position : EmuCapIOPPosition)(frame, cursor);
+-                    if (op == MsgIOPStart && frame == requested) ok = (vu ? EmuCapVU0Start : EmuCapIOPStart)(frame, limit, cursor);
+-                    if (op == MsgIOPFinish) ok = (vu ? EmuCapVU0Finish : EmuCapIOPFinish)(frame, cursor);
++                    if (op == MsgIOPPosition) ok = (vu1 ? EmuCapVU1Position : vu ? EmuCapVU0Position : EmuCapIOPPosition)(frame, cursor);
++                    if (op == MsgIOPStart && frame == requested) ok = (vu1 ? EmuCapVU1Start : vu ? EmuCapVU0Start : EmuCapIOPStart)(frame, limit, cursor);
++                    if (op == MsgIOPFinish) ok = (vu1 ? EmuCapVU1Finish : vu ? EmuCapVU0Finish : EmuCapIOPFinish)(frame, cursor);
+                     if (op == MsgIOPPage)
+                     {
+-                        size = (vu ? EmuCapVU0Page : EmuCapIOPPage)(index, ret_buffer.data() + ret_cnt + 4);
++                        size = (vu1 ? EmuCapVU1Page : vu ? EmuCapVU0Page : EmuCapIOPPage)(index, ret_buffer.data() + ret_cnt + 4);
+                         ok = size != 0;
+                     }
+                 }, true);
+diff --git i/pcsx2/SaveState.cpp w/pcsx2/SaveState.cpp
+index 49a5a4e99..7f60e7f6a 100644
+--- i/pcsx2/SaveState.cpp
++++ w/pcsx2/SaveState.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "EmuCapIOPWindow.h"
+ #include "EmuCapVU0Window.h"
++#include "EmuCapVU1Window.h"
+ #include "Achievements.h"
+ #include "BuildVersion.h"
+ #include "CDVD/CDVD.h"
+@@ -197,6 +198,7 @@ bool SaveStateBase::FreezeInternals(Error* error)
+ 		EmuCapBeginEEClockEpoch();
+ 		EmuCapIOPEpoch();
+ 		EmuCapVU0Epoch();
++	EmuCapVU1Epoch();
+ 	}
+ 	Freeze(cpuRegs);		// cpu regs + COP0
+ 	Freeze(psxRegs);		// iop regs
+diff --git i/pcsx2/VMManager.cpp w/pcsx2/VMManager.cpp
+index 5f10f4223..06afea69e 100644
+--- i/pcsx2/VMManager.cpp
++++ w/pcsx2/VMManager.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "EmuCapIOPWindow.h"
+ #include "EmuCapVU0Window.h"
++#include "EmuCapVU1Window.h"
+ #include "Achievements.h"
+ #include "BuildVersion.h"
+ #include "CDVD/CDVD.h"
+@@ -2827,6 +2828,7 @@ void VMManager::UpdateCPUImplementations()
+ 	// A new interpreter provider starts a new observation epoch, even after returning from a recompiler.
+ 	EmuCapIOPEpoch();
+ 		EmuCapVU0Epoch();
++	EmuCapVU1Epoch();
+ 	if (GSDumpReplayer::IsReplayingDump())
+ 	{
+ 		Cpu = &GSDumpReplayerCpu;
+@@ -3041,6 +3043,7 @@ void VMManager::Internal::VSyncOnCPUThread()
+ 	EmuCapEERecordVSync(s_emucap_frame_boundary_count);
+ 	EmuCapIOPVSync(s_emucap_frame_boundary_count);
+ 	EmuCapVU0VSync(s_emucap_frame_boundary_count);
++	EmuCapVU1VSync(s_emucap_frame_boundary_count);
+ 	Pad::UpdateMacroButtons();
+ 
+ 	Patch::ApplyVsyncPatches();
+diff --git i/pcsx2/VU1micro.cpp w/pcsx2/VU1micro.cpp
+index 9e969d5e7..00435f5e1 100644
+--- i/pcsx2/VU1micro.cpp
++++ w/pcsx2/VU1micro.cpp
+@@ -5,6 +5,7 @@
+ // of the VU0 micro.
+ 
+ #include "Common.h"
++#include "EmuCapVU1Window.h"
+ #include <cmath>
+ #include "VUmicro.h"
+ #include "MTVU.h"
+@@ -16,6 +17,7 @@ u32 vudump = 0;
+ // This is called by the COP2 as per the CTC instruction
+ void vu1ResetRegs()
+ {
++	EmuCapVU1Epoch();
+ 	VU0.VI[REG_VPU_STAT].UL &= ~0xff00; // stop vu1
+ 	VU0.VI[REG_FBRST].UL &= ~0xff00; // stop vu1
+ 	vif1Regs.stat.VEW = false;
+@@ -46,7 +48,7 @@ void vu1Finish(bool add_cycles) {
+ 	}
+ }
+ 
+-void vu1ExecMicro(u32 addr)
++void vu1ExecMicro(u32 addr, bool from_vif)
+ {
+ 	if (THREAD_VU1) {
+ 		VU0.VI[REG_VPU_STAT].UL &= ~0xFF00;
+@@ -71,6 +73,7 @@ void vu1ExecMicro(u32 addr)
+ 	VU0.VI[REG_VPU_STAT].UL |=  0x0100;
+ 	if ((s32)addr != -1) VU1.VI[REG_TPC].UL = addr & 0x7FF;
+ 
++	EmuCapVU1Program(VU1.cycle, VU1.VI[REG_TPC].UL << 3, from_vif);
+ 	CpuVU1->SetStartPC(VU1.VI[REG_TPC].UL << 3);
+ 	_vuExecMicroDebug(VU1);
+ 	if(!INSTANT_VU1)
+diff --git i/pcsx2/VU1microInterp.cpp w/pcsx2/VU1microInterp.cpp
+index fde345122..d82eef415 100644
+--- i/pcsx2/VU1microInterp.cpp
++++ w/pcsx2/VU1microInterp.cpp
+@@ -9,6 +9,7 @@
+ #include "MTVU.h"
+ 
+ #include <cfenv>
++#include "EmuCapVU1Window.inl"
+ 
+ extern void _vuFlushAll(VURegs* VU);
+ extern void _vuXGKICKFlush(VURegs* VU);
+@@ -29,13 +30,10 @@ void _vu1ExecLower(VURegs* VU, u32* ptr)
+ 
+ int vu1branch = 0;
+ 
+-static void _vu1Exec(VURegs* VU)
++static void _vu1Exec(VURegs* VU, u32* ptr, VU1Pair& pair)
+ {
+ 	_VURegsNum lregs;
+ 	_VURegsNum uregs;
+-	u32* ptr;
+-
+-	ptr = (u32*)&VU->Micro[VU->VI[REG_TPC].UL];
+ 	VU->VI[REG_TPC].UL += 8;
+ 
+ 	if (ptr[1] & 0x40000000) // E flag
+@@ -68,7 +66,9 @@ static void _vu1Exec(VURegs* VU)
+ 
+ 	u32 cyclesBeforeOp = VU1.cycle-1;
+ 
++	const u64 before_upper = VU->cycle;
+ 	_vuTestUpperStalls(VU, &uregs);
++	pair.upper_stall = VU->cycle - before_upper;
+ 
+ 	/* check upper flags */
+ 	if (ptr[1] & 0x80000000) // I Flag (Lower op is a float)
+@@ -99,7 +99,9 @@ static void _vu1Exec(VURegs* VU)
+ 		lregs.cycles = 0;
+ 		VU1regs_LOWER_OPCODE[VU->code >> 25](&lregs);
+ 
+-		_vuTestLowerStalls(VU, &lregs);
++		const u64 before_lower = VU->cycle;
++	_vuTestLowerStalls(VU, &lregs);
++	pair.lower_stall = VU->cycle - before_lower;
+ 		_vuTestPipes(VU);
+ 
+ 		if (VU->VIBackupCycles > 0)
+@@ -137,6 +139,7 @@ static void _vu1Exec(VURegs* VU)
+ 
+ 		_vu1ExecUpper(VU, ptr);
+ 
++		if (discard && pair.recording) pair.cells[3] = 2;
+ 		if (discard == 0)
+ 		{
+ 			if (vfreg)
+@@ -211,8 +214,13 @@ static void _vu1Exec(VURegs* VU)
+ 
+ void vu1Exec(VURegs* VU)
+ {
+-	VU->cycle++;
+-	_vu1Exec(VU);
++	u32 words[2];
++    std::memcpy(words, &VU->Micro[VU->VI[REG_TPC].UL], sizeof(words));
++    VU1Pair pair;
++    pair.begin(*VU, words);
++    ++VU->cycle;
++    _vu1Exec(VU, words, pair);
++    pair.end(*VU);
+ 
+ 	if (VU->VI[0].UL != 0)
+ 		DbgCon.Error("VI[0] != 0!!!!\n");
+diff --git i/pcsx2/VUmicro.h w/pcsx2/VUmicro.h
+index 29885ef42..7b69c7c0a 100644
+--- i/pcsx2/VUmicro.h
++++ w/pcsx2/VUmicro.h
+@@ -178,7 +178,7 @@ extern void vu0Finish();
+ // VU1
+ extern void vu1Finish(bool add_cycles);
+ extern void vu1ResetRegs();
+-extern void vu1ExecMicro(u32 addr);
++extern void vu1ExecMicro(u32 addr, bool from_vif = false);
+ extern void vu1Exec(VURegs* VU);
+ extern void MTVUInterrupt();
+ 
+diff --git i/pcsx2/Vif_Codes.cpp w/pcsx2/Vif_Codes.cpp
+index 6f71cb33f..0c5577c7f 100644
+--- i/pcsx2/Vif_Codes.cpp
++++ w/pcsx2/Vif_Codes.cpp
+@@ -1,6 +1,7 @@
+ // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
+ // SPDX-License-Identifier: GPL-3.0+
+ 
++#include "EmuCapVU1Window.h"
+ #include "Common.h"
+ #include "GS.h"
+ #include "Gif_Unit.h"
+@@ -41,7 +42,7 @@ __ri void vifExecQueue(int idx)
+ 	if (!idx)
+ 		vu0ExecMicro(vif0.queued_pc);
+ 	else
+-		vu1ExecMicro(vif1.queued_pc);
++		vu1ExecMicro(vif1.queued_pc, true);
+ 
+ 	// Hack for Wakeboarding Unleashed, game runs a VU program in parallel with a VIF unpack list.
+ 	// The start of the VU program clears the VU memory, while VIF populates it from behind, so we need to get the clear out of the way.
+@@ -344,9 +345,11 @@ static __fi void _vifCode_MPG(int idx, u32 addr, const u32* data, int size)
+ 			CpuVU1->Clear(addr, vuMemSize - addr);
+ 
+ 		memcpy(VUx.Micro + addr, data, vuMemSize - addr);
++		if (idx) EmuCapVU1Upload(addr, data, vuMemSize - addr);
+ 		size -= (vuMemSize - addr) / 4;
+ 		data += (vuMemSize - addr) / 4;
+ 		memcpy(VUx.Micro, data, size * 4);
++		if (idx) EmuCapVU1Upload(0, data, size * 4);
+ 
+ 		vifX.tag.addr = size * 4;
+ 	}
+@@ -360,7 +363,8 @@ static __fi void _vifCode_MPG(int idx, u32 addr, const u32* data, int size)
+ 			CpuVU0->Clear(addr, size * 4);
+ 		else
+ 			CpuVU1->Clear(addr, size * 4);
+-		memcpy(VUx.Micro + addr, data, size * 4); //from tests, memcpy is 1fps faster on Grandia 3 than memcpy
++		memcpy(VUx.Micro + addr, data, size * 4);
++		if (idx) EmuCapVU1Upload(addr, data, size * 4); //from tests, memcpy is 1fps faster on Grandia 3 than memcpy
+ 
+ 		vifX.tag.addr += size * 4;
+ 	}

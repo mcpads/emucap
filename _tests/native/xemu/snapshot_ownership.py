@@ -30,11 +30,11 @@ static Error failure;
 static void nv2a_lock_fifo(NV2AState *d) {(void)d;assert(!locked);locked=true;}
 static void nv2a_unlock_fifo(NV2AState *d) {(void)d;assert(locked);locked=false;releases++;}
 static int vmstate_load_state(QEMUFile *f,const int *desc,void *d,int version,Error **err) {
-    (void)f;(void)d;assert(locked&&desc==&vmstate_nv2a_payload&&version==4);
+    (void)f;(void)d;assert(locked&&desc==&vmstate_nv2a_payload&&version==6);
     if(emit_error)*err=&failure;return outcome;
 }
 static int vmstate_save_state(QEMUFile *f,const int *desc,void *d,JSONWriter *j,Error **err) {
-    (void)j;return vmstate_load_state(f,desc,d,4,err);
+    (void)j;return vmstate_load_state(f,desc,d,6,err);
 }
 static void qemu_file_set_error_obj(QEMUFile *f,int code,Error *err) {assert(!locked&&err==&failure);f->error=code;}
 '''

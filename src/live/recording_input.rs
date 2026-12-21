@@ -1,5 +1,5 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
@@ -75,10 +75,43 @@ pub fn acquire_recording_movie(
     if !same_identity(&path_before, &handle_before) {
         return Err(RecordingInputError::Changed);
     }
+    let acquired = acquire_recording_movie_from_handle(&mut file, frames, capability)?;
+    let handle_after = file.metadata()?;
+    let path_after = fs::symlink_metadata(path)?;
+    if path_after.file_type().is_symlink()
+        || !path_after.is_file()
+        || !same_identity(&handle_after, &path_after)
+    {
+        return Err(RecordingInputError::Changed);
+    }
+
+    Ok(acquired)
+}
+
+/// Acquire a movie from authority that was already opened by the caller. The retained handle is
+/// the authority, so no later pathname replacement can redirect this read.
+pub fn acquire_recording_movie_from_file(
+    file: &File,
+    frames: u64,
+    capability: &RecordingInputMovieCapability,
+) -> Result<AcquiredRecordingMovie, RecordingInputError> {
+    let mut file = file.try_clone()?;
+    acquire_recording_movie_from_handle(&mut file, frames, capability)
+}
+
+fn acquire_recording_movie_from_handle(
+    file: &mut File,
+    frames: u64,
+    capability: &RecordingInputMovieCapability,
+) -> Result<AcquiredRecordingMovie, RecordingInputError> {
+    let handle_before = file.metadata()?;
+    if !handle_before.is_file() {
+        return Err(RecordingInputError::UnsafeFile);
+    }
     if handle_before.len() > capability.max_bytes {
         return Err(RecordingInputError::ByteLimit(capability.max_bytes));
     }
-
+    file.seek(SeekFrom::Start(0))?;
     let mut raw = Vec::with_capacity(usize::try_from(handle_before.len()).unwrap_or(0));
     file.by_ref()
         .take(capability.max_bytes.saturating_add(1))
@@ -86,14 +119,7 @@ pub fn acquire_recording_movie(
     if u64::try_from(raw.len()).unwrap_or(u64::MAX) > capability.max_bytes {
         return Err(RecordingInputError::ByteLimit(capability.max_bytes));
     }
-
-    let handle_after = file.metadata()?;
-    let path_after = fs::symlink_metadata(path)?;
-    if path_after.file_type().is_symlink()
-        || !path_after.is_file()
-        || !same_identity(&handle_before, &handle_after)
-        || !same_identity(&handle_after, &path_after)
-    {
+    if !same_identity(&handle_before, &file.metadata()?) {
         return Err(RecordingInputError::Changed);
     }
 

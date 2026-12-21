@@ -1,4 +1,8 @@
 //! Broker-backed emulator link with generation-fenced reconnect.
+#[path = "broker_managed.rs"]
+mod managed;
+pub use managed::{controller_key, managed, BrokerBinding};
+
 use std::io::{self, BufReader, Write};
 use std::net::TcpStream;
 use std::sync::Mutex;
@@ -76,7 +80,7 @@ fn configured_controller_token() -> Result<String, LinkError> {
             "broker authentication token is not a current generation credential".into(),
         ));
     }
-    Ok(token)
+    controller_key(token, emu_port).map_err(io_e)
 }
 
 /// 세션 포트로 접속해 attach{name?}한다. 실패는 명시 LinkError.
@@ -113,11 +117,14 @@ fn authenticate_session(
             "broker authentication token is invalid".into(),
         ));
     }
+    stream.set_nodelay(true).map_err(io_e)?;
     stream.set_read_timeout(Some(timeout)).map_err(io_e)?;
     // 쓰기 타임아웃도 건다. 없으면 broker가 recv를 안 비우는(백프레셔) 대량 요청에서 write_all이 영원히
     // 블록해 링크 뮤텍스를 쥔 채 MCP를 wedge한다. 쓰기 실패는 poison → NotConnected로 처리한다.
     stream.set_write_timeout(Some(timeout)).map_err(io_e)?;
     let reader = BufReader::new(stream.try_clone().map_err(io_e)?);
+    #[cfg(windows)]
+    crate::windows_socket::prevent_inheritance(reader.get_ref()).map_err(io_e)?;
     reader
         .get_ref()
         .set_read_timeout(Some(timeout))
@@ -698,6 +705,7 @@ pub struct LazyBrokerLink {
     controller_token: Option<String>,
     producer_token: Option<String>,
     reload_session_token: bool,
+    managed: Option<managed::Managed>,
 }
 
 /// tcp::lazy에 대응하는 broker 지연 접속 팩토리. EMUCAP_BROKER 모드에서 SharedLink로 감싸
@@ -713,6 +721,7 @@ pub fn lazy(session_addr: &str, name: Option<String>, timeout: Duration) -> Lazy
         controller_token: None,
         producer_token: None,
         reload_session_token: true,
+        managed: None,
     }
 }
 
@@ -733,12 +742,16 @@ pub(crate) fn lazy_with_token(
         controller_token: Some(session_token.to_string()),
         producer_token: Some(super::broker::producer_token_from_controller(session_token)),
         reload_session_token: false,
+        managed: None,
     }
 }
 
 impl LazyBrokerLink {
     fn ensure_connected(&mut self) -> Result<&mut BrokerLink, LinkError> {
         if self.inner.is_none() {
+            if let Some(manager) = &mut self.managed {
+                manager.ready = false;
+            }
             if self.reload_session_token {
                 // Do not surface a token from a broker generation that has already disconnected.
                 self.controller_token = None;
@@ -754,6 +767,19 @@ impl LazyBrokerLink {
                 &session_token,
             ));
             self.controller_token = Some(session_token.clone());
+            if let Some(manager) = &mut self.managed {
+                let target = manager.target(&session_token, &self.addr, self.timeout)?;
+                if self
+                    .expected_launch_id
+                    .as_deref()
+                    .is_some_and(|id| id != target)
+                {
+                    return Err(LinkError::Protocol(
+                        "dedicated broker launch changed".into(),
+                    ));
+                }
+                self.expected_launch_id = Some(target);
+            }
             let link = connect_expected(
                 &self.addr,
                 self.name.clone(),
@@ -762,6 +788,11 @@ impl LazyBrokerLink {
                 &session_token,
                 self.timeout,
             )?;
+            if self.managed.is_some() && link.caps.identity.launch_id != self.expected_launch_id {
+                return Err(LinkError::Protocol(
+                    "unexpected broker launch identity".into(),
+                ));
+            }
             if self.name.is_none() {
                 self.name = Some(link.attached_name.clone());
             }
@@ -774,6 +805,18 @@ impl LazyBrokerLink {
 }
 
 impl EmulatorLink for LazyBrokerLink {
+    fn endpoint_port(&self) -> Option<u16> {
+        self.managed.as_ref().and_then(managed::Managed::endpoint)
+    }
+
+    fn stage_broker_launch(&mut self, launch_id: &str) -> Result<Option<BrokerBinding>, LinkError> {
+        self.stage_managed(launch_id)
+    }
+
+    fn finish_broker_launch(&mut self, committed: bool) {
+        self.finish_managed(committed);
+    }
+
     fn capabilities(&self) -> &Capabilities {
         static EMPTY: std::sync::OnceLock<Capabilities> = std::sync::OnceLock::new();
         self.inner

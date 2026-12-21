@@ -1,6 +1,7 @@
 # emucap — PPSSPP (PSP) adapter
 
-The adapter that gives emucap PlayStation Portable support. Headless PPSSPP already exposes an
+The PSP adapter targets [PPSSPP v2.0.1](https://github.com/hrydgard/ppsspp/releases/tag/v2.0.1).
+Headless PPSSPP already exposes an
 external debugger over its own JSON WebSocket (`debugger.ppsspp.org`); the emucap **PSP bridge**
 (`emucap-ppsspp-bridge`) is a pure WebSocket client that relays it to the emucap wire protocol. A
 small repo-owned patch stack adds missing lifecycle and exact-time hooks: savestate, screenshots
@@ -14,8 +15,10 @@ emucap Core ──emucap protocol (TCP)──▶ emucap-ppsspp-bridge ──WebS
                                                           subprotocol: debugger.ppsspp.org
 ```
 
-- No GDB stub, no per-CPU split — PPSSPP has one CPU context and a single JSON WebSocket endpoint
-  (`Core/Debugger/WebSocket.cpp`). A request is `{"event": "<name>", ...params}`; the reply reuses
+- The bridge uses one JSON WebSocket endpoint (`Core/Debugger/WebSocket.cpp`).
+  Allegrex recording follows the main CPU. PPSSPP also runs Media Engine code
+  through its interpreter. Those dispatches are excluded from the main CPU trace.
+  A request is `{"event": "<name>", ...params}`; the reply reuses
   the event name; PPSSPP also emits spontaneous events (log lines, breakpoint/stepping hits)
   unprompted, so the bridge queues anything it wasn't waiting for.
 - The adapter applies source patches to pinned upstream PPSSPP. Upstream supplies CPU-thread
@@ -44,8 +47,8 @@ emucap Core ──emucap protocol (TCP)──▶ emucap-ppsspp-bridge ──WebS
 
 ## Build
 
-On Windows, run `adapters/ppsspp/build.ps1` with Visual Studio 2022 C++ tools and
-CMake. It builds `work/ppsspp/build-headless/Release/PPSSPPHeadless.exe`, stages
+On Windows, run `adapters/ppsspp/build.ps1` with Visual Studio 2022 C++ tools,
+CMake and Python 3. It builds `work/ppsspp/build-headless/Release/PPSSPPHeadless.exe`, stages
 runtime assets beside it, and writes build metadata. `-Jobs` sets parallel build
 jobs (default 2). `EMUCAP_PPSSPP_WORK` selects an empty or emucap-owned work root;
 `EMUCAP_PPSSPP_SRC` supplies a read-only clone origin. The native Windows Headless
@@ -62,21 +65,33 @@ commit, applies the patch stack, and builds **two targets** with CMake (`-DHEADL
 configure): `PPSSPPHeadless` (the default headless debugging build) and `PPSSPPSDL` (the GUI build
 for HITL `display:true`). `HEADLESS=ON` adds the headless target *alongside* the default desktop SDL
 target — they are not mutually exclusive, so both come out of the same patched tree and both carry
-the identical source patch stack. The patch also adds new source files, so build.sh resets tracked
-files to the pinned commit and drops the patch-created untracked sources before re-applying, making
-every build idempotent. `EMUCAP_PPSSPP_SRC=/path/to/ppsspp` supplies a read-only upstream checkout to
+the identical source patch stack. Both recipes apply the [baseline and deltas](patches/0000-baseline.patch)
+in filename order, including added files in the private checkout's Git index. Rebuilding resets
+that index to the pin, preserving unrelated untracked files. Use `--print-patchset` (PowerShell
+`-PrintPatchset`) for an offline digest check. `EMUCAP_PPSSPP_SRC=/path/to/ppsspp` supplies a read-only upstream checkout to
 `git clone` locally (skips the network) instead of `hrydgard/ppsspp`; the pinned checkout, patch
 stack, and build still happen only in the emucap-owned work tree, so the supplied checkout is never
 patched or built in.
 
-`PPSSPPHeadless` is the **guaranteed default target** — if it fails to build, build.sh fails.
-`PPSSPPSDL` (the HITL `display:true` window) is built **best-effort**: it additionally needs SDL3
-(`brew install sdl3 sdl3_ttf`), so on a host that has only the headless prerequisites its target is
-allowed to fail without failing the whole build — build.sh prints a warning that headless is ready
-and SDL3 is needed for `display:true`, and exits successfully. Set `EMUCAP_PPSSPP_REQUIRE_GUI=1` to require both targets; release CI uses this mode. Set `EMUCAP_PPSSPP_BUILD_GUI=0` to
-skip the GUI target entirely (headless-only). On macOS the GUI output is an `.app` bundle
-(`build-headless/PPSSPPSDL.app`), whose executable emucap launches directly; it runs under the
-adhoc-signed JIT from a rebuilt bundle (no crash) and boots a commercial ISO in a Vulkan window.
+The build excludes Git metadata from the debugger assets. It recognizes
+the previous submodule link in generated outputs. Unexpected metadata
+stops configuration so a fresh work directory can be used. Managed POSIX
+sessions respect the launch umask and preserve existing directory modes.
+
+On Linux, managed PPSSPP uses a private memory file for guest RAM when
+`memfd_create` is available. If the host lacks that API or blocks it,
+the shared memory backing must have room for the entire guest allocation
+before boot. On a small container, increase `/dev/shm` for that fallback.
+The [RTC test](../../_tests/live/ppsspp/fixed_rtc.py) exercises full saves,
+loads and reset under either configuration.
+
+`build.sh` always requires `PPSSPPHeadless`. It tries to build `PPSSPPSDL` for
+`display:true` by default. Set `EMUCAP_PPSSPP_REQUIRE_GUI=1` to require both
+targets as in release CI, or `EMUCAP_PPSSPP_BUILD_GUI=0` to skip the GUI.
+On macOS the build uses the upstream SDL3 framework (3.4.22) from the
+`SDL/macOS` submodule and the Cocoa text renderer. The launcher starts
+the executable inside `build-headless/PPSSPPSDL.app`. On Linux, install the
+[pinned desktop dependencies](#pinned-linux-desktop-dependencies) to build the GUI.
 
 - Dependencies: `cmake`, a C++ toolchain, and `git` (the clone pulls submodules, including bundled
   FFmpeg).
@@ -128,7 +143,7 @@ honors that exact port through upstream debugger configuration. Differences from
   protocol. Hardware-renderer restore has the separate boundary described below.
 - **Isolated per-session profile — never the user's real PPSSPP.** The launcher points the GUI at an
   emucap-owned launch-generation run dir via `HOME`/`XDG_CONFIG_HOME` and the fork's `EMUCAP_PPSSPP_MEMSTICK`
-  (patch 0006). All config, saves, and control mappings the human sets in the window land in that
+  (part of the baseline). All config, saves, and control mappings the human sets in the window land in that
   disposable dir; the operator's real PPSSPP config/saves are never read or overwritten — verified
   live on macOS to beat a `NSUserDefaults`-configured custom memory stick. So the Developer/Controls
   settings above are per-session and do not persist into the user's own PPSSPP.
@@ -201,7 +216,7 @@ cleared. Native WebSocket CPU/memory additions also share a 128-entry limit chec
 thread. Replacing an existing native identity remains available at capacity. GUI-created entries
 count toward this native admission limit; temporary stepping and the fixed GPR set are separate.
 
-- `screenshot` — `emucap.screenshot`. Patch `0012-halted-output-readback.patch` reads the existing
+- `screenshot` — `emucap.screenshot`. The [baseline](patches/0000-baseline.patch) reads the existing
   PSP display framebuffer on the emulation thread while preserving a CPU halt.
   Like upstream game screenshots, it crops to 480×272 at native scale, excluding host UI and
   postprocessing. Reading the host swapchain here could instead return a newly cleared UI frame. It does not resume, step, or schedule
@@ -262,9 +277,25 @@ reaches the native 240 s budget returns `reason: "host_deadline"`.
 
 ## Operational notes
 
-- **Hardware-renderer restore**: the first captures after a displayed state load can differ
-  because native states omit hardware framebuffer contents. Use software headless mode for
-  workflows that need matching immediate and consecutive post-load captures.
+- **Headless renderer validation** uses the packaged interpreter and assets.
+  Set `EMUCAP_PPSSPP_HEADLESS_GRAPHICS=gles` for an ordinary headless launch
+  with a working OpenGL context. The [recovery check](../../_tests/live/ppsspp/renderer_recovery.py)
+  selects this mode with `--headless`. It checks the saved renderer images,
+  a rejected load, exact replay and recovery after a late failure.
+  The launcher disables guest dispatch recording in this mode. Leave the
+  variable unset for software rendering, controlled starts or repeatable runs.
+- **Hardware-renderer restore** now requires a managed revision 9
+  `SaveStart` state. Use the same backend, render and window dimensions,
+  shader chain and settings. Supported snapshots use buffered, single-layer,
+  single-sample RGBA8 targets and exact depth/stencil transfers. Unsupported
+  configurations such as MSAA fail the save. Software and older hardware
+  saves cannot supply the renderer record. Keep the original producer for
+  legacy states. The [guest replay test](../../_tests/native/psp-render-restore.py)
+  checks immediate and consecutive pixels, depth-dependent drawing,
+  post-processing history and rejected loads.
+- A preflight rejection preserves the previous halt. If a load fails after
+  guest application begins, or completion is uncertain, stop the exact
+  launch and start a fresh one. The bridge retires the affected producer.
 - **Halt-on-start**: headless `--debugger` starts at the entry point; GUI launch normally runs
   and managed frozen launch pauses through the bridge. Native GUI debugging can select `-s`.
 - **Stop provenance**: receipts retain PPSSPP's native reason, related address and breakpoint hit.
@@ -280,7 +311,7 @@ reaches the native 240 s budget returns `reason: "host_deadline"`.
 
 ### Pinned Linux desktop dependencies
 
-Release builds prepare SDL3 and SDL3_ttf from `sdl.lock` with `build-sdl.sh PREFIX WORK`.
+Release builds prepare SDL3 3.4.22 and SDL3_ttf 3.2.2 from `sdl.lock` with `build-sdl.sh PREFIX WORK`.
 The helper verifies source archive hashes and installs into the supplied prefix. Pass that prefix
 through `CMAKE_PREFIX_PATH`, its `lib/pkgconfig` through `PKG_CONFIG_PATH`, and its `lib` through
 `LD_LIBRARY_PATH` when building/running locally. The release packager collects the shared libraries
@@ -290,3 +321,58 @@ and their installed license notices. A headless-only local build can still use
 Linux GUI guest dialogs use Fontconfig fallback fonts. Install fonts for the game's language;
 Debian/Ubuntu's `fonts-noto-cjk` supplies Japanese, Korean and Chinese glyphs. These are runtime
 system fonts, separate from the SDL libraries collected into the native package.
+
+### Allegrex clock at a debugger stop
+
+A host advertising `status.processor_clock_capability` samples the active Allegrex registers,
+CoreTiming ticks, current clock frequency, delay-slot flag and S/T/D VFPU prefix registers
+in the same CPU-thread callback. A parked `get_state` returns these fields in
+`processor_observation`. Compare ticks only within the same process generation and native
+clock epoch. Core initialization and timing-state restoration start a new epoch. Frequency
+can change during execution. A pair of frequency samples alone does not determine elapsed
+wall time. Running CPU reads and saved kernel-thread contexts carry no parked clock sample.
+
+### Controller samples and guest reads
+
+A managed headless interpreter advertises `capability_notes.controller_history`. Read `get_state.psp_controller` while frozen. A `vblank_sample` or `timer_sample` row records the time and buttons published to the native ring, all four analog bytes in little-endian order, the slot and a one-based sample sequence. Use `debug.read_input_polls` at a stop to page through publications by exclusive sample sequence. Selector 0 denotes VBlank and selector 1 denotes the timer. Check `generation`, `clock_epoch` and `dropped_before_cursor` when appending observations.
+
+The interpreter accepts `debug.queue_input_poll_replay` while frozen. Pass the latest poll page's `generation`, `clock_epoch` and `last_sequence` (as `after_sequence`), with up to 1,024 ordered `{selector, controller_word}` entries. Each word supplies the twelve physical digital buttons in PSP bit order (mask `0xf3f9`). The analog sticks and other bits retain their native values. Each matching publication reports the original `native_word`, applied `controller_word` and `replayed`. An empty plan cancels the owner's pending entries. A selector mismatch ends the plan at that sample and leaves its native value in the ring. Read `replay_status`, `replay_consumed` and `replay_remaining` to see where replay stopped. Restoring a save discards pending entries and starts a fresh cursor. Finish or cancel the plan before recording a CPU window.
+
+A guest copy records its destination address, the timestamp from the sampled slot and the word actually written after user masking and optional inversion. Its kind identifies a peek, an immediate read or a read completed when a waiting thread woke. A peek may copy the same slot repeatedly.
+
+Use `events` and `first_retained` to locate the latest 64 events within their clock epoch. A restore starts a new diagnostic history. A copy from an inherited or initialized slot has a null sample sequence until a new publication fills that slot. The source timestamp and returned bytes remain available. `service_tick` and `next_cpu_ordinal` describe the CPU scheduler at the hook. For a synchronous copy immediately following a dispatched Allegrex syscall, `syscall` also contains its ordinal, opcode, PC and dispatch tick, including pending delay-slot cycles. A sample or deferred copy can occur while the guest thread waits. [Controller and syscall test](../../_tests/live/ppsspp/controller_samples.py)
+
+### Allegrex instruction recording
+
+Managed headless launches with a verified build sidecar run the pure Allegrex interpreter with host function replacements disabled. The launcher stages the boot file and asset tree. The bridge checks the native loaded path and hashes the staged content. The receipt binds the boot bytes, executable, PPSSPP revision, patch stack and runtime asset digest.
+
+Select `psp_allegrex_instruction` and `psp_allegrex_instruction_fence` together with `frame_boundary` and `frame_completed`, using `next_frame_boundary`. A dispatch row contains the fetched 32-bit opcode, PC, delay-slot target and pre-handler GPR, HI/LO, LL, FPU and VFPU state. The four register-bank byte strings use little-endian words. VFPU scalar indices follow the guest architecture. Taken slots count as dispatches. A skipped branch-likely slot, an unsuccessful fetch and host HLE work contribute zero dispatches. Guest instructions in PPSSPP's generated kernel stubs remain visible at their runtime addresses.
+
+At VBlank start, native code samples the absolute next-dispatch ordinal. At the subsequent frozen stop it requires the same ordinal, VBlank number and clock epoch and reads the parked CoreTiming tick. Finishing the current HLE handler can charge cycles between these two observations. Interval clocks use the parked tick, while opcode clocks include pending interpreter cycles for the current delay-slot group. Reset and native state restoration start a new epoch. Each frame holds up to 600,000 full-state dispatches, read in pages of at most 256. Overflow invalidates the interval.
+
+For a reproducible RTC, request a managed headless launch with `execution_profile: "repeatable"`. The `ppsspp_psp_repeatable` profile parks at the boot PC before dispatch ordinal zero, seeds the guest clock to 2000-01-01 00:00:00 UTC and advances it by CoreTiming microseconds. Both local-time conversion and the guest timezone setting use UTC. The launch and recording capability carry the hash of `repeatable-conditions.json`. The runtime component digest binds that hash together with the assets. Ordinary launches use host time for the initial RTC seed.
+
+With the repeatable profile, select `origin: "launch_first_instruction"` and `psp_allegrex_launch_fence` in place of the VBlank fence. The opening event records the parked HLE boot PC, frame zero, dispatch ordinal zero, CoreTiming tick zero and the native epoch. The first fetched instruction must match that PC and tick. The initial frame is a partial interval from HLE entry to the first native VBlank. The opening fence sets `initial_partial_frame` to true. Continue at `next_frame_boundary` for later windows. A guest dispatch, VBlank, debug write, reset or state load invalidates the original opening.
+
+PPSSPP 2.0.1 stores boot metadata, MMIO and Media Engine state. Managed `SaveStart` revisions 7 (software), 8 (marked software) and 9 (hardware) include the RTC mode. A load preserves the guest clock origin and starts a new dispatch epoch. An ordinary software load keeps the session's VBlank counter. A hardware load restores the captured display counters. A real game reset returns to the boot PC in a new power-on epoch.
+
+Keep the previous native build to load older saves. The offline `inspect-psp-save` command can still read marked revision 5 as well as revision 8. It does not convert saves between versions.
+
+The fixed profile also seeds `sceKernelLibcTime` on boot, reset and load.
+Older fixed saves can contain a separate host-time seed. Future calls now
+use the fixed RTC, while values already copied into game RAM remain intact.
+Start from power-on to reproduce a run that previously read host seconds.
+The [RTC check](../../_tests/live/ppsspp/fixed_rtc.py) reads both clocks
+from the guest.
+
+The software renderer writes a version 8 `SaveStart` marker at a valid Allegrex instruction in a managed repeatable launch. It contains the SHA-256 of the staged boot media, the original VBlank number and the full dispatch coordinate, including opcode, tick, delay-slot state and all register banks. To start a recording there, run `emucap inspect-psp-save /absolute/path/to/state.ppst`. Supply its JSON output as `save_start` to `debug.record_window` with `external_save_alignment`, zero alignment frames, `frame_boundary`, `psp_allegrex_instruction`, `psp_allegrex_save_fence` and `frame_completed`. The native recorder restores a private copy of the verified bytes, compares the restored CPU with the marker, and opens the partial frame with the saved VBlank number. The producer and bundle reader check the actual ordinal-zero instruction against the declaration. Subsequent windows use the ordinary VBlank fence. A standalone `load_state` with `expected_sha256` also checks marked bytes and restored CPU state. [Saved dispatch test](../../_tests/live/ppsspp/saved_dispatch.py)
+
+The baseline adds joint Allegrex and controller windows to the repeatable headless profile. Select `psp_controller_event` and `psp_controller_fence` along with all four CPU and frame classes. Start at a marked PPST or at the next VBlank boundary. Each frame carries the opening and closing counters for all controller events and for ring publications. Subtract publications from total events to count guest copies. The native recorder retains up to 65,536 controller rows per frame, independently of the 64-row interactive history.
+
+To supply digital inputs, pass `poll_replay` with format `psp_controller_replay_v1` and an `entries` array of up to 1,024 selector/word pairs per recording request. VBlank and timer publications consume one matching entry each. An empty declared plan requires zero publications. Missing, unused or mismatched entries prevent a complete receipt. Without a plan the same window records native inputs. Service events carry their own CoreTiming domain and the ordinal of the next Allegrex dispatch. A synchronous guest copy can also identify the actual syscall. Use `emucap verify-controller-polls` to check the counters, ring slots and copies, and `emucap compare-instruction-campaigns` to compare split and continuous captures. [Joint recording test](../../_tests/live/ppsspp/controller_recording.py)
+
+### Comparing executed words with the primary ELF
+
+Run `emucap lookup-psp-elf-fetch BUNDLE --manifest-sha256 DIGEST --image PROGRAM --address PC` with the original standalone fixed-address MIPS ELF or a PBP containing that ELF in DATA.PSP. The command verifies the primary image SHA-256 and the complete Allegrex dispatch interval. It counts every dispatch whose opcode matches or differs from the initial loaded word, and every dispatch outside the load ranges. At the requested virtual PC it gives the first and last observation for each class. Physical RAM aliases resolve to the same image bytes, while counts at the requested PC retain the original virtual address.
+
+The four byte coordinates identify the ELF segment and absolute offset in the supplied file, including the PBP member offset. A zero-filled part of a load segment has an initial value of zero and carries its own source tag. Later overlapping segments supply the affected bytes. A changed opcode can result from a loader fixup or a subsequent guest write. For a relocated primary ELF or PRX, select `psp_allegrex_module_launch_fence` in place of `psp_allegrex_launch_fence` in the repeatable first-instruction recording. At both ends, the loader identifies the entire file passed to LoadExec, the ELF member range, entry PC, load bias and the PT_LOAD ranges copied by the native loader. A restore, subsequent module load or primary unload invalidates the observation. The reader checks each reported range against the original ELF headers. The ELF member limit is 256 MiB. [Native ELF and PBP recording test](../../_tests/live/ppsspp/elf_fetch.py)

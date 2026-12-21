@@ -24,8 +24,9 @@ pub(super) struct Store {
     _lock: File,
 }
 
-pub(super) struct Export {
-    slot: crate::rooted_fs::OutputSlot,
+pub(super) enum Export {
+    Direct(crate::rooted_fs::OutputSlot),
+    Mcp(crate::mcp_files::McpExportSlot),
 }
 fn error(message: &str) -> io::Error {
     io::Error::other(message)
@@ -168,10 +169,22 @@ impl Export {
         let slot = crate::rooted_fs::OutputSlot::admit(path)?;
         slot.reject_parent_within(runtime.root())
             .map_err(|_| error("snapshot export cannot replace producer-owned runtime storage"))?;
-        Ok(Self { slot })
+        Ok(Self::Direct(slot))
+    }
+
+    pub(super) fn from_mcp(
+        runtime: &RuntimeStore,
+        slot: crate::mcp_files::McpExportSlot,
+    ) -> io::Result<Self> {
+        slot.reject_parent_within(runtime.root())
+            .map_err(|_| error("snapshot export cannot target producer-owned runtime storage"))?;
+        Ok(Self::Mcp(slot))
     }
 
     pub(super) fn publish(&self, bytes: &[u8]) -> io::Result<()> {
-        self.slot.publish(bytes)
+        match self {
+            Self::Direct(slot) => slot.publish(bytes),
+            Self::Mcp(slot) => slot.publish_new(bytes),
+        }
     }
 }

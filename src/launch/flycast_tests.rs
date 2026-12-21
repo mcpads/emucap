@@ -216,3 +216,148 @@ fn runtime_binary_copies_app_bundle_and_uses_inner_binary() {
         "resource"
     );
 }
+
+#[test]
+fn recording_stages_only_a_bound_single_file_and_rejects_mismatched_executable() {
+    use crate::content_identity::hash_regular_file;
+    use serde_json::json;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let exe = root.join("Flycast");
+    let elf = root.join("demo.ELF");
+    let unsupported = root.join("disc.gdi");
+    let home = root.join("private");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(&elf, b"guest").unwrap();
+    std::fs::write(&exe, b"host").unwrap();
+    assert!(
+        super::recording::stage(&exe, &exe, &elf, &home, false, false)
+            .unwrap()
+            .is_none()
+    );
+    let lock = include_str!("../../adapters/flycast/upstream.lock");
+    let val = |prefix| {
+        lock.lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .unwrap()
+    };
+    let sidecar = json!({"upstream":"flycast","commit":val("FLYCAST_COMMIT="),"patchset_sha256":val("FLYCAST_RECORDING_PATCHSET_SHA256="),"binary_sha256":hash_regular_file(&exe,64).unwrap().1});
+    std::fs::write(
+        exe.with_file_name("emucap-flycast-build.json"),
+        sidecar.to_string(),
+    )
+    .unwrap();
+    assert!(
+        super::recording::stage(&exe, &exe, &unsupported, &home, false, false)
+            .unwrap()
+            .is_none()
+    );
+    let (file, identity) = super::recording::stage(&exe, &exe, &elf, &home, false, false)
+        .unwrap()
+        .unwrap();
+    std::fs::write(&elf, b"new source").unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"guest");
+    assert_eq!(
+        identity["content"]["sha256"],
+        hash_regular_file(&file, 64).unwrap().1
+    );
+    let selected = root.join("selected");
+    std::fs::create_dir(&selected).unwrap();
+    let (_, fixed) = super::recording::stage(&exe, &exe, &elf, &selected, true, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fixed["execution_profile"],
+        serde_json::json!(super::instruction_recording_profile())
+    );
+    assert!(identity["execution_profile"].is_null());
+    let has_saved_origin = |value: &serde_json::Value| {
+        value["capability"]["origins"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o == "external_save_alignment")
+    };
+    assert!(has_saved_origin(&fixed));
+    assert!(!has_saved_origin(&identity));
+    assert_eq!(
+        fixed["capability"]["poll_replay"],
+        "dreamcast_maple_pad0_replay_v1"
+    );
+    assert!(identity["capability"]["poll_replay"].is_null());
+    for key in [
+        "FLYCAST_RECORDING_PATCHSET_SHA256=",
+        "FLYCAST_RECORDING_BLOCKING_SEND_PATCHSET_SHA256=",
+        "FLYCAST_RECORDING_AICA_FIXED_PATCHSET_SHA256=",
+        "FLYCAST_RECORDING_AICA_DMA_PATCHSET_SHA256=",
+    ] {
+        let mut host = sidecar.clone();
+        host["patchset_sha256"] = val(key).into();
+        std::fs::write(
+            exe.with_file_name("emucap-flycast-build.json"),
+            host.to_string(),
+        )
+        .unwrap();
+        let run = root.join(key.trim_end_matches('='));
+        std::fs::create_dir(&run).unwrap();
+        let (_, mut candidate) = super::recording::stage(&exe, &exe, &elf, &run, true, false)
+            .unwrap()
+            .unwrap();
+        let fixed_clock = !key.contains("_DMA_");
+        assert_eq!(
+            super::recording::select_aica(&mut candidate, true).is_ok(),
+            fixed_clock
+        );
+        if fixed_clock {
+            assert_eq!(
+                candidate["execution_profile"],
+                json!(super::aica_repeatable_profile())
+            );
+        }
+    }
+    let package = root.join("relocated");
+    let packaged = package.join("Flycast.app/Contents/MacOS/Flycast");
+    std::fs::create_dir_all(packaged.parent().unwrap()).unwrap();
+    std::fs::copy(&exe, &packaged).unwrap();
+    std::fs::write(
+        package.join("emucap-flycast-build.json"),
+        sidecar.to_string(),
+    )
+    .unwrap();
+    let (_, mut candidate) =
+        super::recording::stage(&packaged, &packaged, &elf, &package, true, false)
+            .unwrap()
+            .unwrap();
+    super::recording::select_aica(&mut candidate, true).unwrap();
+    let mut saved_host = sidecar.clone();
+    saved_host["patchset_sha256"] = val("FLYCAST_RECORDING_SAVED_PATCHSET_SHA256=").into();
+    std::fs::write(
+        exe.with_file_name("emucap-flycast-build.json"),
+        saved_host.to_string(),
+    )
+    .unwrap();
+    let previous = root.join("previous-marked-host");
+    std::fs::create_dir(&previous).unwrap();
+    let (_, marked_only) = super::recording::stage(&exe, &exe, &elf, &previous, true, false)
+        .unwrap()
+        .unwrap();
+    assert!(has_saved_origin(&marked_only));
+    assert!(marked_only["capability"]["poll_replay"].is_null());
+    let mut old = sidecar.clone();
+    old["patchset_sha256"] = val("FLYCAST_RECORDING_LEGACY_PATCHSET_SHA256=").into();
+    std::fs::write(
+        exe.with_file_name("emucap-flycast-build.json"),
+        old.to_string(),
+    )
+    .unwrap();
+    let legacy = root.join("legacy");
+    std::fs::create_dir(&legacy).unwrap();
+    assert!(super::recording::stage(&exe, &exe, &elf, &legacy, true, false).is_err());
+    let (_, compatible) = super::recording::stage(&exe, &exe, &elf, &legacy, false, false)
+        .unwrap()
+        .unwrap();
+    assert!(!has_saved_origin(&compatible));
+    std::fs::write(&exe, b"stale host").unwrap();
+    assert!(super::recording::stage(&exe, &exe, &elf, &home, false, false).is_err());
+}

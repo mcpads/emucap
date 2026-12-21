@@ -28,12 +28,27 @@ pub(crate) fn exchange<G: GdbTransport>(
     name: &str,
     argument: &str,
     budget: Duration,
+    on_stop: impl FnMut(String),
+) -> GdbResult<String> {
+    exchange_packet(
+        gdb,
+        name,
+        &format!("qEmucap,{name},{}", hex::encode(argument)),
+        budget,
+        on_stop,
+    )
+}
+
+pub(crate) fn exchange_packet<G: GdbTransport>(
+    gdb: &mut G,
+    name: &str,
+    packet: &str,
+    budget: Duration,
     mut on_stop: impl FnMut(String),
 ) -> GdbResult<String> {
     let result = (|| {
         let deadline = Instant::now() + budget;
-        let mut reply =
-            gdb.send_with_timeout(&format!("qEmucap,{name},{}", hex::encode(argument)), budget)?;
+        let mut reply = gdb.send_with_timeout(packet, budget)?;
         let mut stops = 0;
         while is_stop(&reply) {
             on_stop(reply);
@@ -136,11 +151,35 @@ pub(crate) fn run<H: FrameHost>(
     count: u64,
     cancellation: &RequestCancellation,
 ) -> Result<Value, H::Error> {
-    let deadline = Instant::now() + Duration::from_secs(240);
+    run_with_budget(host, id, count, cancellation, Duration::from_secs(240))
+}
+
+pub(crate) fn run_with_budget<H: FrameHost>(
+    host: &mut H,
+    id: &str,
+    count: u64,
+    cancellation: &RequestCancellation,
+    budget: Duration,
+) -> Result<Value, H::Error> {
+    run_when_ready(host, id, count, cancellation, budget, || Ok(true))
+}
+
+pub(crate) fn run_when_ready<H: FrameHost>(
+    host: &mut H,
+    id: &str,
+    count: u64,
+    cancellation: &RequestCancellation,
+    budget: Duration,
+    mut ready: impl FnMut() -> Result<bool, H::Error>,
+) -> Result<Value, H::Error> {
+    if budget.as_millis() == 0 {
+        return Err(H::error("owned frame operation deadline expired".into()));
+    }
+    let deadline = Instant::now() + budget;
     let raw = exchange_until(
         host,
         "framebegin",
-        &format!("{id}:{count}:240000"),
+        &format!("{id}:{count}:{}", budget.as_millis()),
         deadline,
     )?;
     let mut reply = FrameReply::parse(&raw, id, count)?;
@@ -205,6 +244,9 @@ pub(crate) fn run<H: FrameHost>(
             ));
         }
         std::thread::sleep(Duration::from_millis(10));
+        if stop_deadline.is_none() && !ready()? {
+            continue;
+        }
         let raw = exchange_until(host, "framepoll", id, stop_deadline.unwrap_or(deadline))?;
         let next = FrameReply::parse(&raw, id, count)?;
         if next.completed < reply.completed {

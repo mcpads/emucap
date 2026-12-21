@@ -1,3 +1,5 @@
+diff --git a/hw/xbox/nv2a/nv2a.c b/hw/xbox/nv2a/nv2a.c
+index 2771e736a76499a783ecc600c52a8e8d14631e45..611623e0e769f0ccefb4e32ada036ffdc3990d6c 100644
 --- a/hw/xbox/nv2a/nv2a.c
 +++ b/hw/xbox/nv2a/nv2a.c
 @@ -23,6 +23,9 @@
@@ -10,7 +12,7 @@
  
  #define NV2A_VBLANK_HZ 60
  #define NV2A_VBLANK_MAX_PERIOD_NS DIV_ROUND_UP(NANOSECONDS_PER_SECOND, NV2A_VBLANK_HZ)
-@@ -490,7 +493,6 @@
+@@ -510,7 +513,6 @@ static int nv2a_post_load(void *opaque, int version_id)
      int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
  
      if (d->vblank_fraction >= NV2A_VBLANK_HZ) {
@@ -18,7 +20,7 @@
          return -EINVAL;
      }
  
-@@ -501,19 +503,35 @@
+@@ -521,19 +523,35 @@ static int nv2a_post_load(void *opaque, int version_id)
          d->vblank_fraction = 0;
          nv2a_vblank_arm(d);
      }
@@ -63,26 +65,26 @@
  };
  
  static const VMStateDescription vmstate_nv2a_vblank = {
-@@ -528,14 +546,11 @@
+@@ -548,14 +566,11 @@ static const VMStateDescription vmstate_nv2a_vblank = {
      }
  };
  
 -static const VMStateDescription vmstate_nv2a = {
 -    .name = "nv2a",
--    .version_id = 3,
+-    .version_id = 5,
 -    .minimum_version_id = 1,
 -    .pre_save = nv2a_pre_save,
 -    .post_save = nv2a_post_save,
 +static const VMStateDescription vmstate_nv2a_payload = {
 +    .name = "nv2a/payload",
-+    .version_id = 4,
-+    .minimum_version_id = 4,
++    .version_id = 6,
++    .minimum_version_id = 6,
      .post_load = nv2a_post_load,
 -    .pre_load = nv2a_pre_load,
      .fields = (VMStateField[]) {
          // FIXME: Split this up into subsections
          VMSTATE_PCI_DEVICE(parent_obj, NV2AState),
-@@ -613,7 +628,6 @@
+@@ -633,7 +648,6 @@ static const VMStateDescription vmstate_nv2a = {
          VMSTATE_BOOL_ARRAY(pgraph.ltctxb_dirty, NV2AState, NV2A_LTCTXB_COUNT),
          VMSTATE_UINT32_2DARRAY(pgraph.ltc1, NV2AState, NV2A_LTC1_COUNT, 4),
          VMSTATE_BOOL_ARRAY(pgraph.ltc1_dirty, NV2AState, NV2A_LTC1_COUNT),
@@ -90,12 +92,12 @@
          VMSTATE_UINT32(pgraph.inline_array_length, NV2AState),
          VMSTATE_UINT32_SUB_ARRAY(pgraph.inline_array, NV2AState, 0, NV2A_MAX_BATCH_LENGTH_V2),
          VMSTATE_UINT32_SUB_ARRAY_V(pgraph.inline_array, NV2AState, NV2A_MAX_BATCH_LENGTH_V2, NV2A_MAX_BATCH_LENGTH - NV2A_MAX_BATCH_LENGTH_V2, 3),
-@@ -651,11 +665,58 @@
-         VMSTATE_BOOL(pgraph.waiting_for_nop, NV2AState),
-         VMSTATE_UNUSED(1),
-         VMSTATE_BOOL(pgraph.waiting_for_context_switch, NV2AState),
-+        VMSTATE_SINGLE(pgraph, NV2AState, 4, vmstate_nv2a_command_state, PGRAPHState),
-+        { .name = "vblank", .version_id = 4, .size = sizeof(NV2AState),
+@@ -676,11 +690,58 @@ static const VMStateDescription vmstate_nv2a = {
+         VMSTATE_TIMER_V(ptimer.timer, NV2AState, 4),
+         VMSTATE_BUFFER_UNSAFE(pgraph.vsh_carry_fog, NV2AState, 5,
+                               sizeof(((PGRAPHState *)0)->vsh_carry_fog)),
++        VMSTATE_SINGLE(pgraph, NV2AState, 6, vmstate_nv2a_command_state, PGRAPHState),
++        { .name = "vblank", .version_id = 6, .size = sizeof(NV2AState),
 +          .flags = VMS_STRUCT, .offset = 0, .vmsd = &vmstate_nv2a_vblank },
          VMSTATE_END_OF_LIST()
      },
@@ -112,7 +114,7 @@
 +    NV2AState *d = pv;
 +    Error *err = NULL;
 +    nv2a_pre_load(d);
-+    int ret = vmstate_load_state(f, &vmstate_nv2a_payload, d, 4, &err);
++    int ret = vmstate_load_state(f, &vmstate_nv2a_payload, d, 6, &err);
 +    nv2a_unlock_fifo(d);
 +    if (err) {
 +        qemu_file_set_error_obj(f, ret < 0 ? ret : -EINVAL, err);
@@ -142,9 +144,9 @@
 +
 +static const VMStateDescription vmstate_nv2a = {
 +    .name = "nv2a",
-+    /* Prior versions omit guest command state and cannot continue faithfully. */
-+    .version_id = 4,
-+    .minimum_version_id = 4,
++    /* Upstream v5 lacks command state. The former private v4 lacks PTIMER and fog state. */
++    .version_id = 6,
++    .minimum_version_id = 6,
 +    .fields = (const VMStateField[]) {
 +        { .name = "payload", .size = sizeof(NV2AState), .flags = VMS_SINGLE,
 +          .offset = 0, .info = &vmstate_nv2a_payload_info },
@@ -152,9 +154,12 @@
      },
  };
  
+diff --git a/hw/xbox/nv2a/pgraph/snapshot.h b/hw/xbox/nv2a/pgraph/snapshot.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..eeeec858b401e52f0796287f3a20f01a8ed3e104
 --- /dev/null
 +++ b/hw/xbox/nv2a/pgraph/snapshot.h
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,234 @@
 +/* SPDX-License-Identifier: LGPL-2.0-or-later
 + * Guest PGRAPH command state. Included after pgraph.h and qemu-file.h.
 + * Wire integers and float bit patterns are big endian; host resources stay local.
@@ -165,13 +170,12 @@
 +_Static_assert(sizeof(float) == sizeof(uint32_t), "PGRAPH floats must be 32 bits");
 +
 +#define PGRAPH_SNAPSHOT_FLOATS(F) \
-+    F(material_alpha, 1) \
 +    F(light_infinite_half_vector, NV2A_MAX_LIGHTS * 3) \
 +    F(light_infinite_direction, NV2A_MAX_LIGHTS * 3) \
 +    F(light_local_position, NV2A_MAX_LIGHTS * 3) \
 +    F(light_local_attenuation, NV2A_MAX_LIGHTS * 3) \
-+    F(specular_params, 6) F(specular_power, 1) \
-+    F(specular_params_back, 6) F(specular_power_back, 1) F(point_params, 8)
++    F(specular_params, 6) \
++    F(specular_params_back, 6) F(point_params, 8)
 +
 +static void pgraph_snapshot_put_floats(QEMUFile *f, const void *values, size_t n)
 +{
@@ -248,7 +252,7 @@
 +            return -EINVAL;
 +        }
 +    }
-+    qemu_put_be32(f, 1); /* Command-state wire revision. */
++    qemu_put_be32(f, 2); /* Command-state wire revision. */
 +    qemu_put_be32(f, pg->inline_buffer_length);
 +    qemu_put_be32(f, pg->draw_arrays_min_start);
 +    qemu_put_byte(f, pg->draw_arrays_prevent_connect);
@@ -290,7 +294,7 @@
 +
 +static int pgraph_snapshot_get(QEMUFile *f, PGRAPHState *pg)
 +{
-+    if (!pgraph_snapshot_bounds(pg) || qemu_get_be32(f) != 1) {
++    if (!pgraph_snapshot_bounds(pg) || qemu_get_be32(f) != 2) {
 +        return -EINVAL;
 +    }
 +    /* This temporary contains only decoded values, never initialized host locks. */

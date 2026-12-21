@@ -14,11 +14,43 @@ import threading
 import tomllib
 import zipfile
 
+from release_paths import public_member, roots, verify_binary
+
 CORE = ("emucap", "emucap-mcp", "emucap-track-mcp", "emucap-broker")
 
 
 def run(*args, **kwargs):
     return subprocess.check_output(args, text=True, encoding="utf-8", **kwargs).strip()
+
+
+def check_registration(root, env):
+    """Check the packaged scripts without registering servers or using caller paths."""
+    env = dict(env, EMUCAP_REGISTER_DRY_RUN="1", EMUCAP_REPO_ROOT=str(root))
+    for key in ("EMUCAP_EXPORT_ROOT", "EMUCAP_MEMORY_IMPORT_ROOT"):
+        env.pop(key, None)
+    suffix = ".exe" if os.name == "nt" else ""
+    bindir = root / "target/release"
+    if suffix:
+        # A legacy console code page can replace characters with '?' before
+        # Python receives the pipe. Keep paths out of the PowerShell source.
+        output = run("pwsh", "-NoProfile", "-NonInteractive", "-Command", """
+            $ErrorActionPreference = 'Stop'
+            $previous = [Console]::OutputEncoding
+            try {
+                [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+                & (Join-Path $env:EMUCAP_REPO_ROOT 'tools/register-codex-mcp.ps1')
+            } finally {
+                [Console]::OutputEncoding = $previous
+            }
+        """, env=env)
+    else:
+        output = run("sh", str(root / "tools/register-codex-mcp.sh"), env=env)
+    registered = [Path(line.split("->", 1)[1].strip())
+                  for line in output.splitlines() if "->" in line]
+    assert len(registered) == 2, output
+    for name, actual in zip(CORE[1:3], registered):
+        # PowerShell resolves Windows short names and case; compare file identity.
+        assert (bindir / (name + suffix)).samefile(actual), output
 
 
 def smoke(root, version, revision, scratch):
@@ -28,15 +60,7 @@ def smoke(root, version, revision, scratch):
                EMUCAP_EMU_HOME=str(scratch / "home"), EMUCAP_TRACK_ROOT=str(scratch / "track"),
                EMUCAP_REPO_ROOT=str(root))
     env.pop("EMUCAP_BROKER", None)
-    script = root / "tools" / ("register-codex-mcp.ps1" if suffix else "register-codex-mcp.sh")
-    command = ["pwsh", "-NoProfile", "-File"] if suffix else ["sh"]
-    output = run(*command, str(script), env=env)
-    registered = [Path(line.split("->", 1)[1].strip())
-                  for line in output.splitlines() if "->" in line]
-    assert len(registered) == 2, output
-    for name, actual in zip(CORE[1:3], registered):
-        # PowerShell resolves Windows short names and case; compare file identity.
-        assert (bindir / (name + suffix)).samefile(actual), output
+    check_registration(root, env)
     assert "Usage:" in run(str(bindir / ("emucap" + suffix)), "--help", env=env)
     evidence = {"emucap": {"help": "passed"}}
     for name in CORE[1:3]:
@@ -67,12 +91,16 @@ def smoke(root, version, revision, scratch):
                 initialized = request(1, "initialize", {
                     "protocolVersion": "2025-11-25", "capabilities": {},
                     "clientInfo": {"name": "release-package-check", "version": "1"}})
+                assert initialized["serverInfo"]["name"] == name, initialized
                 assert initialized["serverInfo"]["version"] == version, initialized
+                instructions = initialized["instructions"]
+                assert isinstance(instructions, str) and instructions.strip()
                 process.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
                 process.stdin.flush()
                 catalog = request(2, "tools/list", {})
                 assert catalog["tools"], catalog
                 evidence[name] = {"serverInfo": initialized["serverInfo"],
+                                  "instructions_sha256": hashlib.sha256(instructions.encode()).hexdigest(),
                                   "tool_count": len(catalog["tools"])}
                 if name == "emucap-mcp":
                     result = request(3, "tools/call", {"name": "status", "arguments": {}})
@@ -127,10 +155,11 @@ def main():
         package_metadata = next(p for p in metadata["packages"] if p["name"] == "emucap")
         binaries = sorted(t["name"] for t in package_metadata["targets"] if "bin" in t["kind"])
         assert set(CORE).issubset(binaries)
+        paths = roots(source)
         for binary in binaries:
             path = bindir / (binary + suffix)
             shutil.copy2(source / "target" / args.target / "release" / path.name, path)
-            digests[path.name] = hashlib.sha256(path.read_bytes()).hexdigest()
+            digests[path.name] = hashlib.sha256(verify_binary(path, paths)).hexdigest()
         manifest = dict(version=args.version, source_revision=args.revision,
                         target=args.target, binaries=digests,
                         rustc=compiler)
@@ -147,7 +176,7 @@ def main():
         else:
             package = output / (name + ".tar.gz")
             with tarfile.open(package, "w:gz") as packed:
-                packed.add(stage, arcname=name)
+                packed.add(stage, arcname=name, filter=public_member)
         extracted = temporary / "extracted"
         extracted.mkdir()
         if suffix:

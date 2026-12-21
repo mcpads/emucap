@@ -80,6 +80,13 @@ impl<G: GdbTransport> Bridge<G> {
             "build".into(),
             json!(self.env.build.as_deref().unwrap_or("unknown")),
         );
+        if self.mame_features().contains("cpu_hook_clock_v1") {
+            result["processor_clock_capability"] = crate::mame_observation::clock_capability();
+        }
+        if let Some(r) = &self.recording {
+            result["host_build"] = r.host.clone();
+            result["recording"] = json!(r.capability);
+        }
         Ok(result)
     }
 
@@ -106,7 +113,7 @@ impl<G: GdbTransport> Bridge<G> {
         } else {
             None
         };
-        Ok(json!({
+        let mut status = json!({
             "connected": true,
             "execution_speed": execution_speed,
             "system": "pc98",
@@ -145,7 +152,14 @@ impl<G: GdbTransport> Bridge<G> {
                     "trace_enabled": self.tracing,
                 },
             },
-        }))
+        });
+        if self.mame_features().contains("cpu_hook_clock_v1") {
+            status["processor_clock_capability"] = crate::mame_observation::clock_capability();
+        }
+        if let Some(r) = &self.recording {
+            status["recording"] = json!({"active":false,"capture_id":null,"frame":status["frame"],"frame_domain":"mame.screen_frame_number","capability_revision":r.capability.revision,"last":self.last_recording});
+        }
+        Ok(status)
     }
 
     pub(super) fn read_memory(&mut self, params: &Value) -> BridgeResult<Value> {
@@ -263,6 +277,15 @@ impl<G: GdbTransport> Bridge<G> {
     }
 
     pub(super) fn get_state(&mut self) -> BridgeResult<Value> {
+        if self.mame_features().contains("cpu_hook_clock_v1") {
+            let packet = self.send_cmd_data("qEmucap,clockregs")?;
+            let (regs, sample) = crate::mame_observation::parse_clock_registers(
+                &packet,
+                self.env.launch_id.as_deref(),
+            )
+            .map_err(BridgeError::Emulator)?;
+            return Ok(json!({"state":state_from_regs_hex(regs),"last_cpu_hook":sample}));
+        }
         let regs = self.read_regs_hex()?;
         Ok(json!({ "state": state_from_regs_hex(&regs) }))
     }
@@ -280,7 +303,8 @@ impl<G: GdbTransport> Bridge<G> {
         // into an exclusively created sibling and atomically replaces the destination.
         let partial_path = save_items_dir.join("state.partial.zip");
         let result = (|| {
-            let mut save_items = self.save_lua_save_items(&save_items_dir)?;
+            let packed = self.packed_state_items();
+            let mut save_items = self.state_items_command("saveitems", &save_items_dir, packed)?;
             save_items.insert("dir".into(), json!(SAVE_ITEMS_DIR));
             let save_items_members = save_item_members(&save_items_dir)?;
             let framebuffer_path = save_items_dir.join("framebuffer.rgb32");
@@ -311,10 +335,19 @@ impl<G: GdbTransport> Bridge<G> {
                     "file": member,
                 }));
             }
-            for (src_path, member) in save_items_members {
-                zip.start_file(member, options)?;
-                let mut file = File::open(src_path)?;
-                std::io::copy(&mut file, &mut zip)?;
+            if packed {
+                write_packed_save_items(
+                    &mut zip,
+                    options,
+                    &save_items_members,
+                    save_items["items"].as_u64(),
+                )?;
+            } else {
+                for (src_path, member) in save_items_members {
+                    zip.start_file(member, options)?;
+                    let mut file = File::open(src_path)?;
+                    std::io::copy(&mut file, &mut zip)?;
+                }
             }
             zip.start_file(FRAMEBUFFER_MEMBER, options)?;
             let mut framebuffer_file = File::open(&framebuffer_path)?;
@@ -361,14 +394,17 @@ impl<G: GdbTransport> Bridge<G> {
             let manifest = read_state_manifest(&mut archive)?;
             let state_format = state_format(&manifest)?;
             let regs_hex = state_registers(&manifest, false)?.map(str::to_owned);
-            let save_items_dir = extract_save_items(&mut archive, &manifest, &load_items_dir)?;
+            let packed = self.packed_state_items();
+            let save_items_dir =
+                extract_save_items(&mut archive, &manifest, &load_items_dir, packed)?;
             let framebuffer_path =
                 extract_presented_framebuffer(&mut archive, &manifest, &load_items_dir)?;
             let regions = read_state_regions(&mut archive, &manifest)?;
             drop(archive);
             self.stop_for_state_restore()?;
             let media_before = self.media_status()?.mounted;
-            let save_items_result = self.restore_state_data(save_items_dir.as_deref(), &regions)?;
+            let save_items_result =
+                self.restore_state_data(save_items_dir.as_deref(), packed, &regions)?;
             let visual_refresh = match framebuffer_path {
                 Some(path) => self.restore_presented_framebuffer(&path)?,
                 None => json!({
@@ -448,11 +484,14 @@ impl<G: GdbTransport> Bridge<G> {
             let regs_hex = state_registers(&manifest, true)?
                 .expect("required registers admitted")
                 .to_owned();
-            let save_items_dir = extract_save_items(&mut archive, &manifest, &load_items_dir)?;
+            let packed = self.packed_state_items();
+            let save_items_dir =
+                extract_save_items(&mut archive, &manifest, &load_items_dir, packed)?;
             let regions = read_state_regions(&mut archive, &manifest)?;
             drop(archive);
             self.stop_for_state_restore()?;
-            let save_items_result = self.restore_state_data(save_items_dir.as_deref(), &regions)?;
+            let save_items_result =
+                self.restore_state_data(save_items_dir.as_deref(), packed, &regions)?;
             let mut result = self.register_probe(&regs_hex, frame, address, length)?;
             if let Some(obj) = result.as_object_mut() {
                 obj.insert("status".into(), json!("completed"));

@@ -1,0 +1,125 @@
+--- a/sdl/libretro/emucap_debug.h
++++ b/sdl/libretro/emucap_debug.h
+@@ -124,6 +124,12 @@
+ EMUCAP_NP2_API size_t emucap_np2_marked_size(void);
+ EMUCAP_NP2_API int emucap_np2_save_marked(void *, size_t);
+ EMUCAP_NP2_API int emucap_np2_restore_marked(const void *, size_t, uint64_t *, uint32_t);
++EMUCAP_NP2_API int emucap_np2_opna_eligible(void);
++unsigned emucap_np2_observe_opna(unsigned port, unsigned selector, unsigned result);
++EMUCAP_NP2_API int emucap_np2_opna_position(uint64_t *, uint32_t);
++EMUCAP_NP2_API int emucap_np2_opna_start(const uint8_t *, uint32_t, int);
++EMUCAP_NP2_API int emucap_np2_opna_finish(uint64_t *, uint32_t);
++EMUCAP_NP2_API int emucap_np2_opna_part(uint32_t, uint32_t, uint8_t *, uint32_t);
+ void emucap_record_run_begin(void);
+ void emucap_record_run_end(int emulated);
+ void emucap_record_init(void);
+--- a/cbus/board86.c
++++ b/cbus/board86.c
+@@ -5,6 +5,7 @@
+ 
+ #include <compiler.h>
+ #include <cbus/board86.h>
++#include <sdl/libretro/emucap_debug.h>
+ #include <io/iocore.h>
+ #include <cbus/cbuscore.h>
+ #include <cbus/pcm86io.h>
+@@ -64,7 +65,7 @@
+ 	nAddress = g_opna[0].s.addrl;
+ 	if (nAddress == 0x0e)
+ 	{
+-		return fmboard_getjoy(&g_opna[0]);
++		return emucap_np2_observe_opna(port, g_opna[0].s.reg[15], fmboard_getjoy(&g_opna[0]));
+ 	}
+ 	else if (nAddress < 0x10)
+ 	{
+--- a/sdl/libretro/emucap_debug.c
++++ b/sdl/libretro/emucap_debug.c
+@@ -41,7 +41,11 @@
+ static uint64_t work_clock, clock_epoch = 1;
+ static int clock_valid = 1;
+ 
++#include <sound/fmboard.h>
++static uint64_t pad_next;
++static int pad_active, pad_lost;
+ #include "emucap_record.inc"
++#include "emucap_opna.inc"
+ #include "emucap_marked.inc"
+ 
+ void emucap_debug_charge_cpu(int32_t cycles) {
+@@ -52,6 +56,8 @@
+ void emucap_debug_clock_new_epoch(void) {
+   emucap_record_end_decode(3, UINT32_MAX);
+   emucap_record_interrupt();
++  if (pad_active) pad_lost = 1;
++  pad_next = 0;
+   rc_at_fence = 0;
+   if (rc_limit) rc_lost = 1;
+   clock_valid = clock_epoch != UINT64_MAX;
+--- a/sdl/libretro/emucap_record.inc
++++ b/sdl/libretro/emucap_record.inc
+@@ -170,6 +170,7 @@
+ }
+ EMUCAP_NP2_API int emucap_np2_record_clear(void) {
+   for (unsigned i=0; i<(rc_size+RC_BLOCK-1)/RC_BLOCK; ++i) { free(rc_blocks[i]); rc_blocks[i] = NULL; }
++  pad_active = 0;
+   rc_size = rc_limit = 0; rc_lost = rc_closed = rc_has_yield = 0; return 1;
+ }
+ 
+--- /dev/null
++++ b/sdl/libretro/emucap_opna.inc
+@@ -0,0 +1,55 @@
++/* PC-9801-86, OPNA0 register 14, joystick port 1. The upper two bits
++ * belong to the board. Return replay data only on a real guest I/O read. */
++#define PAD_LIMIT 8192
++#define PAD_STRIDE 40
++static uint8_t pad_plan[PAD_LIMIT], pad_rows[PAD_LIMIT][PAD_STRIDE];
++static uint32_t pad_size, pad_entries;
++static int pad_replay;
++
++EMUCAP_NP2_API int emucap_np2_opna_eligible(void) {
++  return g_nSoundID == SOUNDID_PC_9801_86 && emucap_calendar_is_fixed();
++}
++
++EMUCAP_NP2_API int emucap_np2_opna_position(uint64_t *p, uint32_t n) {
++  uint64_t cpu[4];
++  if (!p || n != 4 || !emucap_np2_opna_eligible() || emucap_np2_record_position(cpu,4) != 1) return 0;
++  p[0] = cpu[0]; p[1] = cpu[1]; p[2] = pad_next; p[3] = cpu[3]; return 1;
++}
++
++EMUCAP_NP2_API int emucap_np2_opna_start(const uint8_t *plan, uint32_t count, int replay) {
++  uint64_t pos[4];
++  if (!rc_limit || rc_closed || rc_lost || pad_active || (replay < 0 || replay > 2) ||
++      count > PAD_LIMIT || (count && (!plan || !replay)) || !emucap_np2_opna_position(pos,4)) return 0;
++  for (uint32_t i=0; i<count; ++i) if (plan[i] & ~0x3f) return 0;
++  if (count) memcpy(pad_plan,plan,count);
++  pad_size = 0; pad_entries = count; pad_replay = replay; pad_lost = 0; pad_active = 1; return 1;
++}
++
++unsigned emucap_np2_observe_opna(unsigned port, unsigned selector, unsigned native) {
++  if ((selector & 0x40) || !emucap_np2_opna_eligible()) return native;
++  if (pad_next == UINT64_MAX) { pad_lost = 1; return native; }
++  uint64_t ordinal = pad_next++;
++  if (!pad_active) return native;
++  if (pad_lost || rc_closed || rc_lost || !rc_decode || !rc_read || pad_size == PAD_LIMIT ||
++      (pad_replay && pad_size >= pad_entries)) { pad_lost = 1; return native; }
++  unsigned applied = pad_replay ? (native & 0xc0) | pad_plan[pad_size] : native;
++  uint8_t *p = pad_rows[pad_size++];
++  rc_put64(&p,ordinal); rc_put64(&p,rc_next); rc_put64(&p,work_clock);
++  rc_put32(&p,rc_now.fields[R_PC]); rc_put32(&p,port); rc_put32(&p,selector);
++  *p++ = (uint8_t)native; *p++ = (uint8_t)applied; *p++ = (uint8_t)(pad_replay != 0); *p = 0;
++  return applied;
++}
++
++EMUCAP_NP2_API int emucap_np2_opna_finish(uint64_t *p, uint32_t n) {
++  uint64_t cpu[5];
++  if (!p || n != 5 || !pad_active || pad_lost || emucap_np2_record_finish(cpu,5) != 1 ||
++      (pad_replay == 1 && pad_size != pad_entries) || !emucap_np2_opna_position(p,4)) return 0;
++  p[4] = pad_size; return 1;
++}
++
++EMUCAP_NP2_API int emucap_np2_opna_part(uint32_t offset, uint32_t count, uint8_t *out, uint32_t bytes) {
++  uint64_t end[5];
++  if (!out || !count || count > 256 || bytes != count*PAD_STRIDE || !emucap_np2_opna_finish(end,5) ||
++      offset > pad_size || count > pad_size-offset) return 0;
++  memcpy(out,pad_rows[offset],bytes); return (int)count;
++}

@@ -1,0 +1,54 @@
+--- a/core/hw/flashrom/nvmem.cpp
++++ b/core/hw/flashrom/nvmem.cpp
+@@ -1,3 +1,4 @@
++#include "emucap.h"
+ /*
+ 	Copyright 2023 flyinghead
+ 
+@@ -306,6 +307,7 @@
+ 		if (config::GGPOEnable)
+ 			sys_rom->digest(settings.network.md5.bios);
+ 		bios_loaded = true;
++		emucap_firmware_loaded(false);
+ 		return true;
+ 	}
+ 	else {
+@@ -332,6 +334,7 @@
+ 		WARN_LOG(FLASHROM, "No nvmem loaded");
+ 
+ 	reios_reset(sys_rom->data);
++	emucap_firmware_loaded(true);
+ 
+ 	return true;
+ }
+--- a/core/imgread/common.cpp
++++ b/core/imgread/common.cpp
+@@ -1,3 +1,4 @@
++#include "emucap.h"
+ #include "common.h"
+ #include "hw/gdrom/gdromv3.h"
+ #include "cfg/option.h"
+@@ -109,6 +110,7 @@
+ 
+ 	if (disc != NULL)
+ 	{
++		emucap_record_disc_change(true);
+ 		if (config::GGPOEnable)
+ 			MD5Sum().add(digest)
+ 					.getDigest(settings.network.md5.game);
+@@ -172,6 +174,7 @@
+ void termDrive()
+ {
+ 	sh4_sched_request(schedId, -1);
++	if (disc) emucap_record_disc_change(false);
+ 	delete disc;
+ 	disc = nullptr;
+ }
+--- a/core/hw/sh4/interpr/sh4_interpreter.cpp
++++ b/core/hw/sh4/interpr/sh4_interpreter.cpp
+@@ -64,2 +64,5 @@
+ 					ExecuteOpcode(op);
++					// SLEEP can run the VBlank scheduler inside its instruction handler.
++					// Park after the completed instruction before fetching a later opcode.
++					if (g_emucap_park_pending) emucap_park(true);
+ 				} while (ctx->cycle_counter > 0);

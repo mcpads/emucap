@@ -137,7 +137,14 @@ pub fn observe_hash(
                 .call("get_state", serde_json::json!({}))
                 .map_err(|e| ObserveError::Link(e.to_string()))?;
             // dump_memory와 동일: {"state": ...} 래핑이면 벗기고, 아니면 통째로.
-            let state = r.get("state").cloned().unwrap_or(r);
+            let state = r.get("state").cloned().unwrap_or_else(|| r.clone());
+            // Producer-selected deterministic facts exclude runtime/stop identities.
+            let state = match r.get("deterministic_observation") {
+                Some(observation) => serde_json::json!({
+                    "state": state, "deterministic_observation": observation,
+                }),
+                None => state,
+            };
             let canon = canonical_json(&state).into_bytes();
             Ok(ObserveOutcome {
                 kind_used: "state".into(),

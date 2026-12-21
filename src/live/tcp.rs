@@ -32,7 +32,9 @@ pub(crate) use session::{reusable_session_token, write_persisted_port, write_ses
 pub struct TcpLink {
     addr: String,
     base_port: u16,
-    listener: Option<TcpListener>,
+    // Share the same listener with preaccept. A Winsock try_clone can be
+    // inheritable, leaving the old port open inside the detached emulator.
+    listener: Option<Arc<TcpListener>>,
     timeout: Duration,
     conn: Option<Conn>,
     caps: Capabilities,
@@ -84,7 +86,7 @@ fn fresh(addr: &str, listener: Option<TcpListener>, timeout: Duration) -> std::i
     Ok(TcpLink {
         addr: addr.to_string(),
         base_port: split_addr(addr).1,
-        listener,
+        listener: listener.map(Arc::new),
         timeout,
         conn: None,
         caps: Capabilities::empty(),
@@ -139,6 +141,9 @@ fn handshake_stream_with_stop(
     let deadline = std::time::Instant::now() + timeout.min(Duration::from_secs(5));
     let poll = timeout.min(Duration::from_millis(25));
     let port = stream.local_addr().map_err(io_to_link)?.port();
+    // Accepted sockets can inherit a nonblocking listener's mode. Apply
+    // the per-operation timeouts from the first exchange, including auth.
+    stream.set_nonblocking(false).map_err(io_to_link)?;
     let (stream, authenticated_launch_id) = super::producer_auth::authenticate_listener_stream(
         stream,
         expected_session_token,
@@ -148,8 +153,9 @@ fn handshake_stream_with_stop(
         stop,
     )
     .map_err(io_to_link)?;
-    stream.set_nonblocking(false).map_err(io_to_link)?;
     let mut writer = stream.try_clone().map_err(io_to_link)?;
+    #[cfg(windows)]
+    crate::windows_socket::prevent_inheritance(&writer).map_err(io_to_link)?;
     // Configure the handles that perform I/O: Windows duplicates retain separate timeouts.
     stream
         .set_read_timeout(Some(if stop.is_some() { poll } else { timeout }))
@@ -196,7 +202,7 @@ fn handshake_stream_with_stop(
             .get_ref()
             .set_read_timeout(Some(read_budget))
             .map_err(|error| socket_config_error(reader.get_ref(), error))?;
-        match super::protocol::read_ndjson_chunk_with_limit(&mut reader, &mut pending, 64 * 1024) {
+        match super::protocol::read_socket_chunk(&mut reader, &mut pending, 64 * 1024) {
             Ok(Some(line)) => break line,
             Ok(None) => return Err(LinkError::NotConnected),
             Err(error) if is_timeout(&error) => continue,
@@ -551,7 +557,7 @@ impl TcpLink {
                         write_session_token(local.port(), &self.session_token)
                             .map_err(io_to_link)?;
                     }
-                    self.listener = Some(l);
+                    self.listener = Some(Arc::new(l));
                 }
                 // 범위 내 전부 점유 — 그래도 죽지 않고 보고만 한다.
                 None => {
@@ -766,11 +772,12 @@ fn discover_runtime_reservations(store: &super::runtime::RuntimeStore, base: u16
             .and_then(|record| record.lease.as_ref())
             .map(|lease| super::continuity::lease_view(lease, &holder))
             .unwrap_or_else(super::runtime::LeaseView::unknown);
-        let private_capability_available = store
-            .read_auth(port, &current.launch_id)
-            .ok()
-            .flatten()
-            .is_some_and(|token| is_current_reclaim_token(&token));
+        let private_capability_available = current.broker_binding.is_none()
+            && store
+                .read_auth(port, &current.launch_id)
+                .ok()
+                .flatten()
+                .is_some_and(|token| is_current_reclaim_token(&token));
         let backend_alive =
             bridge_state.is_none_or(|state| state == super::runtime::ProcessState::Alive);
         let can_reattach = emulator_state == super::runtime::ProcessState::Alive
@@ -794,7 +801,9 @@ fn discover_runtime_reservations(store: &super::runtime::RuntimeStore, base: u16
                 } else {
                     serde_json::json!({
                         "available": false,
-                        "reason": if !private_capability_available {
+                        "reason": if current.broker_binding.is_some() {
+                            "dedicated_broker_required"
+                        } else if !private_capability_available {
                             "reclaim_capability_unavailable"
                         } else if emulator_state != super::runtime::ProcessState::Alive || !backend_alive {
                             "execution_not_alive"
@@ -844,6 +853,9 @@ pub(crate) fn select_runtime_generation(
         // port out of fresh allocation unless the stable control identity below proves that this
         // process is its successor and can reattach the exact generation.
         reserved_ports.push(port);
+        if current.broker_binding.is_some() {
+            continue;
+        }
         let record =
             match store.read_link_json::<super::continuity::LinkRecord>(port, &current.launch_id) {
                 Ok(record) => record.filter(|record| record.launch_id == current.launch_id),

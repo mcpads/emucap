@@ -1,0 +1,153 @@
+diff --git a/desmume/src/MMU.cpp b/desmume/src/MMU.cpp
+index a33d9f7..7f48540 100644
+--- a/desmume/src/MMU.cpp
++++ b/desmume/src/MMU.cpp
+@@ -2277,6 +2277,14 @@ void DmaController::exec()
+ 	driver->DEBUG_UpdateIORegView(BaseDriver::EDEBUG_IOREG_DMA);
+ }
+ 
++#ifdef GDB_STUB
++void emucap_dma_main_ram(unsigned,unsigned,unsigned,unsigned,u32,u32,u32,unsigned,unsigned);
++static bool emucap_dma_plain_ram(unsigned cpu, u32 addr, unsigned width) {
++  return addr >= 0x02000000 && addr < 0x02400000 && !(addr & (width-1)) &&
++         (cpu != ARMCPU_ARM9 || (addr & ~0x3fffU) != MMU.DTCMRegion);
++}
++#endif
++
+ template<int PROCNUM>
+ void DmaController::doCopy()
+ {
+@@ -2339,6 +2347,10 @@ void DmaController::doCopy()
+ 			time_elapsed += _MMU_accesstime<PROCNUM,MMU_AT_DMA,32,MMU_AD_WRITE,TRUE>(dst,true);
+ 			u32 temp = _MMU_read32(procnum,MMU_AT_DMA,src);
+ 			_MMU_write32(procnum,MMU_AT_DMA,dst, temp);
++#ifdef GDB_STUB
++            if(emucap_dma_plain_ram(PROCNUM,src,sz) && emucap_dma_plain_ram(PROCNUM,dst,sz))
++              emucap_dma_main_ram(PROCNUM,chan,startmode,sz,src,dst,temp,todo-i,todo);
++#endif
+ 			dst += dstinc;
+ 			src += srcinc;
+ 		}
+@@ -2349,6 +2361,10 @@ void DmaController::doCopy()
+ 			time_elapsed += _MMU_accesstime<PROCNUM,MMU_AT_DMA,16,MMU_AD_WRITE,TRUE>(dst,true);
+ 			u16 temp = _MMU_read16(procnum,MMU_AT_DMA,src);
+ 			_MMU_write16(procnum,MMU_AT_DMA,dst, temp);
++#ifdef GDB_STUB
++            if(emucap_dma_plain_ram(PROCNUM,src,sz) && emucap_dma_plain_ram(PROCNUM,dst,sz))
++              emucap_dma_main_ram(PROCNUM,chan,startmode,sz,src,dst,temp,todo-i,todo);
++#endif
+ 			dst += dstinc;
+ 			src += srcinc;
+ 		}
+diff --git a/desmume/src/gdbstub/EmucapDispatch.h b/desmume/src/gdbstub/EmucapDispatch.h
+index 9b98e07..303bafd 100644
+--- a/desmume/src/gdbstub/EmucapDispatch.h
++++ b/desmume/src/gdbstub/EmucapDispatch.h
+@@ -28,6 +28,7 @@ static bool emucap_fenced, emucap_trace_lost, emucap_trace_closed;
+ static unsigned emucap_mask, emucap_trace_limit, emucap_trace_size;
+ static std::deque<std::array<u8, 220>> emucap_trace_rows[2];
+ 
++static void emucap_clear_dma_archive();
+ static void emucap_clear_irq_archive();
+ 
+ static void emucap_trace_dispatch(unsigned cpu, const armcpu_t &core) {
+@@ -109,6 +110,7 @@ static std::string emucap_trace_command(const char *command, bool parked, bool i
+   if (!strcmp(command, "Version")) return interpreter ? "NDT1" : "NONE";
+   if (!parked || !interpreter) return "OFF_FENCE";
+   if (!strcmp(command, "Clear")) {
++    emucap_clear_dma_archive();
+     emucap_clear_irq_archive();
+     for (auto &rows : emucap_trace_rows) rows.clear();
+     emucap_mask = emucap_trace_size = 0;
+diff --git a/desmume/src/gdbstub/EmucapDma.h b/desmume/src/gdbstub/EmucapDma.h
+new file mode 100644
+index 0000000..c6a2109
+--- /dev/null
++++ b/desmume/src/gdbstub/EmucapDma.h
+@@ -0,0 +1,55 @@
++// Scheduler-owned observations, recorded at the return of the actual DMA write.
++// Only aligned, canonical 4 MiB main RAM to main RAM qualifies.
++static u64 dma_epoch, dma_count, dma_first, dma_limit;
++static std::deque<std::array<u64,14>> dma_rows;
++static void emucap_clear_dma_archive() { dma_limit = 0; dma_rows.clear(); }
++static void emucap_dma_sync() {
++  if (dma_epoch != emucap_scheduler_epoch) {
++    dma_epoch = emucap_scheduler_epoch;
++    dma_count = 0;
++    emucap_clear_dma_archive();
++  }
++}
++void emucap_dma_main_ram(unsigned cpu,unsigned channel,unsigned mode,unsigned width,
++                          u32 src,u32 dst,u32 value,unsigned beat,unsigned beats) {
++  emucap_dma_sync();
++  if (dma_count == UINT64_MAX) { if (dma_limit) emucap_trace_lost = true; return; }
++  const u64 index = dma_count++;
++  if (!dma_limit || emucap_trace_closed || emucap_trace_lost) return;
++  if (dma_rows.size() >= dma_limit || dma_epoch != emucap_open.epoch) { emucap_trace_lost = true; return; }
++  const u32 after = width == 4 ? T1ReadLong(MMU.MAIN_MEM, dst & _MMU_MAIN_MEM_MASK32)
++                               : T1ReadWord(MMU.MAIN_MEM, dst & _MMU_MAIN_MEM_MASK16);
++  if (after != value) { emucap_trace_lost = true; return; }
++  dma_rows.push_back({{index, emucap_global_ordinal, emucap_cpu_ordinals[0], emucap_cpu_ordinals[1],
++    nds_timer, cpu, channel, mode, width, src, dst, value, beat, beats}});
++}
++static std::string emucap_dma_command(const char* cmd,bool parked,bool interpreter) {
++  if (!strcmp(cmd,"Version")) return interpreter ? "NDMA1" : "NONE";
++  if (!parked || !interpreter) return "OFF_FENCE";
++  emucap_dma_sync();
++  if (!strcmp(cmd,"Cursor")) return std::to_string(dma_epoch)+" "+std::to_string(dma_count);
++  if (!strncmp(cmd,"Start:",6)) {
++    const char* args = cmd + 6;
++    u64 frame, instructions, limit;
++    if (!emucap_read_decimal(args,frame,',') || !emucap_read_decimal(args,instructions,',') ||
++        !emucap_read_decimal(args,limit,0) || !limit || limit > 65536 || dma_count == UINT64_MAX) return "BAD_ARGS";
++    const std::string start = "Start:"+std::to_string(frame)+",3,"+std::to_string(instructions);
++    const auto pos = emucap_trace_command(start.c_str(), parked, interpreter);
++    if (!emucap_mask || pos != emucap_position_string()) return pos;
++    dma_first = dma_count; dma_limit = limit; dma_rows.clear();
++    return pos + " " + std::to_string(dma_first);
++  }
++  if (!dma_limit || !emucap_fenced || !emucap_trace_closed || emucap_trace_lost ||
++      dma_epoch != emucap_open.epoch || dma_count - dma_first != dma_rows.size()) return "TRACE_LOST";
++  if (!strcmp(cmd,"Finish")) return std::to_string(dma_epoch)+" "+std::to_string(dma_first)+" "+std::to_string(dma_count);
++  if (strncmp(cmd,"Read:",5)) return "BAD_ARGS";
++  const char* args = cmd+5;
++  u64 epoch, index, count;
++  if (!emucap_read_decimal(args,epoch,',') || !emucap_read_decimal(args,index,',') ||
++      !emucap_read_decimal(args,count,0) || epoch != dma_epoch || index < dma_first ||
++      index > dma_count || !count || count > 128 || count > dma_count-index) return "BAD_ARGS";
++  std::string out;
++  for (u64 i=index; i<index+count; ++i)
++    for (u64 value : dma_rows[i-dma_first]) { if (!out.empty()) out += ' '; out += std::to_string(value); }
++  return out;
++}
+diff --git a/desmume/src/gdbstub/gdbstub.cpp b/desmume/src/gdbstub/gdbstub.cpp
+index e411213..1655df7 100644
+--- a/desmume/src/gdbstub/gdbstub.cpp
++++ b/desmume/src/gdbstub/gdbstub.cpp
+@@ -83,6 +83,7 @@ static EmucapDecoderInput emucap_decoder_input[2];
+ static char emucap_instruction_stop[2][256];
+ #include "EmucapKeyReads.h"
+ #include "EmucapIrq.h"
++#include "EmucapDma.h"
+ void emucap_gdbstub_decoder_done(unsigned cpu) {
+   emucap_irq_decode_done(cpu);
+   key_executing[cpu] = false;
+@@ -219,6 +220,7 @@ static bool emucap_running_safe_packet(const uint8_t *packet) {
+   if (strcmp((const char *)packet, "qEmucap,savedVersion") == 0 ||
+       strcmp((const char *)packet, "qEmucap,keysPlanVersion") == 0 ||
+       strcmp((const char *)packet, "qEmucap,irqArchiveVersion") == 0) return true;
++  if (strcmp((const char *)packet, "qEmucap,dmaVersion") == 0) return true;
+   if (strcmp((const char *)packet, "qEmucap,irqVersion") == 0) return true;
+   if (strcmp((const char *)packet, "qEmucap,keysVersion") == 0) return true;
+   if (strcmp((const char *)packet, "qEmucap,traceVersion") == 0) return true;
+@@ -1459,6 +1461,10 @@ processPacket_gdb( SOCKET_TYPE sock, const uint8_t *packet,
+           emucap_shared_halt_verified() ? "parked" : "running",
+           (unsigned long long)emucap_vblank_clock.load());
+     }
++    else if (!strncmp((const char *)packet, "qEmucap,dma", 11)) {
++      emucap_big_reply = emucap_dma_command((const char *)packet + 11, emucap_shared_halt_verified(), emucap_interpreter_active());
++      emucap_have_big_reply = true; send_reply = 0;
++    }
+     else if (!strncmp((const char *)packet, "qEmucap,irq", 11)) {
+       emucap_big_reply = emucap_irq_command((const char *)packet + 11, emucap_shared_halt_verified(), emucap_interpreter_active());
+       emucap_have_big_reply = true; send_reply = 0;

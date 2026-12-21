@@ -28,7 +28,7 @@ def main():
     mode.add_argument('--profile', type=Path, help='Batch profile; runs the synthetic disk witness')
     parser.add_argument('--firmware', type=Path)
     args = parser.parse_args()
-    profile = json.loads(args.profile.read_text()) if args.profile else {}
+    profile = json.loads(args.profile.read_bytes()) if args.profile else {}
     firmware = args.firmware or profile.get('env', {}).get('EMUCAP_OPENMSX_FIRMWARE')
     if not firmware:
         parser.error('--firmware or a profile with EMUCAP_OPENMSX_FIRMWARE is required')

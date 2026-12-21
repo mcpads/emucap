@@ -1,0 +1,1 @@
+{"plugin":{"name":"neogeo_cold_plugin","description":"Capture the first Neo Geo device-reset decoder interval","version":"1","author":"emucap","type":"plugin","start":"false"}}

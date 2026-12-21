@@ -3,6 +3,8 @@
 
 This witness does not claim ordered-image equivalence across execution speeds.
 Profiles explicitly choose capture_mode and a visible guest scene via warmup.
+A relative warmup begins where the launch paused. For a repeatable frame
+origin use launch.start_frozen on hosts that support it.
 """
 import argparse
 import hashlib
@@ -12,17 +14,30 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from PIL import Image
 from input_pacing import Session  # noqa: E402
 from observation_speed import ROOT, Witness, free_port, warmup  # noqa: E402
 
 
+def publish_result(out, mode, images):
+    # Preserve the observed bounds and receipts even during a blank scene.
+    visible = any(low != high for row in images for low, high in row['extrema'])
+    result = {'passed': visible, 'capture_mode': mode, 'images': images}
+    if not visible:
+        result['reason'] = 'uniform_scene'
+    (out / 'result.json').write_text(json.dumps(result, indent=2))
+    if not visible:
+        raise AssertionError('fixture scene is uniform')
+    print(json.dumps(result))
+
+
 def main():
+    from PIL import Image
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--profile', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
-    profile = json.loads(args.profile.read_text())
+    profile = json.loads(args.profile.read_bytes())
     mode = profile['capture_mode']
     assert mode in ('running', 'frozen_stable', 'frozen_advancing'), mode
     out = args.output.resolve()
@@ -77,14 +92,10 @@ def main():
                 size = list(rgb.size)
             images.append({'sha256': digest, 'size': size, 'extrema': extrema,
                            'frame_before': before['frame'], 'frame_after': after['frame'], 'reply': reply})
-        # The profile must reach an actual visible scene, not an empty framebuffer.
-        assert any(any(low != high for low, high in row['extrema']) for row in images), 'fixture scene is uniform'
         if mode == 'running':
             w.call('pause')
         assert w.call('status')['state'] == 'frozen'
-        result = {'passed': True, 'capture_mode': mode, 'images': images}
-        (out / 'result.json').write_text(json.dumps(result, indent=2))
-        print(json.dumps(result))
+        publish_result(out, mode, images)
     finally:
         try:
             if session and session.launch:

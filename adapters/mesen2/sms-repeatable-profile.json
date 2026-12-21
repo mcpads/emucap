@@ -1,0 +1,17 @@
+{
+  "profile": "mesen_sms_repeatable",
+  "system": "gamegear",
+  "cartridge_extensions": ["gg", "sms"],
+  "firmware": "cartridge_without_boot_rom",
+  "settings": {
+    "Region": "Ntsc",
+    "GameGearRegion": "Ntsc",
+    "Revision": "Compatibility",
+    "RamPowerOnState": "AllZeros"
+  },
+  "initial_vdp_scanline": 0,
+  "initial_vdp_cycle": 1,
+  "portable_persistence_removed": ["Cheats", "Debugger", "GameConfig", "Satellaview", "Saves"],
+  "recording_origins": ["next_frame_boundary"],
+  "requires_input_movie": false
+}

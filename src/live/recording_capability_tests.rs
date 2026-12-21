@@ -22,6 +22,8 @@ fn capability() -> RecordingCapability {
         }],
         event_order: None,
         class_accounting: false,
+        poll_replay: None,
+        poll_replay_origins: vec![],
         input_movie: None,
         state_load: None,
         initial_snapshots: None,
@@ -86,6 +88,43 @@ fn repeatability_is_bounded_to_declared_origins_and_covered_by_revision() {
         vec![RecordingCapabilityOrigin::NextFrameBoundary];
     capability.revision = capability.computed_revision().unwrap();
     capability.validate(&registry).unwrap();
+}
+
+#[test]
+fn dense_stream_budget_requires_matching_cpu_events_and_remains_bounded() {
+    let mut limits = RecordingLimits {
+        max_frames: 1,
+        max_events: 400_000,
+        max_bytes: 512 * 1024 * 1024,
+        max_line_bytes: 65_536,
+        max_host_ms: 30_000,
+        progress_interval_ms: 250,
+    };
+    let classes = ["pcfx_instruction_fence", "pcfx_cpu_instruction"];
+    validate_recording_class_limits(&limits, classes.into_iter()).unwrap();
+    let saturn = [
+        "saturn_master_instruction_fence",
+        "saturn_master_instruction",
+    ];
+    validate_recording_class_limits(&limits, saturn.into_iter()).unwrap();
+    let slave = ["saturn_slave_instruction_fence", "saturn_slave_instruction"];
+    validate_recording_class_limits(&limits, slave.into_iter()).unwrap();
+    for mixed in [
+        [classes[0], saturn[1]],
+        [saturn[0], classes[1]],
+        [slave[0], saturn[1]],
+    ] {
+        assert!(validate_recording_class_limits(&limits, mixed.into_iter()).is_err());
+    }
+    assert!(validate_recording_limits(&limits).is_err());
+    for id in classes {
+        assert!(validate_recording_class_limits(&limits, [id].into_iter()).is_err());
+    }
+    limits.max_events += 1;
+    assert!(validate_recording_class_limits(&limits, classes.into_iter()).is_err());
+    limits.max_events -= 1;
+    limits.max_bytes += 1;
+    assert!(validate_recording_class_limits(&limits, classes.into_iter()).is_err());
 }
 
 #[test]
@@ -517,6 +556,61 @@ fn mesen_terminal_snapshot_capability_revisions_cover_base_and_semantic_classes(
         "4436231189dd28b27f252d8c1241ccdfc04ead72aca5b1f675c53ad5a6377511"
     );
     assert_frame_revision(&capability, "SNES_REPEATABLE_CAPABILITY_REVISION");
+    capability
+        .origins
+        .retain(|o| *o != RecordingCapabilityOrigin::StateLoad);
+    capability.state_load = None;
+    capability
+        .origins
+        .push(RecordingCapabilityOrigin::ExternalSaveAlignment);
+    for identity in registry
+        .identities([
+            "snes_cpu_dispatch",
+            "snes_instruction_fence",
+            "snes_instruction_counter_fence",
+        ])
+        .unwrap()
+    {
+        capability.event_classes.push(RecordingEventCapability {
+            id: identity.id,
+            contract_sha256: identity.contract_sha256,
+            clock_domains: vec!["snes_master".into()],
+            exact: true,
+            stoppable: false,
+            startable: false,
+            filterable_fields: vec![],
+        });
+    }
+    let lua = include_str!("../../adapters/mesen2/emucap_recording.lua");
+    for (key, repeatable) in [
+        ("SNES_REPEATABLE_CAPABILITY_REVISION", true),
+        ("SNES_DEEP_SNAPSHOT_CAPABILITY_REVISION", false),
+    ] {
+        if !repeatable {
+            capability.repeatability = None;
+        }
+        capability.revision = capability.computed_revision().unwrap();
+        capability.validate(&registry).unwrap();
+        assert!(lua.contains(&format!("[{key}] = \"{}\"", capability.revision)));
+        let mut spc = capability.clone();
+        for class in registry
+            .identities(["snes_spc_dispatch", "snes_spc_instruction_counter_fence"])
+            .unwrap()
+        {
+            spc.event_classes.push(RecordingEventCapability {
+                id: class.id,
+                contract_sha256: class.contract_sha256,
+                clock_domains: vec!["snes.spc700_cycle".into()],
+                exact: true,
+                startable: false,
+                stoppable: false,
+                filterable_fields: vec![],
+            });
+        }
+        spc.revision = spc.computed_revision().unwrap();
+        spc.validate(&registry).unwrap();
+        assert!(lua.contains(&format!("[{key}] = \"{}\"", spc.revision)));
+    }
 }
 
 #[test]
@@ -675,4 +769,142 @@ fn assert_frame_revision(original: &RecordingCapability, lua_key: &str) {
         producer.contains(&format!("[{lua_key}] = \"{}\"", frame.revision)),
         "Lua origin-removal revision must match Core validation: {lua_key}"
     );
+}
+
+#[test]
+fn nds_expanded_stream_limits_require_a_matching_cpu_or_scheduler_pair() {
+    let normal = (CORE_MAX_RECORDING_EVENTS, CORE_MAX_RECORDING_BYTES);
+    let large = (1_200_004, 1024 * 1024 * 1024);
+    let launch = "nds_scheduler_launch_fence";
+    assert_eq!(
+        recording_stream_bounds(["nds_scheduler_instruction", launch].into_iter()),
+        large
+    );
+    assert_eq!(
+        recording_stream_bounds(["nds_arm9_instruction", launch].into_iter()),
+        normal
+    );
+    assert_eq!(recording_stream_bounds([launch].into_iter()), normal);
+    for prefix in [
+        "nds_arm9_instruction",
+        "nds_arm7_instruction",
+        "nds_scheduler_instruction",
+    ] {
+        let fence = format!("{prefix}_fence");
+        assert_eq!(recording_stream_bounds([prefix, &fence].into_iter()), large);
+        assert_eq!(recording_stream_bounds([prefix].into_iter()), normal);
+    }
+    assert_eq!(
+        recording_stream_bounds(["nds_arm9_instruction", "nds_arm7_instruction_fence"].into_iter()),
+        normal
+    );
+}
+
+#[test]
+fn dolphin_status_selects_only_the_cpu_or_si_profile_for_the_attached_launch() {
+    use crate::live::dispatch_recording::{dolphin_capability, dolphin_gc_si_capability};
+    use crate::live::link::Capabilities;
+
+    let cpu = dolphin_capability(true, true).unwrap();
+    let si = dolphin_gc_si_capability(&cpu).unwrap();
+    let status = |cap: &RecordingCapability| json!({"effective_recording_capability":cap});
+    let mut link = Capabilities::empty();
+    link.identity.adapter = Some("dolphin-native".into());
+    link.identity.system = Some("gamecube".into());
+    link.recording = Some(si.clone());
+    assert_eq!(
+        link.recording_at_status(&json!({})).unwrap(),
+        Some(si.clone())
+    );
+
+    link.identity
+        .host_features
+        .push("effective_recording_capability".into());
+    assert_eq!(
+        link.recording_at_status(&status(&cpu)).unwrap(),
+        Some(cpu.clone())
+    );
+    assert_eq!(
+        link.recording_at_status(&json!({"effective_recording_capability":null}))
+            .unwrap(),
+        None
+    );
+    assert!(link.recording_at_status(&json!({})).is_err());
+    let mut altered = status(&cpu);
+    altered["effective_recording_capability"]["limits"]["max_frames"] = json!(1);
+    assert!(link.recording_at_status(&altered).is_err());
+    link.recording = Some(cpu.clone());
+    assert_eq!(
+        link.recording_at_status(&status(&si)).unwrap(),
+        Some(si.clone())
+    );
+    assert!(link
+        .recording_at_status(&status(&dolphin_capability(false, true).unwrap()))
+        .is_err());
+    link.identity.system = Some("wii".into());
+    assert!(link.recording_at_status(&status(&si)).is_err());
+}
+
+#[test]
+fn vertical_interrupt_units_are_exclusive_and_change_the_revision() {
+    use RecordingCapabilityOrigin::{NextFrameBoundary, NextVerticalInterrupt};
+    use RecordingCapabilityUnit::{Frames, VerticalInterrupts};
+    let registry = EventContractRegistry::builtin().unwrap();
+    let mut c = capability();
+    let initial = c.revision.clone();
+    c.origins = vec![NextVerticalInterrupt];
+    c.units = vec![VerticalInterrupts];
+    c.revision = c.computed_revision().unwrap();
+    c.validate(&registry).unwrap();
+    assert_ne!(c.revision, initial);
+    for (origin, units) in [
+        (vec![NextVerticalInterrupt], vec![Frames]),
+        (
+            vec![NextVerticalInterrupt, NextFrameBoundary],
+            vec![VerticalInterrupts],
+        ),
+        (vec![NextFrameBoundary], vec![VerticalInterrupts]),
+        (
+            vec![NextVerticalInterrupt],
+            vec![VerticalInterrupts, Frames],
+        ),
+    ] {
+        c.origins = origin;
+        c.units = units;
+        c.revision = c.computed_revision().unwrap();
+        assert!(c.validate(&registry).is_err());
+    }
+}
+
+#[test]
+fn vertical_interrupt_scope_requires_one_complete_cpu_encoding() {
+    use crate::live::recording_limits::vertical_interrupt_classes as scope;
+    let edges = ["frame_boundary", "frame_completed", "n64_r4300_vi_fence"];
+    for cpu in ["n64_r4300_instruction", "n64_r4300_instruction_block"] {
+        assert!(scope(edges.into_iter().chain([cpu])));
+        assert!(!scope(edges.into_iter().chain([cpu, cpu])));
+    }
+    let joint = crate::bundle::n64_rsp_clock::VI_JOINT_CLASSES;
+    assert!(scope(joint));
+    for i in 0..joint.len() {
+        assert!(!scope(
+            joint
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| i != *j)
+                .map(|(_, id)| *id)
+        ));
+    }
+    assert!(!scope(joint.into_iter().chain(["n64_r4300_vi_fence"])));
+    assert!(!scope(edges));
+    assert!(!scope(edges.into_iter().chain([
+        "n64_r4300_instruction",
+        "n64_r4300_instruction_block"
+    ])));
+    assert!(!scope([
+        "frame_boundary",
+        "frame_completed",
+        "n64_r4300_instruction",
+        "n64_r4300_instruction_fence"
+    ]));
 }

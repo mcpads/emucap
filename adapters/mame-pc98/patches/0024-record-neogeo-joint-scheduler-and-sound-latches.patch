@@ -1,0 +1,241 @@
+--- a/src/emu/emucap_cpu_trace.h
++++ b/src/emu/emucap_cpu_trace.h
+@@ -32,6 +32,7 @@
+ 		return it == devices().end() ? nullptr : it->second;
+ 	}
+ 
++	uint64_t next_ordinal() const { return m_ordinal; }
+ 	bool collecting() const { return m_state == ARMED; }
+ 	void fail() { if (collecting()) m_state = FAILED; }
+ 	void allow_position(bool allowed) { m_position_allowed = allowed; }
+--- a/src/emu/emucap_m68k_trace.h
++++ b/src/emu/emucap_m68k_trace.h
+@@ -1,9 +1,10 @@
+ // license:BSD-3-Clause
+ #pragma once
+-#include "emucap_cpu_trace.h"
++#include "emucap_neogeo_joint.h"
+ class emucap_m68k_trace : public emucap_cpu_trace<96,131072>
+ {
+ public:
++	emucap_neogeo_joint *joint = nullptr;
+ 	void reset_stop_phase(bool ambiguous = false) { m_stop = ambiguous ? UNKNOWN : FRESH; allow_position(!ambiguous); }
+ 
+ 	bool guest_opcode(uint16_t opcode, bool supervisor)
+@@ -18,14 +19,16 @@
+ 		return first;
+ 	}
+ 
+-	void new_epoch() { emucap_cpu_trace::new_epoch(); reset_stop_phase(); }
++	void new_epoch() { emucap_cpu_trace::new_epoch(); if (joint) joint->new_epoch(); reset_stop_phase(); }
+ 	void dispatch(uint64_t tick, uint32_t pc, uint16_t opcode, uint16_t sr,
+ 	              const uint32_t (&regs)[17], unsigned active_sp)
+ 	{
+ 		uint64_t ordinal;
+ 		auto *storage = append(ordinal);
+-		if (!storage) return;
+-		if (active_sp != 15 && active_sp != 16) { fail(); return; }
++		std::array<uint8_t,ROW_BYTES> temporary;
++		if (!storage && joint && joint->instructions.collecting()) storage = &temporary;
++		if (!storage) { if (joint) joint->dispatch(0,storage); return; }
++		if (active_sp != 15 && active_sp != 16) { fail(); if (joint) joint->dispatch(0,static_cast<const std::array<uint8_t,ROW_BYTES> *>(nullptr)); return; }
+ 		auto &row = *storage;
+ 		unsigned cursor = 0;
+ 		auto put = [&](uint64_t value, unsigned bytes) {
+@@ -37,6 +40,7 @@
+ 		put(ordinal, 8); put(tick, 8); put(pc, 4); put(opcode, 2); put(sr, 2);
+ 		for (unsigned i = 0; i < 15; ++i) put(regs[i], 4);
+ 		put(regs[active_sp], 4); put(regs[15], 4); put(regs[16], 4);
++		if (joint) joint->dispatch(0,storage);
+ 	}
+ 
+ private:
+--- a/src/emu/emucap_neogeo_z80.h
++++ b/src/emu/emucap_neogeo_z80.h
+@@ -1,10 +1,11 @@
+ // license:BSD-3-Clause
+ #pragma once
+-#include "emucap_cpu_trace.h"
++#include "emucap_neogeo_joint.h"
+ 
+ class emucap_neogeo_z80 : public emucap_cpu_trace<61,131072>
+ {
+ public:
++	emucap_neogeo_joint *joint = nullptr;
+ 	bool enabled = false;
+ 	bool cd_ram = false;
+ 	const u8 *halted = nullptr;
+--- /dev/null
++++ b/src/emu/emucap_neogeo_joint.h
+@@ -0,0 +1,39 @@
++// license:BSD-3-Clause
++#pragma once
++#include "emucap_cpu_trace.h"
++#include <algorithm>
++
++// The single-threaded host invokes these two interpreter hooks in scheduler order.
++// Each original CPU row retains its own absolute counter and device cycle clock.
++class emucap_neogeo_joint
++{
++public:
++ emucap_cpu_trace<105,262144> instructions;
++ emucap_cpu_trace<19,131072> latches;
++ void new_epoch() { instructions.new_epoch(); latches.new_epoch(); }
++ template <size_t N>
++ void dispatch(uint8_t cpu, const std::array<uint8_t,N> *state)
++ {
++  uint64_t seq;
++  auto *row = instructions.append(seq);
++  if (!row) return;
++  if (!state) { instructions.fail(); return; }
++  static_assert(N <= 96);
++  put(*row,0,seq);
++  (*row)[8] = cpu;
++  std::copy(state->begin(), state->end(), row->begin()+9);
++ }
++ void latch(uint8_t channel, uint8_t operation, uint8_t value)
++ {
++  uint64_t seq;
++  auto *row = latches.append(seq);
++  if (!row) return;
++  put(*row,0,seq); put(*row,8,instructions.next_ordinal());
++  (*row)[16]=channel; (*row)[17]=operation; (*row)[18]=value;
++ }
++private:
++ template <size_t N> static void put(std::array<uint8_t,N> &row, size_t at, uint64_t value)
++ {
++  for (unsigned i=0;i<8;++i,value>>=8) row[at+i]=uint8_t(value);
++ }
++};
+--- a/src/devices/cpu/z80/z80.cpp
++++ b/src/devices/cpu/z80/z80.cpp
+@@ -116,9 +116,12 @@
+ 	if (!m_emucap_sound.enabled) return;
+ 	u64 ordinal;
+ 	auto *row = m_emucap_sound.append(ordinal);
+-	if (!row) return;
++	auto *joint = m_emucap_sound.joint;
++	std::array<u8,emucap_neogeo_z80::ROW_BYTES> temporary;
++	if (!row && joint && joint->instructions.collecting()) row = &temporary;
++	if (!row) { if (joint) joint->dispatch(1,row); return; }
+ 	u8 kind; u32 offset;
+-	if (!m_emucap_sound.source(PC, kind, offset)) { m_emucap_sound.fail(); return; }
++	if (!m_emucap_sound.source(PC, kind, offset)) { m_emucap_sound.fail(); if (joint) joint->dispatch(1,static_cast<decltype(row)>(nullptr)); return; }
+ 	unsigned at = 0;
+ 	auto put = [&](u64 value, unsigned width) {
+ 		for (unsigned i = 0; i < width; ++i, value >>= 8) (*row)[at++] = u8(value);
+@@ -132,6 +135,7 @@
+ 	put(kind,1); put(offset,4);
+ 	put(m_emucap_sound.cd_ram ? 0xffff : m_emucap_sound.main_bank->entry(),2);
+ 	for (auto *bank : m_emucap_sound.banks) put(m_emucap_sound.cd_ram ? 0 : bank->entry(),1);
++	if (joint) joint->dispatch(1,row);
+ }
+ 
+ u8 z80_device::opcode_read()
+--- a/src/devices/machine/gen_latch.h
++++ b/src/devices/machine/gen_latch.h
+@@ -67,6 +67,7 @@
+ 	// construction/destruction
+ 	generic_latch_8_device(const machine_config &mconfig, const char *tag, device_t *owner, u32 clock = 0);
+ 
++	std::function<void(u8,u8)> emucap_observe;
+ 	u8 read();
+ 	void write(u8 data);
+ 
+--- a/src/devices/machine/gen_latch.cpp
++++ b/src/devices/machine/gen_latch.cpp
+@@ -118,6 +118,7 @@
+ 
+ u8 generic_latch_8_device::read()
+ {
++	if (emucap_observe && !machine().side_effects_disabled()) emucap_observe(2,m_latched_value);
+ 	if (!has_separate_acknowledge() && !machine().side_effects_disabled())
+ 		set_latch_written(false);
+ 	return m_latched_value;
+@@ -125,26 +126,31 @@
+ 
+ void generic_latch_8_device::write(u8 data)
+ {
++	if (emucap_observe && !machine().side_effects_disabled()) emucap_observe(0,data);
+ 	machine().scheduler().synchronize(timer_expired_delegate(FUNC(generic_latch_8_device::sync_callback), this), data);
+ }
+ 
+ void generic_latch_8_device::preset_w(u8 data)
+ {
++	if (emucap_observe && !machine().side_effects_disabled()) emucap_observe(4,data);
+ 	m_latched_value = data;
+ }
+ 
+ void generic_latch_8_device::clear_w(u8 data)
+ {
++	if (emucap_observe && !machine().side_effects_disabled()) emucap_observe(3,0);
+ 	m_latched_value = 0x00;
+ }
+ 
+ void generic_latch_8_device::preset(int state)
+ {
++	if (emucap_observe && !machine().side_effects_disabled()) emucap_observe(4,0xff);
+ 	m_latched_value = 0xff;
+ }
+ 
+ void generic_latch_8_device::clear(int state)
+ {
++	if (emucap_observe && !machine().side_effects_disabled()) emucap_observe(3,0);
+ 	m_latched_value = 0x00;
+ }
+ 
+@@ -163,6 +169,7 @@
+ 
+ 	// store the new value and mark it not read
+ 	m_latched_value = value;
++	if (emucap_observe) emucap_observe(1,value);
+ 	set_latch_written(true);
+ }
+ 
+--- a/src/mame/snk/neogeo.h
++++ b/src/mame/snk/neogeo.h
+@@ -123,6 +123,7 @@
+ 	virtual void device_post_load() override;
+ 
+ 	// devices
++	emucap_neogeo_joint m_emucap_joint;
+ 	required_device<m68000_device> m_maincpu;
+ 	required_device<cpu_device> m_audiocpu;
+ 	// MVS-specific devices
+--- a/src/mame/snk/neogeo.cpp
++++ b/src/mame/snk/neogeo.cpp
+@@ -1556,6 +1556,17 @@
+ 
+ void neogeo_base_state::machine_start()
+ {
++ auto *trace = static_cast<emucap_m68k_trace *>(emucap_m68k_trace::find(m_maincpu.target()));
++ if (!trace) throw emu_fatalerror("Missing Neo Geo main CPU dispatch source");
++ trace->joint = &m_emucap_joint;
++ downcast<z80_device &>(*m_audiocpu).m_emucap_sound.joint = &m_emucap_joint;
++ auto observe_latch = [this](u8 channel,u8 operation,u8 value) {
++  auto *executing = machine().scheduler().currently_executing();
++  const u8 actor = !executing ? 0 : executing == m_maincpu.target() ? 1 : executing == m_audiocpu.target() ? 2 : 3;
++  m_emucap_joint.latch(channel | (actor << 1),operation,value);
++ };
++ m_soundlatch->emucap_observe = [observe_latch](u8 op,u8 value) { observe_latch(0,op,value); };
++ m_soundlatch2->emucap_observe = [observe_latch](u8 op,u8 value) { observe_latch(1,op,value); };
+ 	m_use_cart_vectors = 0;
+ 
+ 	create_interrupt_timers();
+--- a/src/frontend/mame/luaengine_debug.cpp
++++ b/src/frontend/mame/luaengine_debug.cpp
+@@ -420,6 +420,14 @@
+ 					steps = num.as<int>();
+ 				dev.single_step(steps);
+ 			});
++	device_debug_type.set_function("emucap_neojoint_trace", [] (device_debug &debug, std::string cmd, bool latch, u64 arg, u64 count) -> std::string {
++  auto *main = static_cast<emucap_m68k_trace *>(emucap_m68k_trace::find(&debug.device()));
++  if (!main || !main->joint) return "UNAVAILABLE";
++  if (cmd == "available") return "OK";
++  auto &joint=*main->joint;
++  return latch ? joint.latches.command(cmd,arg,count,joint.latches.next_ordinal()) :
++                 joint.instructions.command(cmd,arg,count,joint.instructions.next_ordinal());
++ });
+ 	device_debug_type.set_function("emucap_neoz80_trace", [] (device_debug &debug, std::string cmd, u64 arg, u64 count) -> std::string {
+ 		auto *base = emucap_neogeo_z80::find(&debug.device());
+ 		if (!base) return "UNAVAILABLE";

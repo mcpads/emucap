@@ -1,0 +1,206 @@
+--- a/sdl/libretro/emucap_debug.c
++++ b/sdl/libretro/emucap_debug.c
+@@ -1,4 +1,5 @@
+ #include "emucap_debug.h"
++#include "libretro.h"
+ 
+ #include <limits.h>
+ #include <stdio.h>
+@@ -41,6 +42,7 @@
+ static int clock_valid = 1;
+ 
+ #include "emucap_record.inc"
++#include "emucap_marked.inc"
+ 
+ void emucap_debug_charge_cpu(int32_t cycles) {
+   if (cycles < 0 || UINT64_MAX - work_clock < (uint64_t)cycles) clock_valid = 0;
+--- /dev/null
++++ b/sdl/libretro/emucap_marked.inc
+@@ -0,0 +1,73 @@
++/* The single-threaded frontend calls these functions only while the guest is parked. */
++unsigned char emucap_saved_fence[32];
++int emucap_mark_mode;
++char emucap_marked_hdi[MAX_PATH];
++
++static uint64_t mark_read_le(const unsigned char *p, unsigned n) {
++  uint64_t result = 0;
++  while (n) result = result << 8 | p[--n];
++  return result;
++}
++
++static int mark_begin(uint64_t position[4]) {
++  const char *path = sxsi_getfilename(0);
++  if (!emucap_calendar_is_fixed() || rc_limit || stop_requested || !path ||
++      !*path || strlen(path) >= sizeof(emucap_marked_hdi) ||
++      strcmp(path, diskdrv_getsxsi(0)) ||
++      emucap_np2_record_position(position, 4) != 1) return 0;
++  strcpy(emucap_marked_hdi, path);
++  uint8_t *p = emucap_saved_fence;
++  memcpy(p,"NPIA32F1",8); p += 8;
++  rc_put64(&p, position[0]); rc_put64(&p, position[3]);
++  rc_put32(&p, CPU_EIP); rc_put32(&p, CS_BASE);
++  emucap_mark_mode = 1;
++  return 1;
++}
++
++static int mark_end(const uint64_t before[4]) {
++  uint64_t after[4];
++  emucap_mark_mode = 0;
++  return emucap_np2_record_position(after, 4) == 1 && !memcmp(before,after,sizeof(after));
++}
++
++EMUCAP_NP2_API size_t emucap_np2_marked_size(void) {
++  uint64_t before[4];
++  if (!mark_begin(before)) return 0;
++  size_t size = retro_serialize_size();
++  return mark_end(before) ? size : 0;
++}
++
++EMUCAP_NP2_API int emucap_np2_save_marked(void *out, size_t size) {
++  uint64_t before[4];
++  if (!mark_begin(before)) return 0;
++  int ok = out && size && retro_serialize_size() == size && retro_serialize(out, size);
++  return mark_end(before) && ok;
++}
++
++EMUCAP_NP2_API int emucap_np2_restore_marked(const void *data, size_t size, uint64_t *pos, uint32_t n) {
++  const char *path = sxsi_getfilename(0);
++  if (!data || !size || !pos || n != 4 || !emucap_calendar_is_fixed() || rc_limit ||
++      stop_requested || !path || !*path || strlen(path) >= sizeof(emucap_marked_hdi) ||
++      strcmp(path, diskdrv_getsxsi(0))) return 0;
++  strcpy(emucap_marked_hdi, path);
++  memset(emucap_saved_fence,0,sizeof(emucap_saved_fence));
++  emucap_mark_mode = 2;
++  uint64_t prior = clock_epoch;
++  int ok = retro_unserialize(data, size);
++  emucap_mark_mode = 0;
++  path = sxsi_getfilename(0);
++  if (!ok || !clock_valid || clock_epoch <= prior || !path || strcmp(path, emucap_marked_hdi) ||
++      memcmp(emucap_saved_fence,"NPIA32F1",8) ||
++      mark_read_le(emucap_saved_fence+8,8) == UINT64_MAX ||
++      mark_read_le(emucap_saved_fence+16,8) == UINT64_MAX ||
++      mark_read_le(emucap_saved_fence+24,4) != CPU_EIP ||
++      mark_read_le(emucap_saved_fence+28,4) != CS_BASE) return 0;
++  rc_frame = mark_read_le(emucap_saved_fence+8,8);
++  work_clock = mark_read_le(emucap_saved_fence+16,8);
++  rc_next = 0;
++  rc_decode = rc_has_yield = 0;
++  rc_fence[0] = rc_frame; rc_fence[1] = clock_epoch;
++  rc_fence[2] = 0; rc_fence[3] = work_clock;
++  rc_at_fence = 1;
++  return emucap_np2_record_position(pos,n);
++}
+--- a/sdl/libretro/emucap_debug.h
++++ b/sdl/libretro/emucap_debug.h
+@@ -118,6 +118,12 @@
+ void emucap_record_opcode(unsigned op, int string_op);
+ void emucap_record_prefix(void);
+ void emucap_record_interrupt(void);
++extern unsigned char emucap_saved_fence[32];
++extern int emucap_mark_mode;
++extern char emucap_marked_hdi[];
++EMUCAP_NP2_API size_t emucap_np2_marked_size(void);
++EMUCAP_NP2_API int emucap_np2_save_marked(void *, size_t);
++EMUCAP_NP2_API int emucap_np2_restore_marked(const void *, size_t, uint64_t *, uint32_t);
+ void emucap_record_run_begin(void);
+ void emucap_record_run_end(int emulated);
+ void emucap_record_init(void);
+--- a/statsave.tbl
++++ b/statsave.tbl
+@@ -232,5 +232,6 @@
+ #if defined(NP2_WIN)
+ 	{"MOUSEMNGST",	0,	STATFLAG_BIN|STATFLAG_FWD_COMPATIBLE|STATFLAG_BWD_COMPATIBLE,	&mousemngstat,		sizeof(mousemngstat)},
+ #endif
++	{"EMUCAPIA32", 1, STATFLAG_BIN, emucap_saved_fence, sizeof(emucap_saved_fence)},
+ 	{"TERMINATE",	0,	STATFLAG_TERM,	NULL,			0}};
+ 
+--- a/statsave.c
++++ b/statsave.c
+@@ -198,6 +198,7 @@
+ #define PROC2NUM(a, b) proc2num(&(a), (b), sizeof(b) / sizeof(PROCTBL))
+ #define NUM2PROC(a, b) num2proc(&(a), (b), sizeof(b) / sizeof(PROCTBL))
+ 
++#include "sdl/libretro/emucap_debug.h"
+ #include "statsave.tbl"
+ 
+ extern COMMNG cm_mpu98;
+@@ -1221,6 +1222,7 @@
+   ret = STATFLAG_SUCCESS;
+   for (i = 0; i < 4; i++) {
+     path = fdd_getfileex(i, &ftype, &ro);
++    if (emucap_mark_mode && path && path[0]) return STATFLAG_FAILURE;
+     ret |= statflag_writepath(sfh, path, ftype, ro);
+   }
+   (void)tbl;
+@@ -1251,6 +1253,7 @@
+   ret = STATFLAG_SUCCESS;
+   for (i = 0; i < 4; i++) {
+     ret |= statflag_read(sfh, &sp, sizeof(sp));
++    if (emucap_mark_mode && (ret != STATFLAG_SUCCESS || sp.path[0])) return STATFLAG_FAILURE;
+     if (sp.path[0]) {
+       fdd_set(i, sp.path, sp.ftype, sp.readonly);
+     }
+@@ -1288,6 +1291,7 @@
+   for (i = 0; i < NELEMENTS(sds.scsi); i++) {
+     sds.scsi[i] = sxsi_getdevtype((REG8)(i + 0x20));
+   }
++  if (emucap_mark_mode && sds.ide[0] != SXSIDEV_HDD) return STATFLAG_FAILURE;
+   ret = statflag_write(sfh, &sds, sizeof(sds));
+   for (i = 0; i < NELEMENTS(sds.ide); i++) {
+     if (sds.ide[i] != SXSIDEV_NC) {
+@@ -1299,11 +1303,20 @@
+       {
+         path = sxsi_getfilename((REG8)i);
+       }
+-      ret |= statflag_writepath(sfh, path, FTYPE_NONE, 0);
++      if (emucap_mark_mode) {
++        STATPATH portable;
++        memset(&portable, 0, sizeof(portable));
++        if (i == 0) {
++          if (!path || strcmp(path, emucap_marked_hdi)) return STATFLAG_FAILURE;
++          strcpy(portable.path, "@EMUCAP-HDI0@");
++        } else if (path && *path) return STATFLAG_FAILURE;
++        ret |= statflag_write(sfh, &portable, sizeof(portable));
++      } else ret |= statflag_writepath(sfh, path, FTYPE_NONE, 0);
+     }
+   }
+   for (i = 0; i < NELEMENTS(sds.scsi); i++) {
+     if (sds.scsi[i] != SXSIDEV_NC) {
++      if (emucap_mark_mode) return STATFLAG_FAILURE;
+       path = sxsi_getfilename((REG8)(i + 0x20));
+       ret |= statflag_writepath(sfh, path, FTYPE_NONE, 0);
+     }
+@@ -1359,12 +1372,24 @@
+   if (ret != STATFLAG_SUCCESS) {
+     return (ret);
+   }
++  if (emucap_mark_mode) {
++    if (sds.ide[0] != SXSIDEV_HDD) return STATFLAG_FAILURE;
++    for (i = 0; i < NELEMENTS(sds.scsi); i++)
++      if (sds.scsi[i] != SXSIDEV_NC) return STATFLAG_FAILURE;
++  }
+   for (i = 0; i < NELEMENTS(sds.ide); i++) {
+     drv = (REG8)i;
+     sxsi_setdevtype(drv, sds.ide[i]);
+     if (sds.ide[i] != SXSIDEV_NC) {
+       ret |= statflag_read(sfh, &sp, sizeof(sp));
+-      sxsi_devopen(drv, sp.path);
++      if (emucap_mark_mode) {
++        if (ret != STATFLAG_SUCCESS) return STATFLAG_FAILURE;
++        if (i == 0) {
++          if (memcmp(sp.path, "@EMUCAP-HDI0@", sizeof("@EMUCAP-HDI0@")) ||
++              sxsi_devopen(drv, emucap_marked_hdi) != SUCCESS) return STATFLAG_FAILURE;
++        } else if (sp.path[0]) return STATFLAG_FAILURE;
++        else sxsi_devopen(drv, OEMTEXT(""));
++      } else sxsi_devopen(drv, sp.path);
+     }
+   }
+   for (i = 0; i < NELEMENTS(sds.scsi); i++) {
+@@ -1587,6 +1612,7 @@
+   tbl = np2tbl;
+   tblterm = tbl + NELEMENTS(np2tbl);
+   while (tbl < tblterm) {
++    if (tbl->arg1 == emucap_saved_fence && emucap_mark_mode != 1) { ++tbl; continue; }
+     ret |= statflag_createsection(sffh, tbl);
+     switch (tbl->type & STATFLAG_MASK) {
+     case STATFLAG_BIN:

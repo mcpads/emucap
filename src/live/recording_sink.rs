@@ -1,3 +1,5 @@
+use super::snes_obj::{self, ObjTransport};
+use crate::bundle::recording_manifest::RecordingLimits;
 use std::io::{self, BufRead};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,12 +11,27 @@ const SINK_POLL_MS: u64 = 50;
 
 #[derive(Debug)]
 pub(super) struct SinkOutcome {
+    pub(super) obj_transport: Option<ObjTransport>,
     pub(super) events: u64,
+    pub(super) observed_frames: u64,
     pub(super) bytes: u64,
     pub(super) first_frame: Option<u64>,
     pub(super) last_frame: Option<u64>,
     pub(super) truncated: bool,
     pub(super) error: Option<String>,
+}
+
+impl SinkOutcome {
+    pub(super) fn is_clean_and_empty(&self) -> bool {
+        self.events == 0
+            && self.observed_frames == 0
+            && self.bytes == 0
+            && self.first_frame.is_none()
+            && self.last_frame.is_none()
+            && self.obj_transport.is_none()
+            && !self.truncated
+            && self.error.is_none()
+    }
 }
 
 pub(super) struct SinkServer {
@@ -29,9 +46,10 @@ impl SinkServer {
     pub(super) fn spawn(
         writer: crate::bundle::publish::BoundedEventWriter,
         capture_id: &str,
-        max_line_bytes: u64,
-        max_host_ms: u64,
+        limits: &RecordingLimits,
+        obj_runs: bool,
     ) -> io::Result<Self> {
+        let limits = limits.clone();
         let listener = TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let endpoint = listener.local_addr()?.to_string();
@@ -51,8 +69,8 @@ impl SinkServer {
                 writer,
                 &expected_token,
                 &expected_capture,
-                max_line_bytes,
-                max_host_ms,
+                &limits,
+                obj_runs,
                 &thread_stop,
             );
             let _ = tx.send(outcome);
@@ -73,7 +91,9 @@ impl SinkServer {
             .unwrap_or_else(|_| {
                 self.stop.store(true, Ordering::Release);
                 SinkOutcome {
+                    obj_transport: None,
                     events: 0,
+                    observed_frames: 0,
                     bytes: 0,
                     first_frame: None,
                     last_frame: None,
@@ -88,32 +108,23 @@ impl SinkServer {
         outcome
     }
 
-    /// An explicit adapter error is a pre-arm rejection: maintained producers never return an
-    /// error response after installing the recording state. Stop an unused listener immediately
-    /// instead of waiting the full admitted transaction deadline. Any observed event bytes keep
-    /// the sink failure visible rather than being reclassified as a clean rejection.
+    /// Stop an unused listener promptly on explicit rejection. A malformed first
+    /// record or a failed sync still matters even when the event count is zero.
     pub(super) fn cancel_unarmed(mut self) -> SinkOutcome {
         self.stop.store(true, Ordering::Release);
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
-        let mut outcome = self.result.try_recv().unwrap_or(SinkOutcome {
+        self.result.try_recv().unwrap_or(SinkOutcome {
+            obj_transport: None,
             events: 0,
+            observed_frames: 0,
             bytes: 0,
             first_frame: None,
             last_frame: None,
             truncated: false,
             error: Some("unarmed sink did not return a terminal outcome".into()),
-        });
-        if outcome.events == 0
-            && outcome.bytes == 0
-            && outcome.first_frame.is_none()
-            && outcome.last_frame.is_none()
-            && !outcome.truncated
-        {
-            outcome.error = None;
-        }
-        outcome
+        })
     }
 }
 
@@ -131,43 +142,72 @@ fn run_sink(
     mut writer: crate::bundle::publish::BoundedEventWriter,
     expected_token: &str,
     expected_capture: &str,
-    max_line_bytes: u64,
-    max_host_ms: u64,
+    limits: &RecordingLimits,
+    obj_runs: bool,
     stop: &AtomicBool,
 ) -> SinkOutcome {
-    let deadline = Instant::now() + Duration::from_millis(max_host_ms);
+    let deadline = Instant::now() + Duration::from_millis(limits.max_host_ms);
+    let mut obj_transport = None;
     let mut events = 0_u64;
+    let mut observed_frames = std::collections::BTreeSet::new();
     let mut bytes = 0_u64;
     let mut first_frame = None;
     let mut last_frame = None;
     let mut truncated = false;
     let result = (|| -> Result<(), String> {
-        let mut reader = super::recording_admission::accept_authenticated(
+        let Some(mut reader) = super::recording_admission::accept_authenticated(
             &listener,
             expected_token,
             expected_capture,
             deadline,
             stop,
             Duration::from_millis(SINK_POLL_MS),
-        )?;
+        )?
+        else {
+            return Ok(());
+        };
 
         while let Some((line, complete)) =
-            read_sink_line(&mut reader, max_line_bytes, deadline, stop)
+            read_sink_line(&mut reader, limits.max_line_bytes, deadline, stop)
                 .map_err(|error| format!("sink event read failed: {error}"))?
         {
             if !complete {
                 truncated = true;
                 break;
             }
-            let event: crate::bundle::event::EventEnvelope = serde_json::from_slice(&line)
-                .map_err(|error| format!("sink event JSON failed: {error}"))?;
-            writer
-                .write_record(&line)
-                .map_err(|error| format!("sink bounded write failed: {error}"))?;
-            first_frame.get_or_insert(event.frame);
-            last_frame = Some(event.frame);
-            events = events.saturating_add(1);
-            bytes = bytes.saturating_add(line.len() as u64);
+            let frame = if obj_runs && line.starts_with(b"[") {
+                let run = snes_obj::expand(&line, events)?;
+                if run.reads > limits.max_events - events
+                    || run.bytes.len() as u64 > limits.max_bytes - bytes
+                {
+                    return Err("expanded OBJ run exceeds recording bounds".into());
+                }
+                for row in run.bytes.split_inclusive(|byte| *byte == b'\n') {
+                    writer
+                        .write_record(row)
+                        .map_err(|error| format!("sink bounded write failed: {error}"))?;
+                }
+                let stats = obj_transport.get_or_insert_with(ObjTransport::default);
+                stats.runs += 1;
+                stats.reads += run.reads;
+                stats.wire_bytes += line.len() as u64;
+                stats.expanded_bytes += run.bytes.len() as u64;
+                run.frame
+            } else {
+                let event: crate::bundle::event::EventEnvelope = serde_json::from_slice(&line)
+                    .map_err(|error| format!("sink event JSON failed: {error}"))?;
+                writer
+                    .write_record(&line)
+                    .map_err(|error| format!("sink bounded write failed: {error}"))?;
+                event.frame
+            };
+            first_frame.get_or_insert(frame);
+            if last_frame != Some(frame) {
+                observed_frames.insert(frame);
+            }
+            last_frame = Some(frame);
+            events = writer.events();
+            bytes = writer.bytes();
         }
         Ok(())
     })();
@@ -176,7 +216,9 @@ fn run_sink(
         .err()
         .map(|error| format!("sink final sync failed: {error}"));
     SinkOutcome {
+        obj_transport,
         events,
+        observed_frames: observed_frames.len() as u64,
         bytes,
         first_frame,
         last_frame,
@@ -190,6 +232,15 @@ fn run_sink(
     }
 }
 
+// Retry in the caller's polling loop so an interrupted read neither drops a
+// partial record nor extends the transaction deadline.
+pub(super) fn retryable_sink_read(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
+
 pub(super) fn read_sink_line<R: BufRead>(
     reader: &mut R,
     limit: u64,
@@ -198,19 +249,15 @@ pub(super) fn read_sink_line<R: BufRead>(
 ) -> io::Result<Option<(Vec<u8>, bool)>> {
     let mut line = Vec::with_capacity(256);
     loop {
-        if stop.load(Ordering::Acquire) || Instant::now() >= deadline {
+        if stop.load(Ordering::Acquire) {
+            return Ok((!line.is_empty()).then_some((line, false)));
+        }
+        if Instant::now() >= deadline {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "sink deadline"));
         }
         let available = match reader.fill_buf() {
             Ok(value) => value,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                continue;
-            }
+            Err(error) if retryable_sink_read(&error) => continue,
             Err(error) => return Err(error),
         };
         if available.is_empty() {

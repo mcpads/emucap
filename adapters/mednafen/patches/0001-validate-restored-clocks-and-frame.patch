@@ -1,0 +1,371 @@
+diff --git a/src/md/input/gamepad.cpp b/src/md/input/gamepad.cpp
+index 4817979..ed45342 100644
+--- a/src/md/input/gamepad.cpp
++++ b/src/md/input/gamepad.cpp
+@@ -19,6 +19,7 @@
+  */
+ 
+ #include "../shared.h"
++#include "../../drivers/emucap_restore_bounds.h"
+ #include "gamepad.h"
+ #include <trio/trio.h>
+ 
+@@ -266,10 +267,8 @@ void Gamepad6::StateAction(StateMem *sm, const unsigned load, const bool data_on
+ 
+  if(!MDFNSS_StateAction(sm, load, data_only, StateRegs, sname, true) && load)
+   Power();
+- else if(load)
+- {
+-
+- }
++ else if(load && !EmucapRestore::within(prev_timestamp, md_timestamp))
++  throw MDFN_Error(0, "Invalid Mega Drive gamepad clock in save state");
+ }
+ 
+ 
+diff --git a/src/md/sound.cpp b/src/md/sound.cpp
+index a496a41..e20e941 100644
+--- a/src/md/sound.cpp
++++ b/src/md/sound.cpp
+@@ -4,6 +4,7 @@
+ */
+ 
+ #include "shared.h"
++#include "../drivers/emucap_restore_bounds.h"
+ #include "../drivers/emucap_md_clock.h"
+ #include <mednafen/hw_sound/ym2612/Ym2612_Emu.h>
+ #include <mednafen/hw_sound/sms_apu/Sms_Apu.h>
+@@ -206,8 +207,8 @@ void MDSound_StateAction(StateMem *sm, const unsigned load, const bool data_only
+ 
+  if(load)
+  {
+-  if(fm_div < 1)
+-   fm_div = 1;
++  if(!EmucapRestore::md_sound(md_timestamp, fm_last_timestamp, sn_timestamp, fm_div))
++   throw MDFN_Error(0, "Invalid Mega Drive sound clocks in save state");
+ 
+   //
+   FMUnit.serialize(fm_slizer, true);
+diff --git a/src/md/system.cpp b/src/md/system.cpp
+index 39d51ae..2d15fc6 100644
+--- a/src/md/system.cpp
++++ b/src/md/system.cpp
+@@ -17,6 +17,7 @@
+ */
+ 
+ #include "shared.h"
++#include "../drivers/emucap_restore_bounds.h"
+ #include "../drivers/emucap_md_clock.h"
+ #include <limits>
+ #include "../drivers/emucap_frame_call.h"
+@@ -811,6 +812,8 @@ static void StateAction(StateMem *sm, const unsigned load, const bool data_only)
+  MDFNSS_StateAction(sm, load, data_only, StateRegs, "MAIN");
+  if(load)
+  {
++  if(!EmucapRestore::md_clocks(md_timestamp, z80_last_ts, Main68K.timestamp))
++   throw MDFN_Error(0, "Invalid Mega Drive CPU clocks in save state");
+   zbusreq &= 1;
+   zreset &= 1;
+   zbusack &= 1;
+diff --git a/src/md/vdp.cpp b/src/md/vdp.cpp
+index e870bd2..e468ac8 100644
+--- a/src/md/vdp.cpp
++++ b/src/md/vdp.cpp
+@@ -24,6 +24,7 @@
+ */
+ 
+ #include "shared.h"
++#include "../drivers/emucap_restore_bounds.h"
+ #include "vcnt.h"
+ #include "hvc.h"
+ 
+@@ -736,6 +737,8 @@ void MDVDP::StateAction(StateMem *sm, const unsigned load, const bool data_only)
+ 
+  if(load)
+  {
++  if(!EmucapRestore::within(vdp_last_ts, md_timestamp))
++   throw MDFN_Error(0, "Invalid Mega Drive VDP clock in save state");
+   if(vdp_cycle_counter < 1)
+    vdp_cycle_counter = 1;
+   else if(vdp_cycle_counter > 5000)
+diff --git a/src/ngp/neopop.cpp b/src/ngp/neopop.cpp
+index b713dd2..3902788 100644
+--- a/src/ngp/neopop.cpp
++++ b/src/ngp/neopop.cpp
+@@ -13,6 +13,7 @@
+ //---------------------------------------------------------------------------
+ 
+ #include "neopop.h"
++#include "../drivers/emucap_restore_bounds.h"
+ #include "../drivers/emucap_ngp_trace.h"
+ #include <mednafen/general.h>
+ #include <mednafen/hash/md5.h>
+@@ -307,6 +308,8 @@ static void StateAction(StateMem *sm, const unsigned load, const bool data_only)
+  };
+ 
+  MDFNSS_StateAction(sm, load, data_only, StateRegs, "MAIN");
++ if(load && !EmucapRestore::within(ngpc_soundTS, EmucapRestore::ngp_limit))
++  throw MDFN_Error(0, "Invalid Neo Geo Pocket frame clock in save state");
+  MDFNSS_StateAction(sm, load, data_only, TLCS_StateRegs, "TLCS");
+  MDFNNGPCDMA_StateAction(sm, load, data_only);
+  MDFNNGPCSOUND_StateAction(sm, load, data_only);
+diff --git a/src/ngp/sound.cpp b/src/ngp/sound.cpp
+index 15a367d..e5ca1c3 100644
+--- a/src/ngp/sound.cpp
++++ b/src/ngp/sound.cpp
+@@ -16,6 +16,7 @@
+  */
+ 
+ #include "neopop.h"
++#include "../drivers/emucap_restore_bounds.h"
+ #include "sound.h"
+ 
+ #include <mednafen/sound/Blip_Buffer.h>
+@@ -149,6 +150,8 @@ int MDFNNGPCSOUND_StateAction(StateMem *sm, int load, int data_only)
+ 
+  if(load)
+  {
++  if(!EmucapRestore::within(sn_state.last_time, ngpc_soundTS >> 1))
++   throw MDFN_Error(0, "Invalid Neo Geo Pocket sound clock in save state");
+   apu.load_state(&sn_state);
+   synth.offset(ngpc_soundTS >> 1, CurrentDACLeft - LastDACLeft, st_buf.left());
+   synth.offset(ngpc_soundTS >> 1, CurrentDACRight - LastDACRight, st_buf.right());
+diff --git a/src/sound/Blip_Buffer.h b/src/sound/Blip_Buffer.h
+index a8e90ee..ac3caf5 100644
+--- a/src/sound/Blip_Buffer.h
++++ b/src/sound/Blip_Buffer.h
+@@ -8,7 +8,9 @@
+ #endif
+ 
+ #include <limits.h>
++#include "../drivers/emucap_restore_bounds.h"
+ #include <inttypes.h>
++#include <stdexcept>
+ 
+ // Blip_Buffer 0.4.1
+ #ifndef BLIP_BUFFER_H
+@@ -349,9 +351,11 @@ blip_inline void Blip_Synth<quality,range>::offset_resampled( blip_resampled_tim
+ {
+ 	// Fails if time is beyond end of Blip_Buffer, due to a bug in caller code or the
+ 	// need for a longer buffer as set by set_sample_rate().
+-	assert( (blip_long) (time >> BLIP_BUFFER_ACCURACY) < blip_buf->buffer_size_ );
++	const blip_u64 sample = time >> BLIP_BUFFER_ACCURACY;
++	if ( !EmucapRestore::audio_sample(sample, blip_buf->buffer_size_) )
++		throw std::out_of_range("Sound event outside Blip buffer");
+ 	delta *= impl.delta_factor;
+-	blip_long* BLIP_RESTRICT buf = blip_buf->buffer_ + (time >> BLIP_BUFFER_ACCURACY);
++	blip_long* BLIP_RESTRICT buf = blip_buf->buffer_ + sample;
+ 	int phase = (int) (time >> (BLIP_BUFFER_ACCURACY - BLIP_PHASE_BITS) & (blip_res - 1));
+ 
+ #if BLIP_BUFFER_FAST
+diff --git a/src/ss/cdb.cpp b/src/ss/cdb.cpp
+index 77ec99f..11480e4 100644
+--- a/src/ss/cdb.cpp
++++ b/src/ss/cdb.cpp
+@@ -1429,6 +1429,11 @@ static void DT_ReadIntoFIFO(void)
+ 
+ // Ratio between SH-2 clock and sound subsystem 68K clock (sound clock / 2)
+ // (needs to match the algorithm precision in sound.cpp, for proper CD-DA stream synch without having to get into more complicated designs)
++uint32 CDB_GetClockRatio(void)
++{
++ return CDB_ClockRatio;
++}
++
+ void CDB_SetClockRatio(uint32 ratio)
+ {
+  CDB_ClockRatio = ratio;
+diff --git a/src/ss/cdb.h b/src/ss/cdb.h
+index 19f0759..fb93db4 100644
+--- a/src/ss/cdb.h
++++ b/src/ss/cdb.h
+@@ -43,6 +43,7 @@ void CDB_ResetTS(void);
+ void CDB_GetCDDA(uint16* outbuf);	// writes to outbuf[0] and outbuf[1]
+ 
+ 
++uint32 CDB_GetClockRatio(void);
+ void CDB_SetClockRatio(uint32 ratio);
+ void CDB_ResetCD(void);
+ void CDB_SetCDActive(bool active);
+diff --git a/src/ss/smpc.cpp b/src/ss/smpc.cpp
+index b727c43..0aaf1cf 100644
+--- a/src/ss/smpc.cpp
++++ b/src/ss/smpc.cpp
+@@ -28,6 +28,7 @@
+ */
+ 
+ #include "ss.h"
++#include "../drivers/emucap_restore_bounds.h"
+ #include <mednafen/mednafen.h>
+ #include <mednafen/general.h>
+ #include <mednafen/Stream.h>
+@@ -732,6 +733,25 @@ void SMPC_ProcessSlaveOffOn(void)
+  }
+ }
+ 
++void SMPC_ValidateRestoredClocks(bool active, int32 divisor)
++{
++ if(!EmucapRestore::saturn_divisor(CurrentClockDivisor) ||
++    (PendingClockDivisor && !EmucapRestore::saturn_divisor(PendingClockDivisor)))
++  throw MDFN_Error(0, "Invalid Saturn clock divisor in save state");
++
++ // Before the first frame the ratios can be zero. StartFrame replaces all
++ // three before dispatch, but a resumed frame uses the serialized ratios.
++ if(active)
++ {
++  if(!EmucapRestore::saturn_divisor(divisor))
++   throw MDFN_Error(0, "Invalid Saturn frame divisor in save state");
++  const uint32 ratio = (1ULL << 32) * 11289600 * divisor / MasterClock;
++  if(CDB_GetClockRatio() != ratio || SOUND_GetClockRatio() != ratio ||
++     SMPC_ClockRatio != (1ULL << 32) * 4000000 * divisor / MasterClock)
++   throw MDFN_Error(0, "Invalid Saturn frame clock ratios in save state");
++ }
++}
++
+ int32 SMPC_StartFrame(EmulateSpecStruct* espec)
+ {
+  if(ResetPending)
+diff --git a/src/ss/smpc.h b/src/ss/smpc.h
+index 3ea7429..7392196 100644
+--- a/src/ss/smpc.h
++++ b/src/ss/smpc.h
+@@ -69,6 +69,7 @@ sscpu_timestamp_t SMPC_Update(sscpu_timestamp_t timestamp);
+ void SMPC_ResetTS(void);
+ 
+ void SMPC_ProcessSlaveOffOn(void);
++void SMPC_ValidateRestoredClocks(bool active, int32 divisor);
+ int32 SMPC_StartFrame(EmulateSpecStruct* espec);
+ void SMPC_EndFrame(EmulateSpecStruct* espec, sscpu_timestamp_t timestamp);
+ void SMPC_TransformInput(void);
+diff --git a/src/ss/sound.cpp b/src/ss/sound.cpp
+index b3e34d9..6cffb8c 100644
+--- a/src/ss/sound.cpp
++++ b/src/ss/sound.cpp
+@@ -364,6 +364,11 @@ static NO_INLINE void RunSCSP(void)
+ }
+ 
+ // Ratio between SH-2 clock and 68K clock (sound clock / 2)
++uint32 SOUND_GetClockRatio(void)
++{
++ return clock_ratio;
++}
++
+ void SOUND_SetClockRatio(uint32 ratio)
+ {
+  clock_ratio = ratio;
+diff --git a/src/ss/sound.h b/src/ss/sound.h
+index 1a4e583..2b661dd 100644
+--- a/src/ss/sound.h
++++ b/src/ss/sound.h
+@@ -34,6 +34,7 @@ void SOUND_Set68KActive(bool active);
+ void SOUND_Reset68K(void);
+ void SOUND_ResetSCSP(void);
+ 
++uint32 SOUND_GetClockRatio(void);
+ void SOUND_SetClockRatio(uint32 ratio); // Ratio between SH-2 clock and 68K clock (sound clock / 2)
+ sscpu_timestamp_t SOUND_Update(sscpu_timestamp_t timestamp);
+ void SOUND_AdjustTS(const int32 delta);
+diff --git a/src/ss/ss.cpp b/src/ss/ss.cpp
+index 54f4943..2acf818 100644
+--- a/src/ss/ss.cpp
++++ b/src/ss/ss.cpp
+@@ -2532,6 +2532,7 @@ static MDFN_COLD void StateAction(StateMem* sm, const unsigned load, const bool
+ 
+   if(DispatchCPU > 1)
+    throw MDFN_Error(0, "Invalid Saturn dispatch CPU");
++  SMPC_ValidateRestoredClocks(FrameActive, cur_clock_div);
+   ResumeDispatch = FrameActive;
+   CPU[0].PostStateLoad(load, RecordedNeedEmuICache, NeedEmuICache);
+   CPU[1].PostStateLoad(load, RecordedNeedEmuICache, NeedEmuICache);
+diff --git a/src/ss/vdp2_render.cpp b/src/ss/vdp2_render.cpp
+index 45a0eb0..9bf72b1 100644
+--- a/src/ss/vdp2_render.cpp
++++ b/src/ss/vdp2_render.cpp
+@@ -25,6 +25,7 @@
+ // Ignore T4-T7 in hires and 31KHz monitor mode.
+ 
+ #include "ss.h"
++#include "../drivers/emucap_restore_bounds.h"
+ #include <mednafen/mednafen.h>
+ #include <mednafen/Time.h>
+ #include <mednafen/MThreading.h>
+@@ -3403,8 +3404,16 @@ void VDP2REND_Kill(void)
+  }
+ }
+ 
++static void ValidateRestoredFrame(int32 width, int32 height)
++{
++ if(!EmucapRestore::saturn_frame(RestoredRect.x, RestoredRect.y, RestoredRect.w, RestoredRect.h,
++                                 RestoredInterlace, RestoredField, NextOutLine, VisibleLines, width, height))
++  throw MDFN_Error(0, "Invalid Saturn frame geometry in save state");
++}
++
+ void VDP2REND_ResumeFrame(EmulateSpecStruct* target)
+ {
++ ValidateRestoredFrame(target->surface->w, target->surface->h);
+  espec = target;
+  espec->DisplayRect = RestoredRect;
+  espec->InterlaceOn = RestoredInterlace;
+@@ -3549,7 +3558,13 @@ void VDP2REND_StateAction(StateMem* sm, const unsigned load, const bool data_onl
+   RestoredField = espec->InterlaceField;
+  }
+  if(load)
++ {
++  // Old frame-boundary saves do not carry the renderer snapshot.
+   NextOutLine = 0;
++  RestoredRect = {};
++  RestoredInterlace = false;
++  RestoredField = 0;
++ }
+  SFORMAT StateRegs[] =
+  {
+   SFVAR(NextOutLine),
+@@ -3605,6 +3620,7 @@ void VDP2REND_StateAction(StateMem* sm, const unsigned load, const bool data_onl
+ 
+  if(load)
+  {
++  ValidateRestoredFrame(704, VisibleLines * 2);
+   if(espec)
+    VDP2REND_ResumeFrame(espec);
+   memcpy(VRAM, vr, sizeof(VRAM));
+diff --git a/src/wswan/main.cpp b/src/wswan/main.cpp
+index 25b007d..93d3baf 100644
+--- a/src/wswan/main.cpp
++++ b/src/wswan/main.cpp
+@@ -19,6 +19,7 @@
+ */
+ 
+ #include "wswan.h"
++#include "../drivers/emucap_restore_bounds.h"
+ #include "../drivers/emucap_frame_call.h"
+ #include <mednafen/hash/md5.h>
+ #include <mednafen/hash/sha256.h>
+@@ -512,6 +513,8 @@ static void StateAction(StateMem *sm, const unsigned load, const bool data_only)
+  v30mz_StateAction(sm, load, data_only);
+  if(load)
+  {
++  if(!EmucapRestore::within(v30mz_timestamp, EmucapRestore::wswan_limit))
++   throw MDFN_Error(0, "Invalid WonderSwan frame clock in save state");
+   //printf("%d\n", v30mz_ICount);
+   if(v30mz_ICount > 256)
+    v30mz_ICount = 256;
+diff --git a/src/wswan/sound.cpp b/src/wswan/sound.cpp
+index a0c3aed..92335da 100644
+--- a/src/wswan/sound.cpp
++++ b/src/wswan/sound.cpp
+@@ -21,6 +21,7 @@
+ */
+ 
+ #include "wswan.h"
++#include "../drivers/emucap_restore_bounds.h"
+ #include "sound.h"
+ #include "../drivers/emucap_wswan_trace.h"
+ #include "v30mz.h"
+@@ -489,6 +490,8 @@ void WSwan_SoundStateAction(StateMem *sm, const unsigned load, const bool data_o
+ 
+  if(load)
+  {
++  if(last_ts > v30mz_timestamp)
++   throw MDFN_Error(0, "Invalid WonderSwan sound clock in save state");
+   if(sweep_8192_divider < 1)
+    sweep_8192_divider = 1;
+ 

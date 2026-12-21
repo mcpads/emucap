@@ -138,6 +138,35 @@ fn log_artifact_computes_sha256_and_relpath() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn log_artifact_from_file_hashes_the_authorized_handle_after_path_replacement() {
+    use sha2::Digest as _;
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("ledger");
+    let gen = FixedGen(std::cell::Cell::new(0));
+    let run = ops::create_run(&root, &gen, "t", "sha-a", None, None, vec![], None).unwrap();
+    let artifact = dir.path().join("artifact.bin");
+    let moved = dir.path().join("authorized.bin");
+    std::fs::write(&artifact, b"authorized").unwrap();
+    let file = std::fs::File::open(&artifact).unwrap();
+    std::fs::rename(&artifact, &moved).unwrap();
+    std::fs::write(&artifact, b"replacement").unwrap();
+
+    ops::log_artifact_from_file(
+        &root, "sha-a", &run.id, &gen, "evidence", &artifact, file, None,
+    )
+    .unwrap();
+
+    let back = store::load_run(&root, "sha-a", &run.id).unwrap();
+    assert_eq!(back.artifacts.len(), 1);
+    assert_eq!(
+        back.artifacts[0].sha256,
+        hex::encode(sha2::Sha256::digest(b"authorized"))
+    );
+}
+
 #[test]
 fn log_artifact_missing_file_errors() {
     let dir = TempDir::new().unwrap();

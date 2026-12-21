@@ -10,18 +10,40 @@ pub(super) struct DeadlineStream {
 }
 
 impl DeadlineStream {
+    // Retry below Tungstenite, where an interrupted operation has transferred
+    // no bytes. Neither the WebSocket request nor the poll interval restarts.
+    fn socket_io<T>(
+        &mut self,
+        mut attempt: impl FnMut(&mut TcpStream, Duration) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let start = Instant::now();
+        let budget = self.remaining()?;
+        let mut remaining = budget;
+        while !remaining.is_zero() {
+            match attempt(&mut self.stream, remaining) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    remaining = budget.saturating_sub(start.elapsed());
+                }
+                result => return result,
+            }
+        }
+        Err(deadline_expired())
+    }
+
     pub fn remaining(&self) -> io::Result<Duration> {
         match self.deadline {
             Some(deadline) => deadline
                 .checked_duration_since(Instant::now())
                 .filter(|remaining| !remaining.is_zero())
                 .map(|remaining| remaining.min(self.poll_timeout))
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::TimedOut, "PPSSPP exchange deadline expired")
-                }),
+                .ok_or_else(deadline_expired),
             None => Ok(self.poll_timeout),
         }
     }
+}
+
+fn deadline_expired() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "PPSSPP exchange deadline expired")
 }
 
 impl std::ops::Deref for DeadlineStream {
@@ -33,22 +55,31 @@ impl std::ops::Deref for DeadlineStream {
 
 impl Read for DeadlineStream {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let remaining = self.remaining()?;
-        #[cfg(windows)]
-        crate::windows_socket::wait_readable(&self.stream, remaining, "PPSSPP")?;
-        #[cfg(not(windows))]
-        self.stream.set_read_timeout(Some(remaining))?;
-        self.stream.read(buffer)
+        self.socket_io(|stream, remaining| {
+            #[cfg(windows)]
+            crate::windows_socket::wait_readable(stream, remaining, "PPSSPP")?;
+            #[cfg(not(windows))]
+            stream.set_read_timeout(Some(remaining))?;
+            stream.read(buffer)
+        })
     }
 }
 
 impl Write for DeadlineStream {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.stream.set_write_timeout(Some(self.remaining()?))?;
-        self.stream.write(buffer)
+        self.socket_io(|stream, remaining| {
+            stream.set_write_timeout(Some(remaining))?;
+            stream.write(buffer)
+        })
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.stream.set_write_timeout(Some(self.remaining()?))?;
-        self.stream.flush()
+        self.socket_io(|stream, remaining| {
+            stream.set_write_timeout(Some(remaining))?;
+            stream.flush()
+        })
     }
 }
+
+#[cfg(test)]
+#[path = "transport_stream_tests.rs"]
+mod tests;

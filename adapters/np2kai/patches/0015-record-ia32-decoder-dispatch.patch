@@ -1,0 +1,613 @@
+diff --git a/i386c/ia32/cpu.c b/i386c/ia32/cpu.c
+index 54ed8c0..f1311c0 100644
+--- a/i386c/ia32/cpu.c
++++ b/i386c/ia32/cpu.c
+@@ -76,18 +76,22 @@ int cpu_debug_rep_cont = 0;
+ CPU_REGS cpu_debug_rep_regs;
+ #endif
+ 
+-void
+-exec_1step(void)
++static void
++exec_1step_decode(void)
+ {
+ 	int prefix;
+ 	UINT32 op;
+ 
+ #if defined(__LIBRETRO__)
++	emucap_record_end_decode(0, UINT32_MAX);
+ 	if (emucap_debug_instruction())
+ 		return;
+ #endif
+ 	CPU_PREV_EIP = CPU_EIP;
+ 	CPU_STATSAVE.cpu_inst = CPU_STATSAVE.cpu_inst_default;
++#if defined(SUPPORT_EMUCAP_DEBUG)
++        emucap_record_begin_decode();
++#endif
+ 
+ #if defined(ENABLE_TRAP)
+ 	steptrap(CPU_CS, CPU_EIP);
+@@ -143,6 +147,9 @@ exec_1step(void)
+ 
+ 		/* prefix */
+ 		if (insttable_info[op] & INST_PREFIX) {
++#if defined(SUPPORT_EMUCAP_DEBUG)
++            emucap_record_prefix();
++#endif
+ 			(*insttable_1byte[0][op])();
+ 			continue;
+ 		}
+@@ -162,7 +169,10 @@ exec_1step(void)
+ 	ctx_index = (ctx_index + 1) % NELEMENTS(ctx);
+ #endif
+ 	
+-	/* normal / rep, but not use */
++	#if defined(SUPPORT_EMUCAP_DEBUG)
++        emucap_record_opcode(op, insttable_info[op] & INST_STRING);
++#endif
++        /* normal / rep, but not use */
+ 	if (!(insttable_info[op] & INST_STRING) || !CPU_INST_REPUSE) {
+ #if defined(DEBUG)
+ 		cpu_debug_rep_cont = 0;
+@@ -280,6 +290,15 @@ exec_1step(void)
+ 	}
+ }
+ 
++void
++exec_1step(void)
++{
++    exec_1step_decode();
++#if defined(SUPPORT_EMUCAP_DEBUG)
++    emucap_record_end_decode(0, UINT32_MAX);
++#endif
++}
++
+ void
+ exec_allstep(void)
+ {
+@@ -290,12 +309,16 @@ exec_allstep(void)
+ 	do {
+ 
+ #if defined(__LIBRETRO__)
+-		if (emucap_debug_instruction())
++		emucap_record_end_decode(0, UINT32_MAX);
++	if (emucap_debug_instruction())
+ 			return;
+ #endif
+ 
+ 		CPU_PREV_EIP = CPU_EIP;
+ 		CPU_STATSAVE.cpu_inst = CPU_STATSAVE.cpu_inst_default;
++#if defined(SUPPORT_EMUCAP_DEBUG)
++        emucap_record_begin_decode();
++#endif
+ 
+ #if defined(ENABLE_TRAP)
+ 		steptrap(CPU_CS, CPU_EIP);
+@@ -348,6 +371,7 @@ exec_allstep(void)
+ 			if ((CPU_EIP + 1) & CPU_PAGE_MASK)
+ 			{
+ 				op = cpu_opcodefetch(CPU_EIP);
++				NP2_CONSUMED(op, 1, 1);
+ #if defined(USE_CPU_EIPMASK)
+ 				CPU_EIP = (CPU_EIP + 1) & CPU_EIPMASK;
+ #else
+@@ -373,7 +397,10 @@ exec_allstep(void)
+ 
+ 			/* prefix */
+ 			if (insttable_info[op] & INST_PREFIX)
+-			{
++            {
++#if defined(SUPPORT_EMUCAP_DEBUG)
++                emucap_record_prefix();
++#endif
+ #if defined(USE_CPU_INLINEINST)
+ 				// インライン命令群　関数テーブルよりも呼び出しが高速だが、多く置きすぎるとifが増えて逆に遅くなる。なので呼び出し頻度が高い物を優先して配置
+ 				if (!(op & 0x26)) {
+@@ -436,7 +463,10 @@ exec_allstep(void)
+ 		ctx_index = (ctx_index + 1) % NELEMENTS(ctx);
+ #endif
+ 	
+-		/* normal / rep, but not use */
++		#if defined(SUPPORT_EMUCAP_DEBUG)
++        emucap_record_opcode(op, insttable_info[op] & INST_STRING);
++#endif
++        /* normal / rep, but not use */
+ #if defined(USE_CPU_INLINEINST)
+ 		if (CPU_INST_OP32)
+ 		{
+@@ -646,4 +676,7 @@ exec_allstep(void)
+ 	    && !emucap_np2_stop_requested()
+ #endif
+ 	);
++#if defined(SUPPORT_EMUCAP_DEBUG)
++	emucap_record_end_decode(0, UINT32_MAX);
++#endif
+ }
+diff --git a/i386c/ia32/exception.c b/i386c/ia32/exception.c
+index 938e8ff..383d4e8 100644
+--- a/i386c/ia32/exception.c
++++ b/i386c/ia32/exception.c
+@@ -69,6 +69,9 @@ exception(int num, int error_code)
+ 	extern CPU_REGS cpu_debug_rep_regs;
+ #endif
+ 	int errorp = 0;
++#if defined(SUPPORT_EMUCAP_DEBUG)
++    emucap_record_end_decode(2, (unsigned)num);
++#endif
+ 
+ 	__ASSERT((unsigned int)num < EXCEPTION_NUM);
+ 
+@@ -229,6 +232,9 @@ interrupt(int num, int intrtype, int errorp, int error_code)
+ 	UINT32 new_ip;
+ 	UINT16 new_cs;
+ 	int exc_errcode;
++#if defined(SUPPORT_EMUCAP_DEBUG)
++    emucap_record_interrupt();
++#endif
+ 
+ 	VERBOSE(("interrupt: num = 0x%02x, intrtype = %s, errorp = %s, error_code = %08x", num, (intrtype == INTR_TYPE_EXTINTR) ? "external" : (intrtype == INTR_TYPE_EXCEPTION ? "exception" : "softint"), errorp ? "on" : "off", error_code));
+ 
+diff --git a/i386c/ia32/ia32.mcr b/i386c/ia32/ia32.mcr
+index 6293fa2..180610d 100644
+--- a/i386c/ia32/ia32.mcr
++++ b/i386c/ia32/ia32.mcr
+@@ -126,9 +126,15 @@ do { \
+ } while (/*CONSTCOND*/ 0)
+ #endif
+ 
++#if defined(SUPPORT_EMUCAP_DEBUG)
++#define NP2_CONSUMED(value, width, observed) emucap_record_bytes((UINT32)(value), (width), (observed))
++#else
++#define NP2_CONSUMED(value, width, observed) ((void)0)
++#endif
+ #define	GET_PCBYTE(v) \
+ do { \
+ 	(v) = cpu_codefetch(CPU_EIP); \
++	NP2_CONSUMED(v, 1, 1); \
+ 	_ADD_EIP(1); \
+ } while (/*CONSTCOND*/ 0)
+ 
+@@ -140,6 +146,7 @@ do { \
+ 	} else { \
+ 		(v) = cpu_codefetch(CPU_EIP); \
+ 	} \
++	NP2_CONSUMED(v, 1, 1); \
+ 	_ADD_EIP(1); \
+ } while (/*CONSTCOND*/ 0)
+ #else
+@@ -149,30 +156,35 @@ do { \
+ #define	GET_PCBYTES(v) \
+ do { \
+ 	(v) = __CBW(cpu_codefetch(CPU_EIP)); \
++	NP2_CONSUMED(v, 1, 1); \
+ 	_ADD_EIP(1); \
+ } while (/*CONSTCOND*/ 0)
+ 
+ #define	GET_PCBYTESD(v) \
+ do { \
+ 	(v) = __CBD(cpu_codefetch(CPU_EIP)); \
++	NP2_CONSUMED(v, 1, 1); \
+ 	_ADD_EIP(1); \
+ } while (/*CONSTCOND*/ 0)
+ 
+ #define	GET_PCWORD(v) \
+ do { \
+ 	(v) = cpu_codefetch_w(CPU_EIP); \
++	NP2_CONSUMED(v, 2, 1); \
+ 	_ADD_EIP(2); \
+ } while (/*CONSTCOND*/ 0)
+ 
+ #define	GET_PCWORDS(v) \
+ do { \
+ 	(v) = __CWDE(cpu_codefetch_w(CPU_EIP)); \
++	NP2_CONSUMED(v, 2, 1); \
+ 	_ADD_EIP(2); \
+ } while (/*CONSTCOND*/ 0)
+ 
+ #define	GET_PCDWORD(v) \
+ do { \
+ 	(v) = cpu_codefetch_d(CPU_EIP); \
++	NP2_CONSUMED(v, 4, 1); \
+ 	_ADD_EIP(4); \
+ } while (/*CONSTCOND*/ 0)
+ 
+@@ -959,6 +971,7 @@ do { \
+ #define	JMPNOP(clock, d) \
+ do { \
+ 	CPU_WORKCLOCK(clock); \
++	NP2_CONSUMED(0, (d), 0); \
+ 	_ADD_EIP((d)); \
+ } while (/*CONSTCOND*/ 0)
+ 
+diff --git a/io/upd4990.c b/io/upd4990.c
+old mode 100755
+new mode 100644
+index 007c795..f3399e1
+--- a/io/upd4990.c
++++ b/io/upd4990.c
+@@ -96,6 +96,8 @@ static void IOOUTCALL upd4990_o20(UINT port, REG8 dat) {
+ 
+ #ifdef SUPPORT_HRTIMER
+ 
++static int hrtimer_restored;
++void upd4990_preserve_restored_timer(void) { hrtimer_restored = 1; }
+ static void upd4990_hrtimer_setinterval(int absolute);
+ 
+ void upd4990_hrtimer_proc(NEVENTITEM item) {
+@@ -216,6 +218,7 @@ void uPD4990_reset(const NP2CFG *pConfig) {
+ 	ZeroMemory(&uPD4990, sizeof(uPD4990));
+ 	
+ #if defined(SUPPORT_HRTIMER)
++	hrtimer_restored = 0;
+ 	upd4990_hrtimer_start();
+ #endif
+ 
+@@ -231,6 +234,12 @@ void uPD4990_bind(void) {
+ 	iocore_attachout(0x0128, upd4990_o128);
+ 	iocore_attachinp(0x0128, upd4990_i128);
+ 
++	/* The state loader has already reinstated this timer and its scheduler
++	 * deadline. Rebinding its ports must also preserve the disabled state. */
++	if (hrtimer_restored) {
++		hrtimer_restored = 0;
++		return;
++	}
+ 	uPD4990HRT.hrtimerdiv = 32;
+ 	uPD4990HRT.hrtimerclock = pccore.baseclock/uPD4990HRT.hrtimerdiv;
+ 	upd4990_hrtimer_setinterval(1);
+diff --git a/io/upd4990.h b/io/upd4990.h
+old mode 100755
+new mode 100644
+index 3071de8..fe18a74
+--- a/io/upd4990.h
++++ b/io/upd4990.h
+@@ -38,6 +38,9 @@ void upd4990_hrtimer_count(void);
+ 
+ void uPD4990_reset(const NP2CFG *pConfig);
+ void uPD4990_bind(void);
++#if defined(SUPPORT_HRTIMER)
++void upd4990_preserve_restored_timer(void);
++#endif
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/sdl/libretro/emucap_debug.c b/sdl/libretro/emucap_debug.c
+index 419234b..7249e66 100644
+--- a/sdl/libretro/emucap_debug.c
++++ b/sdl/libretro/emucap_debug.c
+@@ -2,6 +2,7 @@
+ 
+ #include <limits.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ #include <compiler.h>
+@@ -39,12 +40,18 @@ static int trace_enabled, stop_requested, suppress_memory, suppress_exec_once;
+ static uint64_t work_clock, clock_epoch = 1;
+ static int clock_valid = 1;
+ 
++#include "emucap_record.inc"
++
+ void emucap_debug_charge_cpu(int32_t cycles) {
+   if (cycles < 0 || UINT64_MAX - work_clock < (uint64_t)cycles) clock_valid = 0;
+   else work_clock += (uint64_t)cycles;
+ }
+ 
+ void emucap_debug_clock_new_epoch(void) {
++  emucap_record_end_decode(3, UINT32_MAX);
++  emucap_record_interrupt();
++  rc_at_fence = 0;
++  if (rc_limit) rc_lost = 1;
+   clock_valid = clock_epoch != UINT64_MAX;
+   if (clock_valid) ++clock_epoch;
+   work_clock = 0;
+@@ -100,8 +107,10 @@ static void push_event(const struct emucap_np2_breakpoint *bp, uint32_t address,
+   slot = (event_head + event_count) % EMUCAP_EVENT_CAPACITY;
+   events[slot] = event;
+   event_count++;
+-  if (bp->pause_on_hit)
++  if (bp->pause_on_hit) {
++    rc_invalidate();
+     stop_requested = 1;
++  }
+ }
+ 
+ static void push_trace(void) {
+@@ -195,6 +204,7 @@ int emucap_np2_write_memory(uint32_t address, const uint8_t *input, size_t lengt
+   if (!input || length == 0 || address >= EMUCAP_MEMORY_LIMIT ||
+       length > EMUCAP_MEMORY_LIMIT - address)
+     return 0;
++  rc_invalidate();
+   suppress_memory++;
+   for (index = 0; index < length; index++)
+     memp_write8(address + (uint32_t)index, input[index]);
+@@ -368,6 +378,7 @@ void emucap_debug_memory(uint32_t address, uint32_t size, uint32_t value, int wr
+   size_t index;
+   uint32_t end;
+   uint32_t pc = CPU_STAT_CS_BASE + CPU_EIP;
++  if (write && !rc_decode) emucap_record_interrupt();
+   if (suppress_memory || size == 0) return;
+   end = address + size - 1;
+   if (end < address) end = UINT32_MAX;
+@@ -392,6 +403,7 @@ void emucap_debug_memory(uint32_t address, uint32_t size, uint32_t value, int wr
+ 
+ int emucap_np2_change_hdd(const char *path) {
+   if (!path || !path[0] || strlen(path) >= MAX_PATH) return 0;
++  rc_invalidate();
+   diskdrv_setsxsi(0, path);
+   diskdrv_hddbind();
+   return strcmp(diskdrv_getsxsi(0), path) == 0;
+diff --git a/sdl/libretro/emucap_debug.h b/sdl/libretro/emucap_debug.h
+index a93345b..819b241 100644
+--- a/sdl/libretro/emucap_debug.h
++++ b/sdl/libretro/emucap_debug.h
+@@ -102,6 +102,21 @@ EMUCAP_NP2_API void emucap_np2_reset_event(void);
+ EMUCAP_NP2_API int emucap_np2_change_hdd(const char *path);
+ EMUCAP_NP2_API const char *emucap_np2_current_hdd(void);
+ 
++EMUCAP_NP2_API int emucap_np2_record_version(void);
++EMUCAP_NP2_API int emucap_np2_record_position(uint64_t *fields, uint32_t n);
++EMUCAP_NP2_API int emucap_np2_record_start(uint64_t frame, uint32_t limit, uint64_t *fields, uint32_t n);
++EMUCAP_NP2_API int emucap_np2_record_finish(uint64_t *fields, uint32_t n);
++EMUCAP_NP2_API int emucap_np2_record_part(uint32_t offset, uint32_t count, uint8_t *output, uint32_t capacity);
++EMUCAP_NP2_API int emucap_np2_record_clear(void);
++void emucap_record_begin_decode(void);
++void emucap_record_end_decode(unsigned outcome, unsigned vector);
++void emucap_record_bytes(uint32_t value, unsigned width, int consumed);
++void emucap_record_opcode(unsigned op, int string_op);
++void emucap_record_prefix(void);
++void emucap_record_interrupt(void);
++void emucap_record_run_begin(void);
++void emucap_record_run_end(int emulated);
++void emucap_record_init(void);
+ void emucap_debug_charge_cpu(int32_t cycles);
+ void emucap_debug_clock_new_epoch(void);
+ int emucap_debug_instruction(void);
+diff --git a/sdl/libretro/emucap_record.inc b/sdl/libretro/emucap_record.inc
+new file mode 100644
+index 0000000..b44d135
+--- /dev/null
++++ b/sdl/libretro/emucap_record.inc
+@@ -0,0 +1,178 @@
++/* The libretro frontend serializes all core entry points. Rows contain
++ * actual decoder reads, including prefetched ModRM, and explicit skip holes. */
++#define RC_ROW_BYTES 200u
++#define RC_BLOCK 256u
++#define RC_MAX 400000u
++enum { R_EIP, R_PC, R_FLAGS, R_CR0, R_CR2, R_CR3, R_CR4, R_EAX, R_ECX,
++  R_EDX, R_EBX, R_ESP, R_EBP, R_ESI, R_EDI, R_CS, R_SS, R_DS, R_ES, R_FS, R_GS,
++  R_CSBASE, R_SSBASE, R_DSBASE, R_ESBASE, R_FSBASE, R_GSBASE, R_DEFOP, R_DEFAS,
++  R_OP, R_AS, R_CPL, R_REP, R_PREFIX, R_LENGTH, R_OUTCOME, R_EXCEPTION, R_ITERATIONS,
++  R_RESUME, R_MASK, R_WORDS };
++typedef char emucap_rc_check_size[(16 + 4*R_WORDS + 24 == RC_ROW_BYTES) ? 1 : -1];
++struct rc_instruction {
++  uint64_t tick;
++  uint32_t fields[R_WORDS];
++  uint8_t bytes[24];
++};
++static struct rc_instruction rc_now, rc_yield;
++static uint8_t *rc_blocks[(RC_MAX+RC_BLOCK-1)/RC_BLOCK];
++static uint64_t rc_frame, rc_next, rc_open[4], rc_fence[4];
++static uint32_t rc_size, rc_limit;
++static int rc_at_fence, rc_lost, rc_closed, rc_decode, rc_read, rc_was_halt, rc_wait, rc_string, rc_has_yield;
++
++static void rc_invalidate(void) {
++  rc_at_fence = rc_has_yield = 0;
++  if (rc_limit) rc_lost = 1;
++}
++
++static void rc_put32(uint8_t **p, uint32_t x) {
++  for (unsigned i=0; i<4; ++i, x >>= 8) *(*p)++ = (uint8_t)x;
++}
++static void rc_put64(uint8_t **p, uint64_t x) {
++  rc_put32(p, (uint32_t)x); rc_put32(p, (uint32_t)(x>>32));
++}
++
++void emucap_record_begin_decode(void) {
++  rc_at_fence = 0;
++  rc_decode = 1; rc_read = rc_wait = rc_string = 0;
++  rc_was_halt = CPU_STAT_HLT;
++  if (!rc_limit || rc_closed || rc_lost) return;
++  memset(&rc_now, 0, sizeof(rc_now));
++  uint32_t *v = rc_now.fields;
++  rc_now.tick = work_clock;
++  v[R_EIP] = CPU_EIP; v[R_PC] = CS_BASE + CPU_EIP; v[R_FLAGS] = CPU_EFLAG;
++  v[R_CR0] = CPU_CR0; v[R_CR2] = CPU_CR2; v[R_CR3] = CPU_CR3; v[R_CR4] = CPU_CR4;
++  v[R_EAX] = CPU_EAX; v[R_ECX] = CPU_ECX; v[R_EDX] = CPU_EDX; v[R_EBX] = CPU_EBX;
++  v[R_ESP] = CPU_ESP; v[R_EBP] = CPU_EBP; v[R_ESI] = CPU_ESI; v[R_EDI] = CPU_EDI;
++  v[R_CS] = CPU_CS; v[R_SS] = CPU_SS; v[R_DS] = CPU_DS; v[R_ES] = CPU_ES; v[R_FS] = CPU_FS; v[R_GS] = CPU_GS;
++  v[R_CSBASE] = CS_BASE; v[R_SSBASE] = SS_BASE; v[R_DSBASE] = DS_BASE; v[R_ESBASE] = ES_BASE; v[R_FSBASE] = FS_BASE; v[R_GSBASE] = GS_BASE;
++  v[R_DEFOP] = v[R_OP] = CPU_STATSAVE.cpu_inst_default.op_32 ? 32 : 16;
++  v[R_DEFAS] = v[R_AS] = CPU_STATSAVE.cpu_inst_default.as_32 ? 32 : 16;
++  v[R_CPL] = CPU_STAT_CPL; v[R_EXCEPTION] = UINT32_MAX;
++}
++
++void emucap_record_bytes(uint32_t value, unsigned width, int consumed) {
++  if (!rc_decode) return;
++  if (consumed) rc_read = 1;
++  if (!rc_limit || rc_closed || rc_lost) return;
++  uint32_t *v = rc_now.fields;
++  if (width > 24 - v[R_LENGTH]) { rc_lost = 1; return; }
++  for (unsigned i=0; i<width; ++i, value >>= 8) {
++    unsigned at = v[R_LENGTH]++;
++    if (consumed) {
++      rc_now.bytes[at] = (uint8_t)value;
++      v[R_MASK] |= UINT32_C(1) << at;
++    }
++  }
++}
++
++void emucap_record_prefix(void) {
++  if (rc_limit && !rc_closed && !rc_lost) ++rc_now.fields[R_PREFIX];
++}
++
++void emucap_record_opcode(unsigned op, int string_op) {
++  rc_wait = rc_was_halt && op == 0xf4;
++  rc_string = string_op && CPU_INST_REPUSE;
++  if (!rc_limit || rc_closed || rc_lost) return;
++  rc_now.fields[R_OP] = CPU_INST_OP32 ? 32 : 16;
++  rc_now.fields[R_AS] = CPU_INST_AS32 ? 32 : 16;
++  rc_now.fields[R_REP] = CPU_INST_REPUSE;
++}
++
++void emucap_record_interrupt(void) { rc_has_yield = 0; }
++
++void emucap_record_end_decode(unsigned outcome, unsigned vector) {
++  if (!rc_decode) return;
++  rc_decode = 0;
++  if (!rc_read || rc_wait) { rc_has_yield = 0; return; }
++  uint64_t ordinal = rc_next++;
++  if (!rc_limit || rc_closed || rc_lost) return;
++  uint32_t *v = rc_now.fields;
++  if (!clock_valid || rc_open[1] != clock_epoch || rc_size >= rc_limit) { rc_lost = 1; return; }
++  if (outcome == 2) {
++    v[R_OP] = CPU_INST_OP32 ? 32 : 16; v[R_AS] = CPU_INST_AS32 ? 32 : 16;
++    v[R_REP] = CPU_INST_REPUSE;
++  }
++  if (rc_string) {
++    uint32_t mask = v[R_AS] == 16 ? 0xffffu : UINT32_MAX;
++    v[R_ITERATIONS] = ((v[R_ECX] & mask) - (CPU_ECX & mask)) & mask;
++    if (!outcome && (CPU_ECX & mask) && CPU_EIP == v[R_EIP] && CPU_REMCLOCK <= 0) outcome = 1;
++    if (rc_has_yield && !memcmp(rc_yield.fields+R_EIP,v+R_EIP,2*sizeof(uint32_t)) &&
++        !memcmp(rc_yield.fields+R_CR0,v+R_CR0,4*sizeof(uint32_t)) &&
++        !memcmp(rc_yield.fields+R_CS,v+R_CS,(R_LENGTH-R_CS+1)*sizeof(uint32_t)) &&
++        rc_yield.fields[R_MASK] == v[R_MASK] && !memcmp(rc_yield.bytes,rc_now.bytes,v[R_LENGTH])) v[R_RESUME] = 1;
++  }
++  v[R_OUTCOME] = outcome;
++  v[R_EXCEPTION] = vector;
++  /* Only ordinary low RAM has a stable backing independent of paging and banking. */
++  rc_has_yield = outcome == 1 && !(v[R_CR0] & 0x80000000u) &&
++      v[R_PC] < 0xa0000 && v[R_LENGTH] <= 0xa0000 - v[R_PC];
++  if (rc_has_yield) rc_yield = rc_now;
++  unsigned block = rc_size / RC_BLOCK, i = rc_size % RC_BLOCK;
++  if (!i) {
++    rc_blocks[block] = (uint8_t*)malloc(RC_ROW_BYTES * RC_BLOCK);
++    if (!rc_blocks[block]) { rc_lost = 1; return; }
++  }
++  uint8_t *p = rc_blocks[block] + i * RC_ROW_BYTES;
++  rc_put64(&p, ordinal); rc_put64(&p, rc_now.tick);
++  for (unsigned field=0; field<R_WORDS; ++field) rc_put32(&p, v[field]);
++  memcpy(p, rc_now.bytes, sizeof(rc_now.bytes));
++  ++rc_size;
++}
++
++void emucap_record_run_begin(void) { rc_at_fence = 0; rc_has_yield = 0; }
++
++void emucap_record_run_end(int emulated) {
++  /* A debugger break may still emit a framebuffer callback; it does not
++   * complete the managed frame counter. Menu-only video is not guest progress. */
++  emucap_record_end_decode(0, UINT32_MAX);
++  if (stop_requested) { if (rc_limit) rc_lost = 1; return; }
++  ++rc_frame;
++  if (!emulated || !clock_valid || (CPU_TYPE & CPUTYPE_V30)) { if (rc_limit) rc_lost = 1; return; }
++  rc_fence[0] = rc_frame; rc_fence[1] = clock_epoch; rc_fence[2] = rc_next; rc_fence[3] = work_clock;
++  rc_at_fence = 1;
++  if (rc_limit) {
++    rc_closed = 1;
++    if (rc_fence[0] != rc_open[0]+1 || rc_fence[1] != rc_open[1] ||
++        rc_fence[2]-rc_open[2] != rc_size) rc_lost = 1;
++  }
++}
++EMUCAP_NP2_API int emucap_np2_record_version(void) { return (CPU_TYPE & CPUTYPE_V30) ? 0 : 1; }
++EMUCAP_NP2_API int emucap_np2_record_position(uint64_t *p, uint32_t n) {
++  if (!p || n != 4) return -1;
++  if (!rc_at_fence || !clock_valid || (CPU_TYPE & CPUTYPE_V30) ||
++      rc_fence[1] != clock_epoch || rc_fence[2] != rc_next || rc_fence[3] != work_clock) return 0;
++  memcpy(p, rc_fence, sizeof(rc_fence)); return 1;
++}
++EMUCAP_NP2_API int emucap_np2_record_start(uint64_t frame, uint32_t limit, uint64_t *p, uint32_t n) {
++  if (!limit || limit > RC_MAX) return -1;
++  int rc = emucap_np2_record_position(p,n);
++  if (rc != 1) return rc;
++  if (rc_limit || frame != p[0]) return 0;
++  memcpy(rc_open,p,sizeof(rc_open)); rc_limit = limit; return 1;
++}
++EMUCAP_NP2_API int emucap_np2_record_finish(uint64_t *p, uint32_t n) {
++  if (!p || n != 5) return -1;
++  if (!rc_limit || rc_lost) return -2;
++  int rc = emucap_np2_record_position(p,4);
++  if (rc != 1) return rc;
++  if (!rc_closed) return -2;
++  p[4] = rc_size; return 1;
++}
++EMUCAP_NP2_API int emucap_np2_record_part(uint32_t offset, uint32_t count, uint8_t *out, uint32_t bytes) {
++  if (!out || !count || count > RC_BLOCK || bytes < count*RC_ROW_BYTES) return -1;
++  if (!rc_limit || !rc_closed || rc_lost) return -2;
++  if (!rc_at_fence) return 0;
++  if (offset > rc_size || count > rc_size-offset) return -1;
++  for (uint32_t i=offset; i<offset+count; ++i, out+=RC_ROW_BYTES)
++    memcpy(out,rc_blocks[i/RC_BLOCK]+(i%RC_BLOCK)*RC_ROW_BYTES,RC_ROW_BYTES);
++  return (int)count;
++}
++EMUCAP_NP2_API int emucap_np2_record_clear(void) {
++  for (unsigned i=0; i<(rc_size+RC_BLOCK-1)/RC_BLOCK; ++i) { free(rc_blocks[i]); rc_blocks[i] = NULL; }
++  rc_size = rc_limit = 0; rc_lost = rc_closed = rc_has_yield = 0; return 1;
++}
++
++void emucap_record_init(void) {
++  emucap_np2_record_clear(); rc_frame = rc_next = 0; rc_at_fence = rc_decode = 0;
++}
+diff --git a/sdl/libretro/libretro.c b/sdl/libretro/libretro.c
+index 95c0198..a61a6a0 100644
+--- a/sdl/libretro/libretro.c
++++ b/sdl/libretro/libretro.c
+@@ -1653,6 +1653,7 @@ void retro_get_system_av_info(struct retro_system_av_info *info)
+ 
+ void retro_init (void)
+ {
++   emucap_record_init();
+    enum retro_pixel_format rgb;
+ 
+    scrnmng_initialize();
+@@ -1704,6 +1705,7 @@ void retro_init (void)
+ 
+ void retro_deinit(void)
+ {
++   emucap_np2_record_clear();
+    np2_end();
+ }
+ 
+@@ -1724,6 +1726,7 @@ static int firstcall=1;
+ 
+ void retro_run (void)
+ {
++   emucap_record_run_begin();
+    if(firstcall)
+    {
+       pre_main(RPATH);
+@@ -1761,7 +1764,8 @@ void retro_run (void)
+ 
+    updateInput();
+ 
+-   if (menuvram != NULL){
++   int guest_frame = menuvram == NULL;
++   if (!guest_frame){
+       scrnmng_update();
+       draw_cross(lastx,lasty);
+    }
+@@ -1779,6 +1783,7 @@ void retro_run (void)
+ 
+     if (retro_midi_interface && retro_midi_interface->output_enabled())
+         retro_midi_interface->flush();
++   emucap_record_run_end(guest_frame);
+ }
+ 
+ void retro_cheat_reset(void)
+diff --git a/statsave.c b/statsave.c
+old mode 100755
+new mode 100644
+index d5e89f7..524b117
+--- a/statsave.c
++++ b/statsave.c
+@@ -1857,6 +1857,10 @@ int statsave_load_d(void) {
+       switch (tbl->type & STATFLAG_MASK) {
+       case STATFLAG_BIN:
+         ret |= flagload_common(&sffh->sfh, tbl);
++#if defined(SUPPORT_HRTIMER)
++        if (tbl->arg1 == &uPD4990HRT && ret != STATFLAG_FAILURE)
++          upd4990_preserve_restored_timer();
++#endif
+         break;
+ 
+       case STATFLAG_TERM:

@@ -1,0 +1,93 @@
+diff --git a/UI/UI.csproj b/UI/UI.csproj
+--- a/UI/UI.csproj
++++ b/UI/UI.csproj
+@@ -1,7 +1,7 @@
+ ﻿<Project Sdk="Microsoft.NET.Sdk">
+   <PropertyGroup>
+     <OutputType>WinExe</OutputType>
+-    <TargetFramework>net8.0</TargetFramework>
++    <TargetFramework>net10.0</TargetFramework>
+     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+     <Nullable>enable</Nullable>
+     <GenerateEmbeddedFilesManifest>true</GenerateEmbeddedFilesManifest>
+@@ -30,12 +30,22 @@
+ 		<AvaloniaNameGeneratorIsEnabled>false</AvaloniaNameGeneratorIsEnabled>
+ 		<AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+ 		<TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+-		<CheckEolTargetFramework>false</CheckEolTargetFramework>
+ 		<SelfContained>false</SelfContained>
+ 	</PropertyGroup>
+-	<PropertyGroup Condition="'$(TargetFramework)'!='net6.0'">
+-		<IsAotCompatible>true</IsAotCompatible>
+-	</PropertyGroup>
++	<!-- The launcher verifies Mesen.dll and its embedded native core. The UI also
++	     reflects over configuration objects and needs all their properties. -->
++	<Target Name="RequireManagedHost" BeforeTargets="PrepareForBuild">
++		<Error Condition="'$(PublishAot)' == 'true' Or '$(PublishTrimmed)' == 'true' Or '$(PublishSingleFile)' == 'true'"
++		       Text="emucap requires an untrimmed Mesen.dll alongside the apphost." />
++	</Target>
++	<Target Name="CopyRuntimeNotices" AfterTargets="Publish" Condition="'$(SelfContained)' == 'true'">
++		<ItemGroup>
++			<_NetRuntime Include="@(ResolvedRuntimePack)" Condition="'%(ResolvedRuntimePack.FrameworkName)' == 'Microsoft.NETCore.App'" />
++		</ItemGroup>
++		<Error Condition="'@(_NetRuntime->Count())' != '1'" Text="Expected one .NET runtime pack" />
++		<Copy SourceFiles="@(_NetRuntime->'%(PackageDirectory)/LICENSE.TXT')" DestinationFiles="$(PublishDir)DOTNET-LICENSE.txt" />
++		<Copy SourceFiles="@(_NetRuntime->'%(PackageDirectory)/THIRD-PARTY-NOTICES.TXT')" DestinationFiles="$(PublishDir)DOTNET-THIRD-PARTY-NOTICES.txt" />
++	</Target>
+ 	<PropertyGroup Condition="'$(RuntimeIdentifier)'=='osx-x64' Or '$(RuntimeIdentifier)'=='osx-arm64' Or '$(RuntimeIdentifier)'=='linux-x64' Or '$(RuntimeIdentifier)'=='linux-arm64'">
+ 		<SolutionDir>..</SolutionDir>
+ 	</PropertyGroup>
+@@ -104,9 +114,7 @@
+ 	  <None Remove="Utilities\DipSwitchDefinitions.xml" />
+ 	</ItemGroup>
+ 	<PropertyGroup>
+-		<RestoreSources>
+-			https://nuget-feed-nightly.avaloniaui.net/v3/index.json;https://api.nuget.org/v3/index.json
+-		</RestoreSources>
++		<RestoreSources Condition="'$(RestoreSources)' == ''">https://api.nuget.org/v3/index.json</RestoreSources>
+ 	</PropertyGroup>
+ 	<ItemGroup>
+ 		<TrimmerRootAssembly Include="Mesen" />
+@@ -126,7 +134,7 @@
+     <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.14" />
+     <PackageReference Include="Dock.Avalonia" Version="11.3.0.2" />
+     <PackageReference Include="Dock.Model.Mvvm" Version="11.3.0.2" />
+-    <PackageReference Include="Dotnet.Bundle" Version="*" />
++    <PackageReference Include="Dotnet.Bundle" Version="0.9.13" />
+     <PackageReference Include="ELFSharp" Version="2.17.3" />
+     <PackageReference Include="ReactiveUI.Fody" Version="19.5.41" />
+    </ItemGroup>
+diff --git a/UI/Utilities/LoadRomHelper.cs b/UI/Utilities/LoadRomHelper.cs
+--- a/UI/Utilities/LoadRomHelper.cs
++++ b/UI/Utilities/LoadRomHelper.cs
+@@ -123,13 +123,10 @@ namespace Mesen.Utilities
+ 		{
+ 			using(FileStream? stream = FileHelper.OpenRead(filename)) {
+ 				if(stream != null) {
+-					byte[] header = new byte[5];
+-					stream.Read(header, 0, 5);
+-					if(header[0] == 'P' && header[1] == 'A' && header[2] == 'T' && header[3] == 'C' && header[4] == 'H') {
+-						return true;
+-					} else if((header[0] == 'U' || header[0] == 'B') && header[1] == 'P' && header[2] == 'S' && header[3] == '1') {
+-						return true;
+-					}
++					Span<byte> header = stackalloc byte[5];
++					int count = stream.ReadAtLeast(header, header.Length, throwOnEndOfStream: false);
++					ReadOnlySpan<byte> prefix = header[..count];
++					return prefix.StartsWith("PATCH"u8) || prefix.StartsWith("UPS1"u8) || prefix.StartsWith("BPS1"u8);
+ 				}
+ 			}
+ 			return false;
+diff --git a/UI/global.json b/UI/global.json
+--- a/UI/global.json
++++ b/UI/global.json
+@@ -1,6 +1,7 @@
+ {
+   "sdk": {
+     "rollForward": "latestFeature",
+-    "version": "8.0.0"
++    "version": "10.0.100",
++    "allowPrerelease": false
+   }
+ }
+\ No newline at end of file

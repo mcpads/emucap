@@ -28,7 +28,7 @@ local function fixture()
   local function request(id,method,params)
     return c:dispatch(encode({v=1,id=id,method=method,params=params or {}}))
   end
-  return c,s,replies,releases,calls,request,hooks
+  return c,s,replies,releases,calls,request,hooks,h
 end
 local function begin(req) req(1,'begin_temporal_operation',{parent=key()}) end
 local function input(req,port) return req(2,'set_input',{_temporal_owner=key(),port=port or 0}) end
@@ -142,4 +142,95 @@ do
  c:poll();s.ppuCycles=100;s.halted=true;c:poll()
  assert(r[3].ok and r[3].result.count==1)
 end
+-- Audio belongs to the parent; EOF and a lost native acknowledgement discard it.
+for _,lost in ipairs({false,true}) do
+ local c,s,r,ports,calls,req,hooks,host=fixture()
+ hooks.audio_supported=true
+ local captures,discards=0,0
+ host.captureSnesAudio=function(action)
+   if action=='begin' then captures=captures+1;if lost then error('reply lost') end;return {outcome='active'} end
+   if action=='discard' then discards=discards+1;return {outcome='empty'} end
+   if action=='read' then return {outcome='stopped',pcm=string.char(0,255,10,13)} end
+   return {outcome='stopped'}
+ end
+ req(10,'capture_audio',{action='begin',max_sample_frames=4});assert(not r[10].ok and captures==0)
+ begin(req)
+ req(11,'capture_audio',{_temporal_owner=key('other'),action='begin',max_sample_frames=4})
+ assert(not r[11].ok and captures==0)
+ req(12,'capture_audio',{_temporal_owner=key(),action='begin',max_sample_frames=4})
+ assert(r[12].ok==not lost and captures==1)
+ req(13,'capture_audio',{_temporal_owner=key(),action='begin',max_sample_frames=4})
+ assert(not r[13].ok and captures==1)
+ if not lost then
+   req(14,'capture_audio',{_temporal_owner=key(),action='read',offset=0,sample_frames=1})
+   assert(r[14].result.hex=='00ff0a0d' and r[14].result.pcm==nil)
+ end
+ c:disconnected();c:poll();assert(discards==1 and not c:owns_parent())
+ c:connected(2);req(15,'begin_temporal_operation',{parent=key('next')});assert(r[15].ok)
+end
+-- A failed discard cannot certify producer cleanup.
+do
+ local c,s,r,ports,calls,req,hooks,host=fixture();hooks.audio_supported=true
+ host.captureSnesAudio=function(action) if action=='discard' then error('discard failed') end;return {outcome='active'} end
+ begin(req);req(10,'capture_audio',{_temporal_owner=key(),action='begin',max_sample_frames=1})
+ req(11,'finish_temporal_operation',{parent=key()});c:poll()
+ assert(c:retired() and not r[11].ok)
+end
+-- The child captures only the chosen nonpausing breakpoint. No registration
+-- is changed. A competing stop, cancellation or disconnect ends the collection.
+local function observation()
+ local c,s,r,_,calls,req,hooks=fixture()
+ local bp={id=9,kind='exec',mirror_refs={{}},pause_on_hit=false}
+ hooks.breakpoints={[9]=bp};hooks.dropped=function()return 7 end
+ begin(req)
+ local function run(n)
+  req(3,'step',{_temporal_owner=key(),_control=key('child'),frames=60,
+    _observe_breakpoint={breakpoint_id=9,hits=n}})
+  c:poll()
+ end
+ return c,s,r,calls,req,bp,run
+end
+for _,why in ipairs({'limit','frames','competing','cancel','loss'}) do
+ local c,s,r,calls,req,bp,run=observation()
+ run(2);assert(calls.steps==1)
+ assert(not c:collect({id=9},{}))
+ local hit={breakpoint_id=9,pc=5,processor_observation={clock={valid=true}}}
+ assert(c:collect(bp,hit))
+ assert(calls.breaks==0 and not r[3])
+ if why=='limit' then
+  assert(c:collect(bp,hit));c:interrupt('breakpoint',10)
+ elseif why=='frames' then
+  s.halted=true;s.ppuCycles=3000;c:poll();s.ppuCycles=6000
+ elseif why=='competing' then
+  c:interrupt('breakpoint',10);assert(not c:collect(bp,hit))
+ elseif why=='cancel' then req(4,'cancel_operation',key('child'))
+ else c:disconnected() end
+ assert(not r[3])
+ s.halted=true;c:poll()
+ assert(not c:collect(bp,hit) and bp.pause_on_hit==false)
+ if why=='loss' then
+  assert(not r[3]);c:connected(2);req(6,'begin_temporal_operation',{parent=key('next')})
+  assert(r[6].ok)
+ else
+  local v=r[3].result
+  assert(#v.observation.events==(why=='limit' and 2 or 1))
+  assert(v.observation.events[1]==hit and v.observation.other_events_dropped==0)
+  if why=='limit' then assert(v.breakpoint_id==9 and calls.breaks==1)
+  elseif why=='competing' then assert(v.breakpoint_id==10)
+  elseif why=='cancel' then assert(v.reason=='cancelled')
+  else assert(v.status=='completed') end
+  req(6,'finish_temporal_operation',{parent=key()});c:poll()
+  assert(r[6].result.cleanup_verified)
+ end
+end
+for _,bad in ipairs({'zero','oversize','pausing','device','snapshots','registration'}) do
+ local c,s,r,calls,req,bp,run=observation()
+ if bad=='pausing' then bp.pause_on_hit=true
+ elseif bad=='device' then bp.kind='dma'
+ elseif bad=='snapshots' then bp.snapshot_specs={{len=1025}}
+ elseif bad=='registration' then bp.registration_failed=true end
+ run(bad=='zero' and 0 or bad=='oversize' and 65 or 64)
+ assert(not r[3].ok and calls.steps==0 and s.halted)
+end
+
 print('mesen owned dispatcher tests passed')

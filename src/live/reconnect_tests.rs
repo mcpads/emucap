@@ -10,9 +10,66 @@ use std::sync::{
 const AUTH_ROOT: &str = "reconnect-test-root";
 const AUTH_LAUNCH: &str = "launch-01arz3ndektsv4rrffq69g5fav";
 
+#[test]
+fn bridge_flushes_complete_frames_and_never_retries_a_failed_flush_on_drop() {
+    #[derive(Default)]
+    struct Sink {
+        writes: usize,
+        flushes: usize,
+        bytes: Vec<u8>,
+        limit: Option<usize>,
+    }
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            let count = self.limit.unwrap_or(bytes.len()).min(bytes.len());
+            if count == 0 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            self.bytes.extend_from_slice(&bytes[..count]);
+            Ok(count)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    let mut reply = Response {
+        id: 7,
+        ok: true,
+        result: Some(serde_json::json!({"status": "working"})),
+        error: None,
+    };
+    let mut sink = Sink::default();
+    write_response(&mut sink, &reply).unwrap();
+    assert_eq!((sink.writes, sink.flushes), (1, 1));
+    assert_eq!(sink.bytes.pop(), Some(b'\n'));
+    assert_eq!(sink.bytes, serde_json::to_vec(&reply).unwrap());
+
+    let mut failed = Sink {
+        limit: Some(0),
+        ..Sink::default()
+    };
+    let error = write_response(&mut failed, &reply).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    assert_eq!((failed.writes, failed.flushes), (1, 0));
+
+    reply.result = Some(serde_json::json!({"data": "a\n\"b".repeat(8192)}));
+    let mut short = Sink {
+        limit: Some(17),
+        ..Sink::default()
+    };
+    write_response(&mut short, &reply).unwrap();
+    assert!(short.writes > 1);
+    assert_eq!(short.flushes, 1);
+    assert_eq!(short.bytes.pop(), Some(b'\n'));
+    assert_eq!(short.bytes, serde_json::to_vec(&reply).unwrap());
+}
+
 struct ReconnectAuthEnv {
-    _guard: std::sync::MutexGuard<'static, ()>,
     _env: crate::test_env::EnvGuard,
+    _guard: std::sync::MutexGuard<'static, ()>, // Restore the variables before unlocking.
 }
 
 impl ReconnectAuthEnv {
@@ -286,6 +343,7 @@ fn backend_terminal_reply_closes_front_and_exits_instead_of_reconnecting() {
 #[test]
 fn idle_front_is_closed_when_process_dependency_ends() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     let _auth = ReconnectAuthEnv::new(port);
     let terminal = Arc::new(AtomicBool::new(false));

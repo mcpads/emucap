@@ -168,6 +168,7 @@ impl<G: GdbTransport> NeoGeoBridge<G> {
         }
         self.frozen = halt == "frozen";
         self.owned_control = true;
+        self.initialize_recording()?;
         Ok(())
     }
 
@@ -248,6 +249,14 @@ impl<G: GdbTransport> NeoGeoBridge<G> {
 }
 
 impl<G: GdbTransport + Send> crate::live::reconnect::owned::OwnedHandler for NeoGeoBridge<G> {
+    fn recording_progress(&mut self) -> Option<crate::live::reconnect::owned::RecordingProgress> {
+        self.recording.as_ref()?;
+        *self
+            .recording_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        Some(self.recording_progress.clone())
+    }
     fn active_parent_key(&self) -> Option<OperationKey> {
         self.producer_ownership
             .as_ref()

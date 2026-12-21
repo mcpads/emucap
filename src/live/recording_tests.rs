@@ -17,7 +17,7 @@ use super::continuity::{
 use super::link::*;
 use super::recording::*;
 use super::recording_capability::*;
-use super::recording_request::effective_request;
+use super::recording_request::{effective_request, effective_request_with_import_files};
 use super::runtime::*;
 use crate::bundle::event::{ClockPoint, EventEnvelope};
 use crate::bundle::manifest::{parse_manifest, BundleManifest};
@@ -27,11 +27,16 @@ use crate::bundle::recording_manifest::*;
 #[derive(Debug, Clone, Copy)]
 enum Mode {
     Normal,
+    InvalidLastEvent,
     PartialEventStop,
     Loss,
     CleanupFailed,
     Disconnect,
     Reject,
+    RejectAfterProgress,
+    RejectAfterMalformedEvent,
+    MissingTerminalAtFrameLimit,
+    InvalidTerminalAtFrameLimit,
     SnapshotReadFailure,
     TerminalStateReadFailure,
     SnapshotGenerationChange,
@@ -64,6 +69,8 @@ fn capability() -> RecordingCapability {
         }],
         event_order: None,
         class_accounting: false,
+        poll_replay: None,
+        poll_replay_origins: vec![],
         input_movie: None,
         state_load: None,
         initial_snapshots: None,
@@ -283,6 +290,41 @@ impl EmulatorLink for SyntheticLink {
             json!({"token": token, "capture_id": capture_id})
         )
         .unwrap();
+        if matches!(
+            self.mode,
+            Mode::MissingTerminalAtFrameLimit | Mode::InvalidTerminalAtFrameLimit
+        ) {
+            let boundary = EventEnvelope {
+                sequence: 0,
+                class: "frame_boundary".into(),
+                contract_sha256: contract,
+                clock: ClockPoint {
+                    domain: "frame".into(),
+                    tick: u64::MAX,
+                },
+                frame: u64::MAX,
+                payload: json!({}),
+            };
+            writeln!(sink, "{}", serde_json::to_string(&boundary).unwrap()).unwrap();
+            drop(sink);
+            return if matches!(self.mode, Mode::MissingTerminalAtFrameLimit) {
+                Err(LinkError::NotConnected)
+            } else {
+                Ok(json!({}))
+            };
+        }
+        if matches!(self.mode, Mode::RejectAfterMalformedEvent) {
+            use std::io::Read;
+            sink.write_all(b"broken\n").unwrap();
+            sink.shutdown(std::net::Shutdown::Write).unwrap();
+            sink.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            // Wait for the host to reject the bad line before the control reply arrives.
+            assert_eq!(sink.read(&mut [0]).unwrap(), 0);
+            return Err(LinkError::Emulator {
+                kind: "unexpected_failure".into(),
+                message: "producer failed after an invalid record".into(),
+            });
+        }
         observer(&WorkingProgress {
             status: "working".into(),
             capture_id: capture_id.clone(),
@@ -294,6 +336,12 @@ impl EmulatorLink for SyntheticLink {
             phase: None,
         })?;
 
+        if matches!(self.mode, Mode::RejectAfterProgress) {
+            return Err(LinkError::Emulator {
+                kind: "unexpected_failure".into(),
+                message: "producer failed after the first heartbeat".into(),
+            });
+        }
         if matches!(self.mode, Mode::PartialEventStop) {
             let contract_for = |id: &str| {
                 params["event_classes"]
@@ -399,12 +447,18 @@ impl EmulatorLink for SyntheticLink {
         };
         let write_frames = match self.mode {
             Mode::Normal
+            | Mode::InvalidLastEvent
             | Mode::CleanupFailed
             | Mode::SnapshotReadFailure
             | Mode::TerminalStateReadFailure
             | Mode::SnapshotGenerationChange => expected_event_frames,
             Mode::Loss | Mode::Disconnect => expected_event_frames.min(2),
-            Mode::Reject | Mode::PartialEventStop => {
+            Mode::Reject
+            | Mode::RejectAfterProgress
+            | Mode::RejectAfterMalformedEvent
+            | Mode::MissingTerminalAtFrameLimit
+            | Mode::InvalidTerminalAtFrameLimit
+            | Mode::PartialEventStop => {
                 unreachable!("mode returns before frame streaming")
             }
         };
@@ -424,6 +478,10 @@ impl EmulatorLink for SyntheticLink {
             })
             .unwrap();
             line.push(b'\n');
+            if matches!(self.mode, Mode::InvalidLastEvent) && offset + 1 == write_frames {
+                // The producer counts this line, but the sink cannot retain it.
+                line[0] = b'!';
+            }
             sink.write_all(&line).unwrap();
             bytes += line.len() as u64;
             observer(&WorkingProgress {
@@ -449,6 +507,7 @@ impl EmulatorLink for SyntheticLink {
         let completed = matches!(
             self.mode,
             Mode::Normal
+                | Mode::InvalidLastEvent
                 | Mode::SnapshotReadFailure
                 | Mode::SnapshotGenerationChange
                 | Mode::TerminalStateReadFailure
@@ -559,6 +618,14 @@ struct Harness {
     output: tempfile::TempDir,
 }
 
+impl Harness {
+    fn capture_writes(&self) -> usize {
+        self.store
+            .capture_writes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 fn harness() -> Harness {
     let temp = tempfile::tempdir().unwrap();
     let store = RuntimeStore::new(temp.path().join("sessions"));
@@ -612,8 +679,10 @@ fn request(output: &std::path::Path, frames: u64) -> RecordWindowRequest {
         event_filters: vec![],
         event_arming_overrides: vec![],
         origin: None,
+        poll_replay: None,
         input_path: None,
         initial_state: None,
+        save_start: None,
         stop_on: None,
         start_on: None,
         initial_snapshots: vec![],
@@ -634,6 +703,54 @@ fn omitted_host_deadline_scales_only_long_explicit_windows() {
     assert_eq!(default_recording_host_ms(250_000, 1_400), 70_000);
     assert_eq!(default_recording_host_ms(250_000, 5_000), 250_000);
     assert_eq!(default_recording_host_ms(30_000, 5_000), 30_000);
+}
+
+#[test]
+fn dense_snes_capability_clamps_the_actual_request_and_honors_lower_limits() {
+    let registry = crate::event_contracts::EventContractRegistry::builtin().unwrap();
+    let mut cap = capability();
+    cap.event_order = Some(RecordingEventOrder::GuestEmission);
+    for id in [super::snes_obj::CLASS, "frame_completed"] {
+        let contract = registry.get(id).unwrap();
+        cap.event_classes.push(RecordingEventCapability {
+            id: id.into(),
+            contract_sha256: contract.contract_sha256.clone(),
+            clock_domains: vec![contract.clock_domain.clone()],
+            exact: true,
+            stoppable: true,
+            startable: false,
+            filterable_fields: vec![],
+        });
+    }
+    cap.limits.max_events = 1_000_000;
+    cap.limits.max_bytes = 320 * 1024 * 1024;
+    cap.revision = cap.computed_revision().unwrap();
+    cap.validate(&registry).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut args = request(dir.path(), 2);
+    args.limits = None;
+    let bounds = |request: &RecordWindowRequest| {
+        let actual = effective_request(&cap, &[], &[], request, None).unwrap();
+        (
+            actual.request.limits.max_events,
+            actual.request.limits.max_bytes,
+        )
+    };
+    let ordinary = (100_000, 64 * 1024 * 1024);
+    assert_eq!(bounds(&args), ordinary);
+    args.event_classes = vec!["frame_boundary".into(), super::snes_obj::CLASS.into()];
+    assert_eq!(bounds(&args), ordinary);
+    args.event_classes.push("frame_completed".into());
+    assert_eq!(bounds(&args), (1_000_000, 320 * 1024 * 1024));
+    args.limits = Some(RequestedRecordingLimits {
+        max_events: Some(100_000),
+        max_bytes: Some(64 * 1024 * 1024),
+        max_host_ms: None,
+    });
+    assert_eq!(bounds(&args), ordinary);
+    args.event_classes.remove(1);
+    args.limits.as_mut().unwrap().max_events = Some(100_001);
+    assert!(effective_request(&cap, &[], &[], &args, None).is_err());
 }
 
 #[test]
@@ -920,8 +1037,25 @@ fn repeatable_selection_refuses_unadvertised_or_ineligible_origins_before_execut
 
     let movie = output.path().join("empty-input.movie");
     std::fs::write(&movie, b"0:\n").unwrap();
+    let admitted = std::fs::File::open(&movie).unwrap();
+    let moved = output.path().join("admitted-input.movie");
+    std::fs::rename(&movie, moved).unwrap();
+    std::fs::write(&movie, b"not a movie").unwrap();
     request.input_path = Some(movie);
-    effective_request(&capability, &["record_window".into()], &[], &request, None).unwrap();
+    let effective = effective_request_with_import_files(
+        &capability,
+        &["record_window".into()],
+        &[],
+        &request,
+        None,
+        Some(&admitted),
+        None,
+    )
+    .unwrap();
+    assert_eq!(effective.movie.unwrap().canonical_bytes, b"0:\n");
+    assert!(
+        effective_request(&capability, &["record_window".into()], &[], &request, None).is_err()
+    );
 }
 
 #[test]
@@ -973,6 +1107,11 @@ fn state_load_requires_a_resolved_producer_snapshot_and_refuses_ambiguous_compos
                 emulator_build: "binary".into(),
                 emulator_upstream_revision: "upstream".into(),
                 emulator_patchset_sha256: "patchset".into(),
+                firmware_manifest_sha256: None,
+                loaded_rom_regions_sha256: None,
+                runtime_components_sha256: None,
+                execution_profile: None,
+                battery_sha256: None,
                 launch_id: "launch-test".into(),
                 capability_revision: capability.revision.clone(),
                 content: ContentIdentity {
@@ -1033,6 +1172,8 @@ fn synthetic_normal_transaction_publishes_exact_validated_bundle() {
     let _env = crate::test_env::lock_env();
     let harness = harness();
     let result = run(&harness, Mode::Normal, Duration::ZERO, 3);
+    // Admission, four progress messages (including frame zero), then publication.
+    assert_eq!(harness.capture_writes(), 2 + 4 + 3);
     assert_eq!(result.operation_outcome, OperationOutcome::Completed);
     assert_eq!(result.integrity, Integrity::Complete);
     assert_eq!(result.frames, 3);
@@ -1069,14 +1210,41 @@ fn warmup_is_one_transaction_with_exact_per_class_arming_scope() {
     link.enable_warmup();
     let mut capture_request = request(harness.output.path(), 2);
     capture_request.warmup_frames = 3;
+    let mut checkpoints = Vec::new();
     let result = record_window(
         &mut link,
         harness.store.clone(),
         capture_request,
         RequestCancellation::default(),
-        &mut |_| {},
+        &mut |message| {
+            let capsule: CaptureCapsule = harness
+                .store
+                .read_capture_json(harness.port, &harness.launch_id)
+                .unwrap()
+                .unwrap();
+            let progress = capsule.progress.unwrap();
+            assert_eq!(progress.sequence, message.sequence);
+            assert_eq!(progress.frame, message.frame);
+            assert_eq!(progress.frames, message.frames);
+            assert_eq!(progress.events, message.events);
+            assert_eq!(progress.bytes, message.bytes);
+            checkpoints.push((progress.sequence, capsule.state, harness.capture_writes()));
+        },
     )
     .unwrap();
+    use CaptureState::{Armed, Recording};
+    assert_eq!(
+        checkpoints,
+        [
+            (0, Armed, 3),
+            (1, Armed, 4),
+            (2, Armed, 5),
+            (3, Recording, 6),
+            (4, Recording, 7),
+            (5, Recording, 8),
+        ]
+    );
+    assert_eq!(harness.capture_writes(), 2 + 6 + 3);
     assert_eq!(result.frames, 2);
     assert_eq!(result.events, 5);
     let manifest =
@@ -1345,6 +1513,83 @@ fn terminal_state_read_failure_cannot_publish_a_complete_bundle() {
 }
 
 #[test]
+fn producer_refusal_keeps_its_cause_when_terminal_snapshots_are_requested() {
+    let _env = crate::test_env::lock_env();
+    let harness = harness();
+    let mut link = SyntheticLink::new(
+        harness.port,
+        &harness.launch_id,
+        &harness.content,
+        Mode::Reject,
+        Duration::ZERO,
+    );
+    link.enable_terminal_snapshots();
+    let mut capture_request = request(harness.output.path(), 1);
+    capture_request.terminal_snapshots = vec![TerminalSnapshotRequest {
+        label: "terminal-wram".into(),
+        memory_type: "workram".into(),
+        address: 0,
+        length: 4,
+    }];
+    let error = record_window(
+        &mut link,
+        harness.store.clone(),
+        capture_request,
+        RequestCancellation::default(),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert_eq!(harness.capture_writes(), 6);
+    assert!(
+        matches!(&error, RecordingError::Link(LinkError::Emulator { kind, .. }) if kind == "unsafe_halt"),
+        "{error}"
+    );
+}
+
+#[test]
+fn failed_producer_terminal_preserves_the_reason_without_publishing_snapshots() {
+    let _env = crate::test_env::lock_env();
+    let harness = harness();
+    let mut link = SyntheticLink::new(
+        harness.port,
+        &harness.launch_id,
+        &harness.content,
+        Mode::Loss,
+        Duration::ZERO,
+    );
+    link.enable_terminal_snapshots();
+    let mut capture_request = request(harness.output.path(), 4);
+    capture_request.terminal_snapshots = vec![TerminalSnapshotRequest {
+        label: "terminal-wram".into(),
+        memory_type: "workram".into(),
+        address: 0,
+        length: 4,
+    }];
+    let error = record_window(
+        &mut link,
+        harness.store.clone(),
+        capture_request,
+        RequestCancellation::default(),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, RecordingError::Snapshot(reason) if reason.contains("injected_loss")),
+        "{error}"
+    );
+    let capsule: CaptureCapsule = harness
+        .store
+        .read_capture_json(harness.port, &harness.launch_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(capsule.state, CaptureState::PublicationFailed);
+    let terminal = capsule.terminal.unwrap();
+    assert_eq!(terminal.integrity, Integrity::Unverifiable);
+    assert_eq!(terminal.reason, Some(error.to_string()));
+    assert!(terminal.bundle_path.is_none());
+}
+
+#[test]
 fn terminal_snapshot_failure_quarantines_without_a_complete_bundle() {
     let _env = crate::test_env::lock_env();
     let harness = harness();
@@ -1547,6 +1792,164 @@ fn explicit_loss_and_cleanup_failure_never_publish_complete_integrity() {
 }
 
 #[test]
+fn interrupted_dense_stream_counts_observed_frames_independently_of_events() {
+    let _env = crate::test_env::lock_env();
+    let h = harness();
+    let link = SyntheticLink::new(
+        h.port,
+        &h.launch_id,
+        &h.content,
+        Mode::Disconnect,
+        Duration::ZERO,
+    );
+    let mut effective =
+        effective_request(&capability(), &[], &[], &request(h.output.path(), 4), None).unwrap();
+    effective.request.event_classes.push(EventClassIdentity {
+        id: "frame_completed".into(),
+        contract_sha256: "a335a785a0c109cc7edc6ecab27ff429e386c2ad2eb34769cac4f9cc47378b91".into(),
+    });
+    let partial = SinkOutcome {
+        obj_transport: None,
+        events: 184_691,
+        observed_frames: 1,
+        bytes: 100_000_000,
+        first_frame: Some(100),
+        last_frame: Some(100),
+        truncated: false,
+        error: None,
+    };
+    let terminal = inferred_validation(
+        effective.origin,
+        &effective.request,
+        &partial,
+        &h.launch_id,
+        &link.continuity(),
+        &LinkError::Timeout,
+        false,
+    )
+    .unwrap()
+    .terminal;
+    assert_eq!(terminal.counters.frames, 1);
+    assert_eq!(terminal.counters.events, 184_691);
+    assert_eq!(terminal.loss.dropped, 0);
+    assert_eq!(terminal.claimed_integrity, Integrity::Unverifiable);
+}
+
+#[test]
+fn lost_reply_needs_a_positive_launch_id_change_to_report_replacement() {
+    let _env = crate::test_env::lock_env();
+    let h = harness();
+    let link = SyntheticLink::new(
+        h.port,
+        &h.launch_id,
+        &h.content,
+        Mode::Disconnect,
+        Duration::ZERO,
+    );
+    let effective =
+        effective_request(&capability(), &[], &[], &request(h.output.path(), 1), None).unwrap();
+    let sink = SinkOutcome {
+        obj_transport: None,
+        events: 0,
+        observed_frames: 0,
+        bytes: 0,
+        first_frame: None,
+        last_frame: None,
+        truncated: false,
+        error: None,
+    };
+    let infer = |snapshot: &ContinuitySnapshot| {
+        inferred_validation(
+            effective.origin,
+            &effective.request,
+            &sink,
+            &h.launch_id,
+            snapshot,
+            &LinkError::Timeout,
+            false,
+        )
+        .unwrap()
+        .terminal
+    };
+    let mut snapshot = link.continuity();
+    snapshot.runtime_binding.live_launch_id = None;
+    snapshot.runtime_binding.state = RuntimeBindingState::Unobserved;
+    let terminal = infer(&snapshot);
+    assert_eq!(terminal.execution_outcome, ExecutionOutcome::AdapterError);
+    assert_eq!(terminal.claimed_integrity, Integrity::Unverifiable);
+    assert_eq!(terminal.cleanup.hooks, CleanupState::Unverifiable);
+    assert_eq!(terminal.operation_outcome, OperationOutcome::Failed);
+
+    snapshot.execution.state = ExecutionState::Exited;
+    assert_eq!(
+        infer(&snapshot).execution_outcome,
+        ExecutionOutcome::EmulatorExited
+    );
+    snapshot.runtime_binding.current_launch_id = None;
+    assert_eq!(
+        infer(&snapshot).execution_outcome,
+        ExecutionOutcome::AdapterError
+    );
+    snapshot.runtime_binding.live_launch_id = Some("replacement".to_owned());
+    assert_eq!(
+        infer(&snapshot).execution_outcome,
+        ExecutionOutcome::GenerationChanged
+    );
+    snapshot.runtime_binding.current_launch_id = snapshot.runtime_binding.live_launch_id.clone();
+    let replacement = infer(&snapshot);
+    assert_eq!(
+        replacement.execution_outcome,
+        ExecutionOutcome::GenerationChanged
+    );
+    assert_eq!(
+        replacement.final_execution_state,
+        FinalExecutionState::Unknown
+    );
+    assert_eq!(replacement.cleanup.hooks, CleanupState::Unverifiable);
+}
+
+#[test]
+fn unrepresentable_recording_interval_closes_without_claiming_cleanup() {
+    let _env = crate::test_env::lock_env();
+    for (mode, warmup, scope) in [
+        (Mode::MissingTerminalAtFrameLimit, 0, "frame"),
+        (Mode::InvalidTerminalAtFrameLimit, 1, "warmup"),
+    ] {
+        let h = harness();
+        let mut link = SyntheticLink::new(h.port, &h.launch_id, &h.content, mode, Duration::ZERO);
+        link.enable_warmup();
+        let mut req = request(h.output.path(), 4);
+        req.warmup_frames = warmup;
+        let error = record_window(
+            &mut link,
+            h.store.clone(),
+            req,
+            RequestCancellation::default(),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        let reason = format!("inferred {scope} scope overflow");
+        assert!(error.to_string().contains(&reason), "{error}");
+        let capsule: CaptureCapsule = h
+            .store
+            .read_capture_json(h.port, &h.launch_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(capsule.state, CaptureState::PublicationFailed);
+        assert!(capsule.generation_mutation_blocker().is_some());
+        let terminal = capsule.terminal.unwrap();
+        assert_eq!(terminal.integrity, Integrity::Unverifiable);
+        assert_eq!(terminal.cleanup.hooks, CleanupState::Unverifiable);
+        assert_eq!(terminal.counters.events, 1);
+        assert_eq!(terminal.counters.frames, 1);
+        assert!(terminal.counters.bytes > 0);
+        assert!(terminal.reason.unwrap().contains(&reason));
+        assert!(terminal.bundle_path.is_none());
+        assert!(!std::path::Path::new(&capsule.destination_path).exists());
+    }
+}
+
+#[test]
 fn disconnect_preserves_only_a_valid_unverifiable_prefix() {
     let _env = crate::test_env::lock_env();
     let harness = harness();
@@ -1596,11 +1999,13 @@ fn explicit_prearm_rejection_is_fast_safe_and_does_not_quarantine_the_generation
         &mut |_| {},
     )
     .unwrap_err();
+    let elapsed = started.elapsed();
     assert!(matches!(
-        error,
-        RecordingError::Link(LinkError::Emulator { .. })
+        &error,
+        RecordingError::Link(LinkError::Emulator { kind, .. }) if kind == "unsafe_halt"
     ));
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(harness.capture_writes(), 3);
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
 
     let capsule: CaptureCapsule = harness
         .store
@@ -1608,9 +2013,78 @@ fn explicit_prearm_rejection_is_fast_safe_and_does_not_quarantine_the_generation
         .unwrap()
         .unwrap();
     assert!(capsule.generation_mutation_blocker().is_none());
+    assert_eq!(capsule.state, CaptureState::PublicationFailed);
+    assert!(capsule.progress.is_none());
+    let terminal = capsule.terminal.unwrap();
+    assert_eq!(terminal.publication, PublicationOutcome::Failed);
+    assert_eq!(terminal.counters.dropped, 0);
+    assert_eq!(terminal.cleanup.hooks, CleanupState::NotAcquired);
+    assert_eq!(terminal.cleanup.transient_input, CleanupState::NotAcquired);
+    assert_eq!(terminal.cleanup.sink, CleanupState::NotAcquired);
+    assert!(terminal.reason.unwrap().contains("not a frame boundary"));
+    assert!(!std::path::Path::new(&capsule.destination_path).exists());
+    assert!(!std::path::Path::new(&capsule.staging_path).exists());
 
     let result = run(&harness, Mode::Normal, Duration::ZERO, 1);
     assert_eq!(result.integrity, Integrity::Complete);
+}
+
+#[test]
+fn explicit_failure_after_progress_without_events_blocks_the_generation() {
+    check_unverified_rejection(Mode::RejectAfterProgress);
+}
+
+#[test]
+fn explicit_failure_after_malformed_first_event_preserves_the_sink_failure() {
+    check_unverified_rejection(Mode::RejectAfterMalformedEvent);
+}
+
+fn check_unverified_rejection(mode: Mode) {
+    let _env = crate::test_env::lock_env();
+    let h = harness();
+    let mut link = SyntheticLink::new(h.port, &h.launch_id, &h.content, mode, Duration::ZERO);
+    let error = record_window(
+        &mut link,
+        h.store.clone(),
+        request(h.output.path(), 4),
+        RequestCancellation::default(),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        RecordingError::Link(LinkError::Emulator { kind, .. }) if kind == "unexpected_failure"
+    ));
+    let capsule: CaptureCapsule = h
+        .store
+        .read_capture_json(h.port, &h.launch_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(capsule.state, CaptureState::PublicationFailed);
+    assert!(capsule.generation_mutation_blocker().is_some());
+    let terminal = capsule.terminal.unwrap();
+    if matches!(mode, Mode::RejectAfterProgress) {
+        assert_eq!(capsule.progress.unwrap().events, 0);
+    } else {
+        assert!(capsule.progress.is_none());
+        assert_eq!(terminal.cleanup.sink, CleanupState::Unverifiable);
+        assert!(terminal.reason.unwrap().contains("sink event JSON failed"));
+    }
+    assert_eq!(terminal.counters.dropped, 4);
+    assert_eq!(terminal.cleanup.hooks, CleanupState::Unverifiable);
+    assert_eq!(terminal.cleanup.transient_input, CleanupState::Unverifiable);
+    assert!(matches!(
+        record_window(
+            &mut link,
+            h.store.clone(),
+            request(h.output.path(), 1),
+            RequestCancellation::default(),
+            &mut |_| {},
+        ),
+        Err(RecordingError::Capsule(
+            CaptureCapsuleError::ActiveCapture { .. }
+        ))
+    ));
 }
 
 #[test]
@@ -1771,8 +2245,10 @@ fn producer_status_cannot_contradict_a_completed_operation() {
             max_frames: 1,
             ..capability().limits
         },
+        poll_replay: None,
         input_movie: None,
         initial_state: None,
+        save_start: None,
         stop_on: None,
         start_on: None,
         initial_snapshots: vec![],
@@ -1841,6 +2317,45 @@ fn abandoned_capture_recovery_assigns_publication_only_inside_core() {
         .unwrap();
     assert_eq!(terminal.publication, PublicationOutcome::Failed);
     assert!(status["recording"]["last"].get("publication").is_none());
+
+    // Mesen also reports per-class accounting and, when selected, an
+    // observation anchor. These describe a producer, never a verified bundle.
+    let mut detailed = status;
+    let last = &mut detailed["recording"]["last"];
+    last["event_classes"] = json!([{
+        "id": "frame_boundary", "armed": true, "observed": 1, "dropped": 0,
+        "armed_interval": {"f_start": 100, "f_end": 101}
+    }]);
+    last["observation_start"] = json!({
+        "sequence": 0, "event_class": "frame_boundary", "contract_sha256": "ab".repeat(32),
+        "frame": 100, "clock_domain": "frame", "clock_tick": 100
+    });
+    last["publication"] = json!("published");
+    last["bundle_path"] = json!("unverified");
+    last["manifest_sha256"] = json!("00".repeat(32));
+    assert_eq!(
+        adapter_terminal_from_status(&detailed, "capture-test").unwrap(),
+        Some(terminal)
+    );
+    assert!(adapter_terminal_from_status(&detailed, "another-capture")
+        .unwrap()
+        .is_none());
+
+    for (field, value) in [
+        (
+            "event_classes",
+            json!([{"id":"frame_boundary","observed":-1}]),
+        ),
+        ("observation_start", json!({"frame": 100})),
+        ("unknown_terminal_field", json!(true)),
+    ] {
+        let mut invalid = detailed.clone();
+        invalid["recording"]["last"][field] = value;
+        assert!(matches!(
+            adapter_terminal_from_status(&invalid, "capture-test"),
+            Err(RecordingError::Recovery(_))
+        ));
+    }
 }
 
 #[test]
@@ -1894,8 +2409,10 @@ fn host_sink_failure_or_partial_record_downgrades_an_otherwise_complete_terminal
                 max_frames: 1,
                 ..capability().limits
             },
+            poll_replay: None,
             input_movie: None,
             initial_state: None,
+            save_start: None,
             stop_on: None,
             start_on: None,
             initial_snapshots: vec![],
@@ -1938,8 +2455,10 @@ fn host_sink_failure_or_partial_record_downgrades_an_otherwise_complete_terminal
     apply_sink_outcome(
         &mut validation,
         &SinkOutcome {
+            obj_transport: None,
             events: 1,
             bytes: 1,
+            observed_frames: 1,
             first_frame: Some(100),
             last_frame: Some(100),
             truncated: true,
@@ -1963,6 +2482,43 @@ fn host_sink_failure_or_partial_record_downgrades_an_otherwise_complete_terminal
         .as_deref()
         .is_some_and(|reason| reason.contains("partial final record")
             && reason.contains("injected sync failure")));
+}
+
+#[test]
+fn publication_failure_keeps_the_sink_error_when_class_counts_disagree() {
+    let _env = crate::test_env::lock_env();
+    let harness = harness();
+    let mut link = SyntheticLink::new(
+        harness.port,
+        &harness.launch_id,
+        &harness.content,
+        Mode::InvalidLastEvent,
+        Duration::ZERO,
+    );
+    link.enable_warmup(); // Includes per-class terminal accounting.
+    let error = record_window(
+        &mut link,
+        harness.store.clone(),
+        request(harness.output.path(), 2),
+        RequestCancellation::default(),
+        &mut |_| {},
+    )
+    .unwrap_err();
+    let capsule: CaptureCapsule = harness
+        .store
+        .read_capture_json(harness.port, &harness.launch_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(capsule.state, CaptureState::PublicationFailed);
+    let terminal = capsule.terminal.unwrap();
+    assert_eq!(terminal.integrity, Integrity::Unverifiable);
+    assert_eq!(terminal.cleanup.sink, CleanupState::Unverifiable);
+    assert_eq!(terminal.counters.events, 2);
+    assert!(terminal.bundle_path.is_none() && terminal.manifest_sha256.is_none());
+    for message in [error.to_string(), terminal.reason.unwrap()] {
+        assert!(message.contains("event-class terminal facts"), "{message}");
+        assert!(message.contains("sink event JSON failed"), "{message}");
+    }
 }
 
 #[test]
@@ -1995,7 +2551,11 @@ fn publication_failure_preserves_the_already_observed_execution_terminal() {
         event_classes: Vec::new(),
     };
 
-    let terminal = failed_publication_summary(&report, "manifest sync failed".into());
+    let source = crate::bundle::error::PublishError::Injected("manifest sync");
+    let expected = source.to_string();
+    let (terminal, error) = super::recording_terminal::failed_publication(&report, source);
+    assert!(matches!(error, RecordingError::Publish(_)));
+    assert_eq!(terminal.reason, Some(expected));
     assert_eq!(terminal.operation_outcome, OperationOutcome::Completed);
     assert_eq!(terminal.execution_outcome, ExecutionOutcome::TargetReached);
     assert_eq!(terminal.final_execution_state, FinalExecutionState::Frozen);
@@ -2059,4 +2619,60 @@ fn local_setup_failure_closes_the_capsule_and_quarantines_staging() {
             .file_name()
             .to_string_lossy()
             .starts_with(".capture-setup-failure.invalid-")));
+}
+
+#[cfg(unix)]
+#[test]
+fn window_rechecks_the_admitted_directory_at_staging_and_publication() {
+    let _env = crate::test_env::lock_env();
+    for during_capture in [false, true] {
+        let h = harness();
+        let selected = h.output.path().join("captures");
+        let moved = h.output.path().join("previous");
+        std::fs::create_dir(&selected).unwrap();
+        let exports = crate::mcp_files::McpExportRoot::open(h.output.path()).unwrap();
+        let admitted = exports.admit_existing_directory(&selected).unwrap();
+        let replace = || {
+            std::fs::rename(&selected, &moved).unwrap();
+            std::fs::create_dir(&selected).unwrap();
+        };
+        if !during_capture {
+            replace();
+        }
+        let mut link = SyntheticLink::new(
+            h.port,
+            &h.launch_id,
+            &h.content,
+            Mode::Normal,
+            Duration::ZERO,
+        );
+        let result = record_window_with_files(
+            &mut link,
+            h.store.clone(),
+            request(admitted.path(), 2),
+            RecordWindowImportFiles::default(),
+            Some(admitted),
+            RequestCancellation::default(),
+            &mut |_| {
+                if during_capture && !moved.exists() {
+                    replace();
+                }
+            },
+        );
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("export directory changed"));
+        assert_eq!(std::fs::read_dir(&selected).unwrap().count(), 0);
+        if during_capture {
+            let capsule: CaptureCapsule = h
+                .store
+                .read_capture_json(h.port, &h.launch_id)
+                .unwrap()
+                .unwrap();
+            assert_eq!(capsule.state, CaptureState::PublicationFailed);
+        } else {
+            assert_eq!(h.capture_writes(), 0);
+        }
+    }
 }

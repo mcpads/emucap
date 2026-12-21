@@ -1,0 +1,106 @@
+diff --git a/src/cpu/CPUCore.cc b/src/cpu/CPUCore.cc
+index 9183aaac00d21aadaeb691ee7a3485ac57339c8f..1ccfa02eda1123692bd7b6c66ef8ee2d989b01e5 100644
+--- a/src/cpu/CPUCore.cc
++++ b/src/cpu/CPUCore.cc
+@@ -810,7 +810,13 @@ template<typename T>
+ void CPUCore<T>::executeInstructions()
+ {
+ 	auto beginDispatch = [&]() {
+-		if constexpr (!T::IS_R800) emucapTrace.begin(*this, T::getTimeFast().toUint64());
++		if constexpr (!T::IS_R800) {
++			emucapTrace.begin(*this, T::getTimeFast().toUint64(), [&](unsigned page) {
++				auto primary = interface->getPrimarySlot(page);
++				auto secondary = interface->isExpanded(primary) ? interface->getSecondarySlot(page) : uint8_t(0xff);
++				return std::pair{primary, secondary};
++			});
++		}
+ 	};
+ 	auto fetchedOpcode = [&](uint8_t opcode) {
+ 		if constexpr (!T::IS_R800) emucapTrace.fetched(opcode);
+diff --git a/src/cpu/EmucapZ80Trace.hh b/src/cpu/EmucapZ80Trace.hh
+index cafe8cba18c693f49362de02dfc824251ca544bd..c661fd687805776b4c1b14c6495d824463645b7c 100644
+--- a/src/cpu/EmucapZ80Trace.hh
++++ b/src/cpu/EmucapZ80Trace.hh
+@@ -17,6 +17,7 @@ class EmucapZ80Trace
+ {
+ public:
+ 	static constexpr unsigned ROW_BYTES = 46;
++	static constexpr unsigned SLOT_ROW_BYTES = ROW_BYTES + 2;
+ 	static constexpr unsigned MAX_ROWS = 65536;
+ 	struct Fence {
+ 		int frame = -1;
+@@ -36,7 +37,8 @@ public:
+ 	}
+ 
+ 	// Reserve before fetching: a non-cached opcode read can run a VDP callback.
+-	void begin(const CPURegs& cpu, uint64_t tick) {
++	template<typename SampleSlots>
++	void begin(const CPURegs& cpu, uint64_t tick, SampleSlots sampleSlots) {
+ 		const auto n = ordinal;
+ 		if (ordinal < std::numeric_limits<uint64_t>::max()) ++ordinal;
+ 		if (state != State::ARMED) return;
+@@ -58,6 +60,8 @@ public:
+ 		                       cpu.getIX(), cpu.getIY(), cpu.getSP()}) put(value, 2);
+ 		for (uint8_t value : {cpu.getI(), cpu.getR(), cpu.getIM(),
+ 		                      uint8_t(cpu.getIFF1()), uint8_t(cpu.getIFF2())}) put(value, 1);
++		auto [primary, secondary] = sampleSlots(cpu.getPC() >> 14);
++		put(primary, 1); put(secondary, 1);
+ 		pendingByte = true;
+ 	}
+ 	void fetched(uint8_t opcode) {
+@@ -77,7 +81,9 @@ public:
+ 		}
+ 	}
+ 	const Fence& position(uint64_t now) const {
+-		if (last.frame < 0 || last.ordinal != ordinal || last.tick != now ||
++		// A device access can run the VDP callback before the current opcode retires.
++		// Keep the callback tick. Any subsequent M1 invalidates this position.
++		if (last.frame < 0 || last.ordinal != ordinal || last.tick > now || pendingByte ||
+ 		    epoch == std::numeric_limits<uint64_t>::max() ||
+ 		    ordinal == std::numeric_limits<uint64_t>::max()) {
+ 			throw CommandException("Z80 is not at the retained VDP dispatch fence");
+@@ -99,15 +105,17 @@ public:
+ 			throw CommandException("Z80 trace incomplete or record bound exceeded");
+ 		return closing.text() + " " + std::to_string(rows.size());
+ 	}
+-	std::string part(int offset, int count) const {
++	std::string part(int offset, int count, bool slots = false) const {
+ 		if (state != State::SEALED || pendingByte || offset < 0 || count < 1 || count > 1024 ||
+ 		    size_t(offset) > rows.size() || size_t(count) > rows.size() - size_t(offset))
+ 			throw CommandException("invalid Z80 trace range");
+ 		constexpr char hex[] = "0123456789abcdef";
+ 		std::string result;
+-		result.reserve(size_t(count) * 2 * ROW_BYTES);
++		const unsigned width = slots ? SLOT_ROW_BYTES : ROW_BYTES;
++		result.reserve(size_t(count) * 2 * width);
+ 		for (int n = 0; n < count; ++n) {
+-			for (auto b : rows[size_t(offset + n)]) {
++			for (unsigned j = 0; j < width; ++j) {
++				auto b = rows[size_t(offset + n)][j];
+ 				result.push_back(hex[b >> 4]);
+ 				result.push_back(hex[b & 15]);
+ 			}
+@@ -128,7 +136,7 @@ private:
+ 	State state = State::IDLE;
+ 	unsigned capacity = 0;
+ 	bool pendingByte = false;
+-	std::vector<std::array<uint8_t, ROW_BYTES>> rows;
++	std::vector<std::array<uint8_t, SLOT_ROW_BYTES>> rows;
+ };
+ 
+ } // namespace openmsx
+diff --git a/src/cpu/MSXCPU.cc b/src/cpu/MSXCPU.cc
+index 3f6d618727beeff4898a6be46178699df9f32adb..6e1f787e3e378b28d41876b5c4de5208fbff6581 100644
+--- a/src/cpu/MSXCPU.cc
++++ b/src/cpu/MSXCPU.cc
+@@ -398,7 +398,9 @@ void MSXCPU::TraceInfoTopic::execute(std::span<const TclObject> tokens, TclObjec
+ 		auto x = tokens[3].getOptionalInt(), y = tokens[4].getOptionalInt();
+ 		if (x && y) {
+ 			if (tokens[2] == "start") { result = trace.start(*x, *y, now); return; }
+-			if (tokens[2] == "part") { result = trace.part(*x, *y); return; }
++			if (tokens[2] == "part" || tokens[2] == "part_slots") {
++				result = trace.part(*x, *y, tokens[2] == "part_slots"); return;
++			}
+ 		}
+ 	}
+ 	throw CommandException("expected position, start frame bound, finish, part offset count, or clear");

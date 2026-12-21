@@ -1,0 +1,308 @@
+diff --git a/pcsx2/EmuCapEEClock.h b/pcsx2/EmuCapEEClock.h
+index a68a64a80..157cfae13 100644
+--- a/pcsx2/EmuCapEEClock.h
++++ b/pcsx2/EmuCapEEClock.h
+@@ -19,7 +19,8 @@ void EmuCapEERecordFetchFault();
+ void EmuCapEEGetPhase(u32* phase);
+ void EmuCapEERestorePhase(const u32* phase, u64 frame);
+ void EmuCapEERecordInvalidateDelay();
+-void EmuCapEERecordVSync(u64 frame);
++void EmuCapEERecordVSync(u64 frame, bool original = true);
++bool EmuCapEECanMark(bool require_original = false);
+ bool EmuCapEERecordPosition(u64 frame, u64* p);
+ bool EmuCapEERecordStart(u64 frame, u32 limit, u64* p, bool blocks = false);
+ u32 EmuCapEEBlockCount();
+diff --git a/pcsx2/EmuCapEEMarkedState.h b/pcsx2/EmuCapEEMarkedState.h
+new file mode 100644
+index 000000000..fd71ac5d5
+--- /dev/null
++++ b/pcsx2/EmuCapEEMarkedState.h
+@@ -0,0 +1,149 @@
++// SPDX-License-Identifier: GPL-3.0+
++#pragma once
++
++#include "EmuCapEEClock.h"
++#include "R5900.h"
++#include "SIO/Sio.h"
++#include "Sha256.h"
++#include "VMManager.h"
++#include "common/Error.h"
++#include <zip.h>
++#include <array>
++#include <cstring>
++
++// All callers execute synchronously on the parked CPU thread. The extra member is
++// stored so consumers can read the source VSync without depending on a compressor.
++namespace EmuCapEEMarked
++{
++using Bytes = std::array<u8, 132>;
++constexpr char Entry[] = "EmuCap EE VSync Origin v1.bin";
++constexpr char Magic[] = "EEVIF001";
++
++inline void Put(Bytes& bytes, size_t offset, u64 value, size_t width)
++{
++	for (size_t i = 0; i < width; ++i)
++		bytes[offset + i] = static_cast<u8>(value >> (8 * i));
++}
++
++inline u64 Get(const Bytes& bytes, size_t offset, size_t width)
++{
++	u64 value = 0;
++	for (size_t i = 0; i < width; ++i)
++		value |= static_cast<u64>(bytes[offset + i]) << (8 * i);
++	return value;
++}
++
++inline bool Position(std::array<u64, 4>& result)
++{
++	return VMManager::IsEmucapExecutionParkedOnCPUThread() && EmuCapEECanMark() &&
++		EmuCapEERecordPosition(VMManager::GetEmucapFrameBoundaryCount(), result.data());
++}
++
++// Each settled direct card contributes its guest-visible raw sectors (including ECC)
++// and the native running checksum that the SIO save loader compares on restore.
++inline bool Cards(Bytes& bytes)
++{
++	if (MemcardBusy::IsBusy())
++		return false;
++	for (u32 port = 0; port < 2; ++port)
++	{
++		if (EmuConfig.Pad.IsMultitapPortEnabled(port) || mcds[port][0].autoEjectTicks != 0)
++			return false;
++		const auto& cfg = EmuConfig.Mcd[port];
++		if (!cfg.Enabled && !FileMcd_IsPresent(port, 0))
++			continue;
++		if (!cfg.Enabled || cfg.Type != MemoryCardType::File || !FileMcd_IsPresent(port, 0) || FileMcd_IsPSX(port, 0))
++			return false;
++		McdSizeInfo info{};
++		FileMcd_GetSizeInfo(port, 0, &info);
++		if (info.SectorSize != 512 || info.EraseBlockSizeInSectors != 16 ||
++			!info.McdSizeInSectors || info.McdSizeInSectors > 131072)
++			return false;
++		const u32 size = info.McdSizeInSectors * 528;
++		const size_t offset = 36 + port * 48;
++		Put(bytes, offset, size, 8);
++		Put(bytes, offset + 8, FileMcd_GetCRC(port, 0), 8);
++		CSha256 hash;
++		Sha256_Init(&hash);
++		std::array<u8, 32768> chunk;
++		for (u32 address = 0; address < size;)
++		{
++			const u32 length = std::min<u32>(chunk.size(), size - address);
++			if (!FileMcd_Read(port, 0, chunk.data(), address, length))
++				return false;
++			Sha256_Update(&hash, chunk.data(), length);
++			address += length;
++		}
++		Sha256_Final(&hash, bytes.data() + offset + 16);
++	}
++	return true;
++}
++
++inline bool MatchingCards(const Bytes& expected)
++{
++	Bytes actual{};
++	return Cards(actual) && std::equal(actual.begin() + 36, actual.end(), expected.begin() + 36);
++}
++
++inline bool Save(const std::string& path)
++{
++	std::array<u64, 4> before{}, after{};
++	if (!EmuCapEECanMark(true) || !Position(before))
++		return false;
++	Bytes bytes{};
++	if (!Cards(bytes))
++		return false;
++	const u32 pc = cpuRegs.pc;
++	std::string error;
++	VMManager::SaveState(path.c_str(), false, false, [&](const std::string& msg) { error = msg; });
++	if (!error.empty() || !Position(after) || before != after || pc != cpuRegs.pc || !MatchingCards(bytes))
++		return false;
++
++	std::memcpy(bytes.data(), Magic, 8);
++	Put(bytes, 8, before[0], 8);
++	Put(bytes, 16, before[3], 8);
++	Put(bytes, 24, before[2], 8);
++	Put(bytes, 32, pc, 4);
++	zip_t* archive = zip_open(path.c_str(), 0, nullptr);
++	if (!archive)
++		return false;
++	zip_source_t* source = zip_source_buffer(archive, bytes.data(), bytes.size(), 0);
++	const zip_int64_t id = source ? zip_file_add(archive, Entry, source, 0) : -1;
++	if (id < 0 && source)
++		zip_source_free(source);
++	if (id >= 0 && zip_set_file_compression(archive, id, ZIP_CM_STORE, 0) == 0 && zip_close(archive) == 0)
++		return true;
++	zip_discard(archive);
++	return false;
++}
++
++inline bool Load(const std::string& path)
++{
++	if (!VMManager::IsEmucapExecutionParkedOnCPUThread() || !EmuCapEECanMark())
++		return false;
++	zip_t* archive = zip_open(path.c_str(), ZIP_RDONLY | ZIP_CHECKCONS, nullptr);
++	if (!archive)
++		return false;
++	Bytes bytes{};
++	zip_stat_t stat{};
++	const bool sized = zip_stat(archive, Entry, 0, &stat) == 0 && stat.size == bytes.size() &&
++		stat.comp_method == ZIP_CM_STORE && stat.encryption_method == ZIP_EM_NONE;
++	zip_file_t* file = sized ? zip_fopen(archive, Entry, 0) : nullptr;
++	const bool read = file && zip_fread(file, bytes.data(), bytes.size()) == static_cast<zip_int64_t>(bytes.size());
++	if (file)
++		zip_fclose(file);
++	zip_discard(archive);
++	if (!read || std::memcmp(bytes.data(), Magic, 8) != 0 || !MatchingCards(bytes))
++		return false;
++	Error error;
++	if (!VMManager::LoadState(path.c_str(), &error))
++		return false;
++	VMManager::SetPaused(true);
++	std::array<u64, 4> restored{};
++	if (!Position(restored) || restored[2] != 0 || restored[3] != Get(bytes, 16, 8) ||
++		cpuRegs.pc != Get(bytes, 32, 4) || !MatchingCards(bytes))
++		return false;
++	VMManager::RestoreEmucapFrameBoundaryCount(Get(bytes, 8, 8));
++	return true;
++}
++}
+diff --git a/pcsx2/Interpreter.cpp b/pcsx2/Interpreter.cpp
+index d7f664408..b8b71b7ed 100644
+--- a/pcsx2/Interpreter.cpp
++++ b/pcsx2/Interpreter.cpp
+@@ -40,6 +40,7 @@ static bool s_ee_block_mode;
+ static u32 s_ee_row_count;
+ static u64 s_ee_count, s_ee_frame, s_ee_frame_count, s_ee_frame_tick;
+ static u32 s_ee_limit, s_ee_delay_pc;
++static bool s_ee_source_vsync;
+ static bool s_ee_fenced, s_ee_open, s_ee_lost, s_ee_delay_pending;
+ 
+ static bool s_ee_fetch_fault;
+@@ -62,6 +63,7 @@ void EmuCapEERecordInvalidateDelay()
+ static void EERecordEpoch()
+ {
+ 	s_ee_count = 0;
++	s_ee_source_vsync = false;
+ 	s_ee_fenced = s_ee_open = s_ee_lost = s_ee_delay_pending = false;
+ 	s_ee_pages.clear();
+ 	s_ee_block_mode = false;
+@@ -120,14 +122,20 @@ static void EERecordDispatch(u32 pc, const OPCODE& opcode)
+     ++s_ee_row_count;
+ }
+ 
+-void EmuCapEERecordVSync(u64 frame)
++void EmuCapEERecordVSync(u64 frame, bool original)
+ {
++	s_ee_source_vsync = original;
+ 	s_ee_frame = frame;
+ 	s_ee_frame_count = s_ee_count;
+ 	s_ee_frame_tick = EERecordTick();
+ 	s_ee_fenced = EmuCapHasEEClock() && cpuRegs.cycle <= ((UINT64_MAX - cpuBlockCycles) >> 3);
+ }
+ 
++bool EmuCapEECanMark(bool require_original)
++{
++	return !s_ee_open && EmuCapHasEEClock() && (!require_original || s_ee_source_vsync);
++}
++
+ bool EmuCapEERecordPosition(u64 frame, u64* p)
+ {
+ 	if (!s_ee_fenced || s_ee_frame != frame || s_ee_frame_count != s_ee_count ||
+@@ -227,7 +235,7 @@ void EmuCapEERestorePhase(const u32* phase, u64 frame)
+     intLastBranchTo = phase[1];
+     s_ee_delay_pc = phase[2];
+     s_ee_delay_pending = phase[3] != 0;
+-    if (phase[4]) EmuCapEERecordVSync(frame);
++    if (phase[4]) EmuCapEERecordVSync(frame, false);
+ }
+ 
+ void intEventTest();
+diff --git a/pcsx2/PINE.cpp b/pcsx2/PINE.cpp
+index 2d25564b4..abe47ca37 100644
+--- a/pcsx2/PINE.cpp
++++ b/pcsx2/PINE.cpp
+@@ -17,6 +17,7 @@
+ #include "EmuCapFrameOperation.h"
+ #include "EmuCapPineAuth.h"
+ #include "VMManager.h"
++#include "EmuCapEEMarkedState.h"
+ #include "vtlb.h"
+ #include "Counters.h"
+ #include "common/Error.h"
+@@ -90,7 +91,7 @@
+ #endif
+ 
+ #define PINE_EMULATOR_NAME "pcsx2"
+-#define EMUCAP_HOST_API 12
++#define EMUCAP_HOST_API 13
+ #define EMUCAP_EE_RAM_SIZE 0x02000000
+ #define EMUCAP_MAX_MEMORY_TRANSFER 0x20000
+ #define EMUCAP_MAX_FRAME_ADVANCE 5000
+@@ -232,6 +233,7 @@ namespace PINEServer
+ 		MsgEERecordPosition = 0x9E, MsgEERecordStart = 0x9F, MsgEERecordFinish = 0xA0,
+ 		MsgEERecordPage = 0xA1, MsgEERecordClear = 0xA2, MsgEERecordFrame = 0xA3, MsgEERecordBootPath = 0xA4,
+ 		MsgEEBlockStart = 0xA5, MsgEEBlockFinish = 0xA6, MsgEEBlockPage = 0xA7,
++		MsgEEMarkedSave = 0xA8, MsgEEMarkedLoad = 0xA9,
+ 		MsgUnimplemented = 0xFF /**< Unimplemented IPC message. */
+ 	};
+ 
+@@ -1683,10 +1685,13 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
+ 				}
+ 				break;
+ 			}
++			case MsgEEMarkedSave:
++			case MsgEEMarkedLoad:
+ 			case MsgEmuCapSaveState:
+ 			case MsgEmuCapLoadState:
+ 			{
+-				const bool save = static_cast<IPCCommand>(buf[buf_cnt - 1]) == MsgEmuCapSaveState;
++				const IPCCommand command = static_cast<IPCCommand>(buf[buf_cnt - 1]);
++				const bool save = command == MsgEmuCapSaveState;
+ 				if (!VMManager::HasValidVM() || VMManager::GetState() != VMState::Paused)
+ 					goto error;
+ 				if (!SafetyChecks(buf_cnt, 4, ret_cnt, 0, buf_size)) [[unlikely]]
+@@ -1702,7 +1707,13 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
+ 					goto error;
+ 
+ 				bool success = false;
+-				if (save)
++				if (command == MsgEEMarkedSave || command == MsgEEMarkedLoad)
++				{
++					Host::RunOnCPUThread([&]() {
++						success = command == MsgEEMarkedSave ? EmuCapEEMarked::Save(path) : EmuCapEEMarked::Load(path);
++					}, true);
++				}
++				else if (save)
+ 				{
+ 					std::string state_error;
+ 					Host::RunOnCPUThread([&path, &state_error]() {
+diff --git a/pcsx2/VMManager.cpp b/pcsx2/VMManager.cpp
+index 92234c5ad..60d342004 100644
+--- a/pcsx2/VMManager.cpp
++++ b/pcsx2/VMManager.cpp
+@@ -2418,6 +2418,12 @@ void VMManager::Internal::FrameRateChanged()
+ 	UpdateTargetSpeed();
+ }
+ 
++void VMManager::RestoreEmucapFrameBoundaryCount(u64 frame)
++{
++	s_emucap_frame_boundary_count = frame;
++	EmuCapEERecordVSync(frame, false);
++}
++
+ u64 VMManager::GetEmucapFrameBoundaryCount() { return s_emucap_frame_boundary_count; }
+ u32 VMManager::GetEmucapFrameAdvanceRemaining() { return s_frame_advance_count; }
+ 
+diff --git a/pcsx2/VMManager.h b/pcsx2/VMManager.h
+index 545a8ac4d..c72ce8fd0 100644
+--- a/pcsx2/VMManager.h
++++ b/pcsx2/VMManager.h
+@@ -238,6 +238,7 @@ namespace VMManager
+ 	// CPU-thread only. Discard pending advance so later resume cannot consume stale work.
+ 	// CPU-thread-only VSync-start clock and active target progress.
+ 	u64 GetEmucapFrameBoundaryCount();
++	void RestoreEmucapFrameBoundaryCount(u64 frame);
+ 	u32 GetEmucapFrameAdvanceRemaining();
+ 	u32 CancelFrameAdvance();
+ 	void FrameAdvance(u32 num_frames = 1);

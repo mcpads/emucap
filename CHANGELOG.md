@@ -2,7 +2,286 @@
 
 Release compatibility is defined in [COMPATIBILITY.md](COMPATIBILITY.md).
 
-## Unreleased
+## 1.2.0
+
+### Highlights since 1.1.0
+
+- Run Mesen headless with `display=false`, start supported Game Boy and
+  Game Boy Color games with `execution_profile="repeatable"`, and collect
+  up to 64 CPU breakpoint hits in one `observe_breakpoint` call.
+- Record instruction sequences on Nintendo 64, Nintendo DS, Neo Geo and
+  MSX. Compare runs with `emucap compare-instruction-campaigns` and archive
+  recordings with `emucap pack-recording` and `emucap restore-recording`.
+- Windows packages improve handling of non-ASCII paths, controller
+  reconnection and recording under load. See the
+  [release candidate notes](#120-rc0) for adapter-specific changes.
+
+### Before upgrading
+
+- **MCP file access** — Set `EMUCAP_EXPORT_ROOT` to an existing absolute
+  directory before using `save_state` or exporting files. Set
+  `EMUCAP_MEMORY_IMPORT_ROOT` for file inputs such as `write_memory.input_file`
+  and `launch.battery_path`. See the [agent guide](AGENT_GUIDE.md) for
+  the affected operations.
+- Keep the previous emulator builds and matching game files for native
+  save states you need to reopen. The following limits apply to emulator
+  snapshots. In-game saves use separate formats.
+  - **PSP** — PPSSPP accepts `SaveStart` revisions 7–9. The offline
+    `inspect-psp-save` command can read marked revisions 5 and 8 but cannot
+    convert them. See the [PSP restore notes](adapters/ppsspp/README.md#operational-notes).
+  - **Xbox** — xemu requires NV2A format 6 and rejects older formats.
+    See the [Xbox state requirements](adapters/xemu/README.md).
+  - **SNES** — Older Mesen snapshots taken while the sound CPU was in
+    STOP or SLEEP can load and then incorrectly resume that CPU. To
+    reproduce the halt, replay from a checkpoint taken before it.
+- **Linux x86-64** — The packaged Mesen host ran on Ubuntu 24.04 with
+  .NET 10. Its bundled `libstdc++.so.6` requires `GLIBC_2.38`, so the
+  loader fails on Debian 12 with glibc 2.36. Use a distribution with
+  current security updates. Other adapters may have different requirements.
+
+### Changes since 1.2.0-rc.0
+
+- Update the native adapters to PPSSPP 2.0.1, Dolphin 2609b, openMSX 22.0
+  and xemu 0.8.141. Rebuild each changed adapter with its matching source
+  and patch stack. Rebuild MesenCE 2.2.1 with the .NET 10 SDK. Linux and
+  Windows users need the .NET 10 runtime. Windows source builds use
+  Visual Studio 2026 with MSVC v143. See the [Mesen build requirements](adapters/mesen2/README.md#1-build-the-compatible-mesence-host).
+- Restore the SNES sound CPU's STOP and SLEEP state when loading a new
+  Mesen save. Read GBA KEYCNT in little-endian order. Native Lua callbacks
+  for physical memory now receive the region offset and the original bus
+  address. See the [Mesen callback contract](adapters/mesen2/README.md#native-callbacks-and-saves).
+- Clients negotiating MCP 2025-11-25 should read top-level arrays such
+  as Mesen disassembly from the first text block as JSON when
+  `structuredContent` is absent. Object responses keep `structuredContent`.
+- Source builds now require Rust 1.89 or newer. Update bundled SQLite
+  through rusqlite 0.44.0 to address [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html).
+  Update the ZIP reader to 9.10.0.
+  The PSP desktop build uses SDL 3.4.22. Mednafen uses nlohmann JSON 3.12.0
+  to parse control requests.
+
+### Known issues on Windows
+
+- **PSP** — One launch timed out while waiting for the adapter to report
+  readiness. Three retries succeeded. The cause remains unknown.
+- **Xbox** — Restoring the same snapshot reproduced the saved image and
+  CPU registers in testing. After 30 frames, register values varied
+  across runs and one run also produced a different image. Allow for
+  this variation when comparing replays.
+
+## 1.2.0-rc.0
+
+- Update the Windows core and regenerate the Windows native packages.
+  Packages include SDL3 when SDL2 loads it at run time. Mednafen uses
+  decoded paths for saves, restores, probes and memory dumps.
+- Mesen requests UTF-8 for its Lua runtime. Windows packaging also selects
+  a UTF-8 process code page for DeSmuME, Flycast, both MAME hosts, openMSX,
+  PCSX2 and PPSSPP before recording the executable hashes. Use these
+  packaged hosts for non-ASCII paths. Windows 10 version 1903 or later
+  supports the process setting. Updating the manifest keeps the staged
+  executable's access permissions for other users.
+- Start Windows xemu from its private runtime directory. Its command line
+  carries the configuration filename. The UTF-8 settings file carries
+  the absolute disc path used by the bridge for state verification.
+- The Windows DeSmuME CLI passes only the cartridge filename under
+  `fat:/` to the DS guest. Use matching filenames for cross-host traces.
+- Keep the Windows NP2kai runtime with its private core copy and load the
+  packaged SDL3 for Mupen64Plus. Both use the package file hashes. N64
+  screenshots now wait for completion on the rendered frame clock.
+- Check TCP readiness before polling for a terminal response or cancellation
+  on Windows. A partial message survives the wait. The same operation and
+  cancellation deadlines apply.
+- Batch socket reads and file writes for dense instruction traces. The
+  recording deadline, per-event limits and authentication size stay the same.
+- Windows recording writers wait for socket readiness and resume at the
+  first unsent byte. This prevents duplicate events when the reader falls
+  behind. Rebuild Flycast and Mednafen to pick up the native writer.
+- N64 startup waits for the first debugger stop before releasing the
+  initial pause. When a host or bridge exits during launch, check
+  `startup_exits` in the failure details for any observed exit status.
+- Xbox snapshot submission and polling share one ten-second deadline.
+  A slow submission no longer triggers a separate five-second timeout.
+- Rebuild Dolphin to verify speed changes under settings contention.
+  The host retries the readback within the original operation deadline
+  and sends the speed change only once.
+- Update the PC-98 MAME plugin with the bridge. A frame halt now exposes
+  stable registers even before the next instruction callback. New pairs
+  stage device state in one stream while preserving the named ZIP entries.
+  Older pairs can still exchange individual files.
+- The Control schemas name the expanded stepping and launch choices
+  `StepUnitV2` and `LaunchExecutionProfileV2`. Use `vertical_interrupts`
+  or `instruction_recording` only on hosts that advertise them. The
+  `tap` timing schema lists the two supported units, `frames` and
+  `input_polls`. Unsupported timing still returns `bad_params`.
+- Reconnect a replacement Windows controller to the existing listener.
+  The openMSX bridge bounds stdin writes and advertises cancellable stepping
+  on Windows. Use status to verify the halt and released inputs after a tap.
+- Match Dolphin's normalized boot path when checking a recording launch.
+  Flycast marked saves recheck the same export directory before using a
+  Windows drive path. PPSSPP supports headless OpenGL renderer checks with
+  `EMUCAP_PPSSPP_HEADLESS_GRAPHICS=gles`. Software remains the default.
+- Pin a multi-file regression with `regression add --content-id` and the
+  managed `get_rom_info.rom_sha1` value. The runner checks it against the
+  media identified before launch. NP2kai regression states keep their
+  validated `.emucap.json` companion file.
+- For hidden launches with `start_frozen=true`, select `nds_fixed_rtc` to
+  drive the DS clock from emulated time, or `instruction_recording` on N64
+  to fix PI/SI interrupt timing with RSP HLE. The timing settings are part
+  of the recorded runtime identity. Normal launches retain their clocks.
+- Rebuild optional cxd4 with the patched Rice bundle on Windows. Rice now
+  skips empty texture rows. Existing 0024 VI captures remain readable.
+- Managed N64 launches keep save RAM, Controller Paks and native states
+  in a fresh directory per launch. Existing global saves stay untouched.
+  Rebuild Mupen64Plus with patch 0026 for stable new Controller Pak IDs
+  during HLE instruction recording and repeatable cxd4 runs.
+- A refused savestate probe reports `error_code=unsafe_halt` in the
+  corresponding regression case or determinism result. Check the halt
+  before retrying. The controller leaves CPU advancement to the caller.
+
+- Rebuild Mednafen and both MAME profiles. Mednafen checks restored Mega Drive,
+  Neo Geo Pocket and WonderSwan clocks, audio offsets and Saturn display bounds.
+  MAME checks PC-98 screen geometry before resizing its buffers.
+- Retry a refused save at a safe halt using the same unused path. If a save
+  request timed out or lost its connection, inspect the session and any existing
+  file first. Trusted external saves still load without registration.
+- Replay CLI regression cases for Mednafen cartridges using the file SHA-1.
+  Cases with an existing Mednafen MD5 identifier continue to work.
+- Control finds adapter launchers relative to its executable. Set
+  `EMUCAP_REPO_ROOT` if the executable lives outside the installation.
+  Reading status preserves the previous controller’s lease after it exits.
+- Recording and audio exports recheck the selected directory before writing.
+  An incomplete recording with an invalid frame range now records a failure
+  and retains the observed counters. PC-98 disk mismatch errors omit hashes.
+- Release xemu controller input on disconnect. If xemu cannot confirm release,
+  stop that generation before continuing.
+- Rebuild Flycast and Mednafen to use the shared recording transport. Flycast
+  can still read captures from the earlier fixed-clock build.
+- Verify the PPSSPP executable and asset tree with CMake on each host.
+  Keep recording metadata with packaged Flycast, DeSmuME and MAME hosts.
+- Create private recording archives and restore directories with the current
+  user's permissions from the start, including elevated Windows sessions.
+- Use the same relative firmware names in PC-98 recording manifests on all hosts.
+- Resume an interrupted PPSSPP WebSocket transfer on the same connection.
+  Keep the original request ticket, exchange deadline and polling limit.
+- Resume interrupted recording reads on the same connection. Keep the
+  received bytes, the original deadline and cancellation checks.
+- Save each recording progress report together with its phase. Readers
+  see the matching frame and event counts when recording begins.
+- Save an explicit recording refusal in three writes when no progress,
+  received data, errors, snapshots or terminal readout require more work.
+  Keep the session blocked when a failure after progress or a malformed
+  first event leaves cleanup uncertain.
+- Initialize PPSSPP's Game Sharing and HTML viewer pointers before the
+  first save. Loading a save still restores the stored addresses.
+
+- Rebuild PPSSPP for repeatable headless sessions. Kernel libc time now
+  agrees with the fixed RTC at boot, reset and load. A game can still
+  retain a previous date in its own memory.
+- Managed Linux PPSSPP launches prefer a private memory file for guest RAM.
+  If only POSIX shared memory is available, startup checks that the full
+  mapping fits before the first guest access.
+- Stage up to eight verified PPSSPP headless assets at once. Each launch
+  still receives a private copy of every asset.
+- Rebuild PPSSPP before making new managed hardware saves. Supported
+  single-sample profiles save color, depth, stencil and presentation
+  history. Use the same backend and settings to restore them. Keep the
+  previous producer for older hardware saves. See the
+  [restore requirements](adapters/ppsspp/README.md#operational-notes).
+- Send short broker messages with their delimiters and flush each bridge
+  reply. A cancelled tap can now save its release timestamp with the
+  final cleanup record after the emulator confirms a frozen stop.
+- Start a managed producer on a dedicated broker with
+  `EMUCAP_BROKER=1` and `EMUCAP_BROKER_MANAGED=1`. Restart Control with the
+  same session and check the exact launch ID. The
+  [openMSX setup](adapters/openmsx/README.md) describes the tested profile.
+
+- Combine timestamp updates for rapid repeated status and memory reads
+  and empty event polls. After a controller crash the last saved response
+  time may trail by up to 250 ms. Every request still reaches the emulator.
+
+- Mesen can collect up to 64 CPU breakpoint hits in a single
+  `debug(operation="observe_breakpoint")` call. The result carries callback
+  clocks, registers, requested memory snapshots and the reason for stopping.
+  Check `debug(operation="describe")` for support.
+
+- Reduce session file writes for managed `step` calls. The controller saves
+  ownership before dispatch and commits the final response with cleanup.
+  Each intervening request still checks the current owner. A missing or
+  mismatched operation marker blocks further steps.
+- Rebuild Mesen, Mednafen and Dolphin after updating. Each adapter now applies
+  one `0000-baseline.patch` followed by any later patches. Existing
+  recordings retain their original build identities. Use `build.sh --print-patchset`
+  to inspect the local digest without compiling. Dolphin on Windows also
+  restores patch targets when reusing a checkout.
+- Skip inactive GBA interval tags in Mesen while keeping the history needed
+  for the next recording.
+- Trace GBA EWRAM instructions and NES NROM internal RAM opcodes back to
+  their recorded writes across consecutive Mesen windows.
+  RAM writer lookups for GBA, NES, GB, GBC and SNES also read
+  `pack-recording` archives and accept
+  `--from-ordinal` to page through later executions.
+- Launch standalone GB and GBC with `execution_profile="repeatable"` to
+  start at the first boot instruction with fixed RAM and a fresh MBC3 clock.
+  Rebuild the pinned Mesen host and restart the Control MCP. Ordinary
+  launches keep Mesen's randomized power-on settings.
+- Give a macOS process up to seven extra seconds to exit when the kernel
+  reports that shutdown is in progress. The stop command still verifies
+  that the original process exited.
+- Query and compare SNES PPU campaign archives directly with the existing
+  lookup and comparison commands. Each packed input requires its manifest
+  chain and can also be checked against its archive digest. No extraction
+  directory is needed.
+- Run managed Mesen without a desktop using `launch(..., display=false)`. The
+  launch plan recommends this mode and the host reports it in
+  `status.launch_start.headless`. Omitting `display` keeps the GUI. Rebuild
+  the pinned Mesen host and restart the Control MCP after updating.
+- Keep the current session usable when a temporal operation is cancelled
+  locally before the first admission write. A missing producer reply still
+  blocks subsequent mutations.
+- Compare verified, decoded SNES pixel and display writer records across
+  hosts. The `packed` counts preserve differences in compression without
+  reporting a change to the emulated frame.
+- Stream consecutive Mesen SNES OBJ reads losslessly into ordinary v2 recordings.
+  Selecting both frame markers and OBJ reads on a qualified runtime allows up
+  to 1,000,000 expanded events and 320 MiB. A filtered event stop now waits for
+  the requested class even when a frame ends first.
+- Add `emucap pack-recording` and `restore-recording` for private, streaming
+  tar.zst archives checked against the original recording manifest digest.
+- Restrict MCP-selected host paths to explicit operator roots. Control memory-file, declared
+  battery, recording movie/external-save and snapshot-copy imports, bounded regression suite/case
+  staging, and Tracking artifact hashing now require
+  `EMUCAP_MEMORY_IMPORT_ROOT`; Control and Tracking file exports require
+  `EMUCAP_EXPORT_ROOT`, an existing parent, and a fresh destination. Calls without path options
+  still return inline results, and inline `write_memory.hex` remains available. NP2kai state saves
+  also reserve and publish their `.emucap.json` companion without replacing caller data; repeated
+  instruction snapshot keys remain observation-only. Mesen and Dolphin state-save staging no
+  longer removes a pre-existing caller-derived entry; rebuild Dolphin against the updated pinned
+  patchset. Xemu distinguishes the MCP-owned empty reservation from a replaceable state container.
+  Neo Geo and Nintendo 64 native saves stage in exclusive temporary directories, and common atomic
+  publication cleanup no longer removes a colliding entry it did not create.
+- Verify native instruction streams across adjoining recording windows and compare the complete
+  observed dispatch sequence across independent launches with `compare-instruction-campaigns`.
+  Saturn master SH-2 campaigns start at a frame boundary. SNES 65816 and SPC700 use separate
+  dispatch streams and clocks.
+- Replay standard Nintendo 64 port 0 controller reads with a 32-bit button and stick value.
+  The bounded response history reports which queued values reached the PIF response buffer.
+- Resolve Game Boy and Game Boy Color breakpoint, trace and call-stack ROM banks from the
+  native address mapping. This includes banked ROM0 in standard MBC1 mode 1.
+- Report the native ARM or Thumb opcode observed at Nintendo DS interpreter stops on ARM9 and
+  ARM7. Execution breakpoints capture the prefetched instruction. An instruction step reports
+  the opcode that the decoder consumed and its dispatch-start scheduler tick.
+- Record IA-32 decode attempts on the NP2kai PC-98 backend with consumed instruction bytes,
+  REP iteration counts and faults. Preserve the uPD4990 timer deadline on restore and bind
+  recording to the HDI bytes copied before launch.
+- Record pure-interpreter R4300 dispatches, including executed branch delay slots, between
+  N64 rendered-task callbacks. Each window binds the loaded core, plugins, data and ROM.
+- Record Nintendo DS ARM9 and ARM7 dispatches individually or in scheduler order between
+  VBlanks. Receipts verify independent CPU counters and ticks, including idle intervals.
+- Record MAME Neo Geo MVS, AES and CDZ primary M68000 dispatch intervals between screen
+  frame boundaries. The recorder binds the loaded ROM regions, firmware, media and host binary.
+  The region inventory is available through `get_rom_info`.
+- openMSX host API 8 records Z80 instructions and their EmuTime ticks between VDP frame
+  boundaries. Recording receipts bind the host binary, patch set, media and firmware.
+  Rebuild the native host, Rust bridge and Control together.
 
 ## 1.1.0
 

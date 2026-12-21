@@ -11,20 +11,25 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+pub mod battery;
 pub mod desmume_nds;
 mod directory_replace;
 pub mod dolphin;
 pub mod flycast;
 pub mod mame;
+mod mame_host;
 pub mod mame_neogeo;
 pub mod mednafen;
 pub mod mesen;
 pub mod mupen64plus;
 pub mod np2kai;
 pub mod openmsx;
+#[cfg(unix)]
+mod packaged_libraries;
 pub mod pcsx2;
 pub mod ppsspp;
 pub mod spec;
+pub mod startup;
 pub mod xemu;
 
 pub(crate) fn new_native_debug_token() -> String {
@@ -362,8 +367,11 @@ pub fn spawn_detached(spec: &LaunchSpec) -> std::io::Result<u32> {
 
     let mut child = cmd.spawn()?;
     let pid = child.id();
+    let reporter = startup::reporter();
     std::thread::spawn(move || {
-        let _ = child.wait();
+        if let (Ok(status), Some(send)) = (child.wait(), reporter) {
+            let _ = send.send((pid, status));
+        }
     });
     Ok(pid)
 }
@@ -469,6 +477,22 @@ pub fn terminate_detached(pid: u32) -> std::io::Result<TerminationMethod> {
     terminate_detached_checked(pid, || process_alive(pid))
 }
 
+// A macOS GUI process can spend several seconds inside exit() with its
+// original identity still visible. Give it up to seven more seconds before
+// escalation. Only the caller's identity check can confirm exit.
+#[cfg(target_os = "macos")]
+fn wait_for_macos_teardown(
+    exiting: bool,
+    mut target_is_alive: impl FnMut() -> bool,
+    interval: std::time::Duration,
+) -> bool {
+    exiting
+        && (0..70).any(|_| {
+            std::thread::sleep(interval);
+            !target_is_alive()
+        })
+}
+
 /// Terminate a PID while rechecking that it still identifies the caller-owned process before every
 /// signal. The predicate must return false after the recorded process exits or its PID is reused.
 pub(crate) fn terminate_detached_checked<F>(
@@ -511,6 +535,14 @@ where
             if !target_is_alive() {
                 return Ok(TerminationMethod::Term);
             }
+        }
+        #[cfg(target_os = "macos")]
+        if wait_for_macos_teardown(
+            crate::live::runtime::macos_exit_in_progress(pid),
+            &mut target_is_alive,
+            std::time::Duration::from_millis(100),
+        ) {
+            return Ok(TerminationMethod::Term);
         }
         // The PID may have been reused after SIGTERM. Revalidate the recorded identity immediately
         // before escalation so SIGKILL can never target the replacement process.
@@ -650,6 +682,14 @@ fn copy_symlink_replace(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) fn copy_dir_contents(src: &Path, dst: &Path) -> std::io::Result<()> {
+    copy_dir_contents_with(src, dst, copy_file_replace)
+}
+
+fn copy_dir_contents_with(
+    src: &Path,
+    dst: &Path,
+    copy_regular: fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
@@ -657,9 +697,9 @@ pub(crate) fn copy_dir_contents(src: &Path, dst: &Path) -> std::io::Result<()> {
         let dst_path = dst.join(entry.file_name());
         let ty = entry.file_type()?;
         if ty.is_dir() {
-            copy_dir_contents(&src_path, &dst_path)?;
+            copy_dir_contents_with(&src_path, &dst_path, copy_regular)?;
         } else if ty.is_file() {
-            copy_file_replace(&src_path, &dst_path).map_err(|e| {
+            copy_regular(&src_path, &dst_path).map_err(|e| {
                 std::io::Error::new(
                     e.kind(),
                     format!("copy {} to {}: {e}", src_path.display(), dst_path.display()),
@@ -709,6 +749,28 @@ pub(crate) fn copy_dir_replace_preserving_dirs(
     dst: &Path,
     preserved_dirs: &[PathBuf],
 ) -> std::io::Result<()> {
+    stage_runtime_directory(src, dst, preserved_dirs, copy_file_replace)
+}
+
+/// Only regular files in the new payload use the adapter's staging strategy.
+/// Existing guest data always goes through the ordinary persistent copy path.
+fn stage_runtime_directory(
+    src: &Path,
+    dst: &Path,
+    preserved_dirs: &[PathBuf],
+    stage_regular: fn(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    replace_runtime_directory(src, dst, preserved_dirs, |tmp| {
+        copy_dir_contents_with(src, tmp, stage_regular)
+    })
+}
+
+fn replace_runtime_directory(
+    src: &Path,
+    dst: &Path,
+    preserved_dirs: &[PathBuf],
+    populate: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let contextual = |operation: &str, path: &Path, error: std::io::Error| {
         std::io::Error::new(
             error.kind(),
@@ -738,7 +800,7 @@ pub(crate) fn copy_dir_replace_preserving_dirs(
     let backup = unique_sibling_path(dst, "old");
     std::fs::create_dir(&tmp)
         .map_err(|e| contextual("create runtime staging directory", &tmp, e))?;
-    if let Err(e) = copy_dir_contents(src, &tmp) {
+    if let Err(e) = populate(&tmp) {
         // A partial recursive copy can already have created the staging temp; remove it so a failed
         // initial copy does not leak it, matching every other error path in this function.
         let _ = std::fs::remove_dir_all(&tmp);
@@ -871,18 +933,13 @@ pub(crate) fn find_on_path(exe: &str) -> Option<PathBuf> {
 }
 
 pub(crate) fn is_runnable_file(path: &Path) -> bool {
-    if !path.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path)
-            .map(|m| m.permissions().mode() & 0o111 != 0)
-            .unwrap_or(false)
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     }
     #[cfg(windows)]
     {
-        true
+        path.is_file()
     }
 }

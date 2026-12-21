@@ -40,7 +40,20 @@ local function decimal_integer(raw)
   return value
 end
 
-local function save_items_to_dir(path)
+-- An opted-in bridge uses one private stream in manifest order. Archive
+-- filenames and byte counts stay identical to the per-item representation.
+local function with_stream(operation, path, packed, mode)
+  if not packed then return operation(path, nil) end
+  local stream, err = io.open(path .. "/items.bin", mode)
+  if not stream then return nil, "packed items open failed: " .. tostring(err) end
+  local ok, result, detail = pcall(operation, path, stream)
+  local closed, close_err = stream:close()
+  if not ok then return nil, tostring(result) end
+  if not closed then return nil, "packed items close failed: " .. tostring(close_err) end
+  return result, detail
+end
+
+local function save_items_to_dir(path, stream)
   -- Refresh device-owned serialization buffers at this frozen guest boundary.
   -- A host without the native presave hook must fail rather than save stale buffers.
   manager.machine:prepare_state_save()
@@ -71,13 +84,15 @@ local function save_items_to_dir(path)
         manifest:close()
         return nil, "item read length mismatch at " .. tostring(idx)
       end
-      local f, file_err = io.open(path .. "/" .. filename, "wb")
+      local f, file_err = stream
+      if not f then f, file_err = io.open(path .. "/" .. filename, "wb") end
       if not f then
         manifest:close()
         return nil, "item file open failed: " .. tostring(file_err)
       end
       local written, write_err = f:write(data_or_err)
-      local closed, close_err = f:close()
+      local closed, close_err = true
+      if not stream then closed, close_err = f:close() end
       if not written or not closed then
         manifest:close()
         return nil, "item write failed: " .. tostring(write_err or close_err)
@@ -110,7 +125,7 @@ local function value_from_bytes(data, pos, size)
   return value
 end
 
-local function load_items_from_dir(path)
+local function load_items_from_dir(path, stream)
   local manifest, manifest_err = io.open(path .. "/manifest.txt", "rb")
   if not manifest then
     return nil, "manifest open failed: " .. tostring(manifest_err)
@@ -193,10 +208,16 @@ local function load_items_from_dir(path)
     }
   end
 
+  -- Reject a truncated or trailing packed payload before the first device edit.
+  if stream and (stream:seek("end") ~= total_bytes or stream:seek("set", 0) ~= 0) then
+    return nil, "packed item data length mismatch"
+  end
+
   local restored = 0
   local skipped = 0
   for _, entry in ipairs(entries) do
-    local f, file_err = io.open(path .. "/" .. entry.filename, "rb")
+    local f, file_err = stream
+    if not f then f, file_err = io.open(path .. "/" .. entry.filename, "rb") end
     if not f then
       return nil, "item file open failed: " .. tostring(file_err)
     end
@@ -206,8 +227,12 @@ local function load_items_from_dir(path)
     else
       data, data_err = f:read(entry.bytes_len)
     end
-    local extra, extra_err = f:read(1)
-    local closed, close_err = f:close()
+    local extra, extra_err
+    local closed, close_err = true
+    if not stream then
+      extra, extra_err = f:read(1)
+      closed, close_err = f:close()
+    end
     if data_err or extra_err or not closed then
       return nil, "item read failed at " .. tostring(entry.idx) .. ": " ..
         tostring(data_err or extra_err or close_err)
@@ -229,4 +254,7 @@ local function load_items_from_dir(path)
   return restored, skipped
 end
 
-return { save = save_items_to_dir, load = load_items_from_dir }
+return {
+  save = function(path, packed) return with_stream(save_items_to_dir, path, packed, "wb") end,
+  load = function(path, packed) return with_stream(load_items_from_dir, path, packed, "rb") end,
+}

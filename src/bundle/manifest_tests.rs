@@ -78,6 +78,11 @@ fn recording_sample() -> RecordingManifest {
             emulator_build: "emulator".into(),
             emulator_upstream_revision: "upstream".into(),
             emulator_patchset_sha256: "22".repeat(32),
+            firmware_manifest_sha256: None,
+            loaded_rom_regions_sha256: None,
+            runtime_components_sha256: None,
+            execution_profile: None,
+            battery_sha256: None,
             launch_id: "launch-01TEST".into(),
             capability_revision: "33".repeat(32),
             content: ContentIdentity {
@@ -104,8 +109,10 @@ fn recording_sample() -> RecordingManifest {
                 max_host_ms: 8000,
                 progress_interval_ms: 100,
             },
+            poll_replay: None,
             input_movie: None,
             initial_state: None,
+            save_start: None,
             stop_on: None,
             start_on: None,
             initial_snapshots: vec![],
@@ -207,4 +214,78 @@ fn recording_fields_do_not_default_into_legacy_manifest() {
         parse_manifest(&value.to_string()),
         Err(ManifestDecodeError::Json(_))
     ));
+}
+
+#[test]
+fn r4300_native_vi_fence_requires_its_own_origin_execution_profile_and_classes() {
+    use super::recording_manifest::{EventClassIdentity, RecordingOrigin};
+    use crate::bundle::instruction_trace::{r4300_entry, selected_profile};
+    use crate::launch::mupen64plus::RspProfile;
+
+    let mut m = recording_sample();
+    m.runtime.system = "n64".into();
+    m.runtime.adapter_id = "mupen64plus-native".into();
+    m.runtime.emulator_patchset_sha256 = r4300_entry::VI_PATCHSET.into();
+    m.runtime.execution_profile = Some(RspProfile::ViRepeatable.identity());
+    m.runtime.runtime_components_sha256 = Some("be".repeat(32));
+    m.scope.origin = RecordingOrigin::NextVerticalInterrupt;
+    m.scope.event_order = Some(EventOrder::GuestEmission);
+    let registry = crate::event_contracts::EventContractRegistry::builtin().unwrap();
+    m.request.event_classes = [
+        "frame_boundary",
+        "frame_completed",
+        "n64_r4300_instruction",
+        r4300_entry::VI_FENCE,
+    ]
+    .into_iter()
+    .map(|id| EventClassIdentity {
+        id: id.into(),
+        contract_sha256: registry.get(id).unwrap().contract_sha256.clone(),
+    })
+    .collect();
+
+    assert_eq!(
+        selected_profile(&m).unwrap().fence,
+        Some(r4300_entry::VI_FENCE)
+    );
+    m.runtime.emulator_patchset_sha256 = crate::launch::mupen64plus::MEMPAK_PATCHSET.into();
+    assert_eq!(
+        selected_profile(&m).unwrap().fence,
+        Some(r4300_entry::VI_FENCE)
+    );
+    m.runtime.emulator_patchset_sha256 = crate::launch::mupen64plus::RICE_PATCHSET.into();
+    for id in ["n64_r4300_instruction", "n64_r4300_instruction_block"] {
+        m.request.event_classes[2] = EventClassIdentity {
+            id: id.into(),
+            contract_sha256: registry.get(id).unwrap().contract_sha256.clone(),
+        };
+        assert_eq!(
+            selected_profile(&m).unwrap().fence,
+            Some(r4300_entry::VI_FENCE)
+        );
+        let mut wrong = m.clone();
+        wrong.runtime.system = "snes".into();
+        assert!(selected_profile(&wrong).is_err());
+        let mut wrong = m.clone();
+        wrong.runtime.execution_profile = Some(RspProfile::Repeatable.identity());
+        assert!(selected_profile(&wrong).is_err());
+        let mut wrong = m.clone();
+        wrong.scope.origin = RecordingOrigin::NextFrameBoundary;
+        assert!(selected_profile(&wrong).is_err());
+        let mut wrong = m.clone();
+        wrong.request.event_classes[3].id = "n64_r4300_instruction_fence".into();
+        assert!(selected_profile(&wrong).is_err());
+        let mut wrong = m.clone();
+        wrong.runtime.emulator_patchset_sha256 = "00".repeat(32);
+        assert!(selected_profile(&wrong).is_err());
+        let mut wrong = m.clone();
+        wrong.runtime.runtime_components_sha256 = None;
+        assert!(selected_profile(&wrong).is_err());
+        let mut wrong = m.clone();
+        wrong.request.warmup_frames = 1;
+        assert!(selected_profile(&wrong).is_err());
+        let mut wrong = m.clone();
+        wrong.scope.event_order = None;
+        assert!(selected_profile(&wrong).is_err());
+    }
 }

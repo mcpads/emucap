@@ -284,6 +284,9 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
         let result = (|| {
             // Admission is checked on the CPU owner; basic status is not a halt proof.
             let execution_end = Instant::now() + crate::live::temporal::MAX_SYNC_OPERATION_TIME;
+            let execution_end = self
+                .io_deadline
+                .map_or(execution_end, |end| end.min(execution_end));
             let mut body = (count as u32).to_le_bytes().to_vec();
             body.extend_from_slice(&(MAX_SYNC_OPERATION_MS as u32).to_le_bytes());
             let mut receipt = self.admit_native(BEGIN, &body, count as u32, execution_end)?;

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use emucap::mcp_result::{error_result, json_result};
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
-use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerInfo};
+use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{tool, tool_handler, tool_router, ServerHandler, ServiceExt};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -23,6 +23,8 @@ const STATIC_MCP_METADATA_TTL_MS: u64 = 3_600_000;
 struct EmucapTrack {
     active_run: Arc<Mutex<Option<ActiveRun>>>,
     transaction_gate: Arc<tokio::sync::Mutex<()>>,
+    memory_import_root: Option<emucap::mcp_files::MemoryImportRoot>,
+    export_root: Option<emucap::mcp_files::McpExportRoot>,
     tool_router: ToolRouter<EmucapTrack>,
 }
 
@@ -33,6 +35,19 @@ struct ActiveRun {
     rom_sha1: String,
     run_id: String,
     connection_ref: Option<String>,
+}
+
+fn resolve_artifact_import_path(
+    raw: &std::path::Path,
+    git_root: Option<&std::path::Path>,
+    current_dir: &std::path::Path,
+) -> std::path::PathBuf {
+    let resolved = emucap::track::store::resolve_artifact_path(raw, git_root);
+    if resolved.is_absolute() {
+        resolved
+    } else {
+        current_dir.join(resolved)
+    }
 }
 
 // ── 도구 Args ────────────────────────────────────────────────────────────────
@@ -103,8 +118,9 @@ struct LogGateArgs {
 #[serde(deny_unknown_fields)]
 struct LogArtifactArgs {
     kind: String,
-    /// Path to an existing regular, non-symlink captured file of at most 1 GiB. Relative paths are
-    /// resolved from the working repository root, not the MCP server's current directory.
+    /// Path below `EMUCAP_MEMORY_IMPORT_ROOT` to an existing single-link regular captured file of
+    /// at most 1 GiB. Relative paths are resolved from the working repository root, not the MCP
+    /// server's current directory.
     path: String,
 }
 
@@ -155,8 +171,7 @@ struct QueryRunsArgs {
     rom_sha1: Option<String>,
     goal: Option<String>,
     status: Option<String>,
-    /// Write JSON results to this path and return only a summary. Omit to return
-    /// the full result inline.
+    /// Fresh absolute file below `EMUCAP_EXPORT_ROOT`. Omit for the full inline result.
     #[serde(default)]
     output_path: Option<String>,
 }
@@ -189,8 +204,7 @@ struct SummarizeRunsArgs {
     /// ROM identifier filter. Omit for no ROM restriction.
     #[serde(default)]
     rom_sha1: Option<String>,
-    /// Write JSON results to this path and return only a summary. Omit to return
-    /// the full result inline.
+    /// Fresh absolute file below `EMUCAP_EXPORT_ROOT`. Omit for the full inline result.
     #[serde(default)]
     output_path: Option<String>,
 }
@@ -242,32 +256,66 @@ Pass `get_rom_info.rom_sha1` unchanged from Control to `run_start` and ROM-scope
 
 An optional `connection_ref` associates a run with `status.emulator_identity.name` or `"port:" + status.listening_port`.
 
-Start with `bootstrap` to inspect `ledger_path`, its source and any fallback warning. Storage uses `EMUCAP_TRACK_ROOT`, otherwise the nearest Git repository's `.emucap`, otherwise the current directory's `.emucap`. Keep one writer per live ledger and give concurrent broker sessions separate roots. Transfer writer ownership before using another writer on that ledger.
+Start with `bootstrap` to confirm `ledger_path` and its source. Keep one writer per ledger. Give concurrent broker sessions separate `EMUCAP_TRACK_ROOT` directories.
 
 ## Run lifecycle
 
-`run_start` selects an active run. For the same connection and ROM it resumes an unfinished run with `resumed:true`; a different ROM supersedes that connection's unfinished run. After reconnect, use `run_resume(run_id)` to reselect a stored running run.
+`run_start` selects an active run. Reuse `connection_ref` and `rom_sha1` to resume an unfinished run (`resumed:true`). Changing ROMs on that connection supersedes the previous run. After reconnect, use `run_resume(run_id)` to reselect a stored running run.
 
-Logging and reproduction updates require an active run; `log_finding` also accepts an explicit ROM identifier. Use `run_finish` when work on that run has ended, and resume work that will continue.
+Logging and reproduction updates require an active run; `log_finding` also accepts an explicit ROM identifier. Use `run_finish` when the experiment ends.
 
 ## Evidence and queries
 
-Record relevant Control mutations explicitly with `log_intervention`. Use `log_metric` for numeric observations and `log_gate` for machine or judgment evidence; an omitted `passed` means pending. `log_artifact` registers an existing file and computes its SHA-256. `set_reproduction` sets the base and movie reference from which reproduction status is derived. Promote a finding after its claim is confirmed.
+Record relevant Control mutations explicitly with `log_intervention`. Use `log_metric` for numeric observations and `log_gate` for machine or judgment evidence; an omitted `passed` means pending. `log_artifact` registers an existing file below `EMUCAP_MEMORY_IMPORT_ROOT` and computes its SHA-256 from an authorized open handle. `set_reproduction` sets the base and movie reference from which reproduction status is derived. Promote a finding after its claim is confirmed.
 
-Use run queries, comparisons and summaries to inspect stored evidence, then assess the outcome against the experiment's criteria. Query results report skipped corrupt records. A resource_limit error means the complete scan or result exceeded its budget; use known record identifiers or partition the ledger. Missing runs and malformed identifiers have distinct structured errors.
+Use queries, comparisons and summaries to assess results against the experiment's criteria. Check skipped records for coverage. On `resource_limit`, query by ID or partition the ledger.
 
-For large query or summary results, use `output_path` to receive a compact summary and a JSON file. Produce emulator artifacts through Control and register the resulting files here."#;
+Results are inline by default. For large results, set `output_path` to a fresh file under an existing parent in `EMUCAP_EXPORT_ROOT`. Produce emulator artifacts through Control and register them here."#;
 
 // ── 도구 구현 ────────────────────────────────────────────────────────────────
 
 #[tool_router(router = tool_router)]
 impl EmucapTrack {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_file_roots(None, None)
+    }
+
+    #[cfg(test)]
+    fn with_export_root(export_root: Option<emucap::mcp_files::McpExportRoot>) -> Self {
+        Self::with_file_roots(None, export_root)
+    }
+
+    fn with_file_roots(
+        memory_import_root: Option<emucap::mcp_files::MemoryImportRoot>,
+        export_root: Option<emucap::mcp_files::McpExportRoot>,
+    ) -> Self {
         Self {
             active_run: Arc::new(Mutex::new(None)),
             transaction_gate: Arc::new(tokio::sync::Mutex::new(())),
+            memory_import_root,
+            export_root,
             tool_router: Self::tool_router(),
         }
+    }
+
+    fn admit_export_file(
+        &self,
+        path: &str,
+    ) -> Result<emucap::mcp_files::McpExportSlot, CallToolResult> {
+        let root = self.export_root.as_ref().ok_or_else(|| {
+            error_result(
+                "invalid_request",
+                format!(
+                    "file export is disabled; set {} to an existing directory and restart the MCP server",
+                    emucap::mcp_files::EMUCAP_EXPORT_ROOT
+                ),
+            )
+        })?;
+        root.admit_new_file(std::path::Path::new(path))
+            .map_err(|error| {
+                error_result("invalid_request", format!("file export rejected: {error}"))
+            })
     }
 
     /// 활성 run에 mcp_ops를 적용하는 공통 래퍼(UlidGen·now·root 주입). 로직은 lib(mcp_ops)에 있고
@@ -545,18 +593,44 @@ impl EmucapTrack {
         let root = emucap::track::store::root_from_env();
         // 상대경로는 MCP 서버 cwd가 아니라 *작업 repo* 루트 기준으로 해소(최소놀람·재현성).
         let git_root = emucap::track::store::nearest_git_root();
-        let path = std::path::PathBuf::from(a.path);
+        let current_dir = match std::env::current_dir() {
+            Ok(path) => path,
+            Err(error) => return track_err(format!("current directory is unavailable: {error}")),
+        };
+        let path = resolve_artifact_import_path(
+            std::path::Path::new(&a.path),
+            git_root.as_deref(),
+            &current_dir,
+        );
+        let Some(import_root) = self.memory_import_root.as_ref() else {
+            return error_result(
+                "invalid_request",
+                format!(
+                    "artifact import is disabled; set {} to an existing directory and restart the MCP server",
+                    emucap::mcp_files::EMUCAP_MEMORY_IMPORT_ROOT
+                ),
+            );
+        };
+        let file = match import_root.open_file(&path) {
+            Ok(file) => file,
+            Err(error) => {
+                return error_result(
+                    "invalid_request",
+                    format!("artifact import rejected: {error}"),
+                )
+            }
+        };
         let kind = a.kind;
         let result = tokio::task::spawn_blocking(move || {
             let _transaction = transaction;
-            emucap::track::mcp_ops::log_artifact(
+            emucap::track::mcp_ops::log_artifact_from_file(
                 &root,
                 &ar.rom_sha1,
                 &ar.run_id,
                 &emucap::track::id::UlidGen,
                 &kind,
                 &path,
-                git_root.as_deref(),
+                file,
                 None,
             )
         })
@@ -646,6 +720,13 @@ impl EmucapTrack {
 
     #[tool(description = "Query stored runs using optional rom_sha1, goal, and status filters.")]
     async fn query_runs(&self, Parameters(a): Parameters<QueryRunsArgs>) -> CallToolResult {
+        let export = match a.output_path.as_deref() {
+            Some(path) => match self.admit_export_file(path) {
+                Ok(slot) => Some(slot),
+                Err(error) => return error,
+            },
+            None => None,
+        };
         let _transaction = self.transaction_gate.lock().await;
         let root = emucap::track::store::root_from_env();
         match emucap::track::mcp_ops::query_runs(
@@ -656,8 +737,8 @@ impl EmucapTrack {
                 status: a.status,
             },
         ) {
-            Ok(v) => match a.output_path.as_deref() {
-                Some(p) => match emucap::offload::offload_result(&v, std::path::Path::new(p)) {
+            Ok(v) => match export.as_ref() {
+                Some(slot) => match emucap::offload::offload_result_to_slot(&v, slot) {
                     Ok(s) => track_ok(s),
                     Err(e) => track_err(e),
                 },
@@ -693,6 +774,13 @@ impl EmucapTrack {
         description = "Summarize runs filtered by goal, tag, or ROM: status and reproduction distributions, gate outcomes, intervention kinds, metric names, and per-run summaries. This does not contact an emulator or decide success. Corrupt runs are skipped and counted."
     )]
     async fn summarize_runs(&self, Parameters(a): Parameters<SummarizeRunsArgs>) -> CallToolResult {
+        let export = match a.output_path.as_deref() {
+            Some(path) => match self.admit_export_file(path) {
+                Ok(slot) => Some(slot),
+                Err(error) => return error,
+            },
+            None => None,
+        };
         let _transaction = self.transaction_gate.lock().await;
         let root = emucap::track::store::root_from_env();
         let filter = emucap::track::summary::SummaryFilter {
@@ -701,8 +789,8 @@ impl EmucapTrack {
             rom_sha1: a.rom_sha1,
         };
         match emucap::track::mcp_ops::summarize_runs(&root, filter) {
-            Ok(v) => match a.output_path.as_deref() {
-                Some(p) => match emucap::offload::offload_result(&v, std::path::Path::new(p)) {
+            Ok(v) => match export.as_ref() {
+                Some(slot) => match emucap::offload::offload_result_to_slot(&v, slot) {
                     Ok(s) => track_ok(s),
                     Err(e) => track_err(e),
                 },
@@ -756,6 +844,19 @@ impl EmucapTrack {
             "ledger_path": root.display().to_string(),
             "ledger_path_source": root_source.as_str(),
             "ledger_root_env": "EMUCAP_TRACK_ROOT",
+            "host_file_authority": {
+                "memory_import": {
+                    "enabled": self.memory_import_root.is_some(),
+                    "root_env": emucap::mcp_files::EMUCAP_MEMORY_IMPORT_ROOT,
+                    "purposes": ["log_artifact.path"],
+                    "file_policy": "regular_single_link_no_symlink_components"
+                },
+                "export": {
+                    "enabled": self.export_root.is_some(),
+                    "root_env": emucap::mcp_files::EMUCAP_EXPORT_ROOT,
+                    "destination_policy": "create_new_under_existing_parent"
+                }
+            },
             "active_run": active_json,
             "running_runs": running,
             "assembly": {
@@ -789,8 +890,8 @@ impl EmucapTrack {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for EmucapTrack {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(
                 "emucap-track-mcp",
                 env!("CARGO_PKG_VERSION"),
@@ -825,7 +926,9 @@ impl ServerHandler for EmucapTrack {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let server = EmucapTrack::new();
+    let memory_import_root = emucap::mcp_files::memory_import_root_from_env()?;
+    let export_root = emucap::mcp_files::mcp_export_root_from_env()?;
+    let server = EmucapTrack::with_file_roots(memory_import_root, export_root);
     let service = server.serve(emucap::mcp_stdio::bounded_stdio()).await?;
     service.waiting().await?;
     Ok(())

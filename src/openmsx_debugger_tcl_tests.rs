@@ -3,14 +3,28 @@ use std::process::{Command, Stdio};
 
 use super::*;
 
-fn produce_hit(spec_command: &str, kind: &str) -> String {
-    // Only the emulator primitives are synthetic. Serialization, queue and drain
-    // are the exact script installed by the bridge.
+fn produce_hit(commands: &[String], kind: &str) -> String {
+    // Replay the actual producer, clock binding and snapshot setup in bridge order.
+    // Only the native emulator primitives are synthetic.
+    let setup = commands
+        .iter()
+        .filter(|command| {
+            command.as_str() == super::super::breakpoints::DEBUGGER_TCL
+                || command.starts_with("set ::emucap::clock_epoch ")
+                || command.starts_with("::emucap::set_spec ")
+        })
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
     let script = format!(
         r#"
 proc reg {{name}} {{
     if {{$name eq "PC"}} {{return 16384}}
     return 42
+}}
+proc machine_info {{topic unit}} {{
+    if {{$topic ne "time" || $unit ne "emucap_ticks"}} {{error "unexpected machine_info query"}}
+    return 9007199254740993
 }}
 proc debug {{command args}} {{
     if {{$command eq "break"}} {{return}}
@@ -23,8 +37,7 @@ proc debug {{command args}} {{
     return $bytes
 }}
 if {{[catch {{
-{producer}
-{spec_command}
+{setup}
 set ::wp_last_address 16384
 set ::wp_last_value 90
 ::emucap::hit 1 {kind}
@@ -33,7 +46,6 @@ puts [::emucap::drain]
 if {{$::pause ne "on"}} {{error "callback did not pause"}}
 }} message]}} {{puts stderr $message; exit 1}}
 "#,
-        producer = super::super::breakpoints::DEBUGGER_TCL,
     );
     let mut child = Command::new(std::env::var("TCLSH").unwrap_or_else(|_| "tclsh".into()))
         .stdin(Stdio::piped())
@@ -84,14 +96,8 @@ fn tcl_producer_round_trips_snapshot_ranges_and_rejects_corruption() {
                     "kind":kind, "start":16384, "memory_type":"memory", "snapshot":ranges,
                 }),
             )));
-            let command = commands
-                .lock()
-                .unwrap()
-                .iter()
-                .find(|s| s.starts_with("::emucap::set_spec "))
-                .unwrap()
-                .clone();
-            let encoded = produce_hit(&command, if kind == "exec" { "x" } else { &kind[..1] });
+            let token = if kind == "exec" { "x" } else { &kind[..1] };
+            let encoded = produce_hit(&commands.lock().unwrap(), token);
             bridge.control.debugger_drain = encoded.clone();
             let events = result(bridge.handle_request(Request::new(2, "poll_events", json!({}))));
             assert_eq!(events["dropped"], 0);
@@ -101,6 +107,18 @@ fn tcl_producer_round_trips_snapshot_ranges_and_rejects_corruption() {
             assert_eq!(event["breakpoint_id"], 1);
             assert_eq!(event["hit_seq"], 1);
             assert_eq!(event["launch_id"], "launch-tcl-test");
+            let observation = &event["processor_observation"];
+            assert_eq!(observation["clock_epoch"], bridge.capture_epoch);
+            assert_eq!(observation["clock"]["value"], 9_007_199_254_740_993_u64);
+            assert_eq!(observation["clock"]["domain"], "openmsx.active_cpu_emutime");
+            assert_eq!(
+                observation["boundary"],
+                if kind == "exec" {
+                    "pre_instruction"
+                } else {
+                    "memory_callback"
+                }
+            );
             assert_eq!(event["address"], 16384);
             assert_eq!(event["pc"], 16384);
             assert_eq!(event["regs"]["PC"], 16384);
@@ -134,7 +152,10 @@ fn tcl_producer_round_trips_snapshot_ranges_and_rejects_corruption() {
                     text.replace("m,8192,1,00", "m,8193,1,00"),
                     text.replace("m,8192,1,00", "m,8192,1,0000"),
                     text.replace("m,8192,1,00", "m,8192,1,zz"),
+                    text.replace(&bridge.capture_epoch, "invalid-epoch"),
+                    text.replace("@9007199254740993", "@invalid-tick"),
                 ] {
+                    assert_ne!(corrupt, text);
                     bridge.control.debugger_drain = hex::encode(corrupt);
                     assert!(bridge.drain_debug_events().is_err());
                     assert!(bridge.backend_terminal());

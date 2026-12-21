@@ -25,6 +25,23 @@ pub(super) const DEBUGGER_TCL: &str = r#"namespace eval ::emucap {
     variable specs
     array set specs {}
 
+    proc cpu_registers {} {
+        set registers {}
+        foreach name {AF BC DE HL AF2 BC2 DE2 HL2 IX IY PC SP I R IM IFF} {
+            lappend registers [reg $name]
+        }
+        return [join $registers ,]
+    }
+
+    proc clock_stamp {} {
+        variable clock_epoch
+        return "$clock_epoch@[machine_info time emucap_ticks]"
+    }
+
+    proc cpu_sample {} {
+        return "[cpu_registers]|[clock_stamp]|[frame_seq]"
+    }
+
     proc set_spec {id values} {
         variable specs
         set specs($id) $values
@@ -48,6 +65,7 @@ pub(super) const DEBUGGER_TCL: &str = r#"namespace eval ::emucap {
         set value -
         set registers {}
         set snapshots {}
+        set stamp {}
         set capture_error {}
         if {[catch {
             set pc [reg PC]
@@ -57,9 +75,8 @@ pub(super) const DEBUGGER_TCL: &str = r#"namespace eval ::emucap {
             if {$kind eq "w"} {
                 set value $::wp_last_value
             }
-            foreach register {AF BC DE HL AF2 BC2 DE2 HL2 IX IY PC SP I R IM IFF} {
-                lappend registers [reg $register]
-            }
+            set registers [cpu_registers]
+            set stamp [clock_stamp]
             if {[info exists specs($id)]} {
                 foreach spec $specs($id) {
                     lassign $spec space snapshot_address snapshot_length
@@ -80,7 +97,7 @@ pub(super) const DEBUGGER_TCL: &str = r#"namespace eval ::emucap {
                 [encoding convertto utf-8 $capture_error]]
         }
 
-        set record "$seq|$id|$kind|$pc|$address|$value|[join $registers ,]|[join $snapshots {;}]|$capture_error"
+        set record "$seq|$id|$kind|$pc|$address|$value|$registers|[join $snapshots {;}]|$capture_error|$stamp"
         if {[catch {
             set record_bytes [expr {[string length $record] + 1}]
             while {[llength $queue] >= 64 || ($queue_bytes + $record_bytes) > 1048576} {
@@ -104,7 +121,7 @@ pub(super) const DEBUGGER_TCL: &str = r#"namespace eval ::emucap {
             set queue_bytes 0
             set queue_error [binary encode hex \
                 [encoding convertto utf-8 $queue_error]]
-            set record "$seq|$id|$kind|$pc|$address|$value|||$queue_error"
+            set record "$seq|$id|$kind|$pc|$address|$value|||$queue_error|"
             lappend queue $record
             set queue_bytes [expr {[string length $record] + 1}]
         }
@@ -236,6 +253,7 @@ pub(super) fn breakpoint_kinds() -> Value {
 impl<C: OpenMsxControl> OpenMsxBridge<C> {
     pub(super) fn initialize_debugger(&mut self) -> BridgeResult<()> {
         self.control.command(DEBUGGER_TCL)?;
+        self.bind_clock_epoch()?;
         self.control.command("debug break")?;
         self.control.command("set pause on")?;
         self.require_stop_conjunction("debugger initialization")?;
@@ -560,9 +578,9 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
 
     fn parse_hit_record(&self, record: &str) -> BridgeResult<Value> {
         let fields = record.split('|').collect::<Vec<_>>();
-        if fields.len() != 9 {
+        if fields.len() != 10 {
             return Err(OpenMsxBridgeError::Protocol(format!(
-                "debugger event has {} fields instead of 9",
+                "debugger event has {} fields instead of 10",
                 fields.len()
             )));
         }
@@ -624,29 +642,7 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
                 breakpoint.start, breakpoint.end
             )));
         }
-        let register_values = fields[6].split(',').collect::<Vec<_>>();
-        if register_values.len() != REGISTER_NAMES.len() {
-            return Err(OpenMsxBridgeError::Protocol(format!(
-                "debugger event has {} registers instead of {}",
-                register_values.len(),
-                REGISTER_NAMES.len()
-            )));
-        }
-        let mut registers = serde_json::Map::new();
-        for (name, raw) in REGISTER_NAMES.iter().zip(register_values) {
-            let value = parse_event_num(raw, name)?;
-            let max = if matches!(*name, "I" | "R" | "IM" | "IFF") {
-                0xff
-            } else {
-                0xffff
-            };
-            if value > max {
-                return Err(OpenMsxBridgeError::Protocol(format!(
-                    "debugger register {name} exceeds {max:#x}: {value:#x}"
-                )));
-            }
-            registers.insert((*name).into(), json!(value));
-        }
+        let registers = parse_cpu_registers(fields[6])?;
         if registers.get("PC").and_then(Value::as_u64) != Some(pc) {
             return Err(OpenMsxBridgeError::Protocol(
                 "debugger event PC disagrees with its register snapshot".into(),
@@ -664,6 +660,7 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
             "hit_seq":hit_seq,
             "active_cpu":"z80",
             "regs":registers,
+            "processor_observation":self.clock_observation(fields[9], if kind == "exec" { "pre_instruction" } else { "memory_callback" })?,
             "snapshot":snapshots,
             "snapshot_timing":if kind == "exec" {"pre_instruction"} else {"callback_stop"},
             "evidence_complete":true,
@@ -1027,6 +1024,33 @@ fn parse_inventory(encoded: &str) -> BridgeResult<BTreeSet<NativePoint>> {
         }
     }
     Ok(points)
+}
+
+pub(super) fn parse_cpu_registers(raw: &str) -> BridgeResult<serde_json::Map<String, Value>> {
+    let register_values = raw.split(',').collect::<Vec<_>>();
+    if register_values.len() != REGISTER_NAMES.len() {
+        return Err(OpenMsxBridgeError::Protocol(format!(
+            "debugger event has {} registers instead of {}",
+            register_values.len(),
+            REGISTER_NAMES.len()
+        )));
+    }
+    let mut registers = serde_json::Map::new();
+    for (name, raw) in REGISTER_NAMES.iter().zip(register_values) {
+        let value = parse_event_num(raw, name)?;
+        let max = if matches!(*name, "I" | "R" | "IM" | "IFF") {
+            0xff
+        } else {
+            0xffff
+        };
+        if value > max {
+            return Err(OpenMsxBridgeError::Protocol(format!(
+                "debugger register {name} exceeds {max:#x}: {value:#x}"
+            )));
+        }
+        registers.insert((*name).into(), json!(value));
+    }
+    Ok(registers)
 }
 
 fn parse_event_num(raw: &str, label: &str) -> BridgeResult<u64> {

@@ -47,6 +47,9 @@ fn write_root(repo: &Path) -> PathBuf {
             patchset_sha256: "c".repeat(64),
             test_rom_sha256: "b".repeat(64),
             debugger: true,
+            core_sha256: None,
+            plugin_sha256: Default::default(),
+            data_sha256: Default::default(),
         })
         .unwrap(),
     )
@@ -142,4 +145,17 @@ fn content_validation_accepts_only_n64_cartridge_extensions() {
     let zip = temp.path().join("test.zip");
     std::fs::write(&zip, b"rom").unwrap();
     assert!(validate_content(&zip).is_err());
+}
+
+#[test]
+fn private_mempak_and_earlier_rice_patch_stacks_match_the_lock() {
+    let lock = include_str!("../../adapters/mupen64plus/upstream.lock");
+    assert_eq!(
+        required_lock_value(lock, "M64P_PATCHSET_SHA256").unwrap(),
+        MEMPAK_PATCHSET
+    );
+    assert_eq!(
+        required_lock_value(lock, "M64P_RICE_PATCHSET_SHA256").unwrap(),
+        RICE_PATCHSET
+    );
 }

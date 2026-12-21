@@ -322,3 +322,39 @@ fn watch_register_accepts_max_instructions() {
     let d: WatchRegisterArgs = serde_json::from_str("{}").unwrap();
     assert_eq!(d.max_instructions, None, "미지정 시 None(어댑터 기본 사용)");
 }
+
+#[test]
+fn versioned_step_and_profile_schemas_do_not_expand_tap_timing() {
+    use serde_json::json;
+
+    let step = serde_json::to_value(schemars::schema_for!(StepArgs)).unwrap();
+    assert_eq!(step["properties"]["unit"]["$ref"], "#/$defs/StepUnitV2");
+    assert_eq!(
+        step["$defs"]["StepUnitV2"]["enum"],
+        json!([
+            "frames",
+            "instructions",
+            "input_polls",
+            "vertical_interrupts"
+        ])
+    );
+    let launch = serde_json::to_value(schemars::schema_for!(LaunchArgs)).unwrap();
+    let profile = &launch["properties"]["execution_profile"]["anyOf"][0];
+    assert_eq!(profile["$ref"], "#/$defs/LaunchExecutionProfileV2");
+    assert!(launch["$defs"]["LaunchExecutionProfileV2"].is_object());
+
+    let tap = serde_json::to_value(schemars::schema_for!(TapArgs)).unwrap();
+    let schema = &tap["$defs"]["TapTiming"]["properties"]["unit"];
+    assert_eq!(schema["enum"], json!(["frames", "input_polls"]));
+    for unit in step["$defs"]["StepUnitV2"]["enum"].as_array().unwrap() {
+        let args: TapArgs = serde_json::from_value(json!({
+            "buttons": ["a"], "timing": {"unit": unit, "press": 1}
+        }))
+        .unwrap();
+        assert_eq!(
+            args.resolved_timing().is_ok(),
+            schema["enum"].as_array().unwrap().contains(unit),
+            "{unit}"
+        );
+    }
+}

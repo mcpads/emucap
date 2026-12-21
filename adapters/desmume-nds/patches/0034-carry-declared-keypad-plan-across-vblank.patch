@@ -1,0 +1,113 @@
+diff --git a/desmume/src/gdbstub/EmucapKeyReads.h b/desmume/src/gdbstub/EmucapKeyReads.h
+index c0b60af..b3c5312 100644
+--- a/desmume/src/gdbstub/EmucapKeyReads.h
++++ b/desmume/src/gdbstub/EmucapKeyReads.h
+@@ -9,6 +9,7 @@ static std::vector<EmucapKeyRead> key_reads;
+ static std::vector<EmucapKeyPlan> key_plan;
+ static u64 key_count, key_start, key_frame, key_epoch;
+ static unsigned key_consumed;
++static bool key_carry_plan, key_plan_failed;
+ static bool key_armed, key_closed, key_lost, key_executing[2];
+ static const unsigned KEY_LIMIT = 16384;
+ 
+@@ -41,11 +42,11 @@ static u32 emucap_key_read(gdb_stub_state *stub, u32 address, unsigned width, u3
+   if (key_reads.size() >= KEY_LIMIT) { key_lost = true; return value; }
+   u32 applied = value;
+   bool replayed = false;
+-  if (!key_plan.empty()) {
+-    if (key_consumed == key_plan.size()) { key_lost = true; return value; }
++  if (key_carry_plan || !key_plan.empty()) {
++    if (key_consumed == key_plan.size()) { key_plan_failed = key_lost = true; return value; }
+     const auto &plan = key_plan[key_consumed];
+     if (plan.cpu != cpu || plan.address != address || plan.width != width ||
+-        ((plan.value ^ value) & ~mask) != 0) { key_lost = true; return value; }
++        ((plan.value ^ value) & ~mask) != 0) { key_plan_failed = key_lost = true; return value; }
+     applied = plan.value;
+     ++key_consumed;
+     replayed = true;
+@@ -57,6 +58,7 @@ static u32 emucap_key_read(gdb_stub_state *stub, u32 address, unsigned width, u3
+ }
+ 
+ static std::string emucap_keys_command(const char *cmd, bool parked, bool interpreter) {
++  if (!strcmp(cmd,"PlanVersion")) return interpreter ? "NDKP1" : "NONE";
+   if (!strcmp(cmd,"Version")) return interpreter ? "NDK1" : "NONE";
+   if (!parked || !interpreter) return "OFF_FENCE";
+   if (!strcmp(cmd,"Clear")) {
+@@ -73,14 +75,15 @@ static std::string emucap_keys_command(const char *cmd, bool parked, bool interp
+     if (!emucap_read_decimal(args,frame,',') || !emucap_read_decimal(args,epoch,',') ||
+         !emucap_read_decimal(args,count,0) || key_armed || emucap_mask != 3 || frame != emucap_fence.frame ||
+         epoch != emucap_fence.epoch || count != key_count) return "OFF_FENCE";
+-    key_reads.clear(); key_plan.clear(); key_consumed = 0; key_armed = true; key_closed = key_lost = false;
++    key_reads.clear(); key_plan.clear(); key_consumed = 0; key_carry_plan = key_plan_failed = false; key_armed = true; key_closed = key_lost = false;
+     key_start=count; key_frame=frame; key_epoch=epoch;
+     return "OK";
+   }
+   if (!key_armed || key_epoch != emucap_fence.epoch) return "OFF_FENCE";
+-  if (!strncmp(cmd,"Plan:",5)) {
+-    if (key_frame != emucap_fence.frame || !key_plan.empty()) return "OFF_FENCE";
+-    const char *args=cmd+5;
++  const bool carry = !strncmp(cmd,"PlanMore:",9);
++  if (carry || !strncmp(cmd,"Plan:",5)) {
++    if (key_frame != emucap_fence.frame || key_carry_plan || !key_plan.empty()) return "OFF_FENCE";
++    const char *args=cmd+(carry ? 9 : 5);
+     std::vector<EmucapKeyPlan> entries;
+     while (*args) {
+       u64 cpu,address,width,value;
+@@ -93,12 +96,15 @@ static std::string emucap_keys_command(const char *cmd, bool parked, bool interp
+       if (!selected || (width<4 && value>=(1ULL<<(width*8)))) return "BAD_ARGS";
+       entries.push_back({u32(cpu),u32(address),u32(width),u32(value)});
+     }
+-    if (entries.empty()) return "BAD_ARGS";
++    if (entries.empty() && !carry) return "BAD_ARGS";
++    key_carry_plan = carry;
+     key_plan.swap(entries);
+     return "OK";
+   }
+-  if (emucap_fence.frame != key_frame+1 || key_lost || key_consumed != key_plan.size() ||
++  if (key_carry_plan && key_plan_failed) return "PLAN_DIFFERS";
++  if (emucap_fence.frame != key_frame+1 || key_lost || (!key_carry_plan && key_consumed != key_plan.size()) ||
+       key_count-key_start != key_reads.size()) return "TRACE_LOST";
++  if (!strcmp(cmd,"Remaining") && key_carry_plan) return std::to_string(key_plan.size()-key_consumed);
+   if (!strcmp(cmd,"Finish")) return std::to_string(key_reads.size());
+   if (!strncmp(cmd,"Part:",5)) {
+     const char *args=cmd+5; u64 offset,count;
+diff --git a/desmume/src/gdbstub/EmucapRestoredScheduler.h b/desmume/src/gdbstub/EmucapRestoredScheduler.h
+index 0ceca78..d3c2028 100644
+--- a/desmume/src/gdbstub/EmucapRestoredScheduler.h
++++ b/desmume/src/gdbstub/EmucapRestoredScheduler.h
+@@ -40,16 +40,19 @@ static std::string emucap_restored_command(const char *cmd) {
+ 
+   const bool observe = !strcmp(cmd, "StartKeys");
+   const bool replay = !strncmp(cmd, "StartKeys:", 10) && cmd[10];
+-  if (!observe && !replay && strcmp(cmd, "Start")) return "BAD_ARGS";
++  const bool carry = !strncmp(cmd, "StartKeysMore:", 14);
++  if (!observe && !replay && !carry && strcmp(cmd, "Start")) return "BAD_ARGS";
+   // Reuse the archive arm checks while holding the shared scheduler mutex. A
+   // partial first interval must never become an ordinary VBlank opening.
+   emucap_fence = position;
+   emucap_fenced = true;
+   const std::string frame = std::to_string(position.frame);
+   std::string result = emucap_trace_command(("Start:" + frame + ",3,1200000").c_str(), true, true);
+-  if (result == emucap_position_string(position) && (observe || replay)) {
++  if (result == emucap_position_string(position) && (observe || replay || carry)) {
+     const std::string arm = "Arm:" + frame + "," + std::to_string(position.epoch) + "," + std::to_string(key_count);
+     std::string status = emucap_keys_command(arm.c_str(), true, true);
++    if (status == "OK" && carry)
++      status = emucap_keys_command((std::string("PlanMore:") + (cmd + 14)).c_str(), true, true);
+     if (status == "OK" && replay)
+       status = emucap_keys_command((std::string("Plan:") + (cmd + 10)).c_str(), true, true);
+     if (status != "OK") {
+diff --git a/desmume/src/gdbstub/gdbstub.cpp b/desmume/src/gdbstub/gdbstub.cpp
+index 539567d..e411213 100644
+--- a/desmume/src/gdbstub/gdbstub.cpp
++++ b/desmume/src/gdbstub/gdbstub.cpp
+@@ -216,6 +216,9 @@ static bool emucap_shared_halt_verified() {
+ // Requests the stub answers while the guest runs: they read or set pacing and override counters
+ // only, so they neither touch guest state nor need a stopped CPU.
+ static bool emucap_running_safe_packet(const uint8_t *packet) {
++  if (strcmp((const char *)packet, "qEmucap,savedVersion") == 0 ||
++      strcmp((const char *)packet, "qEmucap,keysPlanVersion") == 0 ||
++      strcmp((const char *)packet, "qEmucap,irqArchiveVersion") == 0) return true;
+   if (strcmp((const char *)packet, "qEmucap,irqVersion") == 0) return true;
+   if (strcmp((const char *)packet, "qEmucap,keysVersion") == 0) return true;
+   if (strcmp((const char *)packet, "qEmucap,traceVersion") == 0) return true;

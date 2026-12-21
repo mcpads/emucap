@@ -56,7 +56,18 @@ impl<G: GdbTransport> Bridge<G> {
         }
         let previous = self.gdb.get_timeout()?;
         let id = crate::live::temporal::fresh_identity();
-        let result = crate::mame_owned_frames::run(self, &id, count, &cancellation);
+        let result = if let Some(d) = self.recording_deadline {
+            let left = d.saturating_duration_since(std::time::Instant::now());
+            if left < Duration::from_millis(100) {
+                Ok(
+                    json!({"status":"interrupted","reason":"host_deadline","completed":0,"state":"frozen"}),
+                )
+            } else {
+                crate::mame_owned_frames::run_with_budget(self, &id, count, &cancellation, left)
+            }
+        } else {
+            crate::mame_owned_frames::run(self, &id, count, &cancellation)
+        };
         let restore = self.gdb.set_timeout(previous);
         match (result, restore) {
             (Ok(value), Ok(())) => Ok(value),

@@ -1,0 +1,80 @@
+--- a/ui/xemu-emucap-dispatch.cpp
++++ b/ui/xemu-emucap-dispatch.cpp
+@@ -51,6 +51,11 @@
+     return g_strdup(result.c_str());
+ }
+ bool exact, armed, lost;
++// One controlled -S attachment per process. Reset and load after attachment revoke it.
++bool launch_bound, launch_open;
++bool launch_position() {
++    return launch_open && frame == 0 && tick == 0 && next_ordinal == 0 && !armed;
++}
+ const char *lost_reason;
+ uint64_t lost_ordinal;
+ uint32_t lost_pc;
+@@ -163,6 +168,7 @@
+     if (!xemu_dispatch_enabled())
+         return;
+     std::lock_guard<std::mutex> guard(gate);
++    launch_open = false;
+     ++epoch;
+     xid_reset_epoch();
+     device_epoch_begin = device_next;
+@@ -180,6 +186,7 @@
+ }
+ extern "C" void xemu_dispatch_restore_fence(uint64_t f, uint64_t t, bool valid) {
+     std::lock_guard<std::mutex> guard(gate);
++    launch_open = false;
+     frame = f;
+     tick = t;
+     exact = valid;
+@@ -189,6 +196,7 @@
+     std::lock_guard<std::mutex> guard(gate);
+     if (ordinal != next_ordinal || ordinal == UINT64_MAX)
+         loss("ordinal", ordinal, state[0]);
++    launch_open = false;
+     next_ordinal = ordinal + 1;
+     exact = false;
+     Row &r = ring[ordinal % ring.size()];
+@@ -213,6 +221,7 @@
+     if (!xemu_dispatch_enabled())
+         return;
+     std::lock_guard<std::mutex> guard(gate);
++    launch_open = false;
+     frame = f;
+     tick = raw;
+     exact = stopped;
+@@ -227,6 +236,18 @@
+         return xid_command(op, arg, budget);
+     if (!strcmp(op, "device-events-v1"))
+         return device_snapshot();
++    if (!strcmp(op, "launch-bind")) {
++        if (launch_bound || !epoch || frame || tick || next_ordinal || armed || exact)
++            return g_strdup("refused");
++        launch_bound = launch_open = true;
++        return position();
++    }
++    if (!strcmp(op, "launch-position"))
++        return launch_position() ? position() : g_strdup("off");
++    if (!strcmp(op, "launch-revoke")) {
++        launch_open = false;
++        return g_strdup("ok");
++    }
+     if (!strcmp(op, "images"))
+         return runtime_images();
+     if (!strcmp(op, "status"))
+@@ -249,11 +270,13 @@
+         clear();
+         return g_strdup("ok");
+     }
+-    if (!strcmp(op, "start") && !armed && blocks.empty() && exact && arg == frame && budget > 0 &&
++    if (((!strcmp(op, "start") && exact) || (!strcmp(op, "launch-start") && launch_position())) &&
++        !armed && blocks.empty() && arg == frame && budget > 0 &&
+         budget <= 8000000) {
+         clear();
+         xid_rows.clear();
+         armed = true;
++        launch_open = false;
+         first = next_ordinal;
+         open_frame = frame;
+         limit = budget;

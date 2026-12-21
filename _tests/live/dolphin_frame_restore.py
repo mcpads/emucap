@@ -18,6 +18,9 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from observation_speed import ROOT, Witness, free_port  # noqa: E402
 
+# The selected Dolphin CPUCore value must match the engine reported by the host.
+CPU_ENGINES = {0: 'Interpreter64', 1: 'JIT64', 4: 'JITARM64', 5: 'Cached Interpreter'}
+
 
 def digest(path):
     h = hashlib.sha256()
@@ -29,7 +32,7 @@ def digest(path):
 
 def runtime_binary(launch):
     source = Path(launch['binary'])
-    runtime = Path(launch['emucap_home']) / 'runtime'
+    runtime = Path(launch['emucap_home']) / 'emulators/dolphin/runtime'
     bundle = next((p for p in source.parents if p.suffix == '.app'), None)
     return runtime / bundle.name / source.relative_to(bundle) if bundle else runtime / source.name
 

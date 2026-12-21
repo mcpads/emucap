@@ -12,14 +12,6 @@ lock_value() {
   sed -n "s/^$1=//p" "$LOCK_FILE"
 }
 
-sha256_file() {
-  if command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "$1" | awk '{print tolower($1)}'
-  else
-    sha256sum "$1" | awk '{print tolower($1)}'
-  fi
-}
-
 MESEN_REPO="$(lock_value MESEN_REPO)"
 MESEN_TAG="$(lock_value MESEN_TAG)"
 MESEN_COMMIT="$(lock_value MESEN_COMMIT)"
@@ -29,6 +21,33 @@ MESEN_PATCHSET_SHA256="$(lock_value MESEN_PATCHSET_SHA256)"
 [ -n "$MESEN_REPO" ] && [ -n "$MESEN_COMMIT" ] && [ -n "$MESEN_HOST_API" ] &&
   printf '%s' "$MESEN_PATCHSET_SHA256" | grep -Eq '^[0-9a-f]{64}$' || {
   echo "ERROR: invalid Mesen upstream lock: $LOCK_FILE" >&2
+  exit 1
+}
+
+# One baseline followed by numbered deltas. Scope byte ordering to the
+# patch list so the user's locale remains available to the compiler.
+mesen_patch_list() {
+  local LC_ALL=C
+  PATCHES=("$HERE"/patches/*.patch)
+}
+mesen_patch_list
+[ "${PATCHES[0]##*/}" = "0000-baseline.patch" ] && [ -s "${PATCHES[0]}" ] || {
+  echo "ERROR: missing Mesen baseline patch" >&2
+  exit 1
+}
+if command -v shasum >/dev/null 2>&1; then
+  ACTUAL_PATCHSET_SHA256="$(cat "${PATCHES[@]}" | shasum -a 256 | awk '{print $1}')"
+else
+  ACTUAL_PATCHSET_SHA256="$(cat "${PATCHES[@]}" | sha256sum | awk '{print $1}')"
+fi
+if [ "${1:-}" = "--print-patchset" ]; then
+  printf '%s\n' "$ACTUAL_PATCHSET_SHA256"
+  exit 0
+fi
+[ "$ACTUAL_PATCHSET_SHA256" = "$MESEN_PATCHSET_SHA256" ] || {
+  echo "ERROR: Mesen patch stack does not match upstream.lock" >&2
+  echo "  expected=$MESEN_PATCHSET_SHA256" >&2
+  echo "  actual=$ACTUAL_PATCHSET_SHA256" >&2
   exit 1
 }
 
@@ -95,46 +114,6 @@ if [ -f "$SRC/.gitmodules" ]; then
   git -C "$SRC" submodule update --init --recursive
 fi
 
-PATCHES=(
-  "$HERE/patches/0001-fix-numeric-cli-settings.patch"
-  "$HERE/patches/0002-add-code-break-idle-event.patch"
-  "$HERE/patches/0003-enable-safe-halt-savestates.patch"
-  "$HERE/patches/0004-restart-command-line-script-after-power-cycle.patch"
-  "$HERE/patches/0005-add-snes-ppu-obj-boundary-events.patch"
-  "$HERE/patches/0006-stop-video-threads-before-emulator-destruction.patch"
-  "$HERE/patches/0007-add-snes-deep-observation-events.patch"
-  "$HERE/patches/0008-add-controlled-repeatable-start.patch"
-  "$HERE/patches/0009-expose-lua-power-cycle.patch"
-  "$HERE/patches/0010-add-snes-cgram-lookup-events.patch"
-  "$HERE/patches/0011-expose-lua-callstack.patch"
-  "$HERE/patches/0012-add-snes-bg-chr-fetch-events.patch"
-  "$HERE/patches/0013-fix-snes-ppu-observation-coordinates.patch"
-  "$HERE/patches/0014-add-agent-pacing-controls.patch"
-  "$HERE/patches/0015-preserve-completed-frame-preview.patch"
-  "$HERE/patches/0016-preserve-sms-raster-history.patch"
-  "$HERE/patches/0017-preserve-gamegear-lcd-frame-history.patch"
-  "$HERE/patches/0018-preserve-agent-frame-rendering.patch"
-  "$HERE/patches/0019-preserve-gba-raster-and-lcd-history.patch"
-  "$HERE/patches/0020-preserve-gb-raster-and-lcd-history.patch"
-  "$HERE/patches/0021-preserve-nes-raster-history.patch"
-  "$HERE/patches/0022-reanchor-pacing-after-native-parks.patch"
-  "$HERE/patches/0023-add-native-control-service-and-progress.patch"
-  "$HERE/patches/0024-preserve-gba-input-observation.patch"
-  "$HERE/patches/0025-fix-windows-native-build.patch"
-  "$HERE/patches/0026-publish-windows-input-devices-before-use.patch"
-  "$HERE/patches/0027-safe-callback-removal-during-dispatch.patch"
-)
-if command -v shasum >/dev/null 2>&1; then
-  ACTUAL_PATCHSET_SHA256="$(for patch in "${PATCHES[@]}"; do cat "$patch"; done | shasum -a 256 | awk '{print $1}')"
-else
-  ACTUAL_PATCHSET_SHA256="$(for patch in "${PATCHES[@]}"; do cat "$patch"; done | sha256sum | awk '{print $1}')"
-fi
-[ "$ACTUAL_PATCHSET_SHA256" = "$MESEN_PATCHSET_SHA256" ] || {
-  echo "ERROR: Mesen patch stack does not match upstream.lock" >&2
-  echo "  expected=$MESEN_PATCHSET_SHA256" >&2
-  echo "  actual=$ACTUAL_PATCHSET_SHA256" >&2
-  exit 1
-}
 for patch in "${PATCHES[@]}"; do
   [ -f "$patch" ] || { echo "ERROR: missing Mesen patch: $patch" >&2; exit 1; }
   echo "→ applying $(basename "$patch")"
@@ -148,16 +127,6 @@ done
 . "$HERE/../_common/build-env.sh"
 emucap_scrub_build_env
 
-# MesenCE 2.2.1 pins the .NET 8 SDK. Homebrew installs dotnet@8 keg-only on macOS,
-# so select it explicitly when available instead of accidentally invoking a newer
-# globally linked SDK that global.json is required to reject.
-if [ "$(uname -s)" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
-  DOTNET8_PREFIX="$(brew --prefix dotnet@8 2>/dev/null || true)"
-  if [ -x "$DOTNET8_PREFIX/bin/dotnet" ]; then
-    export DOTNET_ROOT="$DOTNET8_PREFIX/libexec"
-    export PATH="$DOTNET8_PREFIX/bin:$PATH"
-  fi
-fi
 # A detached Roslyn/MSBuild server can inherit make's job pipe after `dotnet publish` exits and keep
 # make waiting forever. A reproducible one-shot adapter build has no benefit from those servers.
 export DOTNET_CLI_USE_MSBUILD_SERVER=0
@@ -165,6 +134,22 @@ export MSBUILDDISABLENODEREUSE=1
 export UseSharedCompilation=false
 export DOTNET_CLI_TELEMETRY_OPTOUT=1
 export DOTNET_NOLOGO=1
+# The UI and metadata helper must resolve the same SDK through UI/global.json.
+# Prefer an explicit toolchain (including setup-dotnet) before Homebrew's keg.
+mesen_has_sdk() {
+  (cd "$SRC/UI" && dotnet --version 2>/dev/null) | grep -Eq '^10\.0\.[0-9]+$'
+}
+if ! mesen_has_sdk && [ "$(uname -s)" = Darwin ] && command -v brew >/dev/null; then
+  DOTNET_PREFIX="$(brew --prefix dotnet@10 2>/dev/null || true)"
+  if [ -n "$DOTNET_PREFIX" ] && [ -x "$DOTNET_PREFIX/bin/dotnet" ]; then
+    export DOTNET_ROOT="$DOTNET_PREFIX/libexec"
+    export PATH="$DOTNET_PREFIX/bin:$PATH"
+  fi
+fi
+if ! mesen_has_sdk; then
+  echo "ERROR: Mesen requires the .NET 10 SDK" >&2
+  exit 1
+fi
 JOBS="${EMUCAP_BUILD_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
 echo "→ building MesenCE locally with make (-j$JOBS)"
 # Upstream's makefile does not emit header dependencies. A new EventType value can otherwise leave
@@ -174,7 +159,13 @@ make -C "$SRC" clean
 # A previous build's sidecar must never be copied into a fresh app bundle before the new patch stack
 # is verified. The selected artifact receives exactly one current sidecar after the build succeeds.
 find "$SRC/bin" -name emucap-mesen-build.json -type f -delete 2>/dev/null || true
-make -C "$SRC" -j"$JOBS"
+if [ "$(uname -s)" = Linux ]; then
+  # The managed launcher verifies Mesen.dll and the native core embedded in it.
+  # Keep the assembly beside the apphost on Linux as well as macOS and Windows.
+  make -C "$SRC" -j"$JOBS" 'PUBLISHFLAGS=-r $(MESENPLATFORM) --no-self-contained -p:PublishSingleFile=false'
+else
+  make -C "$SRC" -j"$JOBS"
+fi
 
 BIN=""
 if [ "$(uname -s)" = "Darwin" ]; then
@@ -192,10 +183,11 @@ fi
 }
 
 METADATA="$(dirname "$BIN")/emucap-mesen-build.json"
-BINARY_SHA256="$(sha256_file "$BIN")"
-printf '{\n  "upstream": "%s",\n  "tag": "%s",\n  "commit": "%s",\n  "host_api": %s,\n  "patchset_sha256": "%s",\n  "binary_sha256": "%s"\n}\n' \
-  "$MESEN_REPO" "$MESEN_TAG" "$MESEN_COMMIT" "$MESEN_HOST_API" "$MESEN_PATCHSET_SHA256" \
-  "$BINARY_SHA256" >"$METADATA"
+(
+  cd "$SRC/UI"
+  dotnet run --project "$HERE/build-metadata/BuildMetadata.csproj" --configuration Release -- \
+    "$BIN" "$MESEN_REPO" "$MESEN_TAG" "$MESEN_COMMIT" "$MESEN_HOST_API" "$MESEN_PATCHSET_SHA256"
+)
 
 echo "OK: $BIN"
 echo "metadata: $METADATA"

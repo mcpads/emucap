@@ -200,21 +200,55 @@ fn pre_dispatch_cancellation_and_identity_mismatch_write_nothing() {
         } else {
             serde_json::json!({})
         };
-        assert!(exchange(
+        let result = exchange(
             &mut reader,
             &mut writer,
             &mut Vec::new(),
             Request::new(1, "step", serde_json::json!({"_control":key})),
             2,
             &control,
-            Duration::from_secs(2)
-        )
-        .is_err());
+            Duration::from_secs(2),
+        );
+        if cancelled {
+            assert!(matches!(result.unwrap().result, Err(LinkError::Cancelled)));
+        } else {
+            assert!(result.is_err());
+        }
         writer.shutdown(std::net::Shutdown::Both).unwrap();
         let mut input = BufReader::new(server);
         let mut line = String::new();
         assert_eq!(input.read_line(&mut line).unwrap(), 0);
     }
+}
+
+#[test]
+fn cancelled_parent_admission_leaves_the_first_wire_request_for_the_next_call() {
+    let (mut reader, mut writer, server) = pair();
+    let control = control();
+    let key = &control.abort.as_ref().unwrap().params;
+    control.cancellation.cancel();
+    let result = exchange(
+        &mut reader,
+        &mut writer,
+        &mut Vec::new(),
+        Request::new(
+            1,
+            "begin_temporal_operation",
+            serde_json::json!({"parent":key, "_temporal_owner":key}),
+        ),
+        2,
+        &control,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert!(matches!(result.result, Err(LinkError::Cancelled)));
+    writer
+        .write_all(to_line(&Request::new(3, "status", serde_json::json!({}))).as_bytes())
+        .unwrap();
+    let mut input = BufReader::new(server);
+    let next = read(&mut input);
+    assert_eq!(next["id"], 3);
+    assert_eq!(next["method"], "status");
 }
 
 #[test]

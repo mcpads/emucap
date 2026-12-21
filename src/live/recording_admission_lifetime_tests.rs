@@ -20,7 +20,7 @@ fn fragmented_authentication_and_cancellation_during_wait() {
                 &worker_stop,
                 Duration::from_millis(20),
             );
-            tx.send(result.is_ok()).unwrap();
+            tx.send(result.unwrap().is_some()).unwrap();
         });
         let mut peer = TcpStream::connect(addr).unwrap();
         peer.write_all(b"{\"token\":").unwrap();

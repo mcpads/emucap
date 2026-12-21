@@ -56,17 +56,12 @@ impl TcpLink {
         if self.preaccept.is_some() {
             return Ok(());
         }
-        let listener = self
-            .listener
-            .as_ref()
-            .ok_or(LinkError::NotConnected)?
-            .try_clone()
-            .map_err(io_to_link)?;
-        self.start_preaccept(listener);
+        let listener = self.listener.as_ref().ok_or(LinkError::NotConnected)?;
+        self.start_preaccept(Arc::clone(listener));
         Ok(())
     }
 
-    pub(super) fn start_preaccept(&mut self, listener: TcpListener) {
+    fn start_preaccept(&mut self, listener: Arc<TcpListener>) {
         let timeout = self.timeout;
         let token_source = Arc::clone(&self.preaccept_token);
         let stop = Arc::new(AtomicBool::new(false));

@@ -1,0 +1,204 @@
+--- a/ui/xemu-emucap-dispatch.h
++++ b/ui/xemu-emucap-dispatch.h
+@@ -7,6 +7,14 @@
+ #endif
+ #define XEMU_DISPATCH_CELLS 145
+ bool xemu_dispatch_enabled(void);
++enum XemuDeviceEvent {
++    XEMU_DMA_PUT_KICK, XEMU_FIFO_PULL, XEMU_PGRAPH_METHOD, XEMU_PGRAPH_PENDING,
++    XEMU_PGRAPH_PCI_IRQ, XEMU_CPU_HW_INTERRUPT
++};
++uint64_t xemu_device_observe(enum XemuDeviceEvent kind, uint64_t parent,
++    uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f);
++void xemu_device_set_pull(uint64_t sequence);
++uint64_t xemu_device_current_pull(void);
+ void xemu_dispatch_new_epoch(uint64_t ordinal);
+ void xemu_dispatch_save_fence(uint64_t *frame, uint64_t *tick, bool *exact);
+ void xemu_dispatch_restore_fence(uint64_t frame, uint64_t tick, bool exact);
+--- a/ui/xemu-emucap-dispatch.cpp
++++ b/ui/xemu-emucap-dispatch.cpp
+@@ -25,6 +25,31 @@
+ std::mutex gate;
+ std::array<Row, 64> ring;
+ uint64_t next_ordinal, epoch, frame, tick, ring_size;
++// Process-wide sequence numbers disambiguate samples across snapshot epochs.
++constexpr size_t device_capacity = 256;
++using DeviceSample = std::array<uint64_t, 14>;
++std::array<DeviceSample, device_capacity> device_ring{};
++uint64_t device_next = 1, device_epoch_begin = 1;
++std::array<uint64_t, 32> last_put{};
++thread_local uint64_t worker_pull = 0;
++
++char *device_snapshot()
++{
++    uint64_t first = std::max(device_epoch_begin, device_next - std::min<uint64_t>(device_next, device_capacity));
++    std::string result = "[" + std::to_string(epoch) + "," + std::to_string(device_epoch_begin) +
++        "," + std::to_string(first) + "," + std::to_string(device_next) + ",[";
++    for (uint64_t seq = first; seq < device_next; ++seq) {
++        result += seq == first ? "[" : ",[";
++        const auto &row = device_ring[seq % device_capacity];
++        for (size_t i = 0; i < row.size(); ++i) {
++            if (i) result += ",";
++            result += std::to_string(row[i]);
++        }
++        result += "]";
++    }
++    result += "]]";
++    return g_strdup(result.c_str());
++}
+ bool exact, armed, lost;
+ const char *lost_reason;
+ uint64_t lost_ordinal;
+@@ -117,11 +142,28 @@
+     static const bool on = g_strcmp0(g_getenv("EMUCAP_XEMU_GUEST_DISPATCH"), "1") == 0;
+     return on;
+ }
++extern "C" void xemu_device_set_pull(uint64_t sequence) { worker_pull = sequence; }
++extern "C" uint64_t xemu_device_current_pull() { return worker_pull; }
++extern "C" uint64_t xemu_device_observe(enum XemuDeviceEvent kind, uint64_t parent,
++        uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e, uint64_t f)
++{
++    std::lock_guard<std::mutex> guard(gate);
++    const uint64_t seq = device_next++;
++    if (kind == XEMU_DMA_PUT_KICK && a < last_put.size()) last_put[a] = seq;
++    if (kind == XEMU_FIFO_PULL && a < last_put.size()) parent = last_put[a];
++    if (parent < device_epoch_begin) parent = 0;
++    const Row *r = ring_size ? &ring[(next_ordinal - 1) % ring.size()] : nullptr;
++    device_ring[seq % device_capacity] = {seq, uint64_t(kind), parent, frame, next_ordinal,
++        uint64_t(r != nullptr), r ? r->tick : 0, r ? uint64_t(r->cells[0]) : 0, a,b,c,d,e,f};
++    return seq;
++}
+ extern "C" void xemu_dispatch_new_epoch(uint64_t ordinal) {
+     if (!xemu_dispatch_enabled())
+         return;
+     std::lock_guard<std::mutex> guard(gate);
+     ++epoch;
++    device_epoch_begin = device_next;
++    last_put.fill(0);
+     next_ordinal = ordinal;
+     ring_size = 0;
+     exact = false;
+@@ -178,6 +220,8 @@
+     if (!xemu_dispatch_enabled())
+         return g_strdup("disabled");
+     std::lock_guard<std::mutex> guard(gate);
++    if (!strcmp(op, "device-events-v1"))
++        return device_snapshot();
+     if (!strcmp(op, "images"))
+         return runtime_images();
+     if (!strcmp(op, "status"))
+--- a/hw/xbox/nv2a/user.c
++++ b/hw/xbox/nv2a/user.c
+@@ -20,6 +20,8 @@
+  */
+ 
+ #include "nv2a_int.h"
++#include "ui/xemu-emucap-dispatch.h"
++#include "system/cpus.h"
+ 
+ /* USER - PFIFO MMIO and DMA submission area */
+ uint64_t user_read(void *opaque, hwaddr addr, unsigned int size)
+@@ -105,6 +107,10 @@
+                 break;
+             }
+ 
++            if (xemu_dispatch_enabled() && (addr & 0xffff) == NV_USER_DMA_PUT) {
++                xemu_device_observe(XEMU_DMA_PUT_KICK, 0, channel_id, val,
++                    d->pfifo.regs[NV_PFIFO_CACHE1_DMA_GET], addr, size, qemu_in_vcpu_thread());
++            }
+             pfifo_kick(d);
+ 
+         } else {
+--- a/hw/xbox/nv2a/pfifo.c
++++ b/hw/xbox/nv2a/pfifo.c
+@@ -20,6 +20,7 @@
+  */
+ 
+ #include "nv2a_int.h"
++#include "ui/xemu-emucap-dispatch.h"
+ 
+ typedef struct RAMHTEntry {
+     uint32_t handle;
+@@ -335,10 +336,16 @@
+ 
+             *status &= ~NV_PFIFO_CACHE1_STATUS_LOW_MARK;
+ 
++            bool observe = method == NV097_NO_OPERATION && word && xemu_dispatch_enabled();
++            if (observe) {
++                xemu_device_set_pull(xemu_device_observe(XEMU_FIFO_PULL, 0, channel_id,
++                    method_subchannel, method, word, *dma_get, *dma_put));
++            }
+             ssize_t num_words_processed =
+                 pfifo_run_puller(d, method_entry, word, word_ptr,
+                                  MIN(method_count, num_words_available),
+                                  num_words_available);
++            if (observe) xemu_device_set_pull(0);
+             if (num_words_processed < 0) {
+                 break;
+             }
+--- a/hw/xbox/nv2a/pgraph/pgraph.c
++++ b/hw/xbox/nv2a/pgraph/pgraph.c
+@@ -20,6 +20,7 @@
+  */
+ 
+ #include <math.h>
++#include "ui/xemu-emucap-dispatch.h"
+ 
+ #include "hw/xbox/nv2a/nv2a_int.h"
+ #include "ui/xemu-notifications.h"
+@@ -835,6 +836,11 @@
+     unsigned channel_id =
+         PG_GET_MASK(NV_PGRAPH_CTX_USER, NV_PGRAPH_CTX_USER_CHID);
+ 
++    uint64_t observed = 0;
++    if (xemu_dispatch_enabled()) {
++        observed = xemu_device_observe(XEMU_PGRAPH_METHOD, xemu_device_current_pull(),
++                   channel_id, subchannel, method, parameter, 0x97, 0);
++    }
+     assert(!(pg->pending_interrupts & NV_PGRAPH_INTR_ERROR));
+ 
+     PG_SET_MASK(NV_PGRAPH_TRAPPED_ADDR, NV_PGRAPH_TRAPPED_ADDR_CHID,
+@@ -848,10 +854,20 @@
+                  NV_PGRAPH_NSOURCE_NOTIFICATION); /* TODO: check this */
+     pg->pending_interrupts |= NV_PGRAPH_INTR_ERROR;
+     pg->waiting_for_nop = true;
++    if (observed) {
++        observed = xemu_device_observe(XEMU_PGRAPH_PENDING, observed, pg->pending_interrupts,
++                   pg->enabled_interrupts, NV_PGRAPH_NSOURCE_NOTIFICATION, parameter, method, 0);
++    }
+ 
+     qemu_mutex_unlock(&pg->lock);
+     bql_lock();
++    PCIDevice *pci = PCI_DEVICE(d);
++    uint32_t before = observed ? pci->irq_state : 0;
+     nv2a_update_irq(d);
++    if (observed) {
++        xemu_device_observe(XEMU_PGRAPH_PCI_IRQ, observed, d->pmc.pending_interrupts,
++            d->pmc.enabled_interrupts, before, pci->irq_state, pci_intx(pci), pci_irq_disabled(pci));
++    }
+     bql_unlock();
+     qemu_mutex_lock(&pg->lock);
+ }
+--- a/target/i386/tcg/seg_helper.c
++++ b/target/i386/tcg/seg_helper.c
+@@ -1190,6 +1190,8 @@
+  * instruction. It is only relevant if is_int is TRUE.
+  */
+ #include "ui/xemu-emucap-dispatch.h"
++#include "exec/icount.h"
++#include "qemu/timer.h"
+ 
+ void do_interrupt_all(X86CPU *cpu, int intno, int is_int,
+                       int error_code, target_ulong next_eip, int is_hw)
+@@ -1201,6 +1203,11 @@
+         env->emucap_vector = intno;
+         env->emucap_kind = is_hw ? 3 : is_int ? 2 : 1;
+         env->emucap_error = error_code;
++        if (is_hw) {
++            xemu_device_observe(XEMU_CPU_HW_INTERRUPT, 0, intno, last_pc,
++                env->emucap_interrupts, env->emucap_ordinal, icount_get_raw(),
++                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++        }
+     }
+ 
+     if (qemu_loglevel_mask(CPU_LOG_INT)) {

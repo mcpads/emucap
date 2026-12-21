@@ -1,13 +1,20 @@
 use super::*;
 
 fn fixture() -> (XmlControl, mpsc::Sender<XmlEvent>) {
-    let mut child = Command::new("sh")
-        .args(["-c", "exec sleep 0.2"])
+    // Reuse this test binary so the blocked-pipe tests need no shell and
+    // cannot succeed just because the child exited before the deadline.
+    let module = module_path!().split_once("::").unwrap().1;
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(format!(
+            "{module}::cancellation_bounds_a_blocked_command_write"
+        ))
+        .env("EMUCAP_TEST_OPENMSX_BLOCKED_PIPE", "1")
+        .stdout(Stdio::null())
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
-    let stdin = child.stdin.take().unwrap();
-    configure_stdin(&stdin).unwrap();
+    let stdin = configure_stdin(child.stdin.take().unwrap()).unwrap();
     let (sender, events) = mpsc::channel();
     (
         XmlControl {
@@ -67,6 +74,7 @@ fn native_rejection_is_recoverable_because_reply_was_consumed() {
             .unwrap(),
         "original"
     );
+    control.retire();
 }
 
 #[test]
@@ -119,6 +127,33 @@ fn full_native_pipe_expires_and_retires_instead_of_blocking_cleanup() {
     assert!(control.is_terminal());
     assert!(control.child.try_wait().unwrap().is_some());
     assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
+fn cancellation_bounds_a_blocked_command_write() {
+    if std::env::var_os("EMUCAP_TEST_OPENMSX_BLOCKED_PIPE").is_some() {
+        thread::sleep(Duration::from_secs(10));
+        return;
+    }
+    let (mut control, _sender) = fixture();
+    let cancellation = crate::live::link::RequestCancellation::default();
+    control.set_request_cancellation(cancellation.clone());
+    let wire = "z".repeat(1024 * 1024);
+    let cancel = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(30));
+        cancellation.cancel();
+    });
+    let started = Instant::now();
+    let err = control.command(&wire).unwrap_err();
+    cancel.join().unwrap();
+    assert!(
+        matches!(err, OpenMsxBridgeError::Io(ref e) if e.kind() == io::ErrorKind::TimedOut),
+        "{err:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(control.is_terminal());
+    assert!(control.child.try_wait().unwrap().is_some());
+    assert!(control.command("debug cont").is_err());
 }
 
 #[test]

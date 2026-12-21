@@ -1,0 +1,43 @@
+diff --git a/desmume/src/rtc.cpp b/desmume/src/rtc.cpp
+--- a/desmume/src/rtc.cpp
++++ b/desmume/src/rtc.cpp
+@@ -21,4 +21,5 @@
+ 
+ #include "rtc.h"
++#include "NDSSystem.h"
+ #include "debug.h"
+ #include "armcpu.h"
+@@ -95,6 +96,21 @@
+ bool moviemode=false;
+ 
++// This is a per-process managed launch setting. Read it once, including
++// when the direct-boot guest samples its clock before the first VBlank.
++bool emucap_scheduler_rtc()
++{
++    static const char *const mode = getenv("EMUCAP_NDS_RTC");
++    static const bool selected = mode && !strcmp(mode, "NRTC1");
++    return selected && movieMode == MOVIEMODE_INACTIVE;
++}
++
+ DateTime rtcGetTime(void)
+ {
++    if (emucap_scheduler_rtc()) {
++        // The sequencer saves and restores nds_timer in ARM9 units. Wrap at
++        // the end of the chip's two-digit year range (2000 through 2099).
++        const u64 seconds = (nds_timer / (33513982ULL * 2)) % (36525ULL * 86400);
++        return DateTime(2000, 1, 1).AddSeconds((double)seconds);
++    }
+ 	if(movieMode == MOVIEMODE_INACTIVE) {
+ 		return DateTime::get_Now().AddHours(rtcHourOverride);
+diff --git a/desmume/src/gdbstub/EmucapDispatch.h b/desmume/src/gdbstub/EmucapDispatch.h
+--- a/desmume/src/gdbstub/EmucapDispatch.h
++++ b/desmume/src/gdbstub/EmucapDispatch.h
+@@ -111,4 +111,8 @@
+   if (!strcmp(command, "Version")) return interpreter ? "NDT1" : "NONE";
+   if (!parked || !interpreter) return "OFF_FENCE";
++  if (!strcmp(command, "Rtc")) {
++    extern bool emucap_scheduler_rtc();
++    return emucap_scheduler_rtc() ? "NRTC1" : "HOST";
++  }
+   if (!strcmp(command, "Clear")) {
+     emucap_clear_dma_irq_archive();

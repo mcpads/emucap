@@ -11,6 +11,7 @@ pub(crate) fn describe() -> serde_json::Value {
             "suite_entries": emucap::analysis::regression::MAX_SUITE_ENTRIES,
             "suite_case_json_bytes": emucap::analysis::regression::MAX_SUITE_CASE_JSON_BYTES,
             "suite_movie_bytes": emucap::analysis::regression::MAX_SUITE_MOVIE_BYTES,
+            "suite_state_bytes": crate::regression_import::MAX_SUITE_STATE_BYTES,
             "movie_bytes": emucap::analysis::regression::MAX_REGRESSION_MOVIE_BYTES,
             "movie_rows": emucap::analysis::regression::MAX_REGRESSION_MOVIE_ROWS,
             "guest_advances": emucap::analysis::regression::MAX_REGRESSION_ADVANCES,

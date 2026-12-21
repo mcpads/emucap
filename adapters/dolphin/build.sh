@@ -10,6 +10,24 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 . "$HERE/../_common/build-lock.sh"
 . "$HERE/upstream.lock"
 
+patchset_sha256() (
+  cd "$HERE"
+  {
+    shasum -a 256 EmuCap.cpp EmuCap.h EmuCapInput.cpp EmuCapInput.h EmuCapTemporal.h EmuCapPacing.h EmuCapAudio.h EmuCapOwner.h EmuCapWire.h EmuCapOwned.inl ../_common/emucap_front_auth.h
+    for record_header in EmuCapPPCDispatch.h EmuCapPPCFrame.h EmuCapPPCWindow.inl EmuCapPPCSave.inl EmuCapRecordWindow.h EmuCapRecordSink.h; do
+      if [ -f "$record_header" ]; then shasum -a 256 "$record_header"; fi
+    done
+    shasum -a 256 ../_common/emucap_instruction_block.h
+    find patches -type f -name '*.patch' -print0 |
+      LC_ALL=C sort -z |
+      xargs -0 shasum -a 256
+  } | shasum -a 256 | awk '{print $1}'
+)
+if [ "${1:-}" = "--print-patchset" ]; then
+  patchset_sha256
+  exit 0
+fi
+
 WORK_INPUT="${EMUCAP_DOLPHIN_WORK:-$HERE/work}"
 [ ! -L "$WORK_INPUT" ] || {
   echo "ERROR: Dolphin work path must not be a symlink: $WORK_INPUT" >&2
@@ -59,7 +77,7 @@ git -C "$SRC" clean -fdq -- \
   Source/Core/Core/EmuCapOwned.inl \
   Source/Core/Core/EmuCapPacing.h \
   Source/Core/Core/EmuCapAudio.h \
-  Source/Core/Core/EmuCapFrontAuth.h
+  Source/Core/Core/EmuCapFrontAuth.h Source/Core/Core/EmuCapPPCDispatch.h Source/Core/Core/EmuCapPPCFrame.h Source/Core/Core/EmuCapPPCWindow.inl Source/Core/Core/EmuCapPPCSave.inl Source/Core/Core/EmuCapRecordWindow.h Source/Core/Core/EmuCapRecordSink.h Source/Core/Core/EmuCapInstructionBlock.h
 git -C "$SRC" checkout --detach "$DOLPHIN_COMMIT"
 
 # These top-level submodules are Windows- or Android-only. Desktop Unix builds use the remaining
@@ -74,87 +92,15 @@ git -C "$SRC" config -f .gitmodules --get-regexp path |
   done |
   xargs git -C "$SRC" submodule update --init --recursive --depth 1 --jobs "${EMUCAP_BUILD_JOBS:-8}" --
 
-# Restore only files owned by this patch stack. Build directories and downloaded submodules remain
-# reusable, but no stale adapter source can survive a rebuild.
-git -C "$SRC" checkout -- \
-  Source/Core/AudioCommon/AudioCommon.cpp \
-  Source/Core/AudioCommon/AudioCommon.h \
-  Source/Core/AudioCommon/Mixer.cpp \
-  Source/Core/AudioCommon/Mixer.h \
-  Source/Core/VideoCommon/Present.cpp \
-  Source/Core/VideoCommon/FramebufferManager.cpp \
-  Source/Core/VideoCommon/FramebufferManager.h \
-  Source/Core/VideoCommon/FramebufferShaderGen.cpp \
-  Source/Core/VideoCommon/FramebufferShaderGen.h \
-  Source/Core/VideoCommon/Present.h \
-  Source/Core/VideoCommon/VideoBackendBase.cpp \
-  Source/Core/VideoCommon/VideoBackendBase.h \
-  Source/Core/VideoCommon/VideoConfig.cpp \
-  Source/Core/VideoCommon/VideoState.cpp \
-  Source/Core/VideoCommon/VideoState.h \
-  Source/Core/Common/Config/ConfigInfo.h \
-  Source/Core/Common/Config/Config.h \
-  Source/Core/Common/Config/Layer.h \
-  Source/Core/Common/Config/Layer.cpp \
-  Source/Core/Common/Config/Config.cpp \
-  Source/Core/Common/ChunkFile.h \
-  Source/Core/Common/x64CPUDetect.cpp \
-  Source/Core/VideoCommon/TextureCacheBase.cpp \
-  Source/Core/VideoCommon/TextureCacheBase.h \
-  Source/Core/VideoCommon/TextureConfig.cpp \
-  Source/Core/VideoCommon/TextureConfig.h \
-  Source/Core/VideoCommon/AbstractStagingTexture.cpp \
-  Source/Core/VideoCommon/AbstractStagingTexture.h \
-  Source/Core/DolphinQt/Config/SDLHints/SDLHintsWindow.cpp \
-  Source/Core/Core/CMakeLists.txt \
-  Source/Core/Core/DSPEmulator.h \
-  Source/Core/Core/HW/DSPLLE/DSPLLE.cpp \
-  Source/Core/VideoCommon/Fifo.cpp \
-  Source/Core/VideoCommon/Fifo.h \
-  Source/Core/Core/HW/DSPLLE/DSPLLE.h \
-  Source/Core/Core/Core.cpp \
-  Source/Core/Core/Core.h \
-  Source/Core/Core/CoreTiming.cpp \
-  Source/Core/Core/AchievementManager.cpp \
-  Source/Core/DolphinQt/HotkeyScheduler.cpp \
-  Source/Core/Core/CoreTiming.h \
-  Source/Core/Core/Movie.cpp \
-  Source/Core/Core/Movie.h \
-  Source/Core/Core/HW/CPU.cpp \
-  Source/Core/Core/HW/EXI/EXI.h \
-  Source/Core/Core/HW/EXI/EXI.cpp \
-  Source/Core/Core/HW/EXI/EXI_Channel.cpp \
-  Source/Core/Core/HW/CPU.h \
-  Source/Core/Core/HW/GCPad.cpp \
-  Source/Core/Core/HW/ProcessorInterface.cpp \
-  Source/Core/Core/HW/ProcessorInterface.h \
-  Source/Core/Core/HW/WiimoteEmu/WiimoteEmu.cpp \
-  Source/Core/Core/PowerPC/BreakPoints.cpp \
-  Source/Core/Core/PowerPC/BreakPoints.h \
-  Source/Core/Core/PowerPC/PowerPC.cpp \
-  Source/Core/Core/PowerPC/PPCAnalyst.cpp \
-  Source/Core/Core/State.cpp \
-  Source/Core/Core/IOS/USB/Bluetooth/BTBase.h \
-  Source/Core/Core/State.h \
-  Source/Core/VideoCommon/FrameDumper.cpp \
-  Source/Core/VideoCommon/FrameDumper.h \
-  Source/Core/DolphinNoGUI/Platform.cpp \
-  Source/Core/DolphinNoGUI/Platform.h \
-  Source/Core/DolphinNoGUI/PlatformHeadless.cpp \
-  Source/Core/DolphinNoGUI/MainNoGUI.cpp \
-  Source/Core/DolphinQt/Settings.cpp
-git -C "$SRC" clean -fdq -- \
-  Source/Core/Core/EmuCap.cpp \
-  Source/Core/Core/EmuCap.h \
-  Source/Core/Core/EmuCapInput.cpp \
-  Source/Core/Core/EmuCapInput.h \
-  Source/Core/Core/EmuCapTemporal.h \
-  Source/Core/Core/EmuCapOwner.h \
-  Source/Core/Core/EmuCapWire.h \
-  Source/Core/Core/EmuCapOwned.inl \
-  Source/Core/Core/EmuCapPacing.h \
-  Source/Core/Core/EmuCapAudio.h \
-  Source/Core/Core/EmuCapFrontAuth.h
+# The pre-switch checkout restored every tracked file, including all
+# targets of newly added patches. Copied adapter files were cleaned above.
+PATCHSET_SHA256="$(patchset_sha256)"
+if [ "$DOLPHIN_PATCHSET_SHA256" != "pending" ] &&
+   [ "$PATCHSET_SHA256" != "$DOLPHIN_PATCHSET_SHA256" ]; then
+  echo "ERROR: patchset digest differs from upstream.lock" >&2
+  exit 1
+fi
+
 cp "$HERE/EmuCap.cpp" "$SRC/Source/Core/Core/EmuCap.cpp"
 cp "$HERE/EmuCap.h" "$SRC/Source/Core/Core/EmuCap.h"
 cp "$HERE/EmuCapInput.cpp" "$SRC/Source/Core/Core/EmuCapInput.cpp"
@@ -165,9 +111,22 @@ cp "$HERE/EmuCapWire.h" "$SRC/Source/Core/Core/EmuCapWire.h"
 cp "$HERE/EmuCapOwned.inl" "$SRC/Source/Core/Core/EmuCapOwned.inl"
 cp "$HERE/EmuCapPacing.h" "$SRC/Source/Core/Core/EmuCapPacing.h"
 cp "$HERE/EmuCapAudio.h" "$SRC/Source/Core/Core/EmuCapAudio.h"
+for record_header in EmuCapPPCDispatch.h EmuCapPPCFrame.h EmuCapPPCWindow.inl EmuCapPPCSave.inl EmuCapRecordWindow.h EmuCapRecordSink.h; do
+  if [ -f "$HERE/$record_header" ]; then cp "$HERE/$record_header" "$SRC/Source/Core/Core/$record_header"; fi
+done
+cp "$HERE/../_common/emucap_instruction_block.h" "$SRC/Source/Core/Core/EmuCapInstructionBlock.h"
 cp "$HERE/../_common/emucap_front_auth.h" "$SRC/Source/Core/Core/EmuCapFrontAuth.h"
-for patch in "$HERE"/patches/*.patch; do
-  echo "applying $(basename "$patch")"
+collect_patches() {
+  local LC_ALL=C
+  PATCHES=("$HERE"/patches/*.patch)
+}
+collect_patches
+[ "${PATCHES[0]##*/}" = "0000-baseline.patch" ] && [ -s "${PATCHES[0]}" ] || {
+  echo "ERROR: missing Dolphin baseline patch" >&2
+  exit 1
+}
+for patch in "${PATCHES[@]}"; do
+  echo "applying ${patch##*/}"
   git -C "$SRC" apply --check "$patch"
   git -C "$SRC" apply "$patch"
 done
@@ -180,7 +139,14 @@ bash "$HERE/test-settings.sh" "$SRC"
 bash "$HERE/test-mixer.sh" "$SRC"
 bash "$HERE/test-state-failure.sh" "$SRC"
 JOBS="${EMUCAP_BUILD_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
+# Keep __FILE__ diagnostics relative to the pinned source in both frontends.
+source_map="-ffile-prefix-map=$(cd "$SRC" && pwd -P)=dolphin"
+link_flags="${LDFLAGS:-}"
+if [ "$(uname)" = Darwin ]; then link_flags="$link_flags -Wl,-S"; fi
 COMMON_ARGS=(
+  "-DCMAKE_C_FLAGS:STRING=${CFLAGS:-} \"$source_map\""
+  "-DCMAKE_CXX_FLAGS:STRING=${CXXFLAGS:-} \"$source_map\""
+  "-DCMAKE_EXE_LINKER_FLAGS:STRING=$link_flags"
   -G Ninja
   -DCMAKE_BUILD_TYPE=Release
   -DENABLE_VULKAN=OFF
@@ -190,6 +156,14 @@ COMMON_ARGS=(
   # The bundled fmt is pinned with the Dolphin commit instead of whichever host fmt is installed.
   -DUSE_SYSTEM_FMT=OFF
 )
+if [ "$(uname)" = Darwin ]; then
+  # Dolphin enables separate Objective-C languages for the Metal and Cocoa
+  # backends. CMake does not forward C/C++ flags to their .m and .mm files.
+  COMMON_ARGS+=(
+    "-DCMAKE_OBJC_FLAGS:STRING=${OBJCFLAGS:-} \"$source_map\""
+    "-DCMAKE_OBJCXX_FLAGS:STRING=${OBJCXXFLAGS:-} \"$source_map\""
+  )
+fi
 
 # Cached system-library paths go stale when the host package manager upgrades them, so each build
 # configures from a fresh cache. Unchanged compile commands keep their objects.
@@ -198,29 +172,22 @@ rm -f "$HEADLESS_BUILD/CMakeCache.txt"
 cmake -S "$SRC" -B "$HEADLESS_BUILD" "${COMMON_ARGS[@]}" -DENABLE_HEADLESS=ON -DENABLE_NOGUI=ON -DENABLE_QT=OFF
 cmake --build "$HEADLESS_BUILD" --target dolphin-nogui -j "$JOBS"
 
-PATCHSET_SHA256="$(
-  cd "$HERE"
-  {
-    shasum -a 256 EmuCap.cpp EmuCap.h EmuCapInput.cpp EmuCapInput.h EmuCapTemporal.h EmuCapPacing.h EmuCapAudio.h EmuCapOwner.h EmuCapWire.h EmuCapOwned.inl ../_common/emucap_front_auth.h
-    find patches -type f -name '*.patch' -print0 |
-      LC_ALL=C sort -z |
-      xargs -0 shasum -a 256
-  } | shasum -a 256 | awk '{print $1}'
-)"
-if [ "$DOLPHIN_PATCHSET_SHA256" != "pending" ] &&
-   [ "$PATCHSET_SHA256" != "$DOLPHIN_PATCHSET_SHA256" ]; then
-  echo "ERROR: patchset digest differs from upstream.lock" >&2
-  exit 1
-fi
-
 write_metadata() {
   destination="$1"
+  binary="$2"
+  sys="$3"
+  digest_file="$(mktemp)"
+  cmake "-DROOT=$sys" "-DOUTPUT=$digest_file" -P "$HERE/hash-sys.cmake"
+  sys_digest="$(cat "$digest_file")"
+  rm -f -- "$digest_file"
   mkdir -p "$(dirname "$destination")"
   {
     printf '{\n'
     printf '  "upstream": "%s",\n' "$DOLPHIN_REPO"
     printf '  "commit": "%s",\n' "$DOLPHIN_COMMIT"
     printf '  "host_api": %s,\n' "$DOLPHIN_HOST_API"
+    printf '  "binary_sha256": "%s",\n' "$(shasum -a 256 -b "$binary" | awk '{print $1}')"
+    printf '  "sys_manifest_sha256": "%s",\n' "$sys_digest"
     printf '  "patchset_sha256": "%s"\n' "$PATCHSET_SHA256"
     printf '}\n'
   } >"$destination"
@@ -230,15 +197,13 @@ write_metadata() {
 # Stage those assets for the portable launcher and release packager, without user data.
 stage_system_data() {
   destination="$1"
-  if [ "$(uname -s)" != Darwin ]; then
-    rm -rf "$destination/Sys"
-    cmake -E copy_directory "$SRC/Data/Sys" "$destination/Sys"
-  fi
+  rm -rf "$destination/Sys"
+  cmake -E copy_directory "$SRC/Data/Sys" "$destination/Sys"
 }
 
 stage_system_data "$HEADLESS_BUILD/Binaries"
 HEADLESS_BIN="$HEADLESS_BUILD/Binaries/dolphin-emu-nogui"
-write_metadata "$HEADLESS_BUILD/Binaries/emucap-dolphin-build.json"
+write_metadata "$HEADLESS_BUILD/Binaries/emucap-dolphin-build.json" "$HEADLESS_BIN" "$HEADLESS_BUILD/Binaries/Sys"
 echo "built: $HEADLESS_BIN"
 
 # A GUI build is optional so a headless build host remains useful. On macOS, install Qt 6 and leave
@@ -249,11 +214,13 @@ if [ "${EMUCAP_DOLPHIN_BUILD_GUI:-1}" != "0" ]; then
   if cmake -S "$SRC" -B "$GUI_BUILD" "${COMMON_ARGS[@]}" -DENABLE_HEADLESS=OFF -DENABLE_QT=ON &&
      cmake --build "$GUI_BUILD" --target dolphin-emu -j "$JOBS"; then
     if [ -d "$GUI_BUILD/Binaries/DolphinQt.app" ]; then
-      write_metadata "$GUI_BUILD/Binaries/DolphinQt.app/Contents/MacOS/emucap-dolphin-build.json"
+      app="$GUI_BUILD/Binaries/DolphinQt.app"
+      rm -f -- "$app/Contents/MacOS/emucap-dolphin-build.json"
+      write_metadata "$GUI_BUILD/Binaries/emucap-dolphin-build.json" "$app/Contents/MacOS/DolphinQt" "$app/Contents/Resources/Sys"
       echo "built: $GUI_BUILD/Binaries/DolphinQt.app"
     else
       stage_system_data "$GUI_BUILD/Binaries"
-      write_metadata "$GUI_BUILD/Binaries/emucap-dolphin-build.json"
+      write_metadata "$GUI_BUILD/Binaries/emucap-dolphin-build.json" "$GUI_BUILD/Binaries/dolphin-emu" "$GUI_BUILD/Binaries/Sys"
       echo "built: $GUI_BUILD/Binaries"
     fi
   else

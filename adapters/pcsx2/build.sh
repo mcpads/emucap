@@ -83,6 +83,7 @@ git -C "$SRC" checkout -- \
   pcsx2/GS/Renderers/HW/GSTextureCache.cpp \
   pcsx2/GS/Renderers/HW/GSTextureCache.h \
   pcsx2/Interpreter.cpp \
+  pcsx2/R5900.cpp \
   pcsx2/MTGS.cpp \
   pcsx2/MTGS.h \
   pcsx2/PINE.cpp \
@@ -103,6 +104,13 @@ for patch in "$HERE"/patches/*.patch; do
   git -C "$SRC" apply "$patch"
 done
 git -C "$SRC" diff --check
+
+BLOCK_HEADER="$HERE/../_common/emucap_instruction_block.h"
+[ "$(shasum -a 256 "$BLOCK_HEADER" | awk '{print $1}')" = "$PCSX2_INSTRUCTION_BLOCK_HEADER_SHA256" ] || {
+  echo "ERROR: EE instruction block header differs from upstream.lock" >&2
+  exit 1
+}
+cp "$BLOCK_HEADER" "$SRC/pcsx2/emucap_instruction_block.h"
 
 PATCHES_SRC="$WORK/pcsx2-patches"
 if [ ! -d "$PATCHES_SRC/.git" ]; then
@@ -157,7 +165,7 @@ if [ "$(uname)" = "Darwin" ]; then
   PCSX2_MACOS_DEPLOYMENT_TARGET="${EMUCAP_PCSX2_MACOS_DEPLOYMENT_TARGET:-12.0}"
   DEPS="${EMUCAP_PCSX2_DEPS:-$WORK/deps-macos-x64}"
   DEPS_SCRIPT="$SRC/.github/workflows/scripts/macos/build-dependencies.sh"
-  DEPS_SCRIPT_SHA256="$(shasum -a 256 -b "$DEPS_SCRIPT" | awk '{print $1}')"
+  DEPS_SCRIPT_SHA256="$(shasum -a 256 -b "$DEPS_SCRIPT" "$HERE/build-dependencies.sh" | awk '{print $1}' | tr -d '\n')"
   DEPS_KEY="$PCSX2_COMMIT:$DEPS_SCRIPT_SHA256:$PCSX2_MACOS_DEPLOYMENT_TARGET"
   DEPS_STAMP="$DEPS/.emucap-pcsx2-dependencies"
   if [ ! -f "$DEPS/lib/cmake/Qt6/Qt6Config.cmake" ] ||
@@ -167,7 +175,7 @@ if [ "$(uname)" = "Darwin" ]; then
     (
       cd "$WORK"
       MACOSX_DEPLOYMENT_TARGET="$PCSX2_MACOS_DEPLOYMENT_TARGET" \
-        BUILD_FFMPEG="${EMUCAP_PCSX2_BUILD_FFMPEG:-1}" "$DEPS_SCRIPT" "$DEPS"
+        BUILD_FFMPEG="${EMUCAP_PCSX2_BUILD_FFMPEG:-1}" bash "$HERE/build-dependencies.sh" "$DEPS_SCRIPT" "$DEPS"
     )
     printf '%s\n' "$DEPS_KEY" >"$DEPS_STAMP.tmp"
     mv "$DEPS_STAMP.tmp" "$DEPS_STAMP"
@@ -197,7 +205,16 @@ case "$(uname -s)" in
       -MsysRoot "$(cygpath -w /)" -Jobs "$JOBS"
     ;;
   *)
-    cmake -S "$SRC" -B "$BUILD" "${COMMON_ARGS[@]}"
+    # Clang embeds locations from inline Qt and ryml headers in both diagnostics
+    # and debug information. Linux builds these outside the emulator work tree.
+    maps="\"-ffile-prefix-map=$WORK=pcsx2\""
+    deps_root="$ROOT/native-dependencies/pcsx2"
+    if [ "$(uname -s)" = Darwin ]; then deps_root="$DEPS"; fi
+    if [ -d "$deps_root" ]; then
+      maps+=" \"-ffile-prefix-map=$(cd "$deps_root" && pwd -P)=pcsx2-deps\""
+    fi
+    cmake -S "$SRC" -B "$BUILD" "${COMMON_ARGS[@]}" \
+      "-DCMAKE_C_FLAGS=${CFLAGS:+$CFLAGS }$maps" "-DCMAKE_CXX_FLAGS=${CXXFLAGS:+$CXXFLAGS }$maps"
     cmake --build "$BUILD" --target pcsx2-qt -j "$JOBS"
     ;;
 esac
@@ -239,26 +256,12 @@ PACKAGED_PATCHES_SHA256="$(shasum -a 256 "$PACKAGED_PATCHES" | awk '{print $1}')
 METADATA="$(dirname "$PCSX2_BIN")/emucap-pcsx2-build.json"
 if [ "$(uname)" = "Darwin" ] && [[ "$PCSX2_BIN" == *.app/Contents/MacOS/* ]]; then
   PCSX2_APP="$(dirname "$(dirname "$(dirname "$PCSX2_BIN")")")"
+  METADATA="$(dirname "$PCSX2_APP")/emucap-pcsx2-build.json"
   # Relinking restores dependency-prefix paths. Replace bundled libraries too:
   # macdeployqt otherwise retains older files already present in the bundle.
-  rm -f -- "$METADATA"
+  rm -f -- "$METADATA" "$(dirname "$PCSX2_BIN")/emucap-pcsx2-build.json"
   "$DEPS/bin/macdeployqt" "$PCSX2_APP" -no-strip -always-overwrite
 fi
-
-# macdeployqt inspects every file already present beside the executable. Publish
-# build metadata only after deployment, then include it in the final signature.
-{
-  printf '{\n'
-  printf '  "upstream": "%s",\n' "$PCSX2_REPO"
-  printf '  "commit": "%s",\n' "$PCSX2_COMMIT"
-  printf '  "patches_upstream": "%s",\n' "$PCSX2_PATCHES_REPO"
-  printf '  "patches_commit": "%s",\n' "$PCSX2_PATCHES_COMMIT"
-  printf '  "patches_tree": "%s",\n' "$PCSX2_PATCHES_TREE"
-  printf '  "patches_archive_sha256": "%s",\n' "$PCSX2_PATCHES_ARCHIVE_SHA256"
-  printf '  "host_api": %s,\n' "$PCSX2_HOST_API"
-  printf '  "patchset_sha256": "%s"\n' "$PATCHSET_SHA256"
-  printf '}\n'
-} >"$METADATA"
 
 if [ "$(uname)" = "Darwin" ] && [[ "$PCSX2_BIN" == *.app/Contents/MacOS/* ]]; then
   codesign \
@@ -269,6 +272,23 @@ if [ "$(uname)" = "Darwin" ] && [[ "$PCSX2_BIN" == *.app/Contents/MacOS/* ]]; th
     "$PCSX2_APP"
   codesign --verify --deep --strict "$PCSX2_APP"
 fi
+
+# The final executable includes its code signature; store its digest outside the sealed bundle.
+{
+  printf '{\n'
+  printf '  "upstream": "%s",\n' "$PCSX2_REPO"
+  printf '  "commit": "%s",\n' "$PCSX2_COMMIT"
+  printf '  "patches_upstream": "%s",\n' "$PCSX2_PATCHES_REPO"
+  printf '  "patches_commit": "%s",\n' "$PCSX2_PATCHES_COMMIT"
+  printf '  "patches_tree": "%s",\n' "$PCSX2_PATCHES_TREE"
+  printf '  "patches_archive_sha256": "%s",\n' "$PCSX2_PATCHES_ARCHIVE_SHA256"
+  printf '  "binary_sha256": "%s",\n' "$(shasum -a 256 -b "$PCSX2_BIN" | awk '{print $1}')"
+  printf '  "host_api": %s,\n' "$PCSX2_HOST_API"
+  printf '  "patchset_sha256": "%s"\n' "$PATCHSET_SHA256"
+  printf '}\n'
+} >"$METADATA"
+
+
 
 echo "built: $PCSX2_BIN"
 echo "bridge: $ROOT/target/release/emucap-pcsx2-bridge"

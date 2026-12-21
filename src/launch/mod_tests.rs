@@ -331,6 +331,32 @@ fn spawn_reaped_reaps_fast_child_so_it_does_not_linger_as_zombie() {
     );
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_teardown_extends_only_an_exit_in_progress_and_still_requires_exit() {
+    let interval = std::time::Duration::ZERO;
+    assert!(!wait_for_macos_teardown(
+        false,
+        || panic!("no extra wait"),
+        interval
+    ));
+    let mut checks = 0;
+    let alive = || {
+        checks += 1;
+        checks <= 37
+    };
+    assert!(wait_for_macos_teardown(true, alive, interval));
+    assert_eq!(checks, 38);
+
+    let mut checks = 0;
+    let stuck = || {
+        checks += 1;
+        true
+    };
+    assert!(!wait_for_macos_teardown(true, stuck, interval));
+    assert_eq!(checks, 70);
+}
+
 // A process that ignores SIGTERM (like desmume-cli, per adapters/desmume-nds/README.md) must still
 // be killed by terminate_detached's SIGTERM→SIGKILL escalation, so a failed NDS launch never strands
 // it untracked. The shell installs SIG_IGN for SIGTERM, writes a ready marker, then `exec sleep`

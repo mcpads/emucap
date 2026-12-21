@@ -151,7 +151,7 @@ pub(in crate::pc98_bridge) fn open_pc98_state_archive(
                 "Zip64 PC-98 state archives are not supported".into(),
             ));
         }
-        // zip-rs retries an older EOCD whenever parsing this selected central directory fails.
+        // zip-rs can retry an older EOCD after some central directory parse errors.
         // PC-98 state bundles are produced without central extra fields or encryption, so reject
         // both before invoking that fallback-capable parser. In particular, malformed Zip64/AES
         // extras and method 99 must not make an earlier, unbounded directory authoritative.
@@ -206,10 +206,8 @@ pub(in crate::pc98_bridge) fn open_pc98_state_archive(
         }
     }
 
-    // Parse metadata from only the selected, bounded central directory and a synthetic EOCD. The
-    // dependency's ordinary reader retries older EOCDs after any directory parse error; this view
-    // contains no earlier EOCD, so such an error is terminal instead of selecting attacker-chosen
-    // metadata outside the admitted directory.
+    // Use only the bounded central directory and a synthetic EOCD. This prevents the reader
+    // from retrying an earlier directory outside the admitted range on a parse error.
     let mut metadata_view = central_directory;
     metadata_view.extend_from_slice(&EOCD_SIGNATURE);
     metadata_view.extend_from_slice(&0u16.to_le_bytes());
@@ -411,10 +409,69 @@ fn parse_save_item_manifest(bytes: &[u8]) -> BridgeResult<Vec<SaveItemManifestEn
     Ok(entries)
 }
 
+/// Private bridge staging can combine tiny device items into one file, but
+/// v1/v2 ZIPs always carry the original named members. Bound every copy by the
+/// validated manifest and reject any extra bytes before publishing the state.
+pub(in crate::pc98_bridge) fn write_packed_save_items<W: Write + Seek>(
+    zip: &mut ZipWriter<W>,
+    options: SimpleFileOptions,
+    members: &[(PathBuf, String)],
+    reported_count: Option<u64>,
+) -> BridgeResult<()> {
+    let [(data_path, data_name), (manifest_path, manifest_name)] = members else {
+        return Err(BridgeError::Emulator(
+            "unexpected packed save item files".into(),
+        ));
+    };
+    if data_name != "saveitems/items.bin" || manifest_name != SAVE_ITEMS_MANIFEST {
+        return Err(BridgeError::Emulator(
+            "unexpected packed save item names".into(),
+        ));
+    }
+    let mut manifest = Vec::new();
+    crate::path_safety::open_regular_file_no_follow(manifest_path)?
+        .take(MAX_SAVE_ITEM_MANIFEST_BYTES + 1)
+        .read_to_end(&mut manifest)?;
+    if manifest.len() as u64 > MAX_SAVE_ITEM_MANIFEST_BYTES {
+        return Err(BridgeError::Emulator(
+            "packed save manifest too large".into(),
+        ));
+    }
+    let entries = parse_save_item_manifest(&manifest)?;
+    if Some(entries.len() as u64) != reported_count {
+        return Err(BridgeError::Emulator(
+            "packed save item count mismatch".into(),
+        ));
+    }
+    let data = crate::path_safety::open_regular_file_no_follow(data_path)?;
+    let total = entries.iter().map(|e| e.bytes_len).sum::<u64>();
+    if data.metadata()?.len() != total || total + manifest.len() as u64 > MAX_SAVE_ITEM_TOTAL_BYTES
+    {
+        return Err(BridgeError::Emulator(
+            "packed save item length mismatch".into(),
+        ));
+    }
+    let mut stream = std::io::BufReader::new(data);
+    for entry in entries {
+        zip.start_file(format!("{SAVE_ITEMS_DIR}/{}", entry.filename), options)?;
+        let copied = std::io::copy(&mut stream.by_ref().take(entry.bytes_len), zip)?;
+        if copied != entry.bytes_len {
+            return Err(BridgeError::Emulator("short packed save item".into()));
+        }
+    }
+    if stream.read(&mut [0])? != 0 {
+        return Err(BridgeError::Emulator("trailing packed save bytes".into()));
+    }
+    zip.start_file(SAVE_ITEMS_MANIFEST, options)?;
+    zip.write_all(&manifest)?;
+    Ok(())
+}
+
 pub(in crate::pc98_bridge) fn extract_save_items<R: Read + Seek>(
     archive: &mut ZipArchive<R>,
     manifest: &Value,
     target_root: &Path,
+    packed: bool,
 ) -> BridgeResult<Option<PathBuf>> {
     let Some(save_items) = manifest.get("save_items").and_then(Value::as_object) else {
         return Ok(None);
@@ -429,11 +486,14 @@ pub(in crate::pc98_bridge) fn extract_save_items<R: Read + Seek>(
             "unsupported PC-98 save item directory: {directory}"
         )));
     }
-    let names = archive
-        .file_names()
-        .filter(|name| name.starts_with(&format!("{SAVE_ITEMS_DIR}/")))
-        .map(str::to_string)
-        .collect::<Vec<_>>();
+    let prefix = format!("{SAVE_ITEMS_DIR}/");
+    let mut names = Vec::new();
+    for name in archive.file_names() {
+        let name = name?;
+        if name.starts_with(&prefix) {
+            names.push(name.into_owned());
+        }
+    }
     if names.len() > MAX_SAVE_ITEM_MEMBERS {
         return Err(BridgeError::BadParams(format!(
             "PC-98 save item count exceeds {MAX_SAVE_ITEM_MEMBERS}"
@@ -516,6 +576,15 @@ pub(in crate::pc98_bridge) fn extract_save_items<R: Read + Seek>(
     }
     let out_dir = target_root.join(SAVE_ITEMS_DIR);
     crate::private_fs::create_private_dir(&out_dir)?;
+    // The approved list is the manifest followed by its members in declaration
+    // order. Never use the archive's directory order for the private stream.
+    let mut stream = if packed {
+        Some(std::io::BufWriter::new(
+            crate::private_fs::create_private_file(&out_dir.join("items.bin"))?,
+        ))
+    } else {
+        None
+    };
     let mut total_bytes = 0u64;
     for name in approved_names {
         let rel = &name[SAVE_ITEMS_DIR.len() + 1..];
@@ -539,17 +608,22 @@ pub(in crate::pc98_bridge) fn extract_save_items<R: Read + Seek>(
                 "PC-98 save item bytes exceed {MAX_SAVE_ITEM_TOTAL_BYTES}"
             )));
         }
-        let mut output = crate::private_fs::create_private_file(&dest)?;
-        let copied = std::io::copy(
-            &mut Read::by_ref(&mut src).take(MAX_SAVE_ITEM_MEMBER_BYTES + 1),
-            &mut output,
-        )?;
-        if copied != src.size() || copied > MAX_SAVE_ITEM_MEMBER_BYTES {
-            let _ = fs::remove_file(&dest);
+        let size = src.size();
+        let mut input = Read::by_ref(&mut src).take(size + 1);
+        let copied = if let Some(packed) = stream.as_mut().filter(|_| name != SAVE_ITEMS_MANIFEST) {
+            std::io::copy(&mut input, packed)?
+        } else {
+            let mut output = crate::private_fs::create_private_file(&dest)?;
+            std::io::copy(&mut input, &mut output)?
+        };
+        if copied != size || copied > MAX_SAVE_ITEM_MEMBER_BYTES {
             return Err(BridgeError::BadParams(format!(
                 "PC-98 save item size changed during extraction: {name}"
             )));
         }
+    }
+    if let Some(mut stream) = stream {
+        stream.flush()?;
     }
     Ok(Some(out_dir))
 }

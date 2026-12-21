@@ -7,7 +7,13 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::bundle::recording_manifest::ContentIdentity;
+
 use super::{find_on_path, is_runnable_file, spawn_detached, LaunchSpec, RuntimeEnv};
+
+pub const REPEATABLE_PROFILE_ID: &str = "np2kai_pc98_repeatable";
+pub const REPEATABLE_CONDITIONS_SHA256: &str =
+    "a5796c77b34609c570c0aa62c2797c17f203ae0184173da8475cc1ed337f0229";
 
 const LOCK: &str = include_str!("../../adapters/np2kai/upstream.lock");
 
@@ -55,6 +61,10 @@ pub fn inspect_hdi_geometry(path: &Path) -> std::io::Result<Option<HdiGeometry>>
     if file.read_exact(&mut header).is_err() {
         return Ok(None);
     }
+    Ok(parse_hdi_geometry(&header, file.metadata()?.len()))
+}
+
+pub(crate) fn parse_hdi_geometry(header: &[u8; 32], file_size: u64) -> Option<HdiGeometry> {
     let word = |offset: usize| {
         u32::from_le_bytes(
             header[offset..offset + 4]
@@ -74,15 +84,15 @@ pub fn inspect_hdi_geometry(path: &Path) -> std::io::Result<Option<HdiGeometry>>
         .checked_mul(u64::from(geometry.sectors))
         .and_then(|value| value.checked_mul(u64::from(geometry.heads)))
         .and_then(|value| value.checked_mul(u64::from(geometry.cylinders)));
-    let file_size = file.metadata()?.len();
+
     if geometry.header_size < 32
         || described != Some(u64::from(geometry.disk_size))
         || u64::from(geometry.header_size).checked_add(u64::from(geometry.disk_size))
             != Some(file_size)
     {
-        return Ok(None);
+        return None;
     }
-    Ok(Some(geometry))
+    Some(geometry)
 }
 
 pub fn default_core_path(repo_root: &Path) -> PathBuf {
@@ -263,6 +273,7 @@ pub struct Launch<'a> {
     pub session_token: Option<&'a str>,
     pub runtime: Option<RuntimeEnv<'a>>,
     pub start_frozen: bool,
+    pub repeatable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -274,6 +285,7 @@ pub struct Launched {
     pub runtime_home: PathBuf,
     pub mounted_content: PathBuf,
     pub source_content_sha256: String,
+    pub initial_file_identity: ContentIdentity,
     pub identity: BuildIdentity,
 }
 
@@ -297,7 +309,7 @@ pub fn launch(request: &Launch<'_>) -> std::io::Result<Launched> {
     }
     let runtime_home = super::emu_generation_dir("np2kai", request.port, request.runtime)?;
     let staged_core = prepare_core_copy(&bundle.path, &bundle.identity.core_sha256, &runtime_home)?;
-    let (mounted_content, source_content_sha256) =
+    let (mounted_content, initial_file_identity) =
         prepare_working_copy(request.content, &runtime_home)?;
     let log = runtime_home.join("np2kai.log");
     let mut spec = LaunchSpec::new(&frontend, log)
@@ -312,7 +324,15 @@ pub fn launch(request: &Launch<'_>) -> std::io::Result<Launched> {
         .arg(&bundle.identity.build_profile)
         .env(
             "EMUCAP_START_FROZEN",
-            if request.start_frozen { "1" } else { "0" },
+            if request.start_frozen || request.repeatable {
+                "1"
+            } else {
+                "0"
+            },
+        )
+        .env(
+            "EMUCAP_NP2KAI_RTC_MODE",
+            if request.repeatable { "fixed" } else { "" },
         )
         .runtime_env(request.runtime);
     if let Some(name) = request.name {
@@ -329,7 +349,8 @@ pub fn launch(request: &Launch<'_>) -> std::io::Result<Launched> {
         firmware,
         runtime_home,
         mounted_content,
-        source_content_sha256,
+        source_content_sha256: initial_file_identity.sha256.clone().expect("hashed HDI"),
+        initial_file_identity,
         identity: bundle.identity,
     })
 }
@@ -359,6 +380,10 @@ fn prepare_core_copy(
     let mut permissions = fs::metadata(&staged)?.permissions();
     permissions.set_readonly(true);
     fs::set_permissions(&staged, permissions)?;
+    #[cfg(unix)]
+    super::packaged_libraries::stage("np2kai", source, &staged, &core_dir)?;
+    #[cfg(windows)]
+    crate::windows_package::stage_np2kai(source, &staged)?;
     Ok(staged)
 }
 
@@ -368,7 +393,10 @@ pub fn accepts_content_path(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("hdi"))
 }
 
-fn prepare_working_copy(source: &Path, runtime_home: &Path) -> std::io::Result<(PathBuf, String)> {
+fn prepare_working_copy(
+    source: &Path,
+    runtime_home: &Path,
+) -> std::io::Result<(PathBuf, ContentIdentity)> {
     if !accepts_content_path(source) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -408,14 +436,14 @@ fn prepare_working_copy(source: &Path, runtime_home: &Path) -> std::io::Result<(
         .write(true)
         .create_new(true)
         .open(&partial)?;
-    let result = (|| -> std::io::Result<()> {
+    let result = (|| -> std::io::Result<ContentIdentity> {
         let mut source_file = fs::File::open(source)?;
         std::io::copy(&mut source_file, &mut partial_file)?;
         partial_file.flush()?;
         partial_file.sync_all()?;
         drop(partial_file);
         let source_after = sha256_file(source)?;
-        let copied = sha256_file(&partial)?;
+        let (sha1, copied, bytes) = crate::content_identity::hash_regular_file(&partial, u64::MAX)?;
         if source_before != source_after || copied != source_before {
             return Err(std::io::Error::other(
                 "PC-98 HDI changed while creating the managed working copy",
@@ -425,13 +453,17 @@ fn prepare_working_copy(source: &Path, runtime_home: &Path) -> std::io::Result<(
             fs::remove_file(&destination)?;
         }
         fs::rename(&partial, &destination)?;
-        Ok(())
+        Ok(ContentIdentity {
+            sha1: Some(sha1),
+            sha256: Some(copied),
+            bytes,
+            path_hint: None,
+        })
     })();
     if result.is_err() {
         let _ = fs::remove_file(&partial);
     }
-    result?;
-    Ok((destination, source_before))
+    Ok((destination, result?))
 }
 
 fn lock_value(key: &str) -> Option<&str> {

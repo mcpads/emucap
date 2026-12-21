@@ -263,6 +263,9 @@ pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
+        #[cfg(windows)]
+        windows::publish_private_file(&temp, path)?;
+        #[cfg(not(windows))]
         crate::path_safety::replace_file_atomically(&temp, path)?;
         verify_private_file(path)
     })();

@@ -7,6 +7,33 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+pub(crate) fn hash_regular_file(path: &Path, max_bytes: u64) -> io::Result<(String, String, u64)> {
+    let mut file = crate::path_safety::open_regular_file_no_follow(path)?;
+    let mut sha1 = sha1::Sha1::new();
+    let mut sha256 = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut bytes = 0_u64;
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        bytes = bytes
+            .checked_add(read as u64)
+            .ok_or_else(|| io::Error::other("artifact too large"))?;
+        if bytes > max_bytes {
+            return Err(io::Error::other("artifact exceeds byte bound"));
+        }
+        sha1.update(&buffer[..read]);
+        sha256.update(&buffer[..read]);
+    }
+    Ok((
+        hex::encode(sha1.finalize()),
+        hex::encode(sha256.finalize()),
+        bytes,
+    ))
+}
+
 const MAX_PERSISTED_IDENTITY_BYTES: usize = 96 * 1024;
 const APPROVAL_BINDING_DOMAIN: &[u8] = b"emucap-indirect-media-approval\0";
 

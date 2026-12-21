@@ -1,0 +1,51 @@
+--- a/core/hw/sh4/sh4_interpreter.h
++++ b/core/hw/sh4/sh4_interpreter.h
+@@ -24,7 +24,7 @@
+ 	Sh4Context *ctx = nullptr;
+ 
+ private:
+-	void ExecuteOpcode(u16 op);
++	void ExecuteOpcode(u16 op, u8 slot = 0, u32 rteFetchSr = 0);
+ 	u16 ReadNexOp();
+ 
+ 	Sh4Cycles sh4cycles{CPU_RATIO};
+--- a/core/hw/sh4/interpr/sh4_interpreter.cpp
++++ b/core/hw/sh4/interpr/sh4_interpreter.cpp
+@@ -18,8 +18,12 @@
+ Sh4OCache ocache;
+ Sh4Interpreter *Sh4Interpreter::Instance;
+ 
+-void Sh4Interpreter::ExecuteOpcode(u16 op)
+-{
++void Sh4Interpreter::ExecuteOpcode(u16 op, u8 slot, u32 rteFetchSr)
++{
++	const u64 ordinal = g_emucap_dispatch_ordinal++;
++	if (g_emucap_dispatch_enabled)
++		emucap_sh4_dispatch(ordinal, *ctx, op, slot,
++			slot == 2 ? rteFetchSr : ctx->sr.getFull(), sh4cycles.now());
+ 	if (ctx->sr.FD == 1 && OpDesc[op]->IsFloatingPoint())
+ 		throw SH4ThrownException(ctx->pc - 2, Sh4Ex_FpuDisabled);
+ 	OpPtr[op](ctx, op);
+@@ -140,7 +144,7 @@
+ 	try {
+ 		u32 op = ReadNexOp();
+ 
+-		ExecuteOpcode(op);
++		ExecuteOpcode(op, 1);
+ 	} catch (SH4ThrownException& ex) {
+ 		AdjustDelaySlotException(ex);
+ 		throw ex;
+@@ -158,11 +162,12 @@
+ 		// the MD bit is accessed after modification.
+ 		// The other bits—S, T, M, Q, FD, BL, and RB—after modification are used for delay slot
+ 		// instruction execution. The STC and STC.L SR instructions access all SR bits after modification.
++		const u32 fetchSr = ctx->sr.getFull();
+ 		u32 op = ReadNexOp();
+ 		// Now restore all SR bits
+ 		ctx->sr.setFull(ctx->ssr);
+ 		// And execute
+-		ExecuteOpcode(op);
++		ExecuteOpcode(op, 2, fetchSr);
+ 	} catch (const SH4ThrownException&) {
+ 		throw FlycastException("Fatal: SH4 exception in RTE delay slot");
+ 	} catch (const debugger::Stop& e) {

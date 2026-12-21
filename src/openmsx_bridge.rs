@@ -7,7 +7,6 @@
 //! ownership.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -35,6 +34,10 @@ mod joystick;
 mod media;
 #[path = "openmsx_bridge/observation.rs"]
 mod observation;
+#[path = "openmsx_bridge/psg.rs"]
+mod psg;
+#[path = "openmsx_bridge/recording.rs"]
+mod recording;
 #[path = "openmsx_bridge/state.rs"]
 mod state;
 #[path = "openmsx_bridge/temporal_owner.rs"]
@@ -70,6 +73,7 @@ const BASE_METHODS: &[&str] = &[
     "step_instructions",
     "save_state",
     "load_state",
+    "load_state_verified",
     "reset",
     "set_breakpoint",
     "clear_breakpoint",
@@ -156,6 +160,13 @@ pub struct OpenMsxBridge<C> {
     restored_state: Option<disk_state::StateScratch>,
     disk_ejected: bool,
     screenshot_sequence: u64,
+    host_build: Option<Value>,
+    recording_rom: Option<(&'static str, u64)>,
+    recording_reset: bool,
+    psg: Option<psg::Capture>,
+    recording: Option<crate::live::recording_capability::RecordingCapability>,
+    last_recording: Option<Value>,
+    recording_progress: crate::live::reconnect::owned::RecordingProgress,
     capture_epoch: String,
     /// Bumped by every bridge mutation that can change memory or mapping at one emulated time.
     boundary_seq: u64,
@@ -183,9 +194,9 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
                 "MSX turboR requires a separately proven active Z80/R800 bridge".into(),
             ));
         }
-        if control.command("openmsx_info version")? != "openMSX 21.0" {
+        if control.command("openmsx_info version")? != "openMSX 22.0" {
             return Err(OpenMsxBridgeError::Unsupported(
-                "the MSX adapter requires openMSX 21.0".into(),
+                "the MSX adapter requires openMSX 22.0".into(),
             ));
         }
         if control.command("machine_info config_name")? != session.machine
@@ -198,7 +209,9 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
         }
         control.command("openmsx_update enable setting")?;
         control.command("set throttle off")?;
-        control.command("set power on")?;
+        // Power-on clears pause. Keep both operations in one Tcl evaluation so
+        // the scheduler cannot run the BIOS while the host configures devices.
+        control.command("set power on; set pause on")?;
         control.command(if display {
             "set renderer SDLGL-PP"
         } else {
@@ -213,8 +226,6 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
                 "openMSX did not apply the requested host audio policy".into(),
             ));
         }
-        control.command("set pause on")?;
-
         let mut region_sizes = BTreeMap::new();
         region_sizes.insert(
             "memory",
@@ -268,6 +279,13 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
             restored_state: None,
             disk_ejected: false,
             screenshot_sequence: 0,
+            host_build: recording::host_build()?,
+            recording_rom: None,
+            recording_reset: false,
+            psg: None,
+            recording: None,
+            recording_progress: Default::default(),
+            last_recording: None,
             capture_epoch: ulid::Ulid::generate().to_string(),
             boundary_seq: 0,
             name: std::env::var("EMUCAP_NAME").ok(),
@@ -277,6 +295,7 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
         bridge.require_runtime_identity("initialization")?;
         bridge.initialize_debugger()?;
         bridge.initialize_pacing()?;
+        bridge.initialize_recording()?;
         Ok(bridge)
     }
 
@@ -326,8 +345,14 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
             "step" => self.step(&request.params),
             "step_instructions" => self.step_instructions(&request.params),
             "save_state" => self.save_state(&request.params),
+            "load_state_verified" => self.load_state_verified(&request.params),
+            "load_state" if request.params.get("expected_sha256").is_some() => {
+                self.load_state_verified(&request.params)
+            }
             "load_state" => self.load_state(&request.params),
             "reset" => self.reset(),
+            "record_window" if self.recording.is_some() => self.record_window(&request.params),
+            "abort_recording" if self.recording.is_some() => Ok(json!({"status":"not_active"})),
             "set_breakpoint" => self.set_breakpoint(&request.params),
             "clear_breakpoint" => self.clear_breakpoint(&request.params),
             "list_breakpoints" => self.list_breakpoints(),
@@ -367,6 +392,9 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
 
     fn methods(&self) -> Vec<&'static str> {
         let mut methods = BASE_METHODS.to_vec();
+        if self.recording.is_some() {
+            methods.push("record_window");
+        }
         if self.session.media.kind == MediaKind::Disk {
             methods.push("change_media");
         }
@@ -389,7 +417,7 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
             "protocol_version": PROTOCOL_VERSION,
             "system": self.session.system,
             "adapter": "openmsx-rust-xml",
-            "backend": "openMSX 21.0",
+            "backend": "openMSX 22.0",
             "host_api": OPENMSX_HOST_API,
             "debugger": true,
             "methods": self.methods(),
@@ -407,7 +435,7 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
                 "machine": self.session.machine,
                 "machine_type": self.session.machine_type,
                 "media": self.session.media.kind.as_str(),
-                "firmware_manifest_sha256": self.session.firmware_manifest_sha256,
+                "firmware_manifest_sha256": self.firmware_manifest_sha256(),
                 "cpu": ["z80"],
                 "step_units": ["frames", "instructions"],
                 "input_ports": {
@@ -418,6 +446,7 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
                 "display": self.display,
                 "headless_screenshot": false,
             },
+            "processor_clock_capability": clock_capability(),
             "memory_batch_capability": self.memory_batch_capability(),
             "execution_speed_capability": self.execution_speed_capability(),
             "content": self.session.media.source_path.display().to_string(),
@@ -425,6 +454,12 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
             "build": crate::build_identity::BUILD_HASH,
         });
         let object = value.as_object_mut().expect("openMSX hello is an object");
+        if let Some(build) = &self.host_build {
+            object.insert("host_build".into(), build.clone());
+        }
+        if let Some(cap) = &self.recording {
+            object.insert("recording".into(), json!(cap));
+        }
         if let Some(name) = &self.name {
             object.insert("name".into(), json!(name));
         }
@@ -452,13 +487,18 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
                 )));
             }
         }
+        let recording_frame = if self.recording.is_some() {
+            Some(self.native_recording_frame()?)
+        } else {
+            None
+        };
         let any_input_override =
             !self.held_buttons.is_empty() || joystick_owners.iter().any(Option::is_some);
         Ok(json!({
             "connected": !self.control.is_terminal(),
             "system": self.session.system,
             "adapter": "openmsx-rust-xml",
-            "backend": "openMSX 21.0",
+            "backend": "openMSX 22.0",
             "state": if self.frozen { "frozen" } else { "running" },
             "frame": self.current_frame()?,
             "methods": self.methods(),
@@ -470,6 +510,9 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
             "memory_types": ["memory", "ram", "vram"],
             "region_sizes": self.region_sizes,
             "breakpoint_kinds": breakpoint_kinds(),
+            "processor_clock_capability": clock_capability(),
+            "recording": self.recording.as_ref().map(|cap| json!({"capability_revision":cap.revision,
+                "active":false,"capture_id":null,"frame":recording_frame,"frame_domain":"openmsx.vdp_frame_count","last":self.last_recording})) ,
             "queued_events": self.debug_events.len(),
             "debugger_fatal": self.debugger_fatal.as_deref(),
             "input_override": any_input_override,
@@ -529,19 +572,42 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
     fn get_state(&mut self, params: &Value) -> BridgeResult<Value> {
         self.require_frozen("get_state")?;
         validate_groups(params, &["cpu"])?;
-        let mut state = serde_json::Map::new();
-        for register in [
-            "AF", "BC", "DE", "HL", "AF2", "BC2", "DE2", "HL2", "IX", "IY", "PC", "SP", "I", "R",
-            "IM", "IFF",
-        ] {
-            let value =
-                parse_decimal(&self.control.command(&format!("reg {register}"))?, register)?;
-            state.insert(register.into(), json!(value));
-        }
+        let sample = self.control.command("::emucap::cpu_sample")?;
+        let fields: Vec<_> = sample.split('|').collect();
+        let [registers, stamp, frame] = fields.as_slice() else {
+            return Err(OpenMsxBridgeError::Protocol(
+                "invalid frozen CPU sample".into(),
+            ));
+        };
         Ok(json!({
             "cpu": "z80",
-            "state": state,
-            "frame": self.current_frame()?,
+            "state": breakpoints::parse_cpu_registers(registers)?,
+            "frame": parse_decimal(frame, "frame")?,
+            "processor_observation": self.clock_observation(stamp, "frozen")?,
+        }))
+    }
+
+    fn bind_clock_epoch(&mut self) -> BridgeResult<()> {
+        let cmd = format!("set ::emucap::clock_epoch {}", self.capture_epoch);
+        match self.control.command(&cmd) {
+            Ok(reply) if reply == self.capture_epoch => Ok(()),
+            other => self.fail_debugger(format!("failed to bind processor clock epoch: {other:?}")),
+        }
+    }
+
+    fn clock_observation(&self, stamp: &str, boundary: &str) -> BridgeResult<Value> {
+        let (epoch, ticks) = stamp.split_once('@').ok_or_else(|| {
+            OpenMsxBridgeError::Protocol("native processor clock missing epoch".into())
+        })?;
+        epoch.parse::<ulid::Ulid>().map_err(|_| {
+            OpenMsxBridgeError::Protocol("invalid native processor clock epoch".into())
+        })?;
+        Ok(json!({
+            "cpu":"z80", "boundary":boundary, "runtime_generation":self.launch_id,
+            "clock_epoch":epoch, "clock":{
+                "domain":"openmsx.active_cpu_emutime", "unit":"emutime_tick",
+                "valid":true, "value":parse_decimal(ticks, "native CPU EmuTime")?,
+            },
         }))
     }
 
@@ -835,60 +901,6 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
         Ok(())
     }
 
-    fn require_runtime_identity(&mut self, operation: &str) -> BridgeResult<()> {
-        let machine = self.control.command("machine_info config_name")?;
-        let machine_type = self.control.command("machine_info type")?;
-        if machine != self.session.machine || machine_type != self.session.machine_type {
-            return Err(OpenMsxBridgeError::Emulator(format!(
-                "openMSX identity drift during {operation}: expected {} ({}), observed {machine} ({machine_type})",
-                self.session.machine, self.session.machine_type
-            )));
-        }
-        let media_slot = match self.session.media.kind {
-            MediaKind::Cartridge => "carta",
-            MediaKind::Disk => "diska",
-            MediaKind::Cassette => "cassetteplayer",
-        };
-        let encoded = self.control.command(&format!(
-            "binary encode hex [encoding convertto utf-8 \
-             [dict get [machine_info media {media_slot}] target]]"
-        ))?;
-        let bytes = hex::decode(encoded.trim()).map_err(|error| {
-            OpenMsxBridgeError::Protocol(format!(
-                "openMSX returned invalid mounted-media path hex: {error}"
-            ))
-        })?;
-        let observed = PathBuf::from(String::from_utf8(bytes).map_err(|error| {
-            OpenMsxBridgeError::Protocol(format!(
-                "openMSX returned a non-UTF-8 mounted-media path: {error}"
-            ))
-        })?);
-        if self.session.media.kind == MediaKind::Disk && self.disk_ejected {
-            return if observed.as_os_str().is_empty() {
-                Ok(())
-            } else {
-                Err(OpenMsxBridgeError::Emulator(
-                    "expected empty drive A".into(),
-                ))
-            };
-        }
-        let expected = fs::canonicalize(&self.session.media.mounted_path)?;
-        let observed = fs::canonicalize(&observed).map_err(|error| {
-            OpenMsxBridgeError::Emulator(format!(
-                "openMSX mounted-media path is not accessible during {operation}: {}: {error}",
-                observed.display()
-            ))
-        })?;
-        if observed != expected {
-            return Err(OpenMsxBridgeError::Emulator(format!(
-                "openMSX media identity drift during {operation}: expected {}, observed {}",
-                expected.display(),
-                observed.display()
-            )));
-        }
-        Ok(())
-    }
-
     fn require_frozen(&mut self, operation: &str) -> BridgeResult<()> {
         self.refresh_execution_state()?;
         if self.frozen {
@@ -1106,6 +1118,11 @@ fn optional_num(params: &Value, name: &str) -> BridgeResult<Option<u64>> {
             "{name} must be an integer or hexadecimal string"
         ))),
     }
+}
+
+fn clock_capability() -> Value {
+    json!({"cpu":"z80", "domain":"openmsx.active_cpu_emutime", "unit":"emutime_tick",
+           "ticks_per_second":3_579_545_u64 * 960, "boundaries":["frozen","pre_instruction","memory_callback"]})
 }
 
 fn parse_decimal(raw: &str, label: &str) -> BridgeResult<u64> {

@@ -48,7 +48,7 @@ override를 우선한다.
 [Visual C++ x64 재배포 패키지](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)가 필요하다.
 여기까지 끝나면 3단계로 진행한다. 컴파일러는 이후 선택한 어댑터가 요구할 때 준비한다.
 
-**소스 빌드:** 설치할 릴리스 태그 또는 개발 커밋을 체크아웃한다. Git, Rust 1.88 이상,
+**소스 빌드:** 설치할 릴리스 태그 또는 개발 커밋을 체크아웃한다. Git, Rust 1.89 이상,
 SQLite 번들 빌드용 C 컴파일러를 준비한다. macOS는 Xcode Command Line Tools, Linux는 배포판의
 C 빌드 도구, Windows는 MSVC C++ Build Tools를 사용한다. 저장소 루트에서 코어와 어댑터 호스트를 빌드한다.
 
@@ -63,9 +63,11 @@ Rust 어댑터 브리지와 호스트도 함께 제공한다. 선택한 네이�
 
 ### 네이티브 에뮬레이터 패키지
 
-Core와 같은 릴리스에서 선택한 어댑터 압축 파일, JSON manifest, `.sha256` 파일을 내려받는다.
-파일명은 `emucap-<version>-<adapter>-<target>` 형태다. 해시를 확인하고 계속 사용할 디렉터리에
-압축 전체를 해제한다. 라이브러리·assets·빌드 메타데이터를 함께 유지한다.
+Core와 같은 릴리스에서 선택한 어댑터의 압축 파일과 JSON manifest를 내려받는다.
+파일명은 `emucap-<version>-<adapter>-<target>`으로 시작한다. 두 파일의 SHA-256을 각각
+Core 검증에 쓴 `SHA256SUMS`의 해당 항목과 비교한다. 같은 릴리스의 `NATIVE-SHA256SUMS`로도
+두 파일을 검증할 수 있다. 계속 사용할 디렉터리에 압축 전체를 해제하고 라이브러리, 리소스,
+빌드 메타데이터를 함께 유지한다.
 `NATIVE-PACKAGE.json`의 executable은 해당 디렉터리 기준 실행 파일 경로다.
 
 제어 MCP 서버의 환경 변수에 아래 실행 파일의 절대 경로를 설정한 뒤 MCP 서버를 재시작한다.
@@ -109,8 +111,9 @@ emucap은 **두 MCP**로 나뉘어 있고 **둘 다 등록한다** — 에이전
   돌아오는 `step`을 사용한다. 어댑터의 free-running frame wait는 호환용 wire 동작으로만 남고 MCP
   에이전트에게는 노출하지 않는다.
   `tap`은 하나 이상의 버튼을 `press_frames` 동안 함께 누르고 해제한 뒤, `after_frames`만큼
-  진행하고 frozen으로 끝난다. 짧은 누름과 길게 누르기 모두 이 방식으로 처리한다. Guest가 계속
-  실행되는 실시간 pulse는 runtime이 지원할 때만 디버그 서랍의 `pulse_while_running`으로 명시적으로 연다.
+  진행하고 frozen으로 끝난다. 입력 폴링 단위를 지원하면 두 프레임 인자 대신
+  `timing={"unit":"input_polls","press":2,"after":1}`을 써서 두 번의 폴링 동안 누르고 해제 후 한 번 더 진행한다.
+  Guest가 계속 실행되는 실시간 pulse는 runtime이 지원할 때만 디버그 서랍의 `pulse_while_running`으로 명시적으로 연다.
 - **추적 MCP**(`emucap-track-mcp`) — 실험 원장(`.emucap/`). run을 시작(`run_start`)·기록(`log_*`)·
   질의(`query_runs`/`compare_runs`/`summarize_runs`)한다. **에뮬레이터를 모른다**(emulator-less). 제어
   MCP에 *얹혀* 실험을 남기는 add-on이라, 켜지 않아도 제어 MCP는 그대로 동작한다.
@@ -134,14 +137,62 @@ tools/register-codex-mcp.sh
 Windows에서는 PowerShell에서 `tools/register-codex-mcp.ps1`을 실행한다. 스크립트는
 `target/release/`에 설치된 바이너리를 사용해 `emucap`과 `emucap-track`을 등록한다.
 
-필요 시 환경변수로 조정한다: `EMUCAP_PORT`(제어 MCP, 기본 47800, 점유 중이면 자동으로 다음 포트),
-`EMUCAP_TRACK_ROOT`(추적 MCP의 실험 원장 위치, 기본 작업 repo git root의 `.emucap`).
+아래 환경 변수는 해당 MCP 서버 프로세스에 설정한 뒤 서버를 재시작한다.
+
+| 환경 변수 | 서버 | 동작 |
+| --- | --- | --- |
+| `EMUCAP_REPO_ROOT` | 제어 | 서버 바이너리를 설치 폴더 밖으로 옮겼다면 emucap 설치 경로를 지정한다. 자동 검색은 바이너리가 있는 폴더와 그 상위 폴더에서만 실행기를 찾는다. |
+| `EMUCAP_PORT` | 제어 | 기본 기준 포트는 47800이며, 필요하면 다음 빈 포트를 선택한다. |
+| `EMUCAP_TRACK_ROOT` | 추적 | 실험 원장 위치다. 기본값은 작업 저장소 Git root의 `.emucap`이다. |
+| `EMUCAP_EXPORT_ROOT` | 제어·추적 | 이 기존 절대 디렉터리 아래로 선택적 도구 결과 파일 출력을 연다. 미설정 시 파일 출력 옵션은 비활성이다. |
+| `EMUCAP_MEMORY_IMPORT_ROOT` | 제어·추적 | 이 기존 절대 디렉터리 아래의 파일 기반 입력을 연다. 제어의 `write_memory.input_file`, `launch.battery_path`, recording movie·외부 save 입력, 선택적 `snapshot_receipt.path`, regression suite/case 디렉터리와 추적의 `log_artifact.path`가 대상이며, 미설정 시 해당 경로 옵션은 비활성이다. |
+
+`EMUCAP_EXPORT_ROOT`에는 작업 디렉터리 fallback이 없다. 설정한 경우 직접 파일·디렉터리 목적지는
+root 아래에서 parent가 이미 존재하는 fresh leaf만 허용한다. 서버는 없는 parent를 만들거나 caller
+data를 덮어쓰지 않는다. recording·audio의 `output_root`는 같은 root 아래의 기존 real directory를
+가리키며 producer가 그 아래 fresh child를 만든다. root 아래 parent를 따라갈 때 link를 열지 않는다.
+선택적 `output_path` 또는 `save_path`를 생략하면 기존처럼 JSON이나 이미지를 inline으로 반환한다.
+
+`save_state`에는 `EMUCAP_EXPORT_ROOT` 아래의 새 파일 경로가 필요하다. `unsafe_halt`로 거절되면
+진행해도 되는 경우에만 CPU 명령어를 한 단계 실행하고 `status.halt_savestate_safe`를 확인한다.
+파일이 생기지 않았다면 같은 경로에 다시 저장할 수 있다. 이미 쓴 `snapshot_key`는 이전 결과만
+돌려주므로 새 키를 쓴다. 시간 초과나 연결 끊김 뒤에는 기존 파일을 지우지 말고 실행 상태부터 확인한다.
+
+GB, GBC, GBA에서는 명령어 단위로 진행해도 CPU가 계속 대기할 수 있다. 진행해도 되는 경우에는
+다음 명령어를 읽을 때 실행 중단점으로 멈춘다. 중단점 ID를 확인하고 자신이 설정한 중단점만
+해제한 후 명령어 하나를 실행하고 저장 가능 여부를 다시 확인한다. `probe`가 끝난 후에도
+CPU가 대기 상태로 돌아갈 수 있다. 이때 `analysis`는 거절된 회귀 검사 항목 또는 재현성
+측정 결과에 `error_code: "unsafe_halt"`를 반환한다. [저장·복원 검사](_tests/live/state_roundtrip.py)에
+전체 호출 순서가 있다.
+
+일반 `load_state`는 사용자가 신뢰하는 외부 세이브를 별도 등록 없이 읽는다. 같은 게임과 호환되는
+에뮬레이터 빌드를 사용한다. `status.verified_state_load`가 있으면 `expected_sha256`으로 파일 내용도
+확인할 수 있다.
+
+`EMUCAP_MEMORY_IMPORT_ROOT`는 위에 열거한 파일 기반 입력에 적용한다. 직접 파일은 root 아래의 기존
+single-link regular file이어야 한다. symbolic link와 link인 parent 구성 요소뿐 아니라 hard link 파일도
+거부하며, 승인한 open handle에서 실제 소비·hash할 bytes를 읽는다. Regression 디렉터리는 handle로
+고정하고 bounded case·movie·state member를 emulator 접촉 전에 요청 전용 private staging으로 복사한다.
+이때 기존 suite aggregate limit도 staging 중 적용한다. `write_memory.input_file`을 생략하고 `hex`를
+사용하거나 snapshot copy path를 생략하면 기존 경로 없는 동작을 그대로 사용한다.
+
+export root는 소스 코드, Git metadata, credential, runtime 관리 상태, 추적 원장을 포함하지 않는 전용
+디렉터리로 둔다. 이 root는 MCP client 권한을 제한하지만, 같은 OS 사용자로 실행되는 다른 local process가
+path 기반 emulator producer의 디렉터리를 동시에 rename하는 상황까지 격리하지는 않는다. offload,
+screenshot, instruction snapshot 발행은 retained handle을 사용하고, 그 밖의 adapter-native 파일 작업은
+admission 검사를 유지하되 이 local same-user 경계를 pathname으로 통과한다.
+
+등록 스크립트를 실행하기 전에 두 root 환경 변수를 설정하면 스크립트가 해당 Codex MCP 항목에 값을
+저장한다. 두 서버 모두 제한된 파일 입력·출력 옵션을 가지므로 두 root를 모두 전달한다.
 
 등록 후 에이전트 세션을 재연결(`/mcp`)한다. **두 MCP가 각자 `bootstrap`을 노출하므로** 제어 MCP의
 `bootstrap`(에뮬 진입)과 추적 MCP의 `bootstrap`(원장 진입)이 모두 도구 목록에 보여야 한다.
 두 서버가 보고하는 버전을 확인하고, 제어 MCP의 `status.server_build`를 패키지의
 `CORE-BUILD.json` 소스 커밋 또는 소스 빌드의 대상 커밋과 비교한다. 도구 목록이나 식별자가
 다르면 등록된 실행 파일 경로를 확인하고 선택한 릴리스 바이너리에 재연결한다.
+
+MCP 2025-11-25 클라이언트는 객체 결과를 `structuredContent`에서 읽는다.
+디스어셈블리처럼 최상위 값이 배열이면 첫 텍스트 블록을 JSON으로 읽는다.
 
 ### 3b. 3계층과 에이전트 조립
 
@@ -158,9 +209,10 @@ Windows에서는 PowerShell에서 `tools/register-codex-mcp.ps1`을 실행한다
   MCP의 `run_start(rom_sha1=…)`에 그대로 넘긴다. 관리형 descriptor media는 에뮬레이터 시작 전에
   진입 파일과 loader가 선언한 모든 파일을 pre-launch `content_identity`로 묶으며, 호환용 `rom_sha1`에는
   그 SHA-256 식별자를 담는다.
-  복합 미디어의 설명 파일만 따로 해시해서는 안 된다.
-  `connection_ref`(제어 MCP `status`의 연결 이름 또는 `"port:N"`)를 함께 넘기면 같은 연결의 직전
-  미종료 run이 자동 마감된다.
+  같은 `connection_ref`와 `rom_sha1`을 넘기면 진행 중인 실험을 이어간다(`resumed:true`).
+  `connection_ref`에는 `status.emulator_identity.name` 또는 실제 수신 포트를 넣은 `port:N`을 쓴다.
+  같은 연결에서 다른 ROM으로 시작하면 이전 실험은 `aborted`로 종료된다.
+  진행 중인 실험을 ID로 선택하려면 `run_resume(run_id)`를 쓴다.
 - **반환된 식별자는 그대로 사용**: `rom_sha1`, `run_id`, `finding_id`를 경로나 별도 이름으로
   가공하지 않는다. 관리 식별자는 영문·숫자를 단일 하이픈으로만 연결하며 경로 문법, 점, underscore는
   물론 플랫폼 예약 장치명도 파일시스템 접근 전에 거부한다.
@@ -168,6 +220,11 @@ Windows에서는 PowerShell에서 `tools/register-codex-mcp.ps1`을 실행한다
   선택한 `regression_run`/`verify_determinism` operation을 실행한다. 제어 MCP가 에뮬을 구동해
   결과를 *반환*할 뿐 원장에 쓰지 않는다. 남기려면 그 결과를 추적 MCP의 `log_gate`(예:
   `determinism_replay`의 `kind=machine` 판정)·`log_metric`으로 기록한다.
+- **여러 파일로 구성된 미디어의 회귀 검사**에는 실행 전에 확인한 식별자를 사용한다.
+  CUE, CCD, TOC, M3U, GDI 파일 경로는 `regression add --rom`에, 관리 세션의
+  `get_rom_info.rom_sha1`에서 받은 `sha256-…` 값은 `--content-id`에 그대로 전달한다.
+  회귀 검사 시 실행 중인 미디어의 식별자와 비교한다. NP2kai 검사 묶음을 복사할 때는
+  저장 파일과 `<저장 파일>.emucap.json`을 함께 옮긴다.
 - **프레임 경계 탐색은 debug `probe` operation을 조립**: 같은 베이스 상태에서 원자적 probe를 반복해 프레임
   범위를 이분한다. 각 호출이 상태 복원·진행·판정을 한 번에 수행하므로 호출 사이 지연은 결과를 바꾸지 않는다.
   유지보수 어댑터가 native transaction을 제공하거나, Control이 generation link를 잡은 채 검증된
@@ -177,36 +234,35 @@ Windows에서는 PowerShell에서 `tools/register-codex-mcp.ps1`을 실행한다
 
 ### 4. 첫 동작 (에이전트가 bootstrap으로 시작)
 
-아래 절차로 선택한 네이티브 에뮬레이터를 설치한 뒤 managed launch로 진행한다.
-`bootstrap(include=["installation"])`에서 확인된 경로와 빠진 실행 준비물을 확인한다.
+제어 MCP의 `bootstrap()`을 호출하고 `entry.primary_action`을 따른다. 기본 응답에는 실제로 할당된
+`listener.port`, 지원 시스템 ID, 카탈로그 버전, 관리 중인 런타임 수가 들어 있다.
+시스템별 실행 방법은 `include=["systems"]`, 설치 경로와 준비물은 `include=["installation"]`으로 조회한다.
 
-모든 emucap 작업은 `bootstrap`으로 시작한다. 에이전트에게 "emucap `bootstrap`을 호출해줘"라고
-하면, 기본 응답이 `listener.port`·system ID·catalog revision·그리고 무엇을 켤지 물어볼 질문을
-간결하게 돌려준다. 전체 routing catalog는 `bootstrap(include=["systems"])`, build/runtime 경로는
-`bootstrap(include=["installation"])`으로 명시적으로 요청한다. 기본 응답은 살아 있는 managed runtime
-개수만 포함한다. 기존 generation을 이어갈 때만 `bootstrap(include=["runtimes"])`을 요청하면,
-stable host session ID가 없는 client도 반환된 lease의 exact `launch_id`로 `reattach`할 수 있다. runtime
-파일을 직접 편집할 필요가 없다. 이후
-`launch_plan(content_path, system?)`이 검증된 MCP `launch` 도구 인자를 돌려준다.
-에이전트는 adapter readiness까지 기다리는 `launch`를 호출한 뒤 `status`로 live identity와 runtime
-identity를 확인한다. Launcher script는 개발자용 진입점이지 managed lifecycle의 대체 경로가 아니다.
+- **기존 세션 이어가기** — `bootstrap(include=["runtimes"])`에서 다시 연결할 수 있는 항목을
+  선택하고 해당 항목의 인자를 그대로 `reattach`에 넘긴다.
+- **새 세션 시작하기** — `launch_plan`에 `content_path`와 필요할 경우 `system`을 넘긴다.
+  준비가 끝나면 반환된 실행 인자로 `launch`를 호출한다. 어댑터가 연결되면 전체 `status`에서
+  에뮬레이터와 관리 중인 런타임이 선택한 대상과 일치하는지 확인한다.
 
 관리형 CUE·GDI·CCD·TOC·M3U는 닫힌 미디어 그래프다. Descriptor를 선택하면 그 진입 파일 하나만
-읽도록 허용된다. `launch_plan`은 간접 파일의 metadata·내용·해시를 읽기 전에 정확한 상대 경로를
-`review_input`으로 반환한다. 각 이름이 선택한 미디어에 속하는지 검토한 뒤 서버가 만든
-`indirect_media_approval`을 그대로 되돌려 보낸다. 중첩 M3U는 다음 descriptor frontier를 한 번 더
-검토할 수 있다. 참조는 이식 가능한 상대 경로이고 진입 파일 디렉터리 아래의 symlink가 아닌 실제
+읽도록 허용된다. `launch_plan`의 `next_action.kind`가 `review_input`이면 `next_action.review`에
+나온 각 상대 경로가 선택한 미디어에 속하는지 확인한다. 확인이 끝나면
+`next_action.then_call.arguments`를 그대로 넘겨 `launch_plan`을 다시 호출한다. 이때 서버가 만든
+`indirect_media_approval`이 전달된 뒤에 파일 정보와 내용을 읽는다. 중첩 M3U는 새 목록이 나올 때마다
+같은 절차를 거친다. 참조는 이식 가능한 상대 경로이고 진입 파일 디렉터리 아래의 symlink가 아닌 실제
 일반 파일이어야 한다. 검토나 그래프 검증이 실패하면 에뮬레이터 시작 전에 거부된다.
 `content_identity_binding: "prelaunch"`는 이 identity가 mutable source의 snapshot이나 실제 loader
 소비 증명이 아님을 밝힌다.
 
-일반 launch는 guest가 이미 실행 중인 상태로 반환할 수 있다. 첫 후속 동작에 네트워크·에이전트 지연이
-guest time으로 섞이면 안 될 때는 `start_frozen: true`를 요청한다. 지원하는 launcher는 adapter가
-frozen guest 경계에 연결된 뒤에만 성공한다. 이는 launch 이후 guest time을 닫는 계약이며 power-on RAM,
-RTC, save 같은 초기 조건의 동일성을 뜻하지 않는다. 그러한 producer-owned 조건은 live capability가
-광고하는 `execution_profile: "repeatable"`을 별도로 선택하며,
-`record_window(require_repeatable: true)`는 선택한 recording origin이 해당 조건을 지원하지 않으면 reset,
-input, guest advance 전에 거부한다.
+실행 직후 멈춘 상태에서 관찰하려면 `start_frozen: true`를 요청하고 `state=frozen`을 확인한다.
+RAM과 RTC 등 초기 조건도 재현하려면 지원하는 환경에서 `execution_profile: "repeatable"`을 함께
+선택한다. 재현 가능한 시작점에서만 기록하려면 `record_window` 인자에 `require_repeatable: true`를 넣는다.
+
+`debug`와 `pointer`는 먼저 `operation="describe"`로 조회한다. 선택한 작업의 입력은 `arguments`에,
+해당 도구가 반환한 `capability_revision`은 `known_capability_revision`에 넣는다.
+예를 들어 `execution_speed`가 목록에 있으면 다음과 같이 현재 실행 속도를 조회한다.
+`debug(operation="execution_speed", arguments={}, known_capability_revision=revision)`.
+
 Mesen SNES의 격리 runtime을 갱신할 때는 일반 profile의 battery save와 portable data를 보존한다.
 Repeatable profile은 별도의 폐기 가능한 portable root를 사용하므로, 깨끗한 초기 조건을 만들기 위해
 일반 profile이나 사용자의 표준 Mesen 저장을 삭제하지 않는다. Mednafen Mega Drive도 별도의 폐기 가능한
@@ -223,10 +279,10 @@ MCP 세션이 끝날 때 반환된다.
 `known_capability_revision`으로 보내면 capability catalog가 바뀌지 않았을 때 그 묶음만 생략하고,
 현재 execution·continuity·generation·ownership 상태는 계속 반환한다.
 
-전체 status에 `recording_capability`가 있을 때는 debug `record_window` operation이 에이전트·네트워크 지연을 guest
-time에 섞지 않고 유한한 guest-frame 구간을 소유할 수 있다. 현재 workspace 안의 기존 absolute
-`output_root`와 frame 수를 주면 emulator를 frozen으로 되돌리고 검증된 bundle path와 manifest hash를
-반환한다. event class와 limit의 권위는 live capability다. 지원하지 않는 adapter는 hook을 설치하거나
+전체 `status`에 `recording_capability`가 있으면 `debug`의 `record_window`로 통신 지연의 영향 없이
+지정한 프레임 구간을 기록할 수 있다. 프레임 수와 함께 `EMUCAP_EXPORT_ROOT` 아래에 이미 있는
+디렉터리의 절대 경로를 `output_root`로 넘긴다. 기록이 끝나면 에뮬레이터가 멈추고 검증된 번들 경로와
+매니페스트 해시를 반환한다. event class와 limit의 권위는 live capability다. 지원하지 않는 adapter는 hook을 설치하거나
 guest를 진행하지 않고 거부한다. 선택적 origin·입력 무비·event stop도 그 exact capability가 광고할
 때만 쓸 수 있으며, 생략하면 기존 next-frame bounded 동작을 유지한다.
 현재 유지보수 Mesen SNES는 PPU 프레임 정지의 CPU 실행 중간 상태를 직렬화할 수 없어 `state_load` origin을
@@ -287,6 +343,9 @@ emucap 패치는 guest가 정지한 상태에서도 네이티브 제어 요청�
   (SNES는 65816, Game Gear/Master System은 Z80, Game Boy/GBC는 SM83, GBA는 ARM7, NES는 6502). GBA는
   실 BIOS(`gba_bios.bin`, 비커밋)가 필요하고 SNES/Game Gear/GB/GBC/NES는 필요 없다. 수정되지 않은
   Mesen 빌드는 native halt service와 안전한 savestate event가 없어 live control에서 명시적으로 거부한다.
+  자동화할 때는 `launch(..., display:false)`로 실행하고 `status.launch_start.headless`를 확인한다.
+  헤드리스에서도 MCP 입력과 스크린샷을 지원한다. 창과 로컬 입력이 필요하면 `display`를 생략하거나
+  `true`로 지정한다. 소리 출력은 `sound`로 따로 설정한다.
   → `adapters/mesen2/README.md`
 - **Mednafen (Saturn·PSX·PCE·PC-FX·MD·WonderSwan/WSC·Neo Geo Pocket/Color)** — `adapters/mednafen/build.sh`로 포크를 빌드한다(SDL 필요:
   macOS `brew install sdl2`, Linux `libsdl2-dev`). 소스 archive와 checksum을 고정하며 한 바이너리가
@@ -301,7 +360,9 @@ emucap 패치는 guest가 정지한 상태에서도 네이티브 제어 요청�
   source로만 쓴다. → `adapters/flycast/README.md`
 - **DeSmuME (Nintendo DS)** — `adapters/desmume-nds/build.sh`로 headless 포크를 빌드한다(meson/ninja/
   SDL2/glib 필요). NDS BIOS는 필요 없다(HLE direct-boot). 듀얼 CPU(ARM9/ARM7)마다 GDB 스텁이 붙는
-  PC-98 어댑터와 같은 구도다. → `adapters/desmume-nds/README.md`
+  PC-98 어댑터와 같은 구도다. 일반 실행은 호스트 시계를 읽는다. `execution_profile="nds_fixed_rtc"`,
+  `display=false`, `start_frozen=true`를 함께 지정하면 2000년 1월 1일 자정부터 기기 내부 시간이
+  흐른다. 저장 상태를 복원하면 시계도 그 시점으로 돌아간다. → `adapters/desmume-nds/README.md`
 - **PPSSPP (PSP)** — `adapters/ppsspp/build.sh`로 headless 포크를 빌드한다(CMake·C++ 툴체인 필요).
   PSP 펌웨어는 필요 없다. 어댑터는 PPSSPP 자체 디버거 프로토콜에 붙는 순수 WebSocket 클라이언트라
   GDB 스텁 없이 headless 프로세스 + 브리지 둘로만 뜬다. → `adapters/ppsspp/README.md`
@@ -355,8 +416,7 @@ emucap 패치는 guest가 정지한 상태에서도 네이티브 제어 요청�
   RSP 상태는 이 profile의 범위가 아니다.
   → `adapters/mupen64plus/README.md`
 - **openMSX MSX profile** — `adapters/openmsx/build.sh`를 실행하고
-  `emucap-openmsx-bridge`를 빌드한다. 공식 launcher는 기록된 upstream compatibility backport와
-  emucap host patch를 적용해 만든 고정 openMSX 21.0 sidecar만 받아 emucap 소유 launch-generation
+  `emucap-openmsx-bridge`를 빌드한다. 공식 launcher는 emucap host patch를 적용해 만든 고정 openMSX 22.0 sidecar만 받아 emucap 소유 launch-generation
   `HOME`에서 실행하며 사용자의 emulator profile을 읽지 않는다. `msx`는 C-BIOS MSX2+,
   `msx1`·`msx2`·`msx2p`는 사용자가 제공한 실제 firmware
   profile이다. 카트리지 범위는 Z80 상태·명령 step, headless/visible exact frame step, 제한된
@@ -391,6 +451,8 @@ emucap 패치는 guest가 정지한 상태에서도 네이티브 제어 요청�
   launch bridge.
 
 ## 알려진 문제
+
+PSP 시작과 Xbox 재생 관련 증상은 [Windows 변경 로그](CHANGELOG.md#known-issues-on-windows)를 참고한다.
 
 Windows에서 DeSmuME의 정지 확인이나 MAME PC-98의 상태 복원이 간헐적으로 시간 초과될 수 있다.
 해당 증상이 나타나면 체크포인트를 보존하고 `status`와 `get_failure_context()`를 확인한 뒤

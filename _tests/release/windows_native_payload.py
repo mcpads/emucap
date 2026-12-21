@@ -7,7 +7,7 @@ import re
 import shutil
 import subprocess
 
-from native_build import payload_hashes, sha
+from native_build import payload_hashes, set_host_encoding, sha
 
 
 def imports(binary):
@@ -20,13 +20,22 @@ def verify_np2kai_exports(binary):
     # DLL that links successfully but cannot serve the adapter.
     import ctypes
     source = Path(__file__).resolve().parents[2] / 'src/np2kai_adapter/ffi.rs'
-    names = re.findall(r'symbol!\(\s*"([^"]+)"', source.read_text())
+    declarations = source.read_text()
+    names = re.findall(r'symbol!\(\s*"([^"]+)"', declarations)
     if not names:
         raise ValueError('NP2kai host entrypoints were not found')
     library = ctypes.CDLL(str(binary.resolve()))
     missing = [name for name in names if not hasattr(library, name)]
     if missing:
         raise ValueError(f'NP2kai DLL is missing host entrypoints: {missing}')
+    version = re.search(r'\bconst DEBUG_API_VERSION: u32 = (\d+);', declarations)
+    if version is None:
+        raise ValueError('NP2kai host debug ABI declaration was not found')
+    library.emucap_np2_debug_api_version.restype = ctypes.c_uint32
+    actual = library.emucap_np2_debug_api_version()
+    expected = int(version.group(1))
+    if actual != expected:
+        raise ValueError(f'NP2kai debug ABI mismatch: expected {expected}, got {actual}')
 
 
 def find_file(directory, name):
@@ -44,7 +53,13 @@ def collect_imports(payload, search_dirs, system_dirs, inspect=imports):
         if binary in seen:
             continue
         seen.add(binary)
-        for name in inspect(binary):
+        dependencies = list(inspect(binary))
+        # As on macOS, sdl2-compat opens SDL3 dynamically, outside the import table.
+        if binary.name.lower() == 'sdl2.dll':
+            data = binary.read_bytes()
+            if b'sdl2-compat' in data and b'SDL3.dll\0' in data:
+                dependencies.append('SDL3.dll')
+        for name in dependencies:
             if Path(name).name != name or '/' in name or '\\' in name:
                 raise ValueError(f'invalid PE import: {name}')
             # API-set contracts are supplied by the Windows loader.
@@ -60,11 +75,11 @@ def collect_imports(payload, search_dirs, system_dirs, inspect=imports):
                 destination = payload / source.name
                 shutil.copy2(source, destination)
                 queue.append(destination)
-            elif not any(find_file(directory, name) for directory in system_dirs):
+            elif name.lower() == 'sdl3.dll' or not any(find_file(directory, name) for directory in system_dirs):
                 raise ValueError(f'unresolved import {name} in {binary}')
 
 
-def stage(binary, directory, tree=False, includes=()):
+def stage(binary, directory, tree=False, includes=(), *, adapter=None):
     if not binary.is_file():
         raise ValueError(f'missing native binary: {binary}')
     if directory.exists():
@@ -80,6 +95,15 @@ def stage(binary, directory, tree=False, includes=()):
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, target)
 
+    # Standalone MSYS2 hosts need their pinned recording identity alongside the executable.
+    sidecar = {
+        'flycast': 'emucap-flycast-build.json',
+        'desmume-nds': 'emucap-desmume-build.json',
+        'mame-pc98': 'emucap-mame-build.json',
+        'mame-neogeo': 'emucap-mame-build.json',
+    }.get(adapter)
+    if sidecar and not tree:
+        includes = (*includes, binary.with_name(sidecar))
     for source in includes:
         if source.is_symlink() or not source.exists():
             raise ValueError(f'missing or symlink runtime input: {source}')
@@ -92,6 +116,10 @@ def stage(binary, directory, tree=False, includes=()):
             shutil.copytree(source, destination)
         else:
             shutil.copy2(source, destination)
+    if sidecar:
+        metadata = json.loads((directory / sidecar).read_text(encoding='utf-8'))
+        if metadata['binary_sha256'] != sha(directory / binary.name):
+            raise ValueError(f'build metadata does not match the staged {adapter} executable')
 
 
 def main():
@@ -104,7 +132,8 @@ def main():
     parser.add_argument('--directory', type=Path, default=Path('native-payload'))
     parser.add_argument('--dll-directory', type=Path, action='append', default=[])
     args = parser.parse_args()
-    stage(args.binary, args.directory, args.tree, args.include)
+    stage(args.binary, args.directory, args.tree, args.include, adapter=args.adapter)
+    set_host_encoding(args.adapter, args.directory)
     system = Path(os.environ['SystemRoot']) / 'System32'
     collect_imports(args.directory, [args.binary.parent, *args.dll_directory], [system])
     if args.adapter == 'np2kai':

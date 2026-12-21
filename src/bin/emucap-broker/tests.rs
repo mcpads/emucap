@@ -84,17 +84,26 @@ fn election_reloads_credentials_while_a_concurrent_winner_becomes_ready() {
     store
         .write_broker_controller_token(emu_port, &broker::new_session_token())
         .unwrap();
-    let first_probe = session.try_clone().unwrap();
+    // Finish durable writes and start the winning thread before the election's
+    // 500 ms budget. Only publication and authentication belong in the race.
+    let current = broker::new_session_token();
+    let pending = RuntimeStore::new(home.path().join("pending"));
+    pending
+        .write_broker_controller_token(emu_port, &current)
+        .unwrap();
+    let next = pending.broker_controller_token_path(emu_port);
+    let live = store.broker_controller_token_path(emu_port);
+    let (started, ready) = std::sync::mpsc::sync_channel(0);
     std::thread::spawn(move || {
-        let (stale, _) = first_probe.accept().unwrap();
+        started.send(()).unwrap();
+        // The first probe has already loaded the stale credential. Publish
+        // the replacement atomically before allowing the retry.
+        let (stale, _) = session.accept().unwrap();
+        std::fs::rename(next, live).unwrap();
         drop(stale);
-        drop(first_probe);
-        let current = broker::new_session_token();
-        store
-            .write_broker_controller_token(emu_port, &current)
-            .unwrap();
         broker::serve(producer, session, current);
     });
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(elect_broker(emu_port, sess_port).unwrap().is_none());
 }
 

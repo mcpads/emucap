@@ -111,10 +111,13 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
                 "devices":[hdd_node],
             })
         };
-        self.qmp.execute(command, Some(arguments))?;
+        // Submission can block the VM just like the first poll. Use one
+        // deadline for both, without retrying a possibly committed request.
         let deadline = Instant::now() + STATE_JOB_TIMEOUT;
-        loop {
-            let jobs = self.qmp.execute("query-jobs", None)?;
+        self.qmp
+            .execute_job_until(command, Some(arguments), deadline)?;
+        while Instant::now() < deadline {
+            let jobs = self.qmp.execute_job_until("query-jobs", None, deadline)?;
             let jobs = jobs.as_array().ok_or_else(|| {
                 XemuBridgeError::Emulator("xemu query-jobs did not return a list".into())
             })?;
@@ -138,20 +141,20 @@ impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
                     return Ok(());
                 }
             }
-            if Instant::now() >= deadline {
-                let (settled, cleanup) = self.cancel_state_job(&job_id);
-                if !settled {
-                    self.state_integrity_error = Some(format!(
-                        "xemu {command} job {job_id} exceeded its deadline and cleanup was not proven: {cleanup}"
-                    ));
-                }
-                return Err(XemuBridgeError::Emulator(format!(
-                    "xemu {command} did not reach a terminal job state within {} ms; cleanup {cleanup}",
-                    STATE_JOB_TIMEOUT.as_millis(),
-                )));
-            }
-            std::thread::sleep(STATE_JOB_POLL_INTERVAL);
+            std::thread::sleep(
+                STATE_JOB_POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())),
+            );
         }
+        let (settled, cleanup) = self.cancel_state_job(&job_id);
+        if !settled {
+            self.state_integrity_error = Some(format!(
+                "xemu {command} job {job_id} exceeded its deadline and cleanup was not proven: {cleanup}"
+            ));
+        }
+        Err(XemuBridgeError::Emulator(format!(
+            "xemu {command} did not reach a terminal job state within {} ms; cleanup {cleanup}",
+            STATE_JOB_TIMEOUT.as_millis(),
+        )))
     }
 
     pub(super) fn delete_snapshot(&mut self, tag: &str, hdd_node: &str) -> XemuResult<()> {

@@ -1,0 +1,168 @@
+diff --git a/build.sh b/build.sh
+index 997baa28de3dcdc6f170f92b12228f17a7e28b2c..979550c5f8fd4877b7e9941f6485015a4dd4f261 100755
+--- a/build.sh
++++ b/build.sh
+@@ -43,7 +43,7 @@ package_macos() {
+     dylibbundler -cd -of -b -x dist/xemu.app/Contents/MacOS/xemu \
+         -d ${lib_path}/ \
+         -p "@executable_path/${lib_rpath}/" \
+-        -s ${PWD}/macos-libs/${target_arch}/opt/local/lib/
++        -s ${XEMU_LIB_ROOT}/${target_arch}/opt/local/lib/
+ 
+     # Fixup some paths dylibbundler missed
+     for dep in $(otool -L "$exe_path" | grep -e '/opt/local/' | cut -d' ' -f1); do
+@@ -83,7 +83,7 @@ package_macos() {
+     plutil -replace CFBundleVersion            -string "${xemu_version}" dist/xemu.app/Contents/Info.plist
+ 
+     codesign --force --deep --preserve-metadata=entitlements,requirements,flags,runtime --sign - "${exe_path}"
+-    python3 ./scripts/gen-license.py --version-file=macos-libs/$target_arch/INSTALLED > dist/LICENSE.txt
++    python3 ./scripts/gen-license.py --version-file="$XEMU_LIB_ROOT/$target_arch/INSTALLED" > dist/LICENSE.txt
+ }
+ 
+ package_linux() {
+@@ -229,8 +229,14 @@ case "$platform" in # Adjust compilation options based on platform
+           exit 1
+         fi
+ 
++        # Keep extracted dependencies separate from older, unpinned installs.
++        export XEMU_LIB_ROOT="${PWD}/macos-libs"
++        if [ "$target_arch" = arm64 ]; then
++            lib_revision="$(shasum -a 256 ./scripts/download-macos-libs.py | awk '{print $1}')"
++            XEMU_LIB_ROOT="$XEMU_LIB_ROOT/$lib_revision"
++        fi
+         python3 ./scripts/download-macos-libs.py ${target_arch}
+-        lib_prefix=${PWD}/macos-libs/${target_arch}/opt/local
++        lib_prefix=${XEMU_LIB_ROOT}/${target_arch}/opt/local
+         export CFLAGS="${CFLAGS} \
+                        -arch ${target_arch} \
+                        -target ${target_arch}-apple-macos${macos_min_ver} \
+@@ -240,7 +246,7 @@ case "$platform" in # Adjust compilation options based on platform
+         export LDFLAGS="${LDFLAGS} \
+                         -arch ${target_arch} \
+                         -isysroot ${sdk}"
+-        sys_ldflags='-headerpad_max_install_names'
++        sys_ldflags='-headerpad_max_install_names -Wl,-S'
+         export PKG_CONFIG_LIBDIR="${lib_prefix}/lib/pkgconfig"
+         opts="$opts --disable-cocoa --cross-prefix="
+         postbuild='package_macos'
+@@ -273,12 +279,12 @@ configure="${project_source_dir}/configure"
+ set -x # Print commands from now on
+ 
+ "${configure}" \
+-    --extra-cflags="-DXBOX=1 ${build_cflags} ${sys_cflags} ${CFLAGS}" \
++    --extra-cflags="-DXBOX=1 ${build_cflags} ${sys_cflags} ${CFLAGS} -g0 -ffile-prefix-map=${project_source_dir}=xemu" \
+     --extra-ldflags="${sys_ldflags}" \
+     --target-list=i386-softmmu \
+     ${opts} \
+     "$@"
+ 
+-time "${MAKE_CMD}" -j"${job_count}" ${target} 2>&1 | tee build.log
++time "${MAKE_CMD}" -j"${job_count}" ${target} 2>&1 | tee build/host-build.log
+ 
+ "${postbuild}" # call post build functions
+diff --git a/scripts/download-macos-libs.py b/scripts/download-macos-libs.py
+index 1a4695617630fcf1b4a42e4f1917ad69afb109bb..f8ef5aff462a149c3a90e07720baa41d3209ff89 100755
+--- a/scripts/download-macos-libs.py
++++ b/scripts/download-macos-libs.py
+@@ -7,12 +7,55 @@ Downloads required libraries for xemu builds on macOS from MacPorts repositories
+ from urllib.request import Request, urlopen
+ import gzip
+ import re
++import hashlib
++from pathlib import Path
+ import os.path
+ from tarfile import TarFile
+ import subprocess
+ 
+ MIRROR = 'https://packages.macports.org'
+ 
++# Avoid a live directory listing. Pin the complete Darwin 23 ARM64 closure
++# and check its contents in addition to the MacPorts detached signatures.
++ARM64_PACKAGES = {
++	'SDL3': ('SDL3-3.4.8_0.darwin_23.arm64.tbz2',
++		'fe4ed2300582261f83d2294e178537a4189ea4858b415fb18fb00d4d7635b58e'),
++	'bzip2': ('bzip2-1.0.8_1.darwin_23.arm64.tbz2',
++		'7bda62563ab8238ece1b56316702e42a0aa16307e9b1cb5355bd15922c01f253'),
++	'dbus': ('dbus-1.16.2_0.darwin_23.arm64.tbz2',
++		'3df223a41bcce0344f5d906f1009d70992864049b0a08c8e547874b719727159'),
++	'expat': ('expat-2.8.3_0.darwin_23.arm64.tbz2',
++		'89c31316453ab702c68cace198cbbcc814f49c9560586e324c0639fe36b6bf19'),
++	'gettext-runtime': ('gettext-runtime-1.0_0.darwin_23.arm64.tbz2',
++		'da2ac494335c50e526f7dedef42cda89ce1375d287b74d3bcdda4bbb4c067d35'),
++	'glib2': ('glib2-2.88.3_1+x11.darwin_23.arm64.tbz2',
++		'4f44c6138f0fb02f5b11273283e9cb8a7100d515dd836cbd9e26f4a9bea1f518'),
++	'libedit': ('libedit-20260512-3.1_0.darwin_23.arm64.tbz2',
++		'f3ae3b21560ce82cda24389a45241dc598548c3f37e702e0180bdaca2d90ab01'),
++	'libelf': ('libelf-0.8.13_6.darwin_23.arm64.tbz2',
++		'262964dd43f0f9f875eacfc61decdbbd4f7516a557dcdfd017a6d9e61ad70125'),
++	'libepoxy': ('libepoxy-1.5.10_4+x11.darwin_23.arm64.tbz2',
++		'197bdb0a0b9ea9a40f055c87cca9efa914f339fbfa0c8826598cae3810476b0f'),
++	'libffi': ('libffi-3.6.0_0.darwin_23.arm64.tbz2',
++		'e58c42f103f0e67a27f9412d126931bcc5670e36312ccb0aa13167e654c86ba7'),
++	'libiconv': ('libiconv-1.19_0.darwin_23.arm64.tbz2',
++		'f3c66266fddbb39e393a0dc398d0489e18f24b25fbfee4d7efc94a489e578258'),
++	'libpcap': ('libpcap-1.11.1_0.darwin_23.arm64.tbz2',
++		'92c4a7e54103e310151c9b3b171f86decdf6ee60b84f9e24aa35edd0760b3785'),
++	'libpixman': ('libpixman-0.46.4_0.darwin_23.arm64.tbz2',
++		'da4dfe84f25b1b700952e8c0eae6741967d9f73f8665faab295edd9ade44cd97'),
++	'libsamplerate': ('libsamplerate-0.2.2_0.darwin_23.arm64.tbz2',
++		'8d57ccef5240aed4b77b0e95afe6bcf3f076bd3c1689a0aeadeebd448c42c9aa'),
++	'libslirp': ('libslirp-4.9.1_0.darwin_23.arm64.tbz2',
++		'cbbdf797782957e348c89ca4fe3cec8f95d9f8a4f5718691bc5375c65fa93b88'),
++	'libusb': ('libusb-1.0.30_0.darwin_23.arm64.tbz2',
++		'aaa3d52fb022345b0be1dd8be485da8fdd4ce067ad71d56953bb10eb6bd06568'),
++	'pcre2': ('pcre2-10.49_0.darwin_23.arm64.tbz2',
++		'61a9fb537eaebef74d6e2a211f38f01b0fb2032757f16a4c577b651148cb2ba3'),
++	'zlib': ('zlib-1.4_0.darwin_23.arm64.tbz2',
++		'c18c5ebd58b379a19e5b22992e327423c4f6d5b7716a5b0191652405301d16e9'),
++}
++
+ # FIXME: Inline macports key
+ # FIXME: Move packages to archive directory to track used vs unused
+ # FIXME: Support multiple mirrors
+@@ -32,16 +75,19 @@ class LibInstaller:
+ 			assert False, "Add arch"
+ 		self._arch = arch
+ 
+-		self._extract_path = os.path.realpath(f'./macos-libs/{self._arch}')
++		self._extract_path = os.path.realpath(os.path.join(os.environ.get('XEMU_LIB_ROOT', './macos-libs'), self._arch))
+ 		if not os.path.exists(self._extract_path):
+ 			os.makedirs(self._extract_path)
+ 		self._installed_path = os.path.join(self._extract_path, 'INSTALLED')
+-		self._pkgs_path = os.path.realpath(os.path.join(f'./macos-pkgs'))
++		self._pkgs_path = os.path.realpath('./macos-libs/packages')
+ 		if not os.path.exists(self._pkgs_path):
+ 			os.makedirs(self._pkgs_path)
+ 
+ 	def get_latest_pkg_filename_url(self, pkg_name):
+ 		pkg_base_url = f'{MIRROR}/{pkg_name}'
++		if self._arch == 'arm64':
++			filename, _ = ARM64_PACKAGES[pkg_name]
++			return filename, f'{pkg_base_url}/{filename}'
+ 		req = Request(f'{pkg_base_url}/', headers={'Accept-Encoding': 'gzip'})
+ 		with urlopen(req) as response:
+ 			pkg_list = response.read()
+@@ -74,8 +120,10 @@ class LibInstaller:
+ 			print(f'    [+] Already have {desc}')
+ 		else:
+ 			print(f'    [+] Downloading {desc}')
+-			with open(dst, 'wb') as f:
+-				f.write(urlopen(url).read())
++			with urlopen(url, timeout=90) as response:
++				data = response.read()
++			Path(dst + '.part').write_bytes(data)
++			os.replace(dst + '.part', dst)
+ 
+ 	def verify_pkg(self, pkg_path, sig_path):
+ 		PUBKEYURL="https://svn.macports.org/repository/macports/trunk/base/macports-pubkey.pem"
+@@ -116,6 +164,10 @@ class LibInstaller:
+ 		print(f'    [*] Found package {pkg_filename}')
+ 		self.download_file(pkg_filename, pkg_url, dst_pkg_filename)
+ 
++		if self._arch == 'arm64':
++			if hashlib.sha256(Path(dst_pkg_filename).read_bytes()).hexdigest() != ARM64_PACKAGES[pkg_name][1]:
++				raise ValueError(f'MacPorts package digest mismatch: {pkg_name}')
++
+ 		dst_pkg_sig_filename = dst_pkg_filename + '.rmd160'
+ 		pkg_sig_url = pkg_url + '.rmd160'
+ 		self.download_file('package signature', pkg_sig_url, dst_pkg_sig_filename)

@@ -46,13 +46,36 @@ function Write-RegistrationMessage {
 if ($env:EMUCAP_REGISTER_DRY_RUN -eq "1") {
     Write-RegistrationMessage "Dry run: would register Codex MCP servers:"
 } else {
-    & $codexCli mcp add emucap --env "EMUCAP_REPO_ROOT=$repoRoot" -- $controlMcp
-    & $codexCli mcp add emucap-track -- $trackMcp
+    $controlArgs = @("mcp", "add", "emucap", "--env", "EMUCAP_REPO_ROOT=$repoRoot")
+    if ($env:EMUCAP_EXPORT_ROOT) {
+        $controlArgs += @("--env", "EMUCAP_EXPORT_ROOT=$($env:EMUCAP_EXPORT_ROOT)")
+    }
+    if ($env:EMUCAP_MEMORY_IMPORT_ROOT) {
+        $controlArgs += @("--env", "EMUCAP_MEMORY_IMPORT_ROOT=$($env:EMUCAP_MEMORY_IMPORT_ROOT)")
+    }
+    $controlArgs += @("--", $controlMcp)
+    & $codexCli @controlArgs
+
+    $trackArgs = @("mcp", "add", "emucap-track")
+    if ($env:EMUCAP_EXPORT_ROOT) {
+        $trackArgs += @("--env", "EMUCAP_EXPORT_ROOT=$($env:EMUCAP_EXPORT_ROOT)")
+    }
+    if ($env:EMUCAP_MEMORY_IMPORT_ROOT) {
+        $trackArgs += @("--env", "EMUCAP_MEMORY_IMPORT_ROOT=$($env:EMUCAP_MEMORY_IMPORT_ROOT)")
+    }
+    $trackArgs += @("--", $trackMcp)
+    & $codexCli @trackArgs
     Write-RegistrationMessage "Registered Codex MCP servers:"
 }
 
 Write-RegistrationMessage "  emucap       -> $controlMcp"
 Write-RegistrationMessage "  emucap-track -> $trackMcp"
+if ($env:EMUCAP_EXPORT_ROOT) {
+    Write-RegistrationMessage "  export root  -> $($env:EMUCAP_EXPORT_ROOT)"
+}
+if ($env:EMUCAP_MEMORY_IMPORT_ROOT) {
+    Write-RegistrationMessage "  import root  -> $($env:EMUCAP_MEMORY_IMPORT_ROOT)"
+}
 if ($env:EMUCAP_REGISTER_DRY_RUN -ne "1") {
     Write-RegistrationMessage "Reconnect the agent session so the new MCP tool list is loaded."
 }

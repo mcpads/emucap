@@ -19,7 +19,15 @@ setup=r'''
 namespace BitUtilities {template<int start,class T> uint8_t GetBits(T n){return n>>start;}}
 namespace HexUtilities {std::string ToHex32(uint32_t){return "";}}
 struct BaseControlManager{bool _wasInputRead=false;unsigned _lagCounter=0;void SetInputReadFlag();void ProcessEndOfFrame();};
-struct GbaControlManager:BaseControlManager{struct{uint16_t ActiveKeys=0x02a5,KeyControl=0x5678;} _state;uint8_t ReadInputPort(uint32_t);uint8_t PeekInputPort(uint32_t)const;};
+struct InputSampler{
+ unsigned samples=0;
+ uint8_t SampleAgentController(uint32_t selector,uint8_t value,uint8_t mask){
+  assert(selector==0x130 || selector==0x131);
+  assert(mask==(selector==0x130?255:3));
+  samples++;return value;
+ }
+};
+struct GbaControlManager:BaseControlManager{InputSampler sampler,*_emu=&sampler;struct{uint16_t ActiveKeys=0x02a5,KeyControl=0x5678;} _state;uint8_t ReadInputPort(uint32_t);uint8_t PeekInputPort(uint32_t)const;};
 struct Device{uint8_t ReadRegister(uint32_t,bool=false){return 0;}uint8_t ReadRam(uint32_t,uint32_t){return 0;}uint8_t Read(uint32_t){return 0;}};
 struct Config{bool EnableMgbaLogApi=false;};struct Settings{Config GetGbaConfig(){return {};}};struct Emu{Settings settings;Settings*GetSettings(){return &settings;}};
 struct GbaConsole{static constexpr unsigned BootRomSize=0x4000,ExtWorkRamSize=0x40000,IntWorkRamSize=0x8000,PaletteRamSize=0x400,SpriteRamSize=0x400;};
@@ -45,17 +53,19 @@ int main(){
  GbaControlManager control;GbaMemoryManager memory;memory._controlManager=&control;
  for(bool already_read:{false,true}){
   control._wasInputRead=already_read;control._lagCounter=7;
-  const uint8_t expected[]={0xa5,0x02,0x56,0x78};
+  const uint8_t expected[]={0xa5,0x02,0x78,0x56};
   for(unsigned i=0;i<4;i++){
    assert(memory.DebugRead(0x04000130+i)==expected[i]);
    assert(control._wasInputRead==already_read && control._lagCounter==7);
   }
+  assert(control.sampler.samples==0);
   control.ProcessEndOfFrame();assert(control._lagCounter==(already_read?7:8));
  }
  for(unsigned i=0;i<4;i++){
   control._wasInputRead=false;
   assert(memory.ReadRegister(0x130+i)==memory.DebugRead(0x04000130+i));
   assert(control._wasInputRead==(i<2));
+  assert(control.sampler.samples==(i==0?1u:2u));
  }
  puts("Mesen actual GBA DebugRead/ReadRegister/input route: four register bytes, input-read preservation and next-frame lag oracle passed");
 }

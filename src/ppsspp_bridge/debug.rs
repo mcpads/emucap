@@ -2,13 +2,66 @@ use super::*;
 
 const MAX_BREAKPOINTS: usize = 128;
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ParkedClock {
+    ticks: String,
+    epoch: String,
+    frequency_hz: std::num::NonZeroU32,
+    in_delay_slot: bool,
+    s_prefix: u32,
+    t_prefix: u32,
+    d_prefix: u32,
+}
+
 impl<T: WsTransport> PpssppBridge<T> {
     /// `cpu.getAllRegs` → the `id:0` ("GPR") category flattened into `cpu.<name>: value` (MIPS GPRs
     /// plus the fork-appended synthetic `pc`/`hi`/`lo`, per `CPUCoreSubscriber.cpp`). FPU/VFPU
     /// categories are out of scope for v1 — PSP has one CPU context, so unlike the NDS bridge's
     /// per-core `{"cpu": ..., "state": {...}}` this returns just `{"state": {...}}`.
     pub(super) fn get_state(&mut self, _params: &Value) -> BridgeResult<Value> {
-        Ok(json!({ "state": self.fetch_cpu_state()? }))
+        let mut reply = self
+            .ws
+            .call("cpu.getAllRegs", json!({"controllerHistory": true}))?;
+        let controller = reply.get_mut("psp_controller").map(Value::take);
+        let mut observation = None;
+        if let Some(raw) = reply.get_mut("processorClock") {
+            let clock: ParkedClock = serde_json::from_value(raw.take())
+                .map_err(|e| BridgeError::Emulator(format!("invalid parked CPU clock: {e}")))?;
+            let decimal = |s: &str| {
+                s.parse::<u64>().map_err(|e| {
+                    BridgeError::Emulator(format!("invalid parked clock counter: {e}"))
+                })
+            };
+            observation = Some(json!({
+                "cpu":"allegrex", "boundary":"frozen", "runtime_generation":self.launch_id,
+                "clock_epoch":decimal(&clock.epoch)?, "clock":{
+                    "domain":"ppsspp.core_timing","unit":"cpu_cycle","valid":true,
+                    "value":decimal(&clock.ticks)?, "frequency_hz":clock.frequency_hz
+                },
+                "in_delay_slot":clock.in_delay_slot,
+                "vfpu_prefix":{"s":clock.s_prefix,"t":clock.t_prefix,"d":clock.d_prefix}
+            }));
+        }
+        let mut state = json!({ "state": Self::cpu_state_from_reply(reply)? });
+        if let Some(observation) = observation {
+            state["processor_observation"] = observation;
+        }
+        if let Some(history) = controller {
+            let epoch = history["epoch"]
+                .as_str()
+                .and_then(|v| v.parse::<u64>().ok());
+            if history["version"] != 1
+                || epoch.is_none()
+                || epoch != state["processor_observation"]["clock_epoch"].as_u64()
+            {
+                return Err(BridgeError::Emulator(
+                    "invalid PSP controller history epoch or version".into(),
+                ));
+            }
+            state["psp_controller"] = history;
+        }
+        Ok(state)
     }
 
     /// `cpu.getAllRegs` → the `id:0` ("GPR") category flattened into `cpu.<name>: value` (MIPS GPRs
@@ -167,7 +220,7 @@ impl<T: WsTransport> PpssppBridge<T> {
         Self::cpu_stepping_from_reply(&status)
     }
 
-    fn cpu_stepping_from_reply(status: &Value) -> BridgeResult<bool> {
+    pub(super) fn cpu_stepping_from_reply(status: &Value) -> BridgeResult<bool> {
         if status.get("memory_park_version").and_then(Value::as_u64) != Some(1) {
             return Err(BridgeError::Unsupported(
                 "native memory park proof v1 is required; rebuild the PSP host".into(),

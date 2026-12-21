@@ -12,7 +12,10 @@ use super::{Api, N64Error, N64Result};
 
 pub(super) unsafe fn load_api(handle: *mut c_void) -> N64Result<Api> {
     Ok(Api {
+        trace: super::recording::Exports::load(handle)?,
         core_set_state_boundary_callback: symbol(handle, b"CoreEmucapSetStateBoundaryCallback\0")?,
+        core_set_poll_replay_callback: symbol(handle, b"CoreEmucapSetPollReplayCallback\0")?,
+        core_poll_position: symbol(handle, b"CoreEmucapPollPosition\0")?,
         core_set_poll_callback: symbol(handle, b"CoreEmucapSetPollCallback\0")?,
         core_emucap_input: symbol(handle, b"CoreEmucapInput\0")?,
         core_shutdown: symbol(handle, b"CoreShutdown\0")?,
@@ -25,6 +28,7 @@ pub(super) unsafe fn load_api(handle: *mut c_void) -> N64Result<Api> {
         debug_set_run_state: symbol(handle, b"DebugSetRunState\0")?,
         debug_get_state: symbol(handle, b"DebugGetState\0")?,
         debug_step: symbol(handle, b"DebugStep\0")?,
+        debug_last_dispatch: symbol(handle, b"DebugEmucapLastDispatch\0")?,
         debug_get_cpu_data_ptr: symbol(handle, b"DebugGetCPUDataPtr\0")?,
         debug_mem_read8: symbol(handle, b"DebugMemRead8\0")?,
         debug_mem_read_rdram: symbol(handle, b"DebugMemReadRdram\0")?,
@@ -50,7 +54,7 @@ pub(super) unsafe fn symbol<T: Copy>(handle: *mut c_void, name: &'static [u8]) -
         )))
 }
 
-pub(super) fn open_library(path: &Path) -> N64Result<*mut c_void> {
+pub(super) fn load_library(path: &Path) -> N64Result<NativeLibrary> {
     #[cfg(unix)]
     let library = unsafe { NativeLibrary::open(Some(path), libc::RTLD_NOW | libc::RTLD_LOCAL) };
     #[cfg(windows)]
@@ -66,8 +70,11 @@ pub(super) fn open_library(path: &Path) -> N64Result<*mut c_void> {
             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
         )
     };
-    let library =
-        library.map_err(|error| N64Error::Dynamic(format!("{}: {error:?}", path.display())))?;
+    library.map_err(|error| N64Error::Dynamic(format!("{}: {error:?}", path.display())))
+}
+
+pub(super) fn open_library(path: &Path) -> N64Result<*mut c_void> {
+    let library = load_library(path)?;
     #[cfg(unix)]
     let handle = library.into_raw();
     #[cfg(windows)]

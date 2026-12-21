@@ -37,12 +37,38 @@ local state_load_advertised = false
 local capability_revision = BASE_CAPABILITY_REVISION
 local semantic_advertised = false
 local deep_advertised = false
+local dispatch_advertised = false
+local counter_fence_advertised = false
+local spc_advertised = false
+local poll_revision
+local SPC_DISPATCH = "snes_spc_dispatch"
+local SPC_FENCE = "snes_spc_instruction_counter_fence"
+local dispatch_class, fence_class, counter_fence_class
+local dispatch_system, register_class
+local DISPATCH_SHA256 = "1599e36e85f59e89216ef564f12658ea92fbd8059dfe41ff1692a7d17fc73142"
+local FENCE_SHA256 = "dc051ef2e96e27053a574de2cff7817e970a1e1f41c35376c538e1a13769424b"
+local SPC_REVISIONS = {
+  [SNES_DEEP_SNAPSHOT_CAPABILITY_REVISION] = "206b5e5cf4eef8312d693c00a0fb5b03ebc53009b9e679aab07204706d249695",
+  [SNES_REPEATABLE_CAPABILITY_REVISION] = "c65d0db00a66037c59208f460b510ffda0444ed14b409c9b600cc1d26667c128",
+}
+local COUNTER_FENCE_REVISIONS = {
+  [SNES_DEEP_SNAPSHOT_CAPABILITY_REVISION] = "482061a137b8eeb1351a0413439bbba2299174a263596ffede9c30ce4508c8b0",
+  [SNES_REPEATABLE_CAPABILITY_REVISION] = "42087bc43b326f8ed19667d0cb23f71d5105cfa136b0963304f4bd809bfd9c75",
+}
+local DISPATCH_REVISIONS = {
+  [SNES_DEEP_SNAPSHOT_CAPABILITY_REVISION] = "287273d74a621d916787c42c1bcbb06bf9f29c261cdc6abf0f04afffc10d23d5",
+  [SNES_REPEATABLE_CAPABILITY_REVISION] = "2b6b192c1c59f006f9e59610eba048db554f046096d8599b734e49ff7c508630",
+}
 local INPUT_MOVIE_FORMAT = "frame-full-state-1"
 local MAX_FRAMES = 5000
 local MAX_EVENTS = 100000
 local MAX_BYTES = 64 * 1024 * 1024
 local MAX_LINE_BYTES = 64 * 1024
 local MAX_HOST_MS = 250000
+-- Longest one sink write may wait for the reader. A frame callback can send its closing fence and
+-- its completion before returning; both waits and cleanup stay inside the 60-second Lua watchdog
+-- that portable-settings.json configures. The operation deadline still bounds the whole capture.
+local MAX_SINK_BUFFER_MS = 10000
 local MAX_MOVIE_BYTES = 1024 * 1024
 local MAX_BUTTONS_PER_FRAME = 32
 local MAX_STATE_BYTES = 64 * 1024 * 1024
@@ -84,6 +110,15 @@ local CPU_INSTRUCTION_FIELDS = {
   int_field("ps", 0xff), { path = "emulation", kind = "boolean" },
   int_field("cpu_cycle", 0x1fffffffffffff),
 }
+
+local DISPATCH_FIELDS = { table.unpack(CPU_INSTRUCTION_FIELDS) }
+DISPATCH_FIELDS[#DISPATCH_FIELDS + 1] = int_field("epoch", 0x1fffffffffffff)
+DISPATCH_FIELDS[#DISPATCH_FIELDS + 1] = int_field("ordinal", 0x1fffffffffffff)
+local FENCE_FIELDS = { int_field("epoch", 0x1fffffffffffff),
+  int_field("ordinal", 0x1fffffffffffff), { path = "closing", kind = "boolean" } }
+
+local COUNTER_FENCE_FIELDS = { table.unpack(FENCE_FIELDS) }
+COUNTER_FENCE_FIELDS[#COUNTER_FENCE_FIELDS + 1] = int_field("native_count", 0x1fffffffffffff)
 
 local CONTENT_READ_FIELDS = {
   int_field("bus_address", 0xffffff), int_field("content_offset", 0xffffffff),
@@ -164,7 +199,48 @@ local FILTERABLE_FIELD_ORDER = {
   snes_ppu_bg_chr_fetch = { "address", "layer", "scanline" },
 }
 
+local NES_IRQ = require("emucap_nes_irq")
+local SMS_SAVE = require("emucap_sms_save")
+local NES_SAVE = require("emucap_nes_save")
+local GB_SAVE = require("emucap_gb_save")
+local GBA_SAVE = require("emucap_gba_save")
+local GBA_IRQ = require("emucap_gba_irq")
+local GB_IRQ = require("emucap_gb_irq")
+local SMS_CART = require("emucap_sms_cartridge")
+local NES_CART = require("emucap_nes_cartridge")
+local GB_WRAM = require("emucap_gb_wram")
+local RAM_WRITER = require("emucap_ram_writer")
+M.ram_writer_profile = RAM_WRITER.selected
+local WRAM = require("emucap_snes_wram")
+local LINEAGE = WRAM.lineage
+local Obj = require("emucap_snes_obj")
+local dense_obj, lineage_revision
+local JOINT = require("emucap_snes_joint")
+local GB_FETCH = require("emucap_gb_fetch")
+local gb_fetch_advertised
+local GB_FETCH_FENCE = "gb_cartridge_fetch_fence"
+local GB_FENCE_REVISIONS = {
+  ["fd6a3f5496a56f16c8313a08dcc6109ea0a7f59c831fb2196254cbbb7c53e505"] = "5b6f439f2296d0f5fd0679e090020bf167248484d201b63073ec65b90decc703",
+  ["91d3ffbf11b341c74ff8f51ef26a6eda22fbc9419637a188ab0f6df6fecc137b"] = "a14d298c8ca093339d8fcdba33c3c2cbb343ca84f7511bd974e1be62757d1c53",
+  ["e24ecf1f363be05afe37ebcbbc2e5dd17d182c84e988eb57376c4c8ddfce64c6"] = "fb566609cd0971b25aad860da71de689d08d8df863dcca9c5bb06a014e421fa9",
+ }
+local GB_FETCH_REVISIONS = {
+  ["ddf54ac4401b244ed0dd3bbb30a8e68bd2aac6727165322f40bbb3f8fa299521"] = "fd6a3f5496a56f16c8313a08dcc6109ea0a7f59c831fb2196254cbbb7c53e505",
+  ["8ba2124596a26cdbcc62a3b836cbea4b8dd19c24adc9a28d133c58c2356a31d9"] = "91d3ffbf11b341c74ff8f51ef26a6eda22fbc9419637a188ab0f6df6fecc137b",
+  ["0b62b8cfb6e9ba7dcee60f1aa686e8420b379463d9619d126731d0445f2a2d39"] = "e24ecf1f363be05afe37ebcbbc2e5dd17d182c84e988eb57376c4c8ddfce64c6",
+}
 local EVENT_CONTRACTS = {
+  [GB_FETCH_FENCE] = {digest="d69c4e01b8be92b85fef34e483a82f66db4dbcf64d979be2650f28b9fc054533",clock=GB_FETCH.clock,
+    payload_fields={int_field("epoch",0x1fffffffffffff),int_field("cpu_boundary_count",0x1fffffffffffff),
+      {path="closing",kind="boolean"},int_field("opcodes",0x1fffffffffffff),int_field("operands",0x1fffffffffffff),
+      {path="native_fetch_sha256",kind="sha256"}}},
+  [GB_FETCH.class] = {digest="412ecc16ffab3397a56b0c80fdb7ef6dc9d331df5cf1d6e4c776e61d10b3245e", clock=GB_FETCH.clock,
+    payload_fields={int_field("bus_address",0x7fff),int_field("content_offset",0x7fffff),int_field("value",255),
+      {path="operand",kind="boolean"},int_field("epoch",0x1fffffffffffff),int_field("cpu_boundary_count",0x1fffffffffffff)}},
+  snes_controller_poll_fence = {digest="d4034dbb50c16281b5d3e0aa4c252fc19127d7c2e8a11a2a99305298c0e707b6", clock="snes_master",
+    payload_fields={int_field("epoch",9007199254740991), int_field("native_count",9007199254740991), {path="closing",kind="boolean"}, int_field("replay_count",2047)}},
+  snes_controller_poll = {digest="48e8123ea0b805dc536f2b41deedc9025ad0e8942ab2204ed5d51a6b50db05cd", clock="snes_master",
+    payload_fields={int_field("epoch",9007199254740991), int_field("ordinal",9007199254740991), int_field("native_frame",4294967295), int_field("port",0), int_field("selector",65535), int_field("supplied_word",4095), int_field("applied_word",4095), {path="replayed",kind="boolean"}}},
   frame_boundary = { digest = FRAME_BOUNDARY_SHA256, clock = "frame" },
   frame_completed = { digest = FRAME_COMPLETED_SHA256, clock = "frame", stoppable = true },
   snes_ppu_obj_evaluation_start = {
@@ -172,6 +248,26 @@ local EVENT_CONTRACTS = {
   },
   snes_ppu_obj_handoff = {
     digest = OBJ_HANDOFF_SHA256, clock = "snes_master", payload_fields = OBJ_PAYLOAD_FIELDS,
+  },
+  [SPC_DISPATCH] = {
+    digest = "747c5d8282a5126b5cf418f300883928eb768d6f194deb28dbe0c862f85b7253",
+    clock = "snes.spc700_cycle",
+    payload_fields = {int_field("pc", 65535), int_field("opcode", 255), int_field("a", 255),
+      int_field("x", 255), int_field("y", 255), int_field("sp", 255), int_field("psw", 255),
+      int_field("epoch", 0x1fffffffffffff), int_field("ordinal", 0x1fffffffffffff)},
+  },
+  [SPC_FENCE] = {
+    digest = "efe4b868a22664b4bfe9aebfdf395bbe9017c5ca8c8a3b19fbf9524416655ff4",
+    clock = "snes.spc700_cycle", payload_fields = COUNTER_FENCE_FIELDS,
+  },
+  snes_cpu_dispatch = {
+    digest = DISPATCH_SHA256, clock = "snes_master", payload_fields = DISPATCH_FIELDS,
+  },
+  snes_instruction_counter_fence = {
+    digest = "9adb93c5780bbbf4eb3ffb45194c40b7ae62063fc230ef4a294b5ff8d14a5766", clock = "snes_master", payload_fields = COUNTER_FENCE_FIELDS,
+  },
+  snes_instruction_fence = {
+    digest = FENCE_SHA256, clock = "snes_master", payload_fields = FENCE_FIELDS,
   },
   snes_cpu_instruction = {
     digest = CPU_INSTRUCTION_SHA256, clock = "snes_master", payload_fields = CPU_INSTRUCTION_FIELDS,
@@ -205,6 +301,69 @@ local EVENT_CONTRACTS = {
   },
 }
 
+EVENT_CONTRACTS[SMS_SAVE.fence]=SMS_SAVE.contract
+EVENT_CONTRACTS[NES_SAVE.fence]=NES_SAVE.contract
+EVENT_CONTRACTS[GB_SAVE.fence]=GB_SAVE.contract
+EVENT_CONTRACTS[GBA_SAVE.fence]=GBA_SAVE.contract
+for id,contract in pairs(GBA_IRQ.contracts) do EVENT_CONTRACTS[id]=contract end
+for id,contract in pairs(NES_IRQ.contracts) do EVENT_CONTRACTS[id]=contract end
+for id,contract in pairs(GB_IRQ.contracts) do EVENT_CONTRACTS[id]=contract end
+for id,contract in pairs(SMS_CART.program.contracts) do EVENT_CONTRACTS[id]=contract end
+for id,contract in pairs(SMS_CART.contracts) do EVENT_CONTRACTS[id]=contract end
+for id,contract in pairs(NES_CART.program.contracts) do EVENT_CONTRACTS[id]=contract end
+for id,contract in pairs(NES_CART.contracts) do EVENT_CONTRACTS[id]=contract end
+for id,contract in pairs(GB_WRAM.contracts) do EVENT_CONTRACTS[id]=contract end
+for id,contract in pairs(RAM_WRITER.contracts) do EVENT_CONTRACTS[id]=contract end
+for id,contract in pairs(WRAM.contracts) do EVENT_CONTRACTS[id]=contract end
+for id,contract in pairs(JOINT.contracts) do EVENT_CONTRACTS[id]=contract end
+local POLL_CONTEXT = "mesen_controller_poll_context"
+local CONTEXT_REVISIONS = {
+  ["8ba2124596a26cdbcc62a3b836cbea4b8dd19c24adc9a28d133c58c2356a31d9"] = "0b62b8cfb6e9ba7dcee60f1aa686e8420b379463d9619d126731d0445f2a2d39",
+  ["f5bd0557434917056c3d4642f23b80438deb56da331a8ae4d5a1775a4abd1627"] = "14cb886c39f75f63064a28c2216b6cd1ced2cf23f8305e20082d697f739140ed",
+  ["4538f348e739c573581f970a3a38a2f5e0946053059172f6634d9ba166fd76ca"] = "318ca65dc2564066ba71e36ad3bc4e5b667819f0419f0dac9d287122e63a1292",
+  ["2e58349fa90286240c5c9dcdc2d43ab6662f5d28e6bff484d9744513a103b010"] = "3defce5b785eaa0889a0f3889c209e38f6987866b794098d5bce0cbffc837662",
+  ["d0809e2fc0c83f8ead18f476db0dc3601e710b7d6b64ed4f04045dacaeb67e79"] = "f6ac50116f4ba27daffd3b0a9abf828228bf2fa06714bb1efe9fc109ba6e54a7",
+  ["2d81287d4fdb5aa5689770bc0fc7b30154193837f0af540a155bd32ce72b5288"] = "7f63c71acbd4558e53a8a3a1a767d8da1e10f0bc60bb87be207fd1dc9eadbe7b",
+  ["ebaf6cb112e70d73e92bff5a0241bee0d0b069a49879a9881dd9d2bc0b4a0256"] = "4b4c083b3d9c37e2bf01b12e3bfd9969718fedcd30c6d0406b115082d72a96f7",
+  ["44fdc87a4f14bf8ebd46befbf812dd0b888d9fcc41929b7b6b741dd7979ecb55"] = "67996ebfe1f56f2a7037303d4d7f3138cf4758dff17e027ed991c6670d573563",
+}
+EVENT_CONTRACTS[POLL_CONTEXT] = {
+  digest="535aee0cf34dc93916281f4fca7bd6914f2b9cbf63f657b62ef4dde2322dbb90", clock="mesen_master_clock",
+  payload_fields={int_field("epoch",0x1fffffffffffff), int_field("ordinal",0x1fffffffffffff),
+    int_field("debugger_generation",0x1fffffffffffff), int_field("main_cpu_boundary_count",0x1fffffffffffff),
+    int_field("native_word",0xffff), int_field("replay_mask",0xffff)},
+}
+local JOINT_POLL = "snes_controller_poll_with_cpu"
+local joint_fields = {table.unpack(EVENT_CONTRACTS.snes_controller_poll.payload_fields)}
+joint_fields[#joint_fields+1] = int_field("next_cpu_ordinal", 0x1fffffffffffff)
+EVENT_CONTRACTS[JOINT_POLL] = {digest="5924b3c46a0626aba883cf8fcb68ead1a21ae019693866f8b35cb56d78c40749", clock="snes_master", payload_fields=joint_fields}
+local portable_input = require("emucap_portable_input")
+local byte_fields = {table.unpack(joint_fields)}
+for i,field in ipairs(byte_fields) do
+  if field.path == "supplied_word" or field.path == "applied_word" then byte_fields[i] = int_field(field.path,255) end
+end
+local byte_fence_fields = {table.unpack(EVENT_CONTRACTS.snes_controller_poll_fence.payload_fields)}
+byte_fence_fields[#byte_fence_fields+1] = int_field("cpu_tick",0x1fffffffffffff)
+for _, profile in pairs(portable_input.profiles) do
+  EVENT_CONTRACTS[profile.joint] = {digest=profile.joint_digest, clock="mesen_master_clock", payload_fields=byte_fields}
+  EVENT_CONTRACTS[profile.fence] = {digest=profile.fence_digest, clock="mesen_master_clock", payload_fields=byte_fence_fields}
+end
+local nes_input = portable_input.profiles.nes
+local function extend_byte_fields(id, fields)
+  local contract = EVENT_CONTRACTS[id]
+  contract.payload_fields = {table.unpack(contract.payload_fields)}
+  for _, field in ipairs(fields) do
+    contract.payload_fields[#contract.payload_fields+1] = int_field(field[1], field[2])
+  end
+end
+extend_byte_fields(nes_input.joint, {{"native_word",255},{"replay_mask",255},{"debugger_generation",0x1fffffffffffff},
+  {"topology_generation",0x1fffffffffffff},{"main_cpu_boundary_count",0x1fffffffffffff}})
+extend_byte_fields(nes_input.fence, {{"topology_generation",0x1fffffffffffff},{"debugger_generation",0x1fffffffffffff},
+  {"port0_type",2},{"port1_type",3}})
+
+
+
+
 local function integer(value)
   return type(value) == "number" and value == math.floor(value)
 end
@@ -232,7 +391,8 @@ local function copy_limits(limits)
 end
 
 function M.capability(as_array, include_snes_semantic, include_terminal_snapshots, include_snes_deep,
-    include_snes_state, repeatability_conditions, include_state_load)
+    include_snes_state, repeatability_conditions, include_state_load, include_dispatch, system, exact_frame_park, spc_registers, cpu_registers)
+  local snes_repeatable = repeatability_conditions ~= nil and (system == "snes" or system == nil)
   semantic_advertised = include_snes_semantic == true
   deep_advertised = include_snes_deep == true
   local state_advertised = include_snes_state == true
@@ -250,14 +410,45 @@ function M.capability(as_array, include_snes_semantic, include_terminal_snapshot
     capability_revision = include_terminal_snapshots and BASE_SNAPSHOT_CAPABILITY_REVISION
       or BASE_CAPABILITY_REVISION
   end
-  if repeatability_conditions ~= nil then
+  if snes_repeatable then
     assert(deep_advertised and include_terminal_snapshots and state_advertised,
       "repeatable recording requires the complete canonical SNES observation surface")
     capability_revision = SNES_REPEATABLE_CAPABILITY_REVISION
   end
-  if state_advertised and not state_load_advertised then
+  dispatch_advertised = include_dispatch == true and deep_advertised and include_terminal_snapshots
+    and state_advertised and not state_load_advertised
+  counter_fence_advertised = include_dispatch == true and exact_frame_park == true
+  spc_advertised = dispatch_advertised and counter_fence_advertised and spc_registers == true
+  if spc_advertised then
+    capability_revision = SPC_REVISIONS[capability_revision]
+  elseif dispatch_advertised then
+    capability_revision = (counter_fence_advertised and COUNTER_FENCE_REVISIONS or DISPATCH_REVISIONS)[capability_revision]
+  elseif state_advertised and not state_load_advertised then
     capability_revision = FRAME_ONLY_REVISIONS[capability_revision]
   end
+  dispatch_system = include_dispatch and system ~= "snes" and system or nil
+  dispatch_class, fence_class = "snes_cpu_dispatch", "snes_instruction_fence"
+  if register_class then EVENT_CONTRACTS[register_class] = nil end
+  register_class = nil
+  if dispatch_system then
+    local generic = require("emucap_dispatch")
+    dispatch_class, fence_class = generic.class, generic.fence
+    dispatch_advertised = true
+    capability_revision = (counter_fence_advertised and generic.counter_revisions or generic.revisions)[dispatch_system == "nes" and "nes" or "launch"]
+    EVENT_CONTRACTS[dispatch_class] = {digest=generic.dispatch_digest, clock=generic.clock,
+      payload_fields={int_field("pc", 0xffffffff), int_field("opcode_prefix", 255),
+        int_field("epoch", 0x1fffffffffffff), int_field("ordinal", 0x1fffffffffffff)}}
+    local profile = generic.register_profiles[dispatch_system]
+    if cpu_registers and counter_fence_advertised and profile then
+      register_class = profile.class
+      capability_revision = profile.revision
+      EVENT_CONTRACTS[register_class] = generic.register_contract(profile)
+    end
+    EVENT_CONTRACTS.mesen_instruction_counter_fence = {digest="472061a15de102ae15d0e6fdf2f17d649d7b8227ced061b6cff6da7fff569cf5",
+      clock=generic.clock, payload_fields=COUNTER_FENCE_FIELDS}
+    EVENT_CONTRACTS[fence_class] = {digest=generic.fence_digest, clock=generic.clock, payload_fields=FENCE_FIELDS}
+  end
+  counter_fence_class = dispatch_system and "mesen_instruction_counter_fence" or "snes_instruction_counter_fence"
   local event_classes = {
     {
       id = "frame_boundary",
@@ -316,7 +507,27 @@ function M.capability(as_array, include_snes_semantic, include_terminal_snapshot
       event_classes[#event_classes + 1] = event
     end
   end
+  if dispatch_advertised then
+    for _, id in ipairs({ dispatch_class, fence_class, counter_fence_advertised and counter_fence_class or nil,
+        register_class or (spc_advertised and SPC_DISPATCH or nil), spc_advertised and SPC_FENCE or nil }) do
+      event_classes[#event_classes + 1] = { id = id, contract_sha256 = EVENT_CONTRACTS[id].digest,
+        clock_domains = as_array({ EVENT_CONTRACTS[id].clock }), exact = true }
+    end
+  end
+  poll_revision = M.poll and M.poll.supported() and (spc_advertised or (M.poll.profile and register_class == M.poll.profile.cpu)) and M.poll.revisions[capability_revision]
+  if poll_revision then
+    for _, id in ipairs(M.poll.classes) do
+      event_classes[#event_classes+1] = {id=id, contract_sha256=EVENT_CONTRACTS[id].digest,
+        clock_domains=as_array({EVENT_CONTRACTS[id].clock}), exact=true}
+    end
+    capability_revision = poll_revision
+  end
   local origins = { "next_frame_boundary", "reset_release" }
+  if dispatch_advertised and not dispatch_system then origins[#origins+1] = "external_save_alignment" end
+  if dispatch_system then
+    origins = {"next_frame_boundary", "launch_first_instruction"}
+    if dispatch_system == "nes" then origins[#origins+1] = "reset_release" end
+  end
   if state_load_advertised then origins[#origins + 1] = "state_load" end
   local capability = {
     revision = capability_revision,
@@ -385,13 +596,214 @@ function M.capability(as_array, include_snes_semantic, include_terminal_snapshot
       } }),
     }
   end
-  if repeatability_conditions ~= nil then
+  if repeatability_conditions ~= nil and system == "gamegear" then
+    local revisions = {
+      ["4538f348e739c573581f970a3a38a2f5e0946053059172f6634d9ba166fd76ca"] = "ebaf6cb112e70d73e92bff5a0241bee0d0b069a49879a9881dd9d2bc0b4a0256",
+      ["2e58349fa90286240c5c9dcdc2d43ab6662f5d28e6bff484d9744513a103b010"] = "44fdc87a4f14bf8ebd46befbf812dd0b888d9fcc41929b7b6b741dd7979ecb55",
+    }
+    capability_revision = assert(revisions[poll_revision], "SMS repeatability requires native CPU-bound input")
+    capability.revision = capability_revision
+    capability.repeatability = {profile="mesen_sms_repeatable", conditions_sha256=repeatability_conditions,
+      origins=as_array({"next_frame_boundary"}), requires_input_movie=false}
+  elseif snes_repeatable then
     capability.repeatability = {
       profile = "mesen_snes_repeatable",
       conditions_sha256 = repeatability_conditions,
       origins = as_array({ "reset_release" }),
       requires_input_movie = true,
     }
+  end
+  if poll_revision and not dispatch_system then
+    capability.poll_replay = "snes_port0_poll_replay_v1"
+    capability.poll_replay_origins = as_array({"reset_release", "external_save_alignment"})
+  end
+  if poll_revision and M.poll.context then
+    capability_revision = assert(CONTEXT_REVISIONS[capability_revision], "unknown native poll context capability")
+    capability.revision = capability_revision
+    event_classes[#event_classes+1] = {id=POLL_CONTEXT, contract_sha256=EVENT_CONTRACTS[POLL_CONTEXT].digest,
+      clock_domains=as_array({"mesen_master_clock"}), exact=true}
+  end
+  gb_fetch_advertised = M.gb_fetch_supported and system == "gb" and counter_fence_advertised and register_class == "gb_sm83_dispatch" and GB_FETCH_REVISIONS[capability_revision]
+  if gb_fetch_advertised then
+    local contract = EVENT_CONTRACTS[GB_FETCH.class]
+    event_classes[#event_classes+1] = {id=GB_FETCH.class,contract_sha256=contract.digest,
+      clock_domains=as_array({contract.clock}),exact=true}
+    capability_revision = gb_fetch_advertised
+    if M.gb_fetch_interval then
+      local fence = EVENT_CONTRACTS[GB_FETCH_FENCE]
+      event_classes[#event_classes+1] = {id=GB_FETCH_FENCE,contract_sha256=fence.digest,
+        clock_domains=as_array({fence.clock}),exact=true}
+      capability_revision = assert(GB_FENCE_REVISIONS[capability_revision])
+    end
+    capability.revision = capability_revision
+  end
+  local irq_profiles = dispatch_system == "gba" and {GBA_IRQ} or dispatch_system == "nes" and {NES_IRQ,NES_IRQ.apu,NES_IRQ.dmc} or {}
+  for _,profile in ipairs(irq_profiles) do
+    if profile.interval and profile.revisions[capability_revision] then
+      for _,id in ipairs({profile.block,profile.fence}) do
+        local contract=EVENT_CONTRACTS[id]
+        event_classes[#event_classes+1]={id=id,contract_sha256=contract.digest,clock_domains=as_array({contract.clock}),exact=true}
+      end
+      capability_revision=profile.revisions[capability_revision]
+      capability.revision=capability_revision
+    end
+  end
+  if GB_IRQ.interval and gb_fetch_advertised and GB_IRQ.revisions[capability_revision] then
+    for _, id in ipairs({GB_IRQ.block,GB_IRQ.fence}) do
+      local contract = EVENT_CONTRACTS[id]
+      event_classes[#event_classes+1] = {id=id,contract_sha256=contract.digest,clock_domains=as_array({contract.clock}),exact=true}
+    end
+    capability_revision = GB_IRQ.revisions[capability_revision]
+    capability.revision = capability_revision
+  end
+  if GB_IRQ.source.interval and gb_fetch_advertised and GB_IRQ.source.revisions[capability_revision] then
+    for _, id in ipairs({GB_IRQ.source.block,GB_IRQ.source.fence}) do
+      local contract = EVENT_CONTRACTS[id]
+      event_classes[#event_classes+1] = {id=id,contract_sha256=contract.digest,clock_domains=as_array({contract.clock}),exact=true}
+    end
+    capability_revision = GB_IRQ.source.revisions[capability_revision]
+    capability.revision = capability_revision
+  end
+  if JOINT.interval and spc_advertised and JOINT.revisions[capability_revision] then
+    for _, id in ipairs({JOINT.block,JOINT.fence}) do
+      local contract = EVENT_CONTRACTS[id]
+      event_classes[#event_classes+1] = {id=id,contract_sha256=contract.digest,clock_domains=as_array({contract.clock}),exact=true}
+    end
+    capability_revision = JOINT.revisions[capability_revision]
+    capability.revision = capability_revision
+  end
+  if WRAM.interval and spc_advertised and WRAM.revisions[capability_revision] then
+    for _, id in ipairs({WRAM.block,WRAM.fence,WRAM.guarded.fence}) do
+      local contract = EVENT_CONTRACTS[id]
+      event_classes[#event_classes+1] = {id=id,contract_sha256=contract.digest,clock_domains=as_array({contract.clock}),exact=true}
+    end
+    capability_revision = WRAM.revisions[capability_revision]
+    capability.revision = capability_revision
+  end
+  if M.sms_save and SMS_SAVE.revisions[capability_revision] then
+    origins[#origins+1]="external_save_alignment"
+    event_classes[#event_classes+1]={id=SMS_SAVE.fence,contract_sha256=SMS_SAVE.contract.digest,
+      clock_domains=as_array({SMS_SAVE.contract.clock}),exact=true}
+    capability.poll_replay="sms_z80_port_read_replay_v1"
+    capability.poll_replay_origins=as_array({"external_save_alignment"})
+    capability_revision=SMS_SAVE.revisions[capability_revision]
+    capability.revision=capability_revision
+  end
+  if M.nes_save and NES_SAVE.revisions[capability_revision] then
+    origins[#origins+1]="external_save_alignment"
+    event_classes[#event_classes+1]={id=NES_SAVE.fence,contract_sha256=NES_SAVE.contract.digest,
+      clock_domains=as_array({NES_SAVE.contract.clock}),exact=true}
+    capability_revision=NES_SAVE.revisions[capability_revision]
+    if poll_revision and capability_revision=="47ee57240285d4a080a3fb4efd1af9145f8d6477b4e55920c5dd20a61d1d36bf" then
+      capability.poll_replay="nes_port0_poll_replay_v1"
+      capability.poll_replay_origins=as_array({"external_save_alignment"})
+      capability_revision="81c572691cb078a9aaf2455dc979df94c84a44ba00edbb6e92c5fa997c3e7e64"
+    end
+    capability.revision=capability_revision
+  end
+  if M.gb_save and GB_SAVE.revisions[capability_revision] then
+    origins[#origins+1]="external_save_alignment"
+    event_classes[#event_classes+1]={id=GB_SAVE.fence,contract_sha256=GB_SAVE.contract.digest,
+      clock_domains=as_array({GB_SAVE.contract.clock}),exact=true}
+    capability_revision=GB_SAVE.revisions[capability_revision]
+    if M.poll and M.poll.context and capability_revision=="68f2eb6051620acde8144180b925349fbebbfc2ec13b334826a0b53f77091529" then
+      capability.poll_replay="gb_p1_poll_replay_v1"
+      capability.poll_replay_origins=as_array({"external_save_alignment"})
+      capability_revision="9fc522eb6b99edd09cdbaa3a0bf2b273fba4b8ccb1619ae022f0253731dadf2d"
+    end
+    capability.revision=capability_revision
+  end
+  if M.gba_save and GBA_SAVE.revisions[capability_revision] then
+    origins[#origins+1]="external_save_alignment"
+    event_classes[#event_classes+1]={id=GBA_SAVE.fence,contract_sha256=GBA_SAVE.contract.digest,
+      clock_domains=as_array({GBA_SAVE.contract.clock}),exact=true}
+    capability_revision=GBA_SAVE.revisions[capability_revision]
+    if M.poll and M.poll.context and capability_revision == "73a58ca77129028a321bb7c7e861dc541e6f673eb3fd3108cd7435783e1e921a" then
+      capability.poll_replay = "gba_keyinput_poll_replay_v1"
+      capability.poll_replay_origins = as_array({"external_save_alignment"})
+      capability_revision = "1e992e5955ff9704a0e882a2c05fa45be4fd62bb575dc16c548b966366217000"
+    end
+    capability.revision=capability_revision
+  end
+  if SMS_CART.interval and SMS_CART.revisions[capability_revision] then
+    for _,id in ipairs({SMS_CART.block,SMS_CART.fence}) do
+      local contract = SMS_CART.contracts[id]
+      event_classes[#event_classes+1]={id=id,contract_sha256=contract.digest,clock_domains=as_array({contract.clock}),exact=true}
+    end
+    capability_revision=SMS_CART.revisions[capability_revision]
+    capability.revision=capability_revision
+  end
+  if SMS_CART.program.interval and SMS_CART.program.revisions[capability_revision] then
+    for _,id in ipairs({SMS_CART.program.block,SMS_CART.program.fence}) do
+      local contract = SMS_CART.program.contracts[id]
+      event_classes[#event_classes+1]={id=id,contract_sha256=contract.digest,clock_domains=as_array({contract.clock}),exact=true}
+    end
+    capability_revision=SMS_CART.program.revisions[capability_revision]
+    capability.revision=capability_revision
+  end
+  if NES_CART.interval and NES_CART.revisions[capability_revision] then
+    for _,id in ipairs({NES_CART.block,NES_CART.fence}) do
+      local contract = NES_CART.contracts[id]
+      event_classes[#event_classes+1]={id=id,contract_sha256=contract.digest,clock_domains=as_array({contract.clock}),exact=true}
+    end
+    capability_revision=NES_CART.revisions[capability_revision]
+    capability.revision=capability_revision
+  end
+  if NES_CART.program.interval and NES_CART.program.revisions[capability_revision] then
+    for _,id in ipairs({NES_CART.program.block,NES_CART.program.fence}) do
+      local contract = NES_CART.program.contracts[id]
+      event_classes[#event_classes+1]={id=id,contract_sha256=contract.digest,clock_domains=as_array({contract.clock}),exact=true}
+    end
+    capability_revision=NES_CART.program.revisions[capability_revision]
+    capability.revision=capability_revision
+  end
+  if GB_WRAM.interval and GB_WRAM.revisions[capability_revision] then
+    for _,id in ipairs({GB_WRAM.block,GB_WRAM.fence}) do
+      local contract=GB_WRAM.contracts[id]
+      event_classes[#event_classes+1]={id=id,contract_sha256=contract.digest,clock_domains=as_array({contract.clock}),exact=true}
+    end
+    capability_revision=GB_WRAM.revisions[capability_revision]
+    capability.revision=capability_revision
+  end
+  if system == "gb" and repeatability_conditions ~= nil then
+    assert(capability_revision == "027e16fef381a1871bd6e6f56e5a034903da118769cc41c5818659efaa3cc963",
+      "GB repeatability requires the qualified SM83, P1, cartridge and WRAM capture surface")
+    capability.repeatability = {
+      profile = "mesen_gb_repeatable", conditions_sha256 = repeatability_conditions,
+      origins = as_array({"launch_first_instruction", "next_frame_boundary"}), requires_input_movie = false,
+    }
+    capability_revision = "8ac7317d58b6f95a3511d838eb3846165bc989439083fa1553f5de99360c5d6e"
+    capability.revision = capability_revision
+  end
+  M.nes_cold_repeatable = system=="nes" and repeatability_conditions~=nil
+  if M.nes_cold_repeatable then
+    assert(poll_revision and M.poll.profile, "NES repeatability requires a real controller latch")
+    capability.repeatability={profile="mesen_nes_repeatable",conditions_sha256=repeatability_conditions,
+      origins=as_array({"launch_first_instruction","next_frame_boundary"}),requires_input_movie=false}
+    -- NROM also carries the saved-cartridge classes; UxROM qualifies without them.
+    local repeatable_revisions = {
+      ["ea05525b28395f9623f2e42bd691f196416969ea65b6d4276a072a26b3c30d09"]="54b4a9054eba31cb7824a7cddd79ac46960a78b4c22afdbd4792f632dc44a05a",
+      ["2fa37443683119be7ac252719e8224e0b5c374217b0abcafab1dcc3f0295bc72"]="4b64f7651cf47857d9f0567f6aa68eec74c157c5cc4f3e8c927bb7419634e356",
+    }
+    capability_revision = assert(repeatable_revisions[capability_revision],
+      "NES repeatability requires the qualified CPU, pad and cartridge capture surface")
+    capability.revision=capability_revision
+  end
+  capability_revision = RAM_WRITER.advertise(capability, system, as_array)
+  dense_obj = Obj.revisions[capability_revision]
+  if dense_obj then
+    capability_revision, capability.revision = dense_obj, dense_obj
+    capability.limits.max_events, capability.limits.max_bytes = Obj.max_events, Obj.max_bytes
+  end
+  local lineage_ids
+  lineage_revision, lineage_ids = LINEAGE.catalog(capability_revision, capability.repeatability ~= nil)
+  if lineage_revision then
+    for _, id in ipairs(lineage_ids) do
+      local contract = EVENT_CONTRACTS[id]
+      event_classes[#event_classes+1] = {id=id,contract_sha256=contract.digest,clock_domains=as_array({contract.clock}),exact=true}
+    end
+    capability_revision = lineage_revision
+    capability.revision = capability_revision
   end
   return capability
 end
@@ -411,7 +823,14 @@ local function validate_event_classes(classes)
     local semantic = class.id == "snes_ppu_obj_evaluation_start"
       or class.id == "snes_ppu_obj_handoff"
     local deep = class.id:match("^snes_") and not semantic
-    if not contract or (semantic and not semantic_advertised) or (deep and not deep_advertised)
+    local dispatch = class.id == "snes_cpu_dispatch" or class.id == "snes_instruction_fence" or class.id == "snes_instruction_counter_fence"
+    local generic = class.id == "mesen_cpu_dispatch" or class.id == "mesen_instruction_fence" or class.id == "mesen_instruction_counter_fence"
+    if portable_input.classes[class.id] and (not M.poll or portable_input.classes[class.id] ~= M.poll.profile) then
+      return nil, "controller read class does not match the loaded console"
+    end
+    if ((class.id == "snes_controller_poll" or class.id == JOINT_POLL or portable_input.classes[class.id] or class.id == "snes_controller_poll_fence") and not poll_revision)
+        or ((class.id == SPC_DISPATCH or class.id == SPC_FENCE) and not spc_advertised)
+        or (class.id == counter_fence_class and not counter_fence_advertised) or (generic and not dispatch_system) or (dispatch and not dispatch_advertised) or not contract or (semantic and not semantic_advertised) or (deep and not deep_advertised)
         or class.contract_sha256 ~= contract.digest or selected[class.id] then
       return nil, "event_classes do not match the advertised contracts"
     end
@@ -513,14 +932,15 @@ local function validate_event_arming(arming, selected, selected_order, warmup_fr
   return result
 end
 
-local function validate_limits(required_events, frames, limits)
+local function validate_limits(required_events, frames, limits, selected)
+  local dense = dense_obj and selected[Obj.class] and selected.frame_completed
   if type(limits) ~= "table" then
     return nil, "bad_params", "limits must be an object"
   end
   local expected = {
     max_frames = frames,
-    max_events = MAX_EVENTS,
-    max_bytes = MAX_BYTES,
+    max_events = dense and Obj.max_events or MAX_EVENTS,
+    max_bytes = dense and Obj.max_bytes or MAX_BYTES,
     max_line_bytes = MAX_LINE_BYTES,
     max_host_ms = MAX_HOST_MS,
     progress_interval_ms = PROGRESS_MS,
@@ -588,6 +1008,17 @@ local function read_movie(params, frames)
   return movie
 end
 
+local function valid_save_alignment(a)
+  if type(a) ~= "table" or type(a.emulation) ~= "boolean" then return false end
+  local bounds = {pc=0xffffff, master_clock=0x1fffffffffffff, cpu_cycle=0x1fffffffffffff,
+    a=0xffff, x=0xffff, y=0xffff, d=0xffff, db=0xff, sp=0xffff, p=0xff}
+  for key, limit in pairs(bounds) do
+    if not integer(a[key]) or a[key] < 0 or a[key] > limit then return false end
+  end
+  for key in pairs(a) do if key ~= "emulation" and not bounds[key] then return false end end
+  return true
+end
+
 function M.validate(params, expected_launch_id, start_frame, now_ms)
   if type(params) ~= "table" then return nil, "bad_params", "params must be an object" end
   if not safe_id(params.capture_id) then
@@ -603,9 +1034,14 @@ function M.validate(params, expected_launch_id, start_frame, now_ms)
   if params.capability_revision ~= capability_revision then
     return nil, "unsupported", "capability revision mismatch"
   end
-  if params.origin ~= "next_frame_boundary" and params.origin ~= "reset_release"
-      and params.origin ~= "state_load"
-      or params.origin == "state_load" and not state_load_advertised then
+  if params.origin == "launch_first_instruction" and not dispatch_system
+      or params.origin == "reset_release" and dispatch_system and dispatch_system ~= "nes" then
+    return nil, "unsupported", "origin is not advertised by this runtime"
+  end
+  if params.origin ~= "next_frame_boundary" and params.origin ~= "launch_first_instruction" and params.origin ~= "reset_release"
+      and params.origin ~= "external_save_alignment" and params.origin ~= "state_load"
+      or params.origin == "state_load" and not state_load_advertised
+      or params.origin == "external_save_alignment" and (not dispatch_advertised or dispatch_system and not (M.sms_save or M.gba_save or M.gb_save or M.nes_save)) then
     return nil, "unsupported", "origin is not advertised by this runtime"
   end
   if not integer(params.frames) or params.frames < 1 or params.frames > MAX_FRAMES then
@@ -625,6 +1061,196 @@ function M.validate(params, expected_launch_id, start_frame, now_ms)
   local selected, selected_order = validate_event_classes(params.event_classes)
   local event_error = selected_order
   if not selected then return nil, "unsupported", event_error end
+  if not RAM_WRITER.valid(params, selected, #selected_order) then
+    return nil, "unsupported", "RAM writer capture requires its four unfiltered classes at launch or a native frame boundary"
+  end
+  if selected[GBA_IRQ.block] or selected[GBA_IRQ.fence] then
+    if not (GBA_IRQ.interval and selected[GBA_IRQ.block] and selected[GBA_IRQ.fence]
+        and selected.gba_arm7tdmi_dispatch and selected.mesen_instruction_counter_fence
+        and selected.frame_boundary and selected.frame_completed and #selected_order == 6)
+        or (params.origin ~= "next_frame_boundary" and params.origin ~= "launch_first_instruction")
+        or warmup_frames ~= 0 or params.start_on or params.stop_on or params.input_movie or params.poll_replay
+        or (params.event_filters and #params.event_filters > 0) then
+      return nil,"unsupported","GBA IRQ capture requires a complete CPU and IRQ frame window"
+    end
+  end
+  local nes_profile = NES_IRQ.selected(selected)
+  if nes_profile then
+    if not (nes_profile.interval and selected[nes_profile.block] and selected[nes_profile.fence] and selected.frame_completed)
+        or #selected_order ~= 4 or (params.origin ~= "next_frame_boundary" and params.origin ~= "launch_first_instruction") or warmup_frames ~= 0
+        or params.start_on or params.stop_on or params.event_filters and #params.event_filters > 0 then
+      return nil,"unsupported","NES IRQ recording requires a complete native frame or initial launch window"
+    end
+  end
+  if selected[GB_IRQ.block] or selected[GB_IRQ.fence] then
+    if not (GB_IRQ.interval and selected[GB_IRQ.block] and selected[GB_IRQ.fence] and selected.frame_completed)
+        or #selected_order ~= 4 or (params.origin ~= "next_frame_boundary" and params.origin ~= "launch_first_instruction") or warmup_frames ~= 0
+        or params.start_on or params.stop_on or params.event_filters and #params.event_filters > 0 then
+      return nil,"unsupported","GB IRQ recording requires a complete native frame or initial launch window"
+    end
+  end
+  if selected[GB_IRQ.source.block] or selected[GB_IRQ.source.fence] then
+    if not (GB_IRQ.source.interval and selected[GB_IRQ.source.block] and selected[GB_IRQ.source.fence] and selected.frame_completed)
+        or #selected_order ~= 4 or (params.origin ~= "next_frame_boundary" and params.origin ~= "launch_first_instruction") or warmup_frames ~= 0
+        or params.start_on or params.stop_on or params.event_filters and #params.event_filters > 0 then
+      return nil,"unsupported","GB IRQ recording requires a complete native frame or initial launch window"
+    end
+  end
+  if selected[JOINT.block] or selected[JOINT.fence] then
+    if not (JOINT.interval and selected[JOINT.block] and selected[JOINT.fence] and selected.frame_completed)
+        or #selected_order ~= 4 or (params.origin ~= "next_frame_boundary" and params.origin ~= "reset_release") or warmup_frames ~= 0
+        or params.start_on or params.stop_on or params.event_filters and #params.event_filters > 0 then
+      return nil,"unsupported","SNES joint recording requires its four classes at a reset or native frame boundary"
+    end
+  end
+  if selected[SMS_CART.block] or selected[SMS_CART.fence] then
+    if not (SMS_CART.interval and selected[SMS_CART.block] and selected[SMS_CART.fence] and selected.frame_completed)
+        or params.input_movie or params.poll_replay or params.initial_state or params.save_start or #selected_order ~= 4
+        or params.origin ~= "next_frame_boundary" or warmup_frames ~= 0
+        or params.start_on or params.stop_on or params.event_filters and #params.event_filters > 0 then
+      return nil,"unsupported","SMS cartridge capture requires four classes and an unfiltered frame boundary"
+    end
+  end
+  if selected[SMS_CART.program.block] or selected[SMS_CART.program.fence] then
+    if not (SMS_CART.program.interval and selected[SMS_CART.program.block] and selected[SMS_CART.program.fence] and selected.frame_completed)
+        or params.input_movie or params.poll_replay or params.initial_state or params.save_start or #selected_order ~= 4
+        or params.origin ~= "next_frame_boundary" or warmup_frames ~= 0
+        or params.start_on or params.stop_on or params.event_filters and #params.event_filters > 0 then
+      return nil,"unsupported","SMS cartridge capture requires four classes and an unfiltered frame boundary"
+    end
+  end
+  if selected[NES_CART.block] or selected[NES_CART.fence] then
+    if not (NES_CART.interval and selected[NES_CART.block] and selected[NES_CART.fence] and selected.frame_completed)
+        or params.input_movie or params.poll_replay or params.initial_state or params.save_start or #selected_order ~= 4
+        or (params.origin ~= "next_frame_boundary" and params.origin ~= "reset_release") or warmup_frames ~= 0
+        or params.start_on or params.stop_on or params.event_filters and #params.event_filters > 0 then
+      return nil,"unsupported","NES cartridge capture requires four classes and an unfiltered reset or frame boundary"
+    end
+  end
+  if selected[NES_CART.program.block] or selected[NES_CART.program.fence] then
+    if not (NES_CART.program.interval and selected[NES_CART.program.block] and selected[NES_CART.program.fence] and selected.frame_completed)
+        or params.input_movie or params.poll_replay or params.initial_state or params.save_start or #selected_order ~= 4
+        or (params.origin ~= "next_frame_boundary" and params.origin ~= "reset_release") or warmup_frames ~= 0
+        or params.start_on or params.stop_on or params.event_filters and #params.event_filters > 0 then
+      return nil,"unsupported","NES cartridge capture requires four classes and an unfiltered reset or frame boundary"
+    end
+  end
+  if selected[GB_WRAM.block] or selected[GB_WRAM.fence] then
+    if not (GB_WRAM.interval and selected[GB_WRAM.block] and selected[GB_WRAM.fence] and selected.frame_completed)
+        or params.input_movie or params.poll_replay or params.initial_state or params.save_start or #selected_order ~= 4 or (params.origin ~= "next_frame_boundary" and params.origin ~= "launch_first_instruction") or warmup_frames ~= 0
+        or params.start_on or params.stop_on or params.event_filters and #params.event_filters > 0 then
+      return nil,"unsupported","GB WRAM recording requires its four classes at a launch or native frame boundary"
+    end
+  end
+  if LINEAGE.requested(selected) then
+    local profile = LINEAGE.selected(selected)
+    if not (lineage_revision and profile and LINEAGE.can_arm(profile) and selected[profile.fence] and selected.frame_completed)
+        or (profile.output and not selected[profile.output]) or #selected_order ~= (profile.output and 5 or 4)
+        or params.poll_replay or params.initial_state or params.save_start
+        or (params.origin ~= "next_frame_boundary" and params.origin ~= "reset_release") or warmup_frames ~= 0
+        or params.start_on or params.stop_on or params.event_filters and #params.event_filters > 0 then
+      return nil,"unsupported","SNES PPU lineage requires its complete unfiltered class set at a reset or native frame boundary"
+    end
+  end
+  if selected[WRAM.block] or selected[WRAM.fence] or selected[WRAM.guarded.fence] then
+    if not (WRAM.interval and selected[WRAM.block] and (selected[WRAM.fence] or selected[WRAM.guarded.fence]) and not (selected[WRAM.fence] and selected[WRAM.guarded.fence]) and selected.frame_completed)
+        or params.input_movie or params.poll_replay or params.initial_state or params.save_start or #selected_order ~= 4 or (params.origin ~= "next_frame_boundary" and params.origin ~= "reset_release") or warmup_frames ~= 0
+        or params.start_on or params.stop_on or params.event_filters and #params.event_filters > 0 then
+      return nil,"unsupported","SNES WRAM recording requires its four classes at a reset or native frame boundary"
+    end
+  end
+  local gb_fence = selected[GB_FETCH_FENCE]
+  if gb_fence and not (selected[GB_FETCH.class] and M.gb_fetch_interval) then
+    return nil, "bad_params", "native GB fetch fences require the cartridge fetch stream"
+  end
+  if selected[GB_FETCH.class] and not (gb_fetch_advertised and #selected_order == (gb_fence and 6 or 5)
+      and selected.gb_sm83_dispatch and selected.mesen_instruction_counter_fence and selected.frame_completed
+      and params.origin == "next_frame_boundary" and warmup_frames == 0
+      and not params.start_on and not params.stop_on and not params.input_movie
+      and not (params.event_filters and #params.event_filters > 0)) then
+    return nil, "bad_params", "GB PRG fetch requires a complete joined SM83 next-frame interval"
+  end
+  local context = selected[POLL_CONTEXT]
+  if context and not (poll_revision and M.poll and M.poll.context and selected[M.poll.joint]) then
+    return nil, "bad_params", "native poll context requires this console's joint CPU and input interval"
+  end
+  local joint_class_count = context and 7 or 6
+  local sms_poll = M.sms_save and M.poll and selected[SMS_SAVE.fence] and selected[M.poll.joint]
+    and selected[M.poll.fence] and context and params.origin == "external_save_alignment"
+  local nes_poll = selected[NES_SAVE.fence] and selected.nes_controller_latch_with_cpu
+    and selected.nes_controller_latch_fence and not context and params.origin == "external_save_alignment"
+  local gb_poll = selected[GB_SAVE.fence] and selected.gb_p1_read_with_cpu
+    and selected.gb_p1_read_fence and context and params.origin == "external_save_alignment"
+  local gba_poll = selected[GBA_SAVE.fence] and selected.gba_keyinput_read_with_cpu
+    and selected.gba_keyinput_read_fence and context and params.origin == "external_save_alignment"
+  if params.poll_replay then
+    local plan = params.poll_replay
+    local snes_poll = selected[JOINT_POLL] and (params.origin == "reset_release" or params.origin == "external_save_alignment")
+    local format = sms_poll and "sms_z80_port_read_replay_v1" or nes_poll and "nes_port0_poll_replay_v1" or gb_poll and "gb_p1_poll_replay_v1" or gba_poll and "gba_keyinput_poll_replay_v1" or snes_poll and "snes_port0_poll_replay_v1"
+    if not format or type(plan) ~= "table" or plan.format ~= format or type(plan.entries) ~= "table" or #plan.entries > 1024 then
+      return nil, "bad_params", "invalid controller replay plan for the selected CPU and origin"
+    end
+    for _, row in ipairs(plan.entries) do
+      if type(row) ~= "table" or not integer(row.controller_word) or row.controller_word < 0
+          or (sms_poll and (row.controller_word>255 or not integer(row.selector) or row.selector<0 or row.selector>255 or
+              (M.poll.joint=="gg_controller_read_with_cpu" and row.selector~=0 and row.selector~=0xc0 and row.selector~=0xdc) or
+              (M.poll.joint=="sms_controller_read_with_cpu" and (row.selector&0xc1)~=0xc0)))
+          or (nes_poll and (row.selector ~= 0x4016 or row.controller_word > 255))
+          or (gb_poll and (row.controller_word > 255 or row.selector ~= (0xff00 | (row.controller_word & 0x30))))
+          or (gba_poll and (row.selector ~= 0x130 and row.selector ~= 0x131 or row.controller_word > 255))
+          or (snes_poll and (row.selector ~= 0x4016 or row.controller_word > 4095)) then
+        return nil, "bad_params", "invalid selector or controller word"
+      end
+    end
+  end
+  if selected.snes_controller_poll or selected[JOINT_POLL] or selected.snes_controller_poll_fence then
+    local joined = selected[JOINT_POLL] and selected.snes_cpu_dispatch and selected.snes_instruction_counter_fence
+      and #selected_order == joint_class_count
+    local standalone = selected.snes_controller_poll and #selected_order == 4
+    if not ((standalone or joined) and selected.snes_controller_poll_fence and selected.frame_completed) or (params.origin ~= "next_frame_boundary" and not (joined and params.poll_replay and (params.origin == "reset_release" or params.origin == "external_save_alignment"))) or warmup_frames ~= 0
+        or params.input_movie or params.start_on or params.stop_on or (params.event_filters and #params.event_filters > 0) then
+      return nil, "bad_params", "controller latch capture needs both poll and frame classes on a full next-frame interval"
+    end
+  end
+  local profile = M.poll and M.poll.profile
+  if profile and (selected[profile.joint] or selected[profile.fence]) then
+    if register_class ~= profile.cpu or not (selected[profile.joint] and selected[profile.fence] and selected[register_class]
+        and (selected[counter_fence_class] or sms_poll or nes_poll or gba_poll or gb_poll) and selected.frame_completed and #selected_order == joint_class_count)
+        or (params.origin ~= "next_frame_boundary" and not (sms_poll or nes_poll or gb_poll or gba_poll) and not (M.nes_cold_repeatable and params.origin=="launch_first_instruction")) or warmup_frames ~= 0 or params.input_movie or params.start_on
+        or params.stop_on or (params.event_filters and #params.event_filters > 0) then
+      return nil, "bad_params", "controller reads need their native read and CPU fences on a full native frame interval"
+    end
+  end
+  local selected_fence = selected[SMS_SAVE.fence] and SMS_SAVE.fence or selected[NES_SAVE.fence] and NES_SAVE.fence or selected[GB_SAVE.fence] and GB_SAVE.fence or selected[GBA_SAVE.fence] and GBA_SAVE.fence or selected[counter_fence_class] and counter_fence_class or fence_class
+  local selected_dispatch = register_class and selected[register_class] and register_class or dispatch_class
+  if selected[SMS_SAVE.fence] or selected[NES_SAVE.fence] or selected[GB_SAVE.fence] or selected[GBA_SAVE.fence] then
+    local save_cpu = (M.sms_save and selected[SMS_SAVE.fence] and selected.sms_z80_dispatch)
+      or (M.nes_save and selected[NES_SAVE.fence] and selected.nes_rp2a03_dispatch)
+      or (M.gb_save and selected[GB_SAVE.fence] and selected.gb_sm83_dispatch)
+      or (M.gba_save and selected[GBA_SAVE.fence] and selected.gba_arm7tdmi_dispatch)
+    local input = (#selected_order==4 and params.input_movie and not params.poll_replay)
+      or (#selected_order==6 and nes_poll and params.poll_replay and not params.input_movie)
+      or (#selected_order==7 and (sms_poll or gb_poll or gba_poll) and params.poll_replay and not params.input_movie)
+    if not (save_cpu and input and params.origin=="external_save_alignment" and selected.frame_completed
+        and selected.frame_boundary and warmup_frames==0 and not params.start_on and not params.stop_on
+        and not (params.event_filters and #params.event_filters>0)) then
+      return nil,"unsupported","external save requires a full restored CPU window with explicit input"
+    end
+  elseif selected[SPC_DISPATCH] or selected[SPC_FENCE] then
+    if not (selected[SPC_DISPATCH] and selected[SPC_FENCE]) or selected.snes_cpu_instruction or selected[dispatch_class]
+        or selected[fence_class] or selected[counter_fence_class]
+        or (params.origin ~= "reset_release" and params.origin ~= "next_frame_boundary")
+        or warmup_frames ~= 0 or params.start_on or params.stop_on then
+      return nil, "unsupported", "SPC recording requires its own dispatch and counter-fence pair over a complete frame window"
+    end
+    selected_dispatch, selected_fence = SPC_DISPATCH, SPC_FENCE
+  elseif selected[selected_dispatch] or selected[selected_fence] then
+    if (selected_dispatch ~= dispatch_class and selected[dispatch_class]) or not (selected[selected_dispatch] and selected[selected_fence]) or (selected[counter_fence_class] and selected[fence_class])
+        or (params.origin ~= "reset_release" and params.origin ~= "launch_first_instruction" and params.origin ~= "external_save_alignment" and not (params.origin == "next_frame_boundary" and selected[counter_fence_class])) or warmup_frames ~= 0
+        or params.start_on or params.stop_on then
+      return nil, "unsupported", "dispatch recording requires both classes and a full origin window"
+    end
+  end
   local event_filters, filter_error = validate_event_filters(params.event_filters, selected)
   if not event_filters then return nil, "bad_params", filter_error end
 
@@ -639,16 +1265,23 @@ function M.validate(params, expected_launch_id, start_frame, now_ms)
   local event_scopes, arming_error = validate_event_arming(
     params.event_arming, selected, selected_order, warmup_frames, start_on)
   if not event_scopes then return nil, "bad_params", arming_error end
-  local required_events = 0
+  local required_events = selected[selected_fence] and 2 or 0
+  if selected[GBA_IRQ.fence] then required_events = required_events + 2 * total_frames end
+  if selected.snes_controller_poll_fence or (profile and selected[profile.fence]) then required_events = required_events + 2 end
   for _, id in ipairs({ "frame_boundary", "frame_completed" }) do
     if selected[id] then
       required_events = required_events
         + (event_scopes[id] == "observation" and params.frames or total_frames)
     end
   end
-  local limits, kind, message = validate_limits(required_events, total_frames, params.limits)
+  local limits, kind, message = validate_limits(required_events, total_frames, params.limits, selected)
   if not limits then return nil, kind, message end
 
+  local obj_runs
+  if type(params.sink) == "table" then obj_runs = params.sink.obj_runs end
+  if obj_runs ~= nil and (obj_runs ~= Obj.format or not selected[Obj.class] or limits.max_line_bytes < 2048) then
+    return nil, "bad_params", "unsupported OBJ sink encoding or scope"
+  end
   local stop_on = params.stop_on
   if stop_on ~= nil then
     local contract = type(stop_on) == "table" and EVENT_CONTRACTS[stop_on.event_class] or nil
@@ -686,6 +1319,18 @@ function M.validate(params, expected_launch_id, start_frame, now_ms)
   end
   local movie, movie_error = read_movie(params.input_movie, total_frames)
   if movie_error then return nil, "bad_params", movie_error end
+  if params.origin == "external_save_alignment" then
+    local save = params.save_start
+    if type(save) ~= "table" or type(save.path) ~= "string" or save.path == "" or not digest(save.sha256)
+        or not integer(save.bytes) or save.bytes < 1 or save.bytes > MAX_STATE_BYTES
+        or not ((selected[SMS_SAVE.fence] and save.alignment_frames==0 and type(save.alignment)=="table" and type(save.alignment.saved_z80)=="table" and (movie or sms_poll and params.poll_replay)) or (selected[NES_SAVE.fence] and save.alignment_frames==0 and type(save.alignment)=="table" and save.alignment.cpu=="rp2a03" and (movie or nes_poll and params.poll_replay)) or (selected[GB_SAVE.fence] and save.alignment_frames==0 and type(save.alignment)=="table" and save.alignment.cpu=="sm83" and (movie or gb_poll and params.poll_replay)) or (selected[GBA_SAVE.fence] and save.alignment_frames==0 and type(save.alignment)=="table"
+          and save.alignment.cpu=="arm7tdmi" and (movie or gba_poll and params.poll_replay)) or (not dispatch_system and save.alignment_frames==1
+          and valid_save_alignment(save.alignment) and (movie or params.poll_replay) and selected.snes_cpu_dispatch and selected[selected_fence])) then
+      return nil, "bad_params", "external save alignment requires checked bytes, boundary, explicit input and fenced CPU events"
+    end
+  elseif params.save_start then
+    return nil, "bad_params", "save_start requires external_save_alignment"
+  end
   local initial_state = params.initial_state
   if params.origin == "state_load" then
     if type(initial_state) ~= "table" or type(initial_state.path) ~= "string"
@@ -713,6 +1358,9 @@ function M.validate(params, expected_launch_id, start_frame, now_ms)
     request_digest_sha256 = params.request_digest_sha256,
     limits = limits,
     selected = selected,
+    obj_runs = obj_runs,
+    dispatch_class = selected_dispatch,
+    fence_class = selected_fence,
     selected_order = selected_order,
     event_scopes = event_scopes,
     event_filters = event_filters,
@@ -764,8 +1412,30 @@ local function close_member_sink(state)
   return true
 end
 
+local function frame_profile(selected)
+  if selected[GBA_IRQ.fence] then return GBA_IRQ end
+  if NES_IRQ.selected(selected) then return NES_IRQ end
+  if selected[GB_IRQ.fence] or selected[GB_IRQ.source.fence] then return GB_IRQ end
+  if selected[SMS_CART.program.fence] then return SMS_CART.program end
+  if selected[SMS_CART.fence] then return SMS_CART end
+  if selected[NES_CART.program.fence] then return NES_CART.program end
+  if selected[NES_CART.fence] then return NES_CART end
+  local writer = RAM_WRITER.selected(selected)
+  if writer then return writer end
+  if selected[GB_WRAM.fence] then return GB_WRAM end
+  if LINEAGE.requested(selected) then return LINEAGE.selected(selected) end
+  if selected[WRAM.guarded.fence] then return WRAM.guarded end
+  if selected[WRAM.fence] then return WRAM end
+  if selected[JOINT.fence] then return JOINT end
+end
+
 local function mark_terminal(state, operation, execution, integrity, boundary, reason, status)
   state.active = false
+  local flushed, failure = Obj.flush(state)
+  if not flushed then
+    operation, execution, integrity, reason, status = "failed", "adapter_error", "unverifiable", failure, "failed"
+    state.stop_event = nil
+  end
   state.operation_outcome = operation
   state.execution_outcome = execution
   state.integrity = integrity
@@ -777,6 +1447,17 @@ local function mark_terminal(state, operation, execution, integrity, boundary, r
   state.completed_frames = math.max(0, state.actual_end - state.start_frame)
   state.reason = reason
   state.status = status or (operation == "completed" and "completed" or "failed")
+
+  if state.irq_start then (state.selected[GBA_IRQ.fence] and GBA_IRQ or NES_IRQ.selected(state.selected) or state.selected[GB_IRQ.source.fence] and GB_IRQ.source or GB_IRQ).interval(2); state.irq_start=nil end
+  if state.joint_start then frame_profile(state.selected).interval(2); state.joint_start=nil end
+  if state.gb_fetch_active then
+    local released = pcall(M.gb_fetch_interval, 2)
+    state.gb_fetch_active = false
+    if not released then
+      state.status, state.operation_outcome, state.execution_outcome = "failed", "failed", "adapter_error"
+      state.integrity, state.reason = "unverifiable", "native GB fetch interval cleanup failed"
+    end
+  end
 
   if state.hooks_owned and not state.hooks_released then
     local release_ok, released, release_error = pcall(state.release_hooks)
@@ -887,6 +1568,19 @@ local function validate_payload(contract, payload)
   if not contract.payload_fields then
     return type(payload) == "table" and next(payload) == nil
   end
+  if contract.payload_fields == OBJ_CONSUMPTION_FIELDS then
+    -- A dense frame contains ~100k flat, numeric reads. Verify the same
+    -- closed field set without allocating leaf paths for every callback.
+    if type(payload) ~= "table" then return nil end
+    local count = 0
+    for _ in next, payload do count = count + 1 end
+    if count ~= #OBJ_CONSUMPTION_FIELDS then return nil end
+    for _, field in ipairs(OBJ_CONSUMPTION_FIELDS) do
+      local value = rawget(payload, field.path)
+      if not integer(value) or value < field.min or value > field.max then return nil end
+    end
+    return true
+  end
   local actual = {}
   if not payload_leaf_paths(payload, "", actual) then return nil end
   local expected_count = 0
@@ -895,7 +1589,11 @@ local function validate_payload(contract, payload)
     if not actual[field.path] then return nil end
     actual[field.path] = nil
     local value = payload_value(payload, field.path)
-    if field.kind == "boolean" then
+    if field.kind == "bytes" then
+      if type(value) ~= "string" or #value % 2 ~= 0 or #value < field.min*2 or #value > field.max*2 or value:find("[^0-9a-f]") then return nil end
+    elseif field.kind == "sha256" then
+      if not digest(value) then return nil end
+    elseif field.kind == "boolean" then
       if type(value) ~= "boolean" then return nil end
     elseif not integer(value) or value < field.min or value > field.max then
       return nil
@@ -914,15 +1612,16 @@ local function matches_event_filter(terms, payload)
   return true
 end
 
-local function event_line(sequence, class, contract, frame, clock_domain, tick, payload)
-  local encoded, err = json_value(payload or {})
+local function event_line(sequence, class, contract, frame, clock_domain, tick, payload, packed)
+  local encoded, err
+  if packed then encoded = Obj.payload(payload) else encoded, err = json_value(payload or {}) end
   if not encoded then return nil, err end
   return string.format(
     '{"sequence":%d,"class":"%s","contract_sha256":"%s","clock":{"domain":"%s","tick":%d},"frame":%d,"payload":%s}\n',
     sequence, class, contract, clock_domain, tick, frame, encoded)
 end
 
-local function write_event(state, class, frame, tick, terminal_frame, payload)
+local function write_event(state, class, frame, tick, terminal_frame, payload, payload_checked)
   local contract = EVENT_CONTRACTS[class]
   if not contract or not state.selected[class] then
     return mark_terminal(state, "failed", "adapter_error", "unverifiable", terminal_frame,
@@ -932,7 +1631,7 @@ local function write_event(state, class, frame, tick, terminal_frame, payload)
   if scope_start ~= nil and frame < scope_start then return nil, nil end
   state.class_armed[class] = true
   payload = payload or {}
-  if not validate_payload(contract, payload) then
+  if not payload_checked and not validate_payload(contract, payload) then
     return mark_terminal(state, "failed", "adapter_error", "unverifiable", terminal_frame,
       "event_payload_contract_failed")
   end
@@ -947,8 +1646,15 @@ local function write_event(state, class, frame, tick, terminal_frame, payload)
       "frame_completed_gap_or_regression")
   end
 
-  local sequence = state.events
-  local line, encode_error = event_line(sequence, class, contract.digest, frame, contract.clock, tick, payload)
+  local packed = state.obj_runs and class == Obj.class
+  if state.obj_run and (not packed or not Obj.matches(state.obj_run, frame, tick, payload)) then
+    local flushed, failure = Obj.flush(state)
+    if not flushed then
+      return mark_terminal(state, "failed", "adapter_error", "unverifiable", terminal_frame, failure)
+    end
+  end
+  local sequence = state.events + (state.obj_run and #state.obj_run.rows or 0)
+  local line, encode_error = event_line(sequence, class, contract.digest, frame, contract.clock, tick, payload, packed)
   if not line then
     return mark_terminal(state, "failed", "adapter_error", "unverifiable", terminal_frame,
       "event_payload_encode_failed: " .. tostring(encode_error))
@@ -957,19 +1663,24 @@ local function write_event(state, class, frame, tick, terminal_frame, payload)
     return mark_terminal(state, "failed", "adapter_error", "unverifiable", terminal_frame,
       "event_line_limit_exceeded")
   end
-  if state.events + 1 > state.limits.max_events then
+  if sequence + 1 > state.limits.max_events then
     state.dropped = state.dropped + 1
     state.class_dropped[class] = (state.class_dropped[class] or 0) + 1
     return mark_terminal(state, "failed", "loss_detected", "lossy", terminal_frame,
       "event_limit_exceeded")
   end
-  if state.physical_bytes + #line > state.limits.max_bytes then
+  if state.physical_bytes + (state.obj_run and state.obj_run.bytes or 0) + #line > state.limits.max_bytes then
     state.dropped = state.dropped + 1
     state.class_dropped[class] = (state.class_dropped[class] or 0) + 1
     return mark_terminal(state, "failed", "loss_detected", "lossy", terminal_frame,
       "byte_limit_exceeded")
   end
 
+  if packed then
+    local pending = Obj.append(state, frame, tick, payload, #line)
+    return nil, { sequence=sequence, event_class=class, clock_domain=contract.clock, clock_tick=tick,
+      frame=frame, occurrence=(state.class_counts[class] or 0) + pending, contract_sha256=contract.digest }
+  end
   local ok, result, err, partial = pcall(state.sink.write, line)
   if not ok then
     return mark_terminal(state, "failed", "adapter_error", "unverifiable", terminal_frame,
@@ -1022,6 +1733,36 @@ local function terminal_stop_facts(facts)
   }
 end
 
+local function drain_polls(state, frame, boundary, final, dispatch_tick)
+  local capture = state.poll_capture
+  local joined = state.selected[M.poll.joint]
+  local function read()
+    if dispatch_tick and not M.poll.pending(capture) then return end
+    return M.poll.drain(capture, final, function(tick, payload, row)
+      if joined then
+        if dispatch_tick and tick > dispatch_tick then error("latch clock exceeds next CPU dispatch", 0) end
+        payload.next_cpu_ordinal = state.dispatch_base + (state.class_counts[state.dispatch_class] or 0)
+        if capture.debugger_generation and payload.next_cpu_ordinal ~= row.main_cpu_boundary_count then
+          error("poll CPU boundary count differs from recorded dispatch count", 0)
+        end
+      end
+      if state.selected[POLL_CONTEXT] then
+        local effect = write_event(state, POLL_CONTEXT, frame, tick, boundary, {
+          ordinal=row.sequence, epoch=row.clock_epoch, native_word=row.native_word, replay_mask=row.replay_mask,
+          debugger_generation=row.debugger_generation, main_cpu_boundary_count=row.main_cpu_boundary_count,
+        })
+        if effect then return effect end
+      end
+      return write_event(state, joined and M.poll.joint or M.poll.sample, frame, tick, boundary, payload)
+    end)
+  end
+  local ok, effect = pcall(read)
+  if not ok then
+    return mark_terminal(state, "failed", "adapter_error", "unverifiable", boundary, tostring(effect))
+  end
+  return effect
+end
+
 function M.semantic_event(state, class, frame, tick, payload)
   if not state or not state.active or not state.observation_armed
       or frame < state.start_frame or not state.selected[class] then return state, nil end
@@ -1029,6 +1770,24 @@ function M.semantic_event(state, class, frame, tick, payload)
   if not validate_payload(EVENT_CONTRACTS[class], payload) then
     return state, mark_terminal(state, "failed", "adapter_error", "unverifiable", frame,
       "event_payload_contract_failed")
+  end
+  if class == state.dispatch_class and (payload.epoch ~= state.dispatch_epoch
+      or payload.ordinal ~= (state.class_counts[class] or 0)) then
+    return state, mark_terminal(state, "failed", "adapter_error", "unverifiable", frame,
+      "native_dispatch_discontinuity")
+  end
+  if state.fence_class==SMS_SAVE.fence and class==state.dispatch_class then
+    state.sms_last_pc,state.sms_last_tick=payload.pc,tick
+  end
+  if state.nes_prg_base and class == state.dispatch_class then
+    if state.nes_pending_read then
+      return state,mark_terminal(state,"failed","adapter_error","unverifiable",frame,"NES dispatch overtook a pending opcode read")
+    end
+    state.nes_pending_read, state.nes_last_pc, state.nes_last_dispatch_tick = true, payload.pc, tick
+  end
+  if class == state.dispatch_class and M.poll and state.selected[M.poll.joint] then
+    local effect = drain_polls(state, frame, frame, false, tick)
+    if effect then return state, effect end
   end
   local matches = matches_event_filter(state.event_filters[class], payload)
   if matches == nil then
@@ -1040,7 +1799,7 @@ function M.semantic_event(state, class, frame, tick, payload)
     if class ~= state.start_on.event_class then return state, nil end
     if #state.initial_snapshots > 0 then
       local started = state.wall_ms()
-      local ok, captured, capture_error = pcall(state.capture_initial, state)
+      local ok, captured, capture_error = pcall(state.capture_initial, state, started + MAX_INITIAL_SNAPSHOT_CALLBACK_MS)
       local elapsed = state.wall_ms() - started
       if not ok or captured == nil or captured == false
           or elapsed < 0 or elapsed > MAX_INITIAL_SNAPSHOT_CALLBACK_MS then
@@ -1063,7 +1822,9 @@ function M.semantic_event(state, class, frame, tick, payload)
   elseif not state.observation_started then
     return state, nil
   end
-  local effect, facts = write_event(state, class, frame, tick, frame, payload)
+  -- semantic_event validates the whole payload before evaluating filters.
+  local effect, facts = write_event(state, class, frame, tick, frame, payload, true)
+  if not effect and not facts then return state, nil end -- class is not armed yet
   if not effect and state.start_on and not state.observation_start then
     -- Event occurrence is local stop-condition bookkeeping. The public observation anchor has a
     -- closed shape and identifies the exact stream record directly by sequence and clock.
@@ -1080,6 +1841,18 @@ function M.semantic_event(state, class, frame, tick, payload)
       and facts.occurrence == state.stop_on.occurrence then
     state.stop_event = terminal_stop_facts(facts)
     return state, mark_terminal(state, "completed", "event_stop", "complete", frame, nil)
+  end
+  -- Dense observation streams can occupy one guest frame beyond the host's idle timeout.
+  if not effect and state.wall_ms and (facts.sequence + 1) % 64 == 0 then
+    local now = state.wall_ms()
+    if now < state.started_ms or now - state.started_ms > state.limits.max_host_ms then
+      return state, mark_terminal(state, "aborted", "adapter_error", "unverifiable", frame,
+        "host_deadline_exceeded", "interrupted")
+    end
+    if now - state.last_progress_ms >= state.limits.progress_interval_ms then
+      state.last_progress_ms = now
+      return state, { kind = "working" }
+    end
   end
   return state, effect
 end
@@ -1122,9 +1895,100 @@ local function install_movie_input(state, index, boundary)
   return nil
 end
 
+-- LuaSocket reports the absolute last byte index, including on timeout. Keep one
+-- cursor for this buffer across retries so admitted bytes are never sent twice.
+function M.sink_writer(sock, operation_deadline_ms, now_ms)
+  return function(bytes, callback_deadline_ms)
+    local sent = 0
+    local now = now_ms()
+    local write_deadline = math.min(operation_deadline_ms, callback_deadline_ms or operation_deadline_ms, now + MAX_SINK_BUFFER_MS)
+    while sent < #bytes do
+      local remaining = write_deadline - now
+      if remaining <= 0 then return nil, "sink write deadline exceeded", sent end
+      sock:settimeout(remaining / 1000, "t")
+      local last, err, partial = sock:send(bytes, sent + 1)
+      sent = last or partial or sent
+      if err and err ~= "timeout" then return nil, err, sent end
+      if sent == #bytes then return sent end
+      now = now_ms()
+    end
+    return sent
+  end
+end
+
+local function joint_frame(state, frame, endpoint, closing)
+  local ok, effect = pcall(frame_profile(state.selected).frame,state,frame,endpoint,closing,write_event,mark_terminal)
+  if not ok then return mark_terminal(state,"failed","adapter_error","unverifiable",endpoint,tostring(effect)) end
+  return effect
+end
+
+local function cartridge_fetch_fence(state, frame, terminal_frame, closing)
+  if not closing then state.gb_fetch_active = true end
+  local ok, payload, clock = pcall(function()
+    local native = M.gb_fetch_interval(closing and 1 or 0, math.min(100000, state.limits.max_events))
+    local count, epoch, tick = state.read_dispatch_boundary(state.dispatch_class, state.origin, closing)
+    local n = native.opcodes + native.operands
+    assert(epoch == state.dispatch_epoch and native.epoch == epoch and n == (state.class_counts[GB_FETCH.class] or 0)
+      and #native.rows == n * 16, "native cartridge fetch count or epoch differs from delivered rows")
+    return {epoch=epoch,cpu_boundary_count=count,closing=closing,opcodes=native.opcodes,operands=native.operands,
+      native_fetch_sha256=require("emucap_front_auth").sha256_hex(native.rows)}, tick
+  end)
+  if not ok then return mark_terminal(state, "failed", "adapter_error", "unverifiable", terminal_frame, tostring(payload)) end
+  if closing then state.gb_fetch_active = false end
+  return write_event(state, GB_FETCH_FENCE, frame, clock, terminal_frame, payload)
+end
+
+local function dispatch_fence(state, frame, terminal_frame, closing)
+  local ok, count, epoch, clock = pcall(state.read_dispatch_boundary, state.dispatch_class, state.origin, closing)
+  if not ok or not integer(count) or not integer(epoch) or not integer(clock) then
+    return mark_terminal(state, "failed", "adapter_error", "unverifiable", terminal_frame,
+      "native_dispatch_boundary_unavailable")
+  end
+  if closing then
+    if epoch ~= state.dispatch_epoch or count - state.dispatch_base ~= (state.class_counts[state.dispatch_class] or 0) then
+      return mark_terminal(state, "failed", "adapter_error", "unverifiable", terminal_frame,
+        "native_dispatch_closing_count_mismatch")
+    end
+  else
+    -- At a controlled cold launch the core is already parked inside ProcessInstruction:
+    -- its independent counter includes dispatch #1, whose exec callback will fire on resume.
+    if state.origin == "external_save_alignment" then
+      -- The native pre-op callback that established alignment is counted already.
+      count = count - 1
+    elseif state.origin == "launch_first_instruction" then
+      if count ~= 1 or epoch ~= 1 then
+        return mark_terminal(state, "failed", "adapter_error", "unverifiable", terminal_frame, "launch_dispatch_missed")
+      end
+      count = 0
+    end
+    state.dispatch_base, state.dispatch_epoch = count, epoch
+  end
+  local payload = { ordinal = count - state.dispatch_base, epoch = epoch, closing = closing }
+  if state.fence_class == counter_fence_class or state.fence_class == SPC_FENCE then payload.native_count = count end
+  if state.fence_class==SMS_SAVE.fence then
+    payload.native_count=count
+    local ok,reason=pcall(SMS_SAVE.fence_fields,emu,state,payload,clock)
+    if not ok then return mark_terminal(state,"failed","adapter_error","unverifiable",terminal_frame,tostring(reason)) end
+  end
+  if state.fence_class==NES_SAVE.fence then
+    payload.native_count=count
+    local ok,reason=pcall(NES_SAVE.fence_fields,emu,state,payload,clock)
+    if not ok then return mark_terminal(state,"failed","adapter_error","unverifiable",terminal_frame,tostring(reason)) end
+  elseif state.fence_class==GB_SAVE.fence then
+    payload.native_count=count
+    local ok,reason=pcall(GB_SAVE.fence_fields,emu,state,payload,clock)
+    if not ok then return mark_terminal(state,"failed","adapter_error","unverifiable",terminal_frame,tostring(reason)) end
+  elseif state.fence_class==GBA_SAVE.fence then
+    payload.native_count=count
+    local success,reason=pcall(GBA_SAVE.fence_fields,emu,state.save_start,payload,clock)
+    if not success then return mark_terminal(state,"failed","adapter_error","unverifiable",terminal_frame,tostring(reason)) end
+  end
+  return write_event(state, state.fence_class, frame, clock, terminal_frame, payload)
+end
+
 function M.start(params, request_id, expected_launch_id, start_frame, now_ms, sink,
     decode_buttons, install_input, release_input, prepared, release_hooks,
-    member_sink, capture_initial, wall_ms)
+    member_sink, capture_initial, wall_ms, read_dispatch_boundary)
   local kind, message
   if not prepared then
     prepared, kind, message = M.prepare(
@@ -1148,6 +2012,9 @@ function M.start(params, request_id, expected_launch_id, start_frame, now_ms, si
 
   local state = {
     active = true,
+    gb_image = validated.gb_image,
+    nes_prg_base = validated.nes_image and validated.nes_image.base,
+    save_start = params.save_start,
     request_id = request_id,
     capture_id = validated.capture_id,
     launch_id = validated.launch_id,
@@ -1175,6 +2042,7 @@ function M.start(params, request_id, expected_launch_id, start_frame, now_ms, si
     first_sequence_gap = nil,
     limits = validated.limits,
     selected = validated.selected,
+    obj_runs = validated.obj_runs,
     selected_order = validated.selected_order,
     event_filters = validated.event_filters,
     class_armed = {},
@@ -1209,6 +2077,9 @@ function M.start(params, request_id, expected_launch_id, start_frame, now_ms, si
     member_sink_close_error = nil,
     capture_initial = capture_initial,
     wall_ms = wall_ms,
+    read_dispatch_boundary = read_dispatch_boundary,
+    dispatch_class = validated.dispatch_class, fence_class = validated.fence_class,
+    origin = params.origin,
   }
   for _, id in ipairs(state.selected_order) do
     local scope = validated.event_scopes[id]
@@ -1218,6 +2089,26 @@ function M.start(params, request_id, expected_launch_id, start_frame, now_ms, si
   local effect = install_movie_input(state, 1, start_frame)
   if effect then return state, effect end
   effect = select(1, write_event(state, "frame_boundary", start_frame, start_frame, start_frame))
+  if not effect and state.selected[state.fence_class] then
+    effect = dispatch_fence(state, start_frame, start_frame, false)
+  end
+  if not effect and frame_profile(state.selected) then effect = joint_frame(state,start_frame,start_frame,false) end
+  if not effect and state.selected[GB_FETCH_FENCE] then
+    effect = cartridge_fetch_fence(state, start_frame, start_frame, false)
+  end
+  if not effect and (state.selected.snes_controller_poll or state.selected[JOINT_POLL] or (M.poll and state.selected[M.poll.joint])) then
+    local ok, capture = pcall(M.poll.open, params.poll_replay, prepared.prior_poll_epoch, prepared.prior_poll_sequence)
+    if not ok then
+      return state, mark_terminal(state, "failed", "adapter_error", "unverifiable", start_frame, tostring(capture))
+    end
+    state.poll_capture = capture
+    if capture.plan then
+      state.input_owned = true
+      state.release_input = function() M.poll.release(); return true end
+    end
+    effect = write_event(state, M.poll.fence, start_frame, capture.tick, start_frame,
+      M.poll.fence_payload(capture, false))
+  end
   if not effect then
     effect = { kind = validated.warmup_frames == 0 and "arm_observation" or "working" }
   end
@@ -1253,6 +2144,29 @@ function M.tick(state, boundary, now_ms)
       "end_boundary_missed_or_regressed")
   end
 
+  if state.poll_capture then
+    local capture = state.poll_capture
+    local final = boundary == state.maximum_end
+    local result = drain_polls(state, boundary - 1, boundary, final)
+    if result then return state, result end
+    if final then
+      local effect = write_event(state, M.poll.fence, boundary - 1, capture.tick, boundary,
+        M.poll.fence_payload(capture, true))
+      if effect then return state, effect end
+    end
+  end
+  if frame_profile(state.selected) then
+    local effect = joint_frame(state,boundary-1,boundary,true)
+    if effect then return state,effect end
+  end
+  if boundary == state.maximum_end and state.selected[GB_FETCH_FENCE] then
+    local effect = cartridge_fetch_fence(state, boundary - 1, boundary, true)
+    if effect then return state, effect end
+  end
+  if boundary == state.maximum_end and state.selected[state.fence_class] then
+    local effect = dispatch_fence(state, boundary - 1, boundary, true)
+    if effect then return state, effect end
+  end
   local completion
   if state.selected.frame_completed then
     local effect
@@ -1267,7 +2181,8 @@ function M.tick(state, boundary, now_ms)
     state.observation_completed_records = (state.observation_completed_records or 0) + 1
     completion.occurrence = state.observation_completed_records
   end
-  if state.stop_on and completion and boundary > state.start_frame
+  if state.stop_on and state.stop_on.event_class == "frame_completed" and completion
+      and boundary > state.start_frame
       and completion.occurrence == state.stop_on.occurrence then
     state.stop_event = terminal_stop_facts(completion)
     return state, mark_terminal(state, "completed", "event_stop", "complete", boundary, nil)
@@ -1284,6 +2199,10 @@ function M.tick(state, boundary, now_ms)
   if effect then return state, effect end
   effect = select(1, write_event(state, "frame_boundary", boundary, boundary, boundary))
   if effect then return state, effect end
+  if frame_profile(state.selected) then
+    effect = joint_frame(state,boundary,boundary,false)
+    if effect then return state,effect end
+  end
   if boundary == state.start_frame and not state.observation_armed then
     return state, { kind = "arm_observation" }
   end

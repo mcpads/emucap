@@ -9,6 +9,7 @@
 #include <mednafen/movie.h>  // MDFNMOV_IsPlaying(reset-origin capability gate)
 #include <mednafen/netplay.h>  // MDFNnetplay(reset is remote-commanded, not immediate)
 #include "netplay.h"            // MDFNDnetplay(driver netplay owns frame pacing)
+#include <mednafen/general.h>  // MDFN_MakeFName(battery file path)
 #include <mednafen/state.h>  // MDFNSS_SaveSM / MDFNSS_LoadSM
 #include <mednafen/MemoryStream.h>
 #include <mednafen/FileStream.h>
@@ -29,6 +30,7 @@
 #include "emucap_rx.h"
 #include "emucap_control_wire.h"
 #include "emucap_native_control.h"
+#include "emucap_md_clock.h"
 #include "emucap_control_owner.h"
 #include "emucap_owned_advance.h"
 #include <climits>
@@ -37,9 +39,16 @@
 #include "emucap_ngp.h"
 #include "emucap_pacing.h"
 #include "emucap_pcfx.h"
+#include "emucap_saturn_clock.h"
+#include "emucap_saturn_shared.h"
+#include "emucap_saturn_sound.h"
+#include "emucap_saturn_sound_writer.h"
 #include "emucap_psx.h"
 #include "emucap_recording.h"
 #include "emucap_pattern.h"
+
+void MDCart_SaveNV(void);
+uint32 emucap_md_nv_size(void);
 #include "emucap_native_failure.h"
 
 extern "C" int emucap_ngp_disasm_safe(unsigned address, unsigned length);
@@ -71,13 +80,14 @@ extern "C" int emucap_ngp_disasm_safe(unsigned address, unsigned length);
 #include <atomic>
 #include <chrono>
 #include <stdexcept>
+#include <sstream>
 #include <memory>
 
 #ifdef _WIN32
 #include <winsock2.h>   // Windows 소켓(MinGW) — POSIX sys/socket.h 대체
 #include <ws2tcpip.h>   // inet_pton
 #include <windows.h>    // Sleep, GetTempPathA
-#include <direct.h>     // _mkdir
+#include <filesystem>   // UTF-8 dump directories and native Windows separators
 #include <process.h>    // getpid/_getpid
 #include <io.h>         // unlink/_unlink
 #else
@@ -107,7 +117,6 @@ static inline bool emucap_sock_wouldblock() { int e = ::WSAGetLastError(); retur
 static inline bool emucap_sock_eintr() { return ::WSAGetLastError() == WSAEINTR; }
 static inline void emucap_set_rcvtimeo_ms(int s, int ms) { DWORD t = (DWORD)ms; ::setsockopt((SOCKET)s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&t, sizeof(t)); }
 static inline void emucap_set_sndtimeo_ms(int s, int ms) { DWORD t = (DWORD)ms; ::setsockopt((SOCKET)s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&t, sizeof(t)); }
-static inline int  emucap_mkdir(const char* p) { return ::_mkdir(p); }
 static inline std::string emucap_temp_file(const std::string& name) {
   char dir[MAX_PATH]; DWORD n = ::GetTempPathA(MAX_PATH, dir);
   std::string d = (n > 0 && n < MAX_PATH) ? std::string(dir, n) : std::string(".\\");
@@ -136,6 +145,7 @@ static inline std::string emucap_temp_file(const std::string& name) {
 #include <string>
 #include <vector>
 
+#include <mednafen/hash/sha256.h>
 using namespace Mednafen;
 
 // 상류 accessor(ss/vdp2.cpp): 파일-스코프 static RawRegs 섀도를 읽는 전역 accessor.
@@ -168,7 +178,10 @@ void serve_socket_once();
 void cancel_recording_for_disconnect();
 const char* system_shortname();
 bool is_ss();
+bool is_pcfx();
 bool is_md();
+bool is_pce();
+bool is_psx();
 bool lookup_button_bit(const std::string& name, uint16_t& bit);
 uint16_t supported_button_bits();
 struct BP { long id; int type; uint32 a1, a2; uint32 public_a1, public_a2;
@@ -193,6 +206,7 @@ struct BPHit {
   std::string snapshot_error;
   bool has_source_addr = false;
   uint32 source_addr = 0;
+  std::string processor_observation;
   std::string registers;  // 히트 순간 CPU 레지스터 {name:value}(exec BP 한정 — pc만으론 D0 등 못 봄)
 };
 std::vector<BP> g_bps;
@@ -394,7 +408,7 @@ bool observation_method(const std::string& method) {
       "hello", "status", "get_rom_info", "read_memory", "read_memory_batch", "find_pattern",
       "dump_memory", "get_state", "get_video_state", "resolve_tile", "screenshot", "save_state",
       "list_breakpoints", "poll_events", "disassemble", "get_trace", "call_stack",
-      "execution_speed"};
+      "execution_speed", "read_input_polls"};
   for (const char* name : names) {
     if (method == name) return true;
   }
@@ -826,6 +840,13 @@ bool restore_repeatable_initial_state(std::string& error) {
   }
 }
 
+unsigned psx_direct_ports() {
+  return unsigned(MDFN_IEN_PSX::emucap_psx_direct_pad(0)) |
+         (unsigned(MDFN_IEN_PSX::emucap_psx_direct_pad(1)) << 1);
+}
+
+#include "emucap_md_save.inl"
+
 enum RecordingJsonObjectState {
   RECORDING_JSON_OBJECT_ABSENT,
   RECORDING_JSON_OBJECT_VALID,
@@ -1028,7 +1049,8 @@ std::string recording_result_json(
       "\",\"reason\":" + reason + numbers + "\"stop_event\":" +
       recording_stop_event_json(result) +
       ",\"final_execution_state\":\"" +
-      result.final_execution_state + "\",\"cleanup\":{\"hooks\":\"not_acquired\","
+      result.final_execution_state + "\",\"cleanup\":{\"hooks\":\"" +
+      (result.instruction_hook_released ? "released" : "not_acquired") + "\","
       "\"transient_input\":\"" +
       (result.input_acquired
            ? (result.input_released ? "released" : "unverifiable")
@@ -1059,7 +1081,8 @@ std::string recording_last_json() {
       "\",\"integrity\":\"" + result.integrity +
       "\",\"final_execution_state\":\"" +
       result.final_execution_state + numbers +
-      "\"cleanup\":{\"hooks\":\"not_acquired\",\"transient_input\":\"" +
+      "\"cleanup\":{\"hooks\":\"" +
+      (result.instruction_hook_released ? "released" : "not_acquired") + "\",\"transient_input\":\"" +
       (result.input_acquired
            ? (result.input_released ? "released" : "unverifiable")
            : "not_acquired") +
@@ -1081,7 +1104,59 @@ void finish_recording(bool reply) {
   if (!g_recording) return;
   const long request_id = g_recording->request_id();
   const std::string capture_id = g_recording->capture_id();
-  const EmucapRecordingResult result = g_recording->result(monotonic_millis());
+  EmucapRecordingResult result = g_recording->result(monotonic_millis());
+  if (g_recording->trace()) {
+    if (g_recording->trace() == &EMUCAP_SATURN_JOINT_TRACE) {
+      MDFN_IEN_SS::emucap_scu_observe_words(nullptr);
+      MDFN_IEN_SS::emucap_ss_set_shared_observer(nullptr);
+      MDFN_IEN_SS::emucap_ss_set_observer(nullptr);
+      MDFN_IEN_SS::emucap_ss_set_slave_observer(nullptr);
+    } else if (g_recording->trace() == &EMUCAP_MD_JOINT_TRACE) {
+      emucap_md_set_instruction_observer(nullptr);
+      emucap_md_z80_set_observer(nullptr);
+    } else if (g_recording->trace() == &EMUCAP_MD_TRACE || g_recording->trace() == &EMUCAP_MD_SAVE_TRACE || g_recording->trace() == &EMUCAP_MD_FETCH_TRACE || g_recording->trace() == &EMUCAP_MD_STREAM_TRACE) {
+      emucap_md_set_instruction_observer(nullptr);
+      emucap_md_trace_stream(false);
+      emucap_md_trace_fetches(false);
+    }
+    else if (g_recording->trace() == &EMUCAP_NGP_Z80_TRACE) MDFN_IEN_NGP::emucap_ngp_z80_set_observer(nullptr);
+    else if (g_recording->trace() == &EMUCAP_MD_Z80_TRACE) emucap_md_z80_set_observer(nullptr);
+    else if (emucap_psx_cpu_profile(g_recording->trace())) {
+      emucap_psx_set_observer(nullptr);
+      emucap_psx_set_transition_observer(nullptr);
+    }
+    else if (emucap_pcfx_dispatch_trace(g_recording->trace())) { MDFN_IEN_PCFX::emucap_pcfx_set_observer(nullptr); MDFN_IEN_PCFX::emucap_pcfx_set_pad_hook(nullptr); }
+    else if (g_recording->trace() == &EMUCAP_SATURN_SOUND_TRACE) MDFN_IEN_SS::emucap_ss_sound_observe(nullptr);
+    else if (g_recording->trace() == &EMUCAP_SATURN_SLAVE_TRACE) MDFN_IEN_SS::emucap_ss_set_slave_observer(nullptr);
+    else if (emucap_ss_master_trace(g_recording->trace())) MDFN_IEN_SS::emucap_ss_set_observer(nullptr);
+    else if (emucap_ngp_cpu_profile(g_recording->trace())) {
+      TLCS900H::emucap_ngp_set_observer(nullptr);
+      TLCS900H::emucap_ngp_set_program_observer(nullptr);
+      TLCS900H::emucap_ngp_set_input_observer(nullptr);
+    }
+    else if (g_recording->trace() == &EMUCAP_WS_TRACE || emucap_ws_fetch_profile(g_recording->trace())) MDFN_IEN_WSWAN::emucap_ws_set_observer(nullptr);
+    else if (g_recording->trace() == &EMUCAP_PCE_PAD_TRACE) emucap_pce_pad_set_observer(nullptr);
+    else emucap_pce_set_observer(nullptr);
+    result.instruction_hook_released = true;
+  }
+  if (g_recording->trace() == &EMUCAP_WS_TRACE) MDFN_IEN_WSWAN::emucap_ws_dma_set_observer(nullptr);
+  if (is_md()) { emucap_md_pad_set_observer(nullptr, nullptr); emucap_md_set_bus_observer(nullptr); emucap_md_set_fm_observer(nullptr); }
+  if (is_pce()) {
+    emucap_pce_set_irq_observer(nullptr);
+    emucap_pce_set_rti_observer(nullptr);
+    emucap_pce_port_set_observer(nullptr, nullptr);
+  }
+  if (is_md()) emucap_md_set_service_observer(nullptr);
+  if (g_recording->direct_pad_replay()) {
+    result.input_acquired = true;
+    result.input_released = true;
+  }
+  md_continuation.held = is_md() && g_recording->permits_md_continuation() && result.integrity == "complete";
+  if (md_continuation.held) {
+    md_continuation.epoch = g_native_control.Generation();
+    md_continuation.frame = g_frame;
+    md_continuation.position = emucap_md_trace_position();
+  }
   remember_recording_result(capture_id, result);
   if (result.final_execution_state == "frozen") g_frozen = true;
   g_recording.reset();
@@ -1113,10 +1188,202 @@ bool recording_u64(
   return false;
 }
 
+const EmucapTraceContracts* recording_trace_contracts() {
+  EmucapSnapshot::Identity graph{};
+  if (is_pcfx() && pcfx_cue_graph(graph) && MDFN_IEN_PCFX::emucap_pcfx_inserted_bios())
+    return MDFN_IEN_PCFX::emucap_pcfx_direct_pad0() ? &EMUCAP_PCFX_PAD_PROFILE : &EMUCAP_PCFX_OPTICAL_PROFILE;
+  if (is_ss() && saturn_cue_graph()) return MDFN_IEN_SS::emucap_ss_direct_digital_pad0() ? &EMUCAP_SATURN_PAD_PROFILE : &EMUCAP_SATURN_OPTICAL_PROFILE;
+  if (is_psx() && MDFN_IEN_PSX::emucap_psx_direct_pad(0))
+    return MDFN_IEN_PSX::emucap_psx_executable_digest() ? &EMUCAP_PSX_EXE_PROFILE : &EMUCAP_PSX_DIRECT_PROFILE;
+  if (is_md() && recording_repeatable_conditions() && emucap_md_pad_position().direct)
+    return &EMUCAP_MD_DIRECT_PROFILE;
+  if (!strcmp(system_shortname(), "wswan") && MDFN_IEN_WSWAN::emucap_ws_has_cartridge())
+    return &EMUCAP_WS_CARD_PROFILE;
+  if (!strcmp(system_shortname(), "pce")) {
+    const bool direct = emucap_pce_pad_position().valid;
+    if (MDFN_IEN_PCE::PCE_HuCardIrqAvailable())
+      return direct ? &EMUCAP_PCE_CARD_DIRECT_PROFILE : &EMUCAP_PCE_CARD_PROFILE;
+    return direct ? &EMUCAP_PCE_DIRECT_PROFILE : &EMUCAP_PCE_TRACE;
+  }
+  for (const auto* trace : {&EMUCAP_MD_TRACE, &EMUCAP_PSX_TRACE, &EMUCAP_PCE_TRACE, &EMUCAP_WS_TRACE, &EMUCAP_NGP_TRACE, &EMUCAP_PCFX_TRACE, &EMUCAP_SATURN_TRACE})
+    if (!strcmp(system_shortname(), trace->system)) return trace;
+  return nullptr;
+}
+
+// A dense guest frame can outlast the control channel's silence deadline.
+// Heartbeats after an opcode write report only the frames actually completed.
+template<typename Op>
+void record_dispatch(const Op& op,
+                     void (EmucapRecording::*record)(const Op&, std::uint64_t, std::uint64_t)) {
+  const auto now = monotonic_millis();
+  ((*g_recording).*record)(op, g_native_control.Generation(), now);
+  if (g_recording->progress_due(now)) {
+    if (!g_tx.empty() && flush_tx_once() == TX_ERROR) return;
+    if (g_recording && g_tx.empty()) reply_ok(g_recording->request_id(), g_recording->progress_json());
+  }
+}
+
+void record_saturn_sound(std::uint64_t ordinal, const MDFN_IEN_SS::SaturnSoundInstruction& row) {
+  EmucapMdInstruction op{};
+  op.position = {ordinal, row.tick, MDFN_IEN_SS::emucap_ss_sound_history().valid};
+  op.pc = row.pc;
+  op.opcode = row.opcode;
+  op.sr = row.sr;
+  op.usp = row.usp;
+  op.ssp = row.ssp;
+  std::copy(row.d, row.d + 8, op.d);
+  std::copy(row.a, row.a + 8, op.a);
+  record_dispatch(op, &EmucapRecording::md_instruction);
+}
+
+void record_saturn_instruction(const MDFN_IEN_SS::EmucapSaturnInstruction& op) {
+  record_dispatch(op, &EmucapRecording::saturn_instruction);
+}
+
+void record_saturn_master_joint(const MDFN_IEN_SS::EmucapSaturnInstruction& op) {
+  g_recording->saturn_lane = 0;
+  record_saturn_instruction(op);
+}
+void record_saturn_slave_joint(const MDFN_IEN_SS::EmucapSaturnInstruction& op) {
+  g_recording->saturn_lane = 1;
+  record_saturn_instruction(op);
+}
+void record_saturn_scu(const MDFN_IEN_SS::ScuWordService& row) {
+  record_dispatch(row, &EmucapRecording::saturn_scu);
+}
+void record_saturn_shared(const MDFN_IEN_SS::SaturnSharedRow& row) {
+  record_dispatch(row, &EmucapRecording::saturn_bus);
+}
+
+void record_pcfx_instruction(const EmucapPcfxInstruction& op) {
+  record_dispatch(op, &EmucapRecording::pcfx_instruction);
+}
+
+void record_ngp_instruction(const TLCS900H::EmucapNgpInstruction& op) {
+  record_dispatch(op, &EmucapRecording::ngp_instruction);
+}
+
+void record_ngp_input(const TLCS900H::EmucapNgpInputEvent& e) {
+  record_dispatch(e, &EmucapRecording::ngp_input);
+}
+
+void record_ws_instruction(const MDFN_IEN_WSWAN::EmucapWsInstruction& op) {
+  record_dispatch(op, &EmucapRecording::ws_instruction);
+}
+
+void record_pce_pad(const EmucapPcePadRead& op) { record_dispatch(op, &EmucapRecording::pce_pad_read); }
+
+void record_pce_instruction(const EmucapPceInstruction& op) {
+  record_dispatch(op, &EmucapRecording::pce_instruction);
+}
+
+void record_psx_transition(const EmucapPsxTransitionEvent& event) { record_dispatch(event, &EmucapRecording::psx_transition); }
+void record_psx_instruction(const EmucapPsxInstruction& instruction) {
+  record_dispatch(instruction, &EmucapRecording::psx_instruction);
+}
+
+void record_sound_z80_instruction(const EmucapMdZ80Instruction& instruction) {
+  record_dispatch(instruction, &EmucapRecording::sound_z80_instruction);
+}
+
+void record_pce_rti(const EmucapPceRtiEvent& e) { record_dispatch(e, &EmucapRecording::pce_rti); }
+void record_pce_irq(const EmucapPceIrqEvent& e) { record_dispatch(e, &EmucapRecording::pce_irq); }
+void record_md_service(const EmucapMdServiceEvent& e) { record_dispatch(e, &EmucapRecording::md_service); }
+void record_pce_controller(const EmucapPceControllerRead& op) { record_dispatch(op, &EmucapRecording::pce_controller_read); }
+uint8 supply_pce_controller(uint8 selector, uint8 word) { return g_recording->direct_pad_supply(selector, word); }
+void record_ws_dma(const MDFN_IEN_WSWAN::EmucapWsDmaRow& r) { record_dispatch(r, &EmucapRecording::ws_dma_access); }
+void record_md_fm(const EmucapMdFmWrite& e) { record_dispatch(e, &EmucapRecording::md_fm_access); }
+void record_md_bus(const EmucapMdBusEvent& e) { record_dispatch(e, &EmucapRecording::md_bus_access); }
+void record_md_pad(const EmucapMdPadTransaction& t) { record_dispatch(t, &EmucapRecording::md_pad_transaction); }
+uint16 supply_md_pad(uint16 selector, uint16 native_word) {
+  return g_recording->direct_pad_supply(selector, native_word);
+}
+void record_md_instruction(const EmucapMdInstruction& instruction) {
+  record_dispatch(instruction, &EmucapRecording::md_instruction);
+}
+
+void record_joint_main(const EmucapMdInstruction& op) {
+  const EmucapMdJointInstruction observation{emucap_md_scheduler_position(), &op, nullptr};
+  record_dispatch(observation, &EmucapRecording::md_joint_instruction);
+}
+
+void record_joint_sound(const EmucapMdZ80Instruction& op) {
+  const EmucapMdJointInstruction observation{emucap_md_scheduler_position(), nullptr, &op};
+  record_dispatch(observation, &EmucapRecording::md_joint_instruction);
+}
+
+EmucapRecordingEffect tick_recording(std::uint64_t now_ms) {
+  if (g_recording->trace() == &EMUCAP_MD_JOINT_TRACE) {
+    const auto joint = emucap_md_scheduler_position();
+    const auto position = emucap_trace_position(joint.frontier);
+    return g_recording->tick(g_frame, now_ms, &position, g_native_control.Generation(),
+                             nullptr, nullptr, nullptr, &joint);
+  }
+  if (!g_recording->trace()) return g_recording->tick(g_frame, now_ms);
+  if (g_recording->trace() == &EMUCAP_SATURN_JOINT_TRACE) {
+    const auto pos = MDFN_IEN_SS::emucap_ss_joint_position();
+    return g_recording->tick(g_frame, now_ms, &pos, g_native_control.Generation());
+  }
+  if (g_recording->trace() == &EMUCAP_SATURN_SOUND_TRACE) {
+    const auto& sound = MDFN_IEN_SS::emucap_ss_sound_history();
+    const auto tick = MDFN_IEN_SS::emucap_ss_sound_tick();
+    const EmucapTracePosition pos{sound.next, tick, sound.valid};
+    return g_recording->tick(g_frame, now_ms, &pos, g_native_control.Generation());
+  }
+  if (g_recording->trace() == &EMUCAP_SATURN_SLAVE_TRACE) {
+    const auto slave = MDFN_IEN_SS::emucap_ss_slave_status();
+    return g_recording->tick(g_frame, now_ms, &slave.position, g_native_control.Generation(), nullptr, nullptr, &slave);
+  }
+  if (g_recording->trace() == &EMUCAP_MD_FETCH_TRACE || g_recording->trace() == &EMUCAP_MD_STREAM_TRACE) {
+    const auto position = emucap_trace_position(emucap_md_trace_position());
+    const auto fetch = emucap_md_fetch_fence();
+    return g_recording->tick(g_frame, now_ms, &position, g_native_control.Generation(),
+                             nullptr, nullptr, nullptr, nullptr, &fetch);
+  }
+  if (g_recording->trace() == &EMUCAP_PCE_PROGRAM_TRACE || g_recording->trace() == &EMUCAP_PCE_FETCH_TRACE || emucap_ws_fetch_profile(g_recording->trace())) {
+    const bool ws = emucap_ws_fetch_profile(g_recording->trace());
+    const auto position = ws ? MDFN_IEN_WSWAN::emucap_ws_position() : emucap_pce_position();
+    const auto fetch = ws ? MDFN_IEN_WSWAN::emucap_ws_fetch_fence() : emucap_pce_fetch_fence();
+    return g_recording->tick(g_frame, now_ms, &position, g_native_control.Generation(),
+                             nullptr, nullptr, nullptr, nullptr, &fetch);
+  }
+  if (g_recording->trace() == &EMUCAP_NGP_Z80_TRACE) {
+    const auto sound = MDFN_IEN_NGP::emucap_ngp_z80_status();
+    return g_recording->tick(g_frame, now_ms, &sound.position, g_native_control.Generation(), nullptr, &sound);
+  }
+  if (g_recording->trace() == &EMUCAP_MD_Z80_TRACE) {
+    const auto z80 = emucap_md_z80_status();
+    const auto position = emucap_trace_position(z80.position);
+    return g_recording->tick(g_frame, now_ms, &position, g_native_control.Generation(), &z80);
+  }
+  EmucapTracePosition position;
+  if (g_recording->trace() == &EMUCAP_MD_TRACE || g_recording->trace() == &EMUCAP_MD_SAVE_TRACE) position = emucap_trace_position(emucap_md_trace_position());
+  else if (emucap_psx_cpu_profile(g_recording->trace())) position = emucap_psx_position();
+  else if (emucap_pcfx_dispatch_trace(g_recording->trace())) position = MDFN_IEN_PCFX::emucap_pcfx_position();
+  else if (emucap_ss_master_trace(g_recording->trace())) position = MDFN_IEN_SS::emucap_ss_master_position();
+  else if (emucap_ngp_cpu_profile(g_recording->trace())) position = TLCS900H::emucap_ngp_position();
+  else if (g_recording->trace() == &EMUCAP_WS_TRACE) position = MDFN_IEN_WSWAN::emucap_ws_position();
+  else if (g_recording->trace() == &EMUCAP_PCE_PAD_TRACE) position = emucap_pce_pad_position();
+  else position = emucap_pce_position();
+  return g_recording->tick(g_frame, now_ms, &position, g_native_control.Generation());
+}
+
+EmucapPsxSerialCounters recording_psx_serial_counts();
+EmucapSsPadPosition recording_ss_pad_position();
+uint64 ws_latch_count();
+bool ws_interactive_plan_active();
+bool ngp_pad_plan_active();
+std::pair<uint64,std::string> ngp_port_position();
+bool psx_pad_plan_active();
+bool ss_pad_plan_active();
+
 void handle_record_window(long id, const std::string& line) {
   if (!recording_identity_available()) {
     reply_err(id, "unsupported", "record_window requires an identity-complete maintained build");
     return;
+  }
+  if (psx_pad_plan_active() || ss_pad_plan_active()) {
+    reply_err(id, "busy", "finish or clear interactive PSX pad replay before recording"); return;
   }
   if (recording_conflict()) {
     reply_err(id, "busy", "a temporal operation, input override, or persistent debug hook is active");
@@ -1139,18 +1406,267 @@ void handle_record_window(long id, const std::string& line) {
   const char* repeatability_conditions = recording_repeatable_conditions();
   const bool repeatable = repeatability_conditions != nullptr;
   request.reset_release = origin == "reset_release";
+  const auto* runtime_trace = recording_trace_contracts();
+  const bool pce_save = reset_available && runtime_trace == &EMUCAP_PCE_CARD_DIRECT_PROFILE;
+  const bool ngp_save = reset_available && runtime_trace == &EMUCAP_NGP_TRACE;
+  const bool ws_save = reset_available && runtime_trace == &EMUCAP_WS_CARD_PROFILE;
+  const bool psx_save = reset_available && runtime_trace == &EMUCAP_PSX_EXE_PROFILE;
+  const bool psx_direct = runtime_trace == &EMUCAP_PSX_DIRECT_PROFILE || runtime_trace == &EMUCAP_PSX_EXE_PROFILE;
+  const bool fx_pad = runtime_trace == &EMUCAP_PCFX_PAD_PROFILE;
+  const bool fx_save = fx_pad || runtime_trace == &EMUCAP_PCFX_OPTICAL_PROFILE;
+  const bool ss_pad = runtime_trace == &EMUCAP_SATURN_PAD_PROFILE;
+  const bool ss_save = ss_pad || runtime_trace == &EMUCAP_SATURN_OPTICAL_PROFILE;
+  const bool from_save = origin == "external_save_alignment" && (fx_save || ss_save || repeatable || pce_save || ws_save || ngp_save || psx_save);
+  const auto* save_trace = fx_save ? &EMUCAP_PCFX_SAVE_TRACE : ss_save ? &EMUCAP_SATURN_SAVE_TRACE : psx_save ? &EMUCAP_PSX_SAVE_TRACE : ngp_save ? &EMUCAP_NGP_SAVE_TRACE : ws_save ? &EMUCAP_WS_SAVE_TRACE : pce_save ? &EMUCAP_PCE_SAVE_TRACE : &EMUCAP_MD_SAVE_TRACE;
+  const auto* available = from_save ? save_trace : fx_save ? &EMUCAP_PCFX_TRACE : ss_save ? &EMUCAP_SATURN_TRACE : psx_direct ? &EMUCAP_PSX_TRACE :
+      (runtime_trace == &EMUCAP_MD_DIRECT_PROFILE ? &EMUCAP_MD_TRACE : runtime_trace);
+  std::string class_line = line;
+  try {
+    auto params = EmucapControl::Json::parse(line).at("params");
+    auto classes = params.at("event_classes");
+    const bool pce = reset_available && (runtime_trace == &EMUCAP_PCE_DIRECT_PROFILE || runtime_trace == &EMUCAP_PCE_CARD_DIRECT_PROFILE);
+    const bool psx_pad = reset_available && psx_direct;
+    unsigned md_service_classes = 0;
+    const auto& pad = ngp_save ? EMUCAP_NGP_PORT_TRACE : fx_pad ? EMUCAP_PCFX_PAD_TRACE : ss_pad ? EMUCAP_SATURN_PAD_TRACE : psx_pad ? EMUCAP_PSX_PAD_TRACE : ws_save ? EMUCAP_WS_KEYPAD_TRACE : pce ? EMUCAP_PCE_CONTROLLER_TRACE : EMUCAP_MD_PAD_TRACE;
+    EmucapControl::Json ordinary = EmucapControl::Json::array();
+    unsigned saturn_bus_classes = 0, scu_classes = 0;
+    unsigned ws_dma_classes = 0;
+    unsigned ngp_classes = 0, md_bus_classes = 0, md_fm_classes = 0;
+    unsigned found = 0, irq_classes = 0, rti_classes = 0, psx_classes = 0;
+    for (const auto& c : classes) {
+      const auto class_id = c.at("id");
+      const auto& dma = EMUCAP_WS_DMA_TRACE;
+      if (class_id == dma.opcode || class_id == dma.fence) {
+        const unsigned bit = class_id == dma.opcode ? 1 : 2;
+        if (c.size()!=2 || (ws_dma_classes & bit) || c.at("contract_sha256")!=(bit==1?dma.opcode_hash:dma.fence_hash))
+          throw std::runtime_error("invalid WonderSwan sound DMA class");
+        ws_dma_classes |= bit; continue;
+      }
+      const auto& scu = EMUCAP_SATURN_SCU_TRACE;
+      if (class_id == scu.opcode || class_id == scu.fence) {
+        const unsigned bit = class_id == scu.opcode ? 1 : 2;
+        if (c.size() != 2 || (scu_classes & bit) || c.at("contract_sha256") != (bit == 1 ? scu.opcode_hash : scu.fence_hash))
+          throw std::runtime_error("invalid Saturn SCU DMA class");
+        scu_classes |= bit;
+        continue;
+      }
+      const auto& md_service = EMUCAP_MD_SERVICE_TRACE;
+      const bool md_rte = class_id == EMUCAP_MD_RTE_CLASS;
+      if (class_id == md_service.opcode || class_id == md_service.fence || md_rte) {
+        const unsigned bit = md_rte ? 4 : class_id == md_service.opcode ? 1 : 2;
+        if (c.size() != 2 || (md_service_classes & bit) || c.at("contract_sha256") !=
+            (md_rte ? EMUCAP_MD_RTE_CONTRACT : bit == 1 ? md_service.opcode_hash : md_service.fence_hash))
+          throw std::runtime_error("invalid MD interrupt service class identity");
+        md_service_classes |= bit;
+        continue;
+      }
+      const auto& saturn_bus = EMUCAP_SATURN_BUS_TRACE;
+      if (class_id == saturn_bus.opcode || class_id == saturn_bus.fence) {
+        const unsigned bit = class_id == saturn_bus.opcode ? 1 : 2;
+        if (c.size() != 2 || (saturn_bus_classes & bit) || c.at("contract_sha256") !=
+            (bit == 1 ? saturn_bus.opcode_hash : saturn_bus.fence_hash))
+          throw std::runtime_error("invalid Saturn shared RAM class");
+        saturn_bus_classes |= bit;
+        continue;
+      }
+      const bool fm = class_id == EMUCAP_MD_FM_TRACE.opcode || class_id == EMUCAP_MD_FM_TRACE.fence;
+      const auto& bus = fm ? EMUCAP_MD_FM_TRACE : EMUCAP_MD_BUS_TRACE;
+      auto& side_classes = fm ? md_fm_classes : md_bus_classes;
+      if (class_id == bus.opcode || class_id == bus.fence) {
+        const unsigned bit = class_id == bus.opcode ? 1 : 2;
+        if (c.size() != 2 || (side_classes & bit) || c.at("contract_sha256") !=
+            (bit == 1 ? bus.opcode_hash : bus.fence_hash))
+          throw std::runtime_error("invalid MD bus control class");
+        side_classes |= bit;
+        continue;
+      }
+      const auto& ngp_input = EMUCAP_NGP_INPUT_TRACE;
+      if (class_id == ngp_input.opcode || class_id == ngp_input.fence) {
+        const unsigned bit = class_id == ngp_input.opcode ? 1 : 2;
+        if (c.size() != 2 || (ngp_classes & bit) || c.at("contract_sha256") !=
+            (bit == 1 ? ngp_input.opcode_hash : ngp_input.fence_hash))
+          throw std::runtime_error("invalid NGP input class identity");
+        ngp_classes |= bit;
+        continue;
+      }
+      const bool is_psx_class = class_id == EMUCAP_PSX_COP0_TRACE.opcode || class_id == EMUCAP_PSX_COP0_TRACE.fence;
+      const bool is_rti = class_id == EMUCAP_PCE_RTI_TRACE.opcode || class_id == EMUCAP_PCE_RTI_TRACE.fence;
+      const auto& irq = is_psx_class ? EMUCAP_PSX_COP0_TRACE : is_rti ? EMUCAP_PCE_RTI_TRACE : EMUCAP_PCE_IRQ_TRACE;
+      if (class_id == irq.opcode || class_id == irq.fence) {
+        auto& matched = is_psx_class ? psx_classes : is_rti ? rti_classes : irq_classes;
+        const unsigned bit = class_id == irq.opcode ? 1 : 2;
+        if (c.size() != 2 || (matched & bit) || c.at("contract_sha256") != (bit == 1 ? irq.opcode_hash : irq.fence_hash))
+          throw std::runtime_error("invalid processor transition class identity");
+        matched |= bit;
+        continue;
+      }
+      if (class_id != pad.opcode && class_id != pad.fence) { ordinary.push_back(c); continue; }
+      const unsigned bit = class_id == pad.opcode ? 1 : 2;
+      if (c.size() != 2 || (found & bit) || c.at("contract_sha256") != (bit == 1 ? pad.opcode_hash : pad.fence_hash))
+        throw std::runtime_error("invalid direct pad class identity");
+      found |= bit;
+    }
+    if (ngp_save && ngp_pad_plan_active()) throw std::runtime_error("finish or clear interactive NGP pad replay before recording");
+    const auto plan = params.find("poll_replay");
+    if (ws_dma_classes) {
+      if (ws_dma_classes != 3 || classes.size()!=6 || ordinary.size()!=4 || runtime_trace!=&EMUCAP_WS_CARD_PROFILE ||
+          (origin!="next_frame_boundary" && origin!="reset_release") || (plan!=params.end() && !plan->is_null()))
+        throw std::runtime_error("WonderSwan sound DMA requires complete direct cartridge V30MZ window");
+      request.ws_dma = true;
+      params["event_classes"] = ordinary;
+      class_line = params.dump();
+    }
+    if (scu_classes && (scu_classes != 3 || saturn_bus_classes != 3))
+      throw std::runtime_error("SCU DMA requires both shared work RAM classes");
+    request.saturn_scu = scu_classes == 3;
+    if (saturn_bus_classes) {
+      if (saturn_bus_classes != 3 || classes.size() != (request.saturn_scu ? 8 : 6) || ordinary.size() != 4 || !is_ss() ||
+          origin != "next_frame_boundary" || (plan != params.end() && !plan->is_null()))
+        throw std::runtime_error("Saturn shared RAM requires both CPU lanes and native field fences");
+      request.saturn_shared = true;
+      params["event_classes"] = ordinary;
+      class_line = params.dump();
+    }
+    if (md_service_classes) {
+      if (md_service_classes != 7 || md_bus_classes || ngp_classes || found || irq_classes || rti_classes || psx_classes ||
+          ordinary.size() != 4 || !is_md() || (plan != params.end() && !plan->is_null()) ||
+          (origin != "reset_release" && origin != "next_frame_boundary"))
+        throw std::runtime_error("MD interrupt service recording requires the 68000 interval, both service classes and their fence");
+      request.md_service_history = emucap_md_irq_history;
+      params["event_classes"] = ordinary;
+      class_line = params.dump();
+    }
+    if (md_bus_classes || md_fm_classes) {
+      if ((md_bus_classes && md_fm_classes) || (md_bus_classes | md_fm_classes) != 3 || ngp_classes || found || irq_classes || rti_classes || psx_classes ||
+          ordinary.size() != 4 || !is_md() || origin != "next_frame_boundary" ||
+          (plan != params.end() && !plan->is_null()))
+        throw std::runtime_error("MD bus control requires the two-CPU scheduler interval");
+      if (md_fm_classes) request.md_fm = true;
+      else request.md_bus = emucap_md_bus_fence;
+      params["event_classes"] = ordinary;
+      class_line = params.dump();
+    }
+    if (ngp_classes) {
+      if (ngp_classes != 3 || found || irq_classes || rti_classes || psx_classes || ordinary.size() != 4 ||
+          runtime_trace != &EMUCAP_NGP_TRACE || (plan != params.end() && !plan->is_null()))
+        throw std::runtime_error("NGP input observation requires the TLCS900H and input fences");
+      request.ngp_input_fence = TLCS900H::emucap_ngp_input_fence;
+      params["event_classes"] = ordinary;
+      class_line = params.dump();
+    }
+    if (psx_classes) {
+      if (psx_classes != 3 || irq_classes || rti_classes || found || ordinary.size() != 4 ||
+          (runtime_trace != &EMUCAP_PSX_TRACE && !psx_pad) || (plan != params.end() && !plan->is_null()) ||
+          (origin != "next_frame_boundary" && origin != "reset_release"))
+        throw std::runtime_error("PSX COP0 requires its CPU and transition fences");
+      request.psx_transition_position = [] {
+        auto p = emucap_psx_position();
+        const auto& h = emucap_psx_transitions();
+        p.valid = p.valid && h.valid;
+        p.ordinal = h.count;
+        return p;
+      };
+      params["event_classes"] = ordinary;
+      class_line = params.dump();
+    }
+    if (rti_classes && (rti_classes != 3 || irq_classes != 3))
+      throw std::runtime_error("PCE RTI recording requires both return classes and the complete IRQ interval");
+    if (rti_classes) {
+      request.pce_rti_position = [] {
+        auto p = emucap_pce_position();
+        const auto& h = emucap_pce_rti_history();
+        p.valid = p.valid && h.valid && MDFN_IEN_PCE::PCE_HuCardIrqAvailable();
+        p.ordinal = h.completed;
+        return p;
+      };
+    }
+    if (irq_classes) {
+      if (irq_classes != 3 || found || ordinary.size() != 4 || (plan != params.end() && !plan->is_null()) ||
+          (runtime_trace != &EMUCAP_PCE_CARD_PROFILE && runtime_trace != &EMUCAP_PCE_CARD_DIRECT_PROFILE) ||
+          (origin != "reset_release" && origin != "next_frame_boundary"))
+        throw std::runtime_error("PCE IRQ recording requires the HuCard CPU interval and native counter fences");
+      request.pce_irq_position = [] {
+        auto p = emucap_pce_position();
+        const auto& h = emucap_pce_irq_history();
+        p.valid = p.valid && h.valid && MDFN_IEN_PCE::PCE_HuCardIrqAvailable();
+        p.ordinal = h.accepted;
+        return p;
+      };
+      params["event_classes"] = ordinary;
+      class_line = params.dump();
+    }
+    if (found || (plan != params.end() && !plan->is_null())) {
+      if (found != 3 || ordinary.size() != 4 ||
+          (!ngp_save && !fx_pad && !ss_pad && !psx_pad && !ws_save && !pce && (runtime_trace != &EMUCAP_MD_DIRECT_PROFILE || request.reset_release)))
+        throw std::runtime_error("direct pad requires its CPU and both native fences at the advertised origin");
+      if (ngp_save) {
+        if (ngp_classes || (origin != "next_frame_boundary" && !from_save)) throw std::runtime_error("NGP direct port requires an ordinary or saved TLCS interval");
+        request.ngp_port_position=ngp_port_position;
+      } else if (fx_pad) {
+        request.pcfx_pad_position = MDFN_IEN_PCFX::emucap_pcfx_pad_state;
+      } else if (ss_pad) {
+        request.ss_pad_position=recording_ss_pad_position;
+      } else if (psx_pad) {
+        request.psx_pad_counts = recording_psx_serial_counts;
+      } else if (ws_save) {
+        if (ws_interactive_plan_active()) throw std::runtime_error("finish or clear interactive keypad replay first");
+        request.ws_latch_count = ws_latch_count;
+      } else if (pce) {
+        request.pce_pad = true;
+        request.pce_port_position = emucap_pce_port_position;
+      } else {
+        request.md_pad = true;
+        request.pad_position = emucap_md_pad_position;
+      }
+      params["event_classes"] = ordinary;
+      class_line = params.dump();
+      if (plan != params.end() && !plan->is_null()) {
+        const auto& entries = plan->at("entries");
+        if (plan->size() != 2 || plan->at("format") != (ngp_save ? "ngp_controller_port_replay_v1" : fx_pad ? "pcfx_pad0_transfer_replay_v1" : ss_pad ? "saturn_intback_pad0_replay_v1" : psx_pad ? "psx_direct_pad_replay_v1" : ws_save ? "wswan_keypad_latch_replay_v1" : pce ? "pce_port0_poll_replay_v1" : "md_port0_poll_replay_v1") ||
+            !entries.is_array() || entries.size() > 1024) throw std::runtime_error("invalid direct pad replay");
+        request.direct_pad_replay = true;
+        for (const auto& entry : entries) {
+          const auto& s = entry.at("selector"); const auto& v = entry.at("controller_word");
+          if (entry.size() != 2 || !s.is_number_unsigned() || (ngp_save ? s != 0xb0 : fx_pad ? s != 0 : ss_pad ? s > 3 : psx_pad ? s != 0x42 : ws_save ? s > 15 : pce ? s > 3 : (s > 11 && s != 16 && s != 17)) ||
+              !v.is_number_unsigned() || v > (ngp_save ? 127 : ss_pad ? 15 : psx_pad ? 65535 : ws_save || pce ? 255 : 4095) || (psx_pad && (v.get<unsigned>() & 6) != 6)) throw std::runtime_error("invalid direct pad replay word");
+          if (ss_pad && ((s==3 && (v.get<unsigned>()&7)!=4) || (s==1 && (!(v.get<unsigned>()&3) || !(v.get<unsigned>()&12)))))
+            throw std::runtime_error("Saturn replay changes a fixed ID line");
+          if (ws_save) {
+            const unsigned selector = s.get<unsigned>();
+            const unsigned mask = MDFN_IEN_WSWAN::emucap_ws_latch_mask(selector);
+            if ((v.get<unsigned>() & ~mask) != (selector << 4)) throw std::runtime_error("invalid fixed keypad response bits");
+          }
+          request.poll_plan.emplace_back(s.get<uint16>(), v.get<uint16>());
+        }
+      }
+    }
+  } catch (const std::exception& e) { reply_err(id, "bad_params", e.what()); return; }
   const char* expected_launch_id = getenv("EMUCAP_LAUNCH_ID");
   bool include_frame_completed = false;
   if (!recording_safe_id(request.capture_id)
       || !expected_launch_id || request.launch_id != expected_launch_id
       || !recording_hex_digest(request.request_digest_sha256)
       || capability_revision != emucap_recording_capability_revision(
-          reset_available, repeatable)
-      || (origin != "next_frame_boundary" && !request.reset_release)
+          reset_available, repeatable, recording_trace_contracts())
+      || (origin != "next_frame_boundary" && !request.reset_release && !from_save)
       || (request.reset_release && !reset_available)
-      || !emucap_recording_exact_event_classes(line, include_frame_completed)) {
+      || !emucap_recording_exact_event_classes(class_line, include_frame_completed, &request.trace, available)) {
     reply_err(id, "bad_params", "recording identity, origin, or event contract is invalid");
     return;
+  }
+  if ((request.trace == &EMUCAP_SATURN_JOINT_TRACE) != request.saturn_shared ||
+      (request.saturn_shared && (!include_frame_completed || !MDFN_IEN_SS::emucap_ss_between_frames()))) {
+    reply_err(id, "bad_params", "Saturn joint capture requires a native field park and neutral input");
+    return;
+  }
+  if (request.trace == &EMUCAP_MD_JOINT_TRACE && request.reset_release) {
+    reply_err(id, "bad_params", "joint MD trace requires a parked frame boundary"); return;
+  }
+  if (from_save && fx_save && (request.trace != &EMUCAP_PCFX_SAVE_TRACE || !include_frame_completed)) {
+    reply_err(id,"bad_params","PC-FX save requires its complete V810 instruction profile"); return;
+  }
+  if (from_save && ss_save && (request.trace != &EMUCAP_SATURN_SAVE_TRACE || !include_frame_completed)) {
+    reply_err(id, "bad_params", "Saturn save requires its complete master SH-2 profile"); return;
   }
   request.include_frame_completed = include_frame_completed;
   if (!recording_u64(id, line, "frames", request.frames)
@@ -1161,12 +1677,25 @@ void handle_record_window(long id, const std::string& line) {
       || !recording_u64(id, line, "max_host_ms", request.limits.max_host_ms)
       || !recording_u64(
           id, line, "progress_interval_ms", request.limits.progress_interval_ms)) return;
+  if (request.trace == &EMUCAP_PCFX_BLOCK_TRACE &&
+      (from_save || request.frames > 16 || request.pcfx_pad_position || !include_frame_completed)) {
+    reply_err(id, "bad_params", "V810 blocks require a CPU-only reset or next-frame interval of at most 16 frames");
+    return;
+  }
+  if (request.trace == &EMUCAP_NGP_PROGRAM_TRACE) {
+    if ((origin != "reset_release" && origin != "next_frame_boundary") || request.ngp_input_fence || request.ngp_port_position) {
+      reply_err(id, "bad_params", "invalid NGP decoder read interval"); return;
+    }
+    request.ngp_program_position = TLCS900H::emucap_ngp_program_fence;
+  }
+  if (request.trace == &EMUCAP_PCFX_PROGRAM_TRACE) request.pcfx_program_position = MDFN_IEN_PCFX::emucap_pcfx_program_fence;
+  const auto* budget_trace = request.saturn_shared ? &EMUCAP_SATURN_TRACE : psx_save && request.trace ? runtime_trace : request.trace;
   if (request.frames < 1 || request.frames > 300
       || request.limits.max_frames != request.frames
       || request.limits.max_events < request.frames * (include_frame_completed ? 2 : 1)
-      || request.limits.max_events > 100000
+      || request.limits.max_events > emucap_recording_event_bound(ss_pad ? runtime_trace : budget_trace)
       || request.limits.max_bytes < request.limits.max_line_bytes
-      || request.limits.max_bytes > 64ULL * 1024 * 1024
+      || request.limits.max_bytes > emucap_recording_byte_bound(budget_trace)
       || request.limits.max_line_bytes < 1
       || request.limits.max_line_bytes > 64ULL * 1024
       || request.limits.max_host_ms < 1 || request.limits.max_host_ms > 30000
@@ -1185,22 +1714,136 @@ void handle_record_window(long id, const std::string& line) {
     reply_err(id, "bad_params", request_error.c_str());
     return;
   }
-  if (repeatable && (!request.reset_release || !input_movie_present)) {
+  if (request.trace == &EMUCAP_NGP_PROGRAM_TRACE && (input_movie_present || request.stop_on_frame_completed)) {
+    reply_err(id, "bad_params", "NGP decoder reads require a complete neutral interval"); return;
+  }
+  request.save_continuation = repeatable && origin == "next_frame_boundary" && md_continuation_matches()
+      && (request.trace == &EMUCAP_MD_TRACE || request.trace == &EMUCAP_MD_FETCH_TRACE || request.trace == &EMUCAP_MD_STREAM_TRACE) && include_frame_completed && !request.stop_on_frame_completed;
+  if (request.trace == &EMUCAP_SATURN_SOUND_TRACE &&
+      (!is_ss() || origin != "next_frame_boundary" || !include_frame_completed || input_movie_present ||
+       request.stop_on_frame_completed || !MDFN_IEN_SS::emucap_ss_between_frames())) {
+    reply_err(id, "bad_params", "sound 68000 requires a complete neutral native field interval"); return;
+  }
+  if (request.saturn_shared && input_movie_present) { reply_err(id, "bad_params", "Saturn shared RAM requires neutral input"); return; }
+  if (from_save && (fx_save || ss_save) && input_movie_present) { reply_err(id, "bad_params", "optical saved interval requires neutral input"); return; }
+  if ((from_save && ngp_save && !request.ngp_port_position && (!request.ngp_input_fence || !input_movie_present)) ||
+      (request.ngp_port_position && (!emucap_ngp_cpu_profile(request.trace) || input_movie_present || !include_frame_completed || request.stop_on_frame_completed)) ||
+      (request.ngp_input_fence && (!emucap_ngp_cpu_profile(request.trace) || !include_frame_completed || request.stop_on_frame_completed))) {
+    reply_err(id, "bad_params", "NGP input requires a complete TLCS900H frame interval"); return;
+  }
+  if (request.ws_dma && (request.trace != &EMUCAP_WS_TRACE || input_movie_present ||
+      !include_frame_completed || request.stop_on_frame_completed)) {
+    reply_err(id, "bad_params", "WonderSwan DMA requires the full unfiltered V30MZ window"); return;
+  }
+  if ((request.md_bus || request.md_fm) && (request.trace != &EMUCAP_MD_JOINT_TRACE || input_movie_present ||
+                         !include_frame_completed || request.stop_on_frame_completed)) {
+    reply_err(id, "bad_params", "MD bus control requires the complete two-CPU interval"); return;
+  }
+  if (request.pcfx_pad_position && (request.reset_release || request.trace != (from_save ? &EMUCAP_PCFX_SAVE_TRACE : &EMUCAP_PCFX_TRACE) || input_movie_present || request.stop_on_frame_completed || !include_frame_completed)) {
+    reply_err(id, "bad_params", "PC-FX pad capture requires a complete direct-pad V810 field"); return;
+  }
+  if(request.ss_pad_position && (request.trace != (from_save ? &EMUCAP_SATURN_SAVE_TRACE : &EMUCAP_SATURN_TRACE) || input_movie_present || request.stop_on_frame_completed || !include_frame_completed)) {
+    reply_err(id,"bad_params","Saturn INTBACK requires an exact master SH-2 field"); return;
+  }
+  if (request.psx_pad_counts && (!emucap_psx_cpu_profile(request.trace) || !include_frame_completed ||
+      request.stop_on_frame_completed || (input_movie_present && request.direct_pad_replay))) {
+    reply_err(id, "bad_params", "PSX serial capture requires the complete CPU and pad interval"); return;
+  }
+  if (request.psx_transition_position && (request.trace != &EMUCAP_PSX_TRACE || !include_frame_completed ||
+      input_movie_present || request.stop_on_frame_completed)) {
+    reply_err(id, "bad_params", "PSX COP0 recording requires its complete neutral CPU interval");
+    return;
+  }
+  if (request.md_service_history && (request.trace != &EMUCAP_MD_TRACE || !include_frame_completed ||
+      request.stop_on_frame_completed)) {
+    reply_err(id, "bad_params", "MD interrupt service recording requires its complete 68000 interval");
+    return;
+  }
+  if (request.pce_irq_position && (request.trace != &EMUCAP_PCE_TRACE || !include_frame_completed ||
+      input_movie_present || request.stop_on_frame_completed)) {
+    reply_err(id, "bad_params", "PCE IRQ recording requires its complete HuCard CPU profile without an input movie or stop condition");
+    return;
+  }
+  if ((from_save && ws_save && !request.ws_latch_count) ||
+      (request.ws_latch_count && (request.trace != (from_save ? save_trace : &EMUCAP_WS_FETCH_TRACE) ||
+       !include_frame_completed || request.stop_on_frame_completed || (input_movie_present && request.direct_pad_replay)))) {
+    reply_err(id, "bad_params", "WonderSwan keypad requires the complete cartridge instruction interval");
+    return;
+  }
+  if ((request.pce_pad && (request.trace != (from_save ? save_trace : &EMUCAP_PCE_TRACE) || !include_frame_completed ||
+                           request.stop_on_frame_completed || (request.direct_pad_replay && input_movie_present))) ||
+      (request.md_pad && (request.trace != (from_save ? &EMUCAP_MD_SAVE_TRACE : &EMUCAP_MD_TRACE) ||
+                            !include_frame_completed || request.stop_on_frame_completed ||
+                            (request.direct_pad_replay == input_movie_present))) ||
+      (from_save && ((psx_save && !request.psx_pad_counts) || (pce_save && !request.pce_pad) || request.trace != save_trace || !include_frame_completed || request.stop_on_frame_completed))
+      || (repeatable && ((!request.reset_release && !from_save && !request.save_continuation) || (!input_movie_present && !request.direct_pad_replay)))) {
     reply_err(
         id, "bad_params",
-        "the repeatable Mega Drive profile requires reset_release and an explicit input movie");
+        "repeatable MD recording requires a dense movie at reset, verified external save or an immediately adjacent verified interval");
     return;
   }
   const std::string endpoint = json_str(line, "endpoint");
   const std::string token = json_str(line, "token");
   std::string sink_error;
   std::unique_ptr<EmucapRecordingSink> sink = emucap_open_recording_sink(
-      endpoint, token, request.capture_id, sink_error);
+      endpoint, token, request.capture_id, request.limits.max_host_ms, sink_error);
   if (!sink) {
     reply_err(id, "sink_unavailable", sink_error.c_str());
     return;
   }
-  if (repeatable && !restore_repeatable_initial_state(request_error)) {
+  if (from_save) {
+    try {
+      const auto params = EmucapControl::Json::parse(line).at("params");
+      const auto& start = params.at("save_start");
+      const auto expected = start.at("alignment");
+      if (start.at("alignment_frames") != 0 || !start.at("bytes").is_number_unsigned() ||
+          start.at("bytes").get<uint64>() > 64ULL * 1024 * 1024 || start.at("sha256") != expected.at("save_sha256") ||
+          expected.at("cpu") != (fx_save ? "v810" : ss_save ? "sh2_master" : psx_save ? "r3000a" : ngp_save ? "tlcs900h" : ws_save ? "v30mz" : pce_save ? "huc6280" : "m68000")) {
+        reply_err(id, "bad_params", "invalid native external save declaration"); return;
+      }
+      if (ngp_save) {
+        for (const char* key : {"pad", "input_ram"}) {
+          if (!expected.at(key).is_number_unsigned() || expected.at(key) > 255)
+            throw std::runtime_error("invalid NGP input byte in save declaration");
+        }
+        request.ngp_first_pad = expected.at("pad").get<uint8>();
+        request.ngp_first_input_ram = expected.at("input_ram").get<uint8>();
+        if (!request.ngp_port_position && (request.input_masks.empty() || request.input_masks.front() != request.ngp_first_pad))
+          throw std::runtime_error("first NGP movie row differs from declared pad");
+      }
+      bool history = false;
+      if (!restore_state_transaction(id, start.at("path").get<std::string>(), history, &start)) return;
+      const auto opening = fx_save ? MDFN_IEN_PCFX::emucap_pcfx_position() : ss_save ? MDFN_IEN_SS::emucap_ss_master_position() : psx_save ? emucap_psx_position() : ngp_save ? TLCS900H::emucap_ngp_position() : ws_save ? MDFN_IEN_WSWAN::emucap_ws_position() :
+          pce_save ? emucap_pce_position() : emucap_trace_position(emucap_md_trace_position());
+      if (!history || !opening.valid || opening.ordinal || restored_frame_save.epoch != g_native_control.Generation()) {
+        reply_err(id, "bad_state", "missing restored native instruction boundary"); return;
+      }
+      const auto source = restored_frame_save;
+      request.save_sha256 = source.sha; request.content_sha256 = source.cartridge;
+      request.content_md5 = source.md5; request.save_bytes = source.bytes;
+      request.ngp_partial_frame = ngp_save && source.origin.phase == EmucapSnapshot::BoundaryOrigin::Phase::Cpu;
+      if (fx_save) request.content_sha256 = expected.at("media_graph_sha256").get<std::string>();
+      if (fx_save || ss_save) request.ss_bios_sha256 = expected.at("bios_sha256").get<std::string>();
+      if (psx_save) {
+        request.psx_bios_sha256 = expected.at("bios_sha256").get<std::string>();
+        request.psx_preceding_transitions = expected.at("preceding_transitions").get<uint64>();
+      }
+      if (fx_save || ss_save || psx_save || ws_save || ngp_save) request.matches_first_after_load = [expected, source] {
+        return source.epoch == g_native_control.Generation() && restored_first_dispatch.is_object() &&
+            restored_first_dispatch.at("epoch") == source.epoch && restored_first_dispatch.at("ordinal") == 0 &&
+            restored_first_dispatch.at("alignment") == expected;
+      };
+      else if (pce_save) request.matches_pce_save = [expected, source, opening](const EmucapPceInstruction& op) {
+        return opening.valid && !op.position.ordinal && op.position.tick == opening.tick &&
+            source.epoch == g_native_control.Generation() && pce_alignment(source, op) == expected;
+      };
+      else request.matches_save_boundary = [expected, source](const EmucapMdInstruction& op) {
+        return !op.position.ordinal && source.epoch == g_native_control.Generation() && md_alignment(source, op) == expected;
+      };
+    } catch (const std::exception& error) { reply_err(id, "bad_params", error.what()); return; }
+  }
+  md_continuation.held = false;
+  if (repeatable && request.reset_release && !restore_repeatable_initial_state(request_error)) {
     g_frozen = true;
     reply_err(id, "initial_state_unavailable", request_error.c_str());
     return;
@@ -1209,7 +1852,50 @@ void handle_record_window(long id, const std::string& line) {
   if (request.reset_release) MDFNI_Reset();
   g_recording.reset(new EmucapRecording(
       request, g_frame, started_ms, std::move(sink), recording_input_handler));
-  const EmucapRecordingEffect initial = g_recording->tick(g_frame, started_ms);
+  if (request.trace == &EMUCAP_MD_JOINT_TRACE) {
+    emucap_md_set_instruction_observer(record_joint_main);
+    emucap_md_z80_set_observer(record_joint_sound);
+  } else if (request.trace == &EMUCAP_MD_TRACE || request.trace == &EMUCAP_MD_SAVE_TRACE || request.trace == &EMUCAP_MD_FETCH_TRACE || request.trace == &EMUCAP_MD_STREAM_TRACE) {
+    emucap_md_trace_stream(request.trace == &EMUCAP_MD_STREAM_TRACE);
+    emucap_md_trace_fetches(request.trace == &EMUCAP_MD_FETCH_TRACE || request.trace == &EMUCAP_MD_STREAM_TRACE);
+    emucap_md_set_instruction_observer(record_md_instruction);
+  }
+  else if (request.trace == &EMUCAP_NGP_Z80_TRACE) MDFN_IEN_NGP::emucap_ngp_z80_set_observer(record_sound_z80_instruction);
+  else if (request.trace == &EMUCAP_MD_Z80_TRACE) emucap_md_z80_set_observer(record_sound_z80_instruction);
+  if (emucap_pcfx_dispatch_trace(request.trace)) MDFN_IEN_PCFX::emucap_pcfx_set_observer(record_pcfx_instruction, request.trace == &EMUCAP_PCFX_PROGRAM_TRACE);
+  if (request.pcfx_pad_position)
+    MDFN_IEN_PCFX::emucap_pcfx_set_pad_hook([](const EmucapTracePosition& cpu, const EmucapPcfxPadState& state,
+                                               unsigned width, std::uint32_t address, std::uint32_t word, std::uint16_t value) {
+      return g_recording->pcfx_pad_event(cpu, state, width, address, word, value, g_native_control.Generation());
+    });
+  if (request.saturn_shared) {
+    MDFN_IEN_SS::emucap_ss_set_observer(record_saturn_master_joint);
+    MDFN_IEN_SS::emucap_ss_set_slave_observer(record_saturn_slave_joint);
+    MDFN_IEN_SS::emucap_ss_set_shared_observer(record_saturn_shared);
+    if(request.saturn_scu) MDFN_IEN_SS::emucap_scu_observe_words(record_saturn_scu);
+  }
+  if (request.trace == &EMUCAP_SATURN_SOUND_TRACE) MDFN_IEN_SS::emucap_ss_sound_observe(record_saturn_sound);
+  if (request.trace == &EMUCAP_SATURN_SLAVE_TRACE) MDFN_IEN_SS::emucap_ss_set_slave_observer(record_saturn_instruction);
+  if (emucap_ss_master_trace(request.trace)) MDFN_IEN_SS::emucap_ss_set_observer(record_saturn_instruction);
+  if (request.trace == &EMUCAP_NGP_PROGRAM_TRACE) TLCS900H::emucap_ngp_set_program_observer(record_ngp_instruction);
+  else if (emucap_ngp_cpu_profile(request.trace)) TLCS900H::emucap_ngp_set_observer(record_ngp_instruction);
+  if (request.ngp_input_fence) TLCS900H::emucap_ngp_set_input_observer(record_ngp_input);
+  if (request.trace == &EMUCAP_WS_TRACE || emucap_ws_fetch_profile(request.trace))
+    MDFN_IEN_WSWAN::emucap_ws_set_observer(record_ws_instruction, emucap_ws_fetch_profile(request.trace), request.trace == &EMUCAP_WS_STREAM_TRACE);
+  if (request.trace == &EMUCAP_PCE_PAD_TRACE) emucap_pce_pad_set_observer(record_pce_pad);
+  if (request.trace == &EMUCAP_PCE_TRACE || request.trace == &EMUCAP_PCE_PROGRAM_TRACE || request.trace == &EMUCAP_PCE_FETCH_TRACE || request.trace == &EMUCAP_PCE_SAVE_TRACE)
+    emucap_pce_set_observer(record_pce_instruction, request.trace == &EMUCAP_PCE_FETCH_TRACE || request.trace == &EMUCAP_PCE_PROGRAM_TRACE, request.trace == &EMUCAP_PCE_PROGRAM_TRACE);
+  if (emucap_psx_cpu_profile(request.trace)) emucap_psx_set_observer(record_psx_instruction);
+  if (request.psx_transition_position) emucap_psx_set_transition_observer(record_psx_transition);
+  if (request.pce_irq_position) emucap_pce_set_irq_observer(record_pce_irq);
+  if (request.md_service_history) emucap_md_set_service_observer(record_md_service);
+  if (request.pce_rti_position) emucap_pce_set_rti_observer(record_pce_rti);
+  if (request.pce_pad) emucap_pce_port_set_observer(record_pce_controller, supply_pce_controller);
+  if (request.ws_dma) MDFN_IEN_WSWAN::emucap_ws_dma_set_observer(record_ws_dma);
+  if (request.md_fm) emucap_md_set_fm_observer(record_md_fm);
+  if (request.md_bus) emucap_md_set_bus_observer(record_md_bus);
+  if (request.md_pad) emucap_md_pad_set_observer(record_md_pad, supply_md_pad);
+  const EmucapRecordingEffect initial = tick_recording(started_ms);
   if (initial == EmucapRecordingEffect::terminal) {
     finish_recording(true);
     return;
@@ -1237,7 +1923,7 @@ bool service_recording() {
   if (!g_recording) return false;
   if (!g_tx.empty() && flush_tx_once() == TX_ERROR) return false;
   if (!g_recording) return false;
-  const EmucapRecordingEffect effect = g_recording->tick(g_frame, monotonic_millis());
+  const EmucapRecordingEffect effect = tick_recording(monotonic_millis());
   if (effect == EmucapRecordingEffect::working && g_tx.empty())
     reply_ok(g_recording->request_id(), g_recording->progress_json());
   if (effect == EmucapRecordingEffect::terminal) {
@@ -1806,6 +2492,111 @@ std::string capture_registers_json() {
   return out;
 }
 
+// Numeric projection is repeatable; epoch identifies comparisons that are admissible.
+std::string md_clock_projection_json() {
+  const EmucapMdClock c = emucap_md_clock();
+  return "{\"domain\":\"md.m68k_clock\",\"unit\":\"m68000_clock_period\",\"valid\":"
+      + std::string(c.valid ? "true" : "false") + ",\"value\":"
+      + (c.valid ? std::to_string(c.value) : "null")
+      + ",\"exceptions\":" + std::to_string(c.exceptions)
+      + ",\"interrupts\":" + std::to_string(c.interrupts)
+      + ",\"idle_clocks\":" + std::to_string(c.idle_clocks)
+      + ",\"reset_entries\":" + std::to_string(c.reset_entries) + "}";
+}
+
+std::string saturn_slave_position_json() {
+  const auto slave = MDFN_IEN_SS::emucap_ss_slave_status();
+  std::ostringstream out;
+  out << std::boolalpha << "{\"cpu\":\"sh2_slave\",\"domain\":\"saturn.slave_active_cycle\",\"unit\":\"active_sh2_scheduler_cycle\",\"valid\":" << slave.position.valid
+      << ",\"epoch\":" << g_native_control.Generation() << ",\"next_ordinal\":" << slave.position.ordinal
+      << ",\"tick\":" << slave.position.tick << ",\"enabled\":" << slave.enabled
+      << ",\"enables\":" << slave.enables << ",\"disables\":" << slave.disables << '}';
+  return out.str();
+}
+
+std::string ngp_z80_position_json() {
+  const auto z80 = MDFN_IEN_NGP::emucap_ngp_z80_status();
+  std::ostringstream out;
+  out << std::boolalpha << "{\"cpu\":\"z80\",\"domain\":\"ngp.z80_tstates\",\"unit\":\"active_z80_t_state\",\"valid\":" << z80.position.valid
+      << ",\"epoch\":" << g_native_control.Generation() << ",\"tick\":" << z80.position.tick
+      << ",\"next_ordinal\":" << z80.position.ordinal << ",\"halt_refreshes\":" << z80.halt_refreshes
+      << ",\"irq_entries\":" << z80.irq_entries << ",\"nmi_entries\":" << z80.nmi_entries << ",\"chip_resets\":" << z80.chip_resets
+      << ",\"enabled\":" << z80.enabled << ",\"halted\":" << z80.halted << '}';
+  return out.str();
+}
+
+
+std::string md_scheduler_position_json() {
+  const auto p = emucap_md_scheduler_position();
+  std::ostringstream out;
+  out << std::boolalpha << "{\"domain\":\"md.scheduler_master_frontier\",\"unit\":\"master_tick\",\"valid\":" << p.frontier.valid
+      << ",\"epoch\":" << g_native_control.Generation() << ",\"tick\":" << p.frontier.tick
+      << ",\"next_ordinal\":" << p.frontier.ordinal << ",\"m68k_ordinal\":" << p.m68k.ordinal
+      << ",\"m68k_tick\":" << p.m68k.tick << ",\"z80_ordinal\":" << p.z80.position.ordinal
+      << ",\"z80_tick\":" << p.z80.position.tick << '}';
+  return out.str();
+}
+
+std::string md_z80_position_json() {
+  const auto z80 = emucap_md_z80_status();
+  std::ostringstream out;
+  out << std::boolalpha << "{\"cpu\":\"z80\",\"domain\":\"md.z80_tstates\",\"unit\":\"active_z80_t_state\",\"valid\":" << z80.position.valid
+      << ",\"epoch\":" << g_native_control.Generation() << ",\"tick\":" << z80.position.tick
+      << ",\"next_ordinal\":" << z80.position.ordinal << ",\"halt_refreshes\":" << z80.halt_refreshes
+      << ",\"irq_entries\":" << z80.irq_entries << ",\"reset_asserted\":" << z80.reset_asserted
+      << ",\"bus_requested\":" << z80.bus_requested << ",\"halted\":" << z80.halted << '}';
+  return out.str();
+}
+
+EmucapTracePosition psx_debug_position() {
+  using Context = EmucapControl::NativeControl::Context;
+  const auto context = g_native_control.CurrentContext();
+  if (context == Context::Cpu) return emucap_psx_position_at(MDFN_IEN_PSX::emucap_psx_callback_timestamp());
+  if (context == Context::Frame) return emucap_psx_position();
+  return {};
+}
+
+bool has_processor_clock_projection() { return is_psx() || is_md() || is_ws() || is_ngp() || is_pcfx()
+      || (is_ss() && MDFN_IEN_SS::emucap_ss_master_selected()); }
+
+const char* processor_clock_fields() {
+  if (is_psx()) return R"("domain":"psx.cpu_clock","unit":"r3000a_modeled_cycle","cpu":"r3000a",)";
+  if (is_ss()) return "\"domain\":\"saturn.master_sh2_cycle\",\"unit\":\"sh2_scheduler_cycle\",\"cpu\":\"sh2_master\",";
+  if (is_pcfx()) return "\"domain\":\"pcfx.v810_clock\",\"unit\":\"v810_modeled_cycle\",";
+  if (is_ngp()) return "\"domain\":\"ngp.scheduler_tick\",\"unit\":\"tlcs900h_scheduler_tick\",";
+  if (is_ws()) return "\"domain\":\"wswan.cpu_cycle\",\"unit\":\"v30mz_modeled_cycle\",";
+  return "\"domain\":\"md.m68k_clock\",\"unit\":\"m68000_clock_period\",";
+}
+
+std::string processor_clock_projection_json() {
+  if (is_md()) return md_clock_projection_json();
+  if (is_ss()) {
+    const auto clock = MDFN_IEN_SS::emucap_ss_master_clock();
+    return std::string("{") + processor_clock_fields() + "\"valid\":" + (clock.valid ? "true" : "false")
+        + ",\"value\":" + (clock.valid ? std::to_string(clock.tick) : "null")
+        + ",\"frame_timestamp\":" + std::to_string(clock.frame_timestamp) + "}";
+  }
+  EmucapTracePosition position;
+  if (is_psx()) position = psx_debug_position();
+  else if (is_pcfx()) position = MDFN_IEN_PCFX::emucap_pcfx_position();
+  else if (is_ngp()) position = TLCS900H::emucap_ngp_position();
+  else position = MDFN_IEN_WSWAN::emucap_ws_position();
+  return std::string("{") + processor_clock_fields() + "\"valid\":"
+      + std::string(position.valid ? "true" : "false") + ",\"value\":"
+      + (position.valid ? std::to_string(position.tick) : "null")
+      + ",\"next_dispatch_ordinal\":" + std::to_string(position.ordinal) + "}";
+}
+
+std::string processor_observation_json() {
+  const char* launch_id = getenv("EMUCAP_LAUNCH_ID");
+  const std::string runtime = launch_id && *launch_id ? launch_id
+      : "unmanaged-pid:" + std::to_string((long)getpid());
+  return "{\"runtime_generation\":\"" + json_escape(runtime)
+      + "\",\"clock_epoch\":" + std::to_string(g_native_control.Generation())
+      + ",\"boundary\":\"" + g_native_control.ContextName()
+      + "\",\"clock\":" + processor_clock_projection_json() + "}";
+}
+
 void enqueue_bp_hit(const BPHit& hit_in, bool should_freeze) {
   // 버퍼가 가득 찼고 non-freezing이면 비싼 capture_registers_json() 앞에서 즉시 드롭한다 — 핫 exec BP가
   // 드롭될 이벤트에도 매 히트 full-register JSON을 빌드하면 게임 스레드가 굶어 소켓이 링크 타임아웃(5s) 안에
@@ -1816,6 +2607,7 @@ void enqueue_bp_hit(const BPHit& hit_in, bool should_freeze) {
     g_bp_dropped++;
   }
   BPHit hit = hit_in;
+  if (has_processor_clock_projection() && !hit.has_access) hit.processor_observation = processor_observation_json();
   // exec BP는 pc만이라 D0 등을 못 본다 — 히트 순간 CPU 레지스터를 캡처한다. access BP는 addr/value가 이미
   // 있고 write-BP firehose 증폭을 피하려 제외. 히트는 이산 이벤트라 비용 낮음.
   if (!hit.has_access && hit.registers.empty()) hit.registers = capture_registers_json();
@@ -2134,7 +2926,9 @@ void handle_read_memory_batch(long id, const std::string& line) {
   reply_ok(id, "{\"state\":\"frozen\",\"consistency\":\"frozen_boundary\",\"boundary\":{"
       "\"runtime_generation\":\"" + json_escape(runtime_generation()) + "\",\"stop_epoch\":\""
       + epoch + "\",\"memory_mapping_epoch\":\"" + epoch + "\",\"clocks\":[{\"domain\":"
-      "\"mednafen.frame\",\"value\":" + std::to_string(g_frame) + "}]},\"total_bytes\":"
+      "\"mednafen.frame\",\"value\":" + std::to_string(g_frame) + "}"
+      + (has_processor_clock_projection() ? "," + processor_clock_projection_json() : "")
+      + "],\"native_generation\":" + std::to_string(g_native_control.Generation()) + "},\"total_bytes\":"
       + std::to_string(total) + ",\"reads\":[" + reads + "]}");
 }
 
@@ -2239,6 +3033,11 @@ void handle_write_memory(long id, const std::string& line) {
 // 무시한다. 셸을 거치지 않아 경로 인젝션이 없다(Mesen의 os.execute("mkdir -p")·PC-98 os.makedirs 대응).
 bool mkdir_p(const std::string& path) {
   if (path.empty()) return false;
+#ifdef _WIN32
+  std::error_code error;
+  std::filesystem::create_directories(std::filesystem::u8path(path), error);
+  return !error;
+#else
   std::string accum;
   size_t start = 0;
   if (path[0] == '/') { accum = "/"; start = 1; }
@@ -2253,6 +3052,15 @@ bool mkdir_p(const std::string& path) {
     }
   }
   return true;
+#endif
+}
+
+std::string dump_file(const std::string& directory, const std::string& name) {
+#ifdef _WIN32
+  return directory + "\\" + name;
+#else
+  return directory + "/" + name;
+#endif
 }
 
 // 벌크 메모리 덤프(emucap diff·교차-ROM 키-값 디프 입력). 각 debugger AddressSpace를 <dir>/<name>.bin으로
@@ -2262,12 +3070,11 @@ bool mkdir_p(const std::string& path) {
 // (Mesen/PC-98 어댑터도 안 쓴다) 여기서 쓰지 않는다. 거대 hex 와이어 전송 없이 어댑터가 파일에 직접 써서
 // 512KB+ VRAM 등 벌크를 한 번에 export한다(read_memory 인라인 hex 한계 우회). base_address는 명명 공간 내
 // 오프셋 기준이라 0(read_memory(memory_type=name, address=offset)와 같은 주소계).
-void handle_dump_memory(long id, const std::string& line) {
+void handle_dump_memory(long id, const std::string& dir) {
   if (!CurGame || !CurGame->Debugger || !CurGame->Debugger->AddressSpaces) {
     reply_err(id, "unsupported", "dump_memory requires debugger address spaces");
     return;
   }
-  std::string dir = json_str(line, "path");
   if (dir.empty()) { reply_err(id, "bad_params", "path is required"); return; }
   if (!mkdir_p(dir)) { reply_err(id, "io_error", "failed to create directory"); return; }
 
@@ -2287,7 +3094,7 @@ void handle_dump_memory(long id, const std::string& line) {
         skipped += sb;
         continue;
       }
-      FileStream fs(dir + "/" + as.name + ".bin", FileStream::MODE_WRITE);
+      FileStream fs(dump_file(dir, as.name + ".bin"), FileStream::MODE_WRITE);
       uint64 off = 0;
       while (off < as.size) {
         uint64 chunk = as.size - off;
@@ -2307,7 +3114,7 @@ void handle_dump_memory(long id, const std::string& line) {
       count++;
     }
     std::string json = "[" + metas + "]";
-    FileStream mf(dir + "/regions.json", FileStream::MODE_WRITE);
+    FileStream mf(dump_file(dir, "regions.json"), FileStream::MODE_WRITE);
     mf.write(json.data(), json.size());
     mf.close();
   } catch (std::exception& e) { reply_err(id, "io_error", e.what()); return; }
@@ -2410,6 +3217,191 @@ bool register_group_requested(
 }
 
 // 레지스터 그룹(SH-2/SCU/VDP 등)을 평탄한 "그룹.레지스터": 값 맵으로. 구분자(bsize 0xFFFF) 제외.
+struct PsxSerialHistory {
+  struct Row {
+    EmucapPsxPadByte byte;
+    EmucapTracePosition edge;
+    uint64 service_tick;
+  };
+  std::array<Row, 64> recent{};
+  std::array<Row, 64> port0{};
+  std::array<unsigned, 2> replies{{65536, 65536}};
+  uint64 count = 0, polls = 0, port0_count = 0;
+  std::vector<uint16> plan;
+  size_t consumed = 0;
+  bool valid = true;
+} psx_serial;
+
+EmucapPsxSerialCounters recording_psx_serial_counts() {
+  const auto& h = psx_serial;
+  EmucapPsxSerialCounters c;
+  c.bytes = h.count; c.polls = h.polls; c.port0 = h.port0_count; c.replies = h.replies;
+  c.direct_ports = psx_direct_ports();
+  c.valid = h.valid;
+  return c;
+}
+
+EmucapControl::Json psx_serial_observation() {
+  using Json = EmucapControl::Json;
+  const auto& h = psx_serial;
+  const uint64 first = h.count > h.recent.size() ? h.count - h.recent.size() : 0;
+  auto rows = Json::array();
+  for (uint64 i = first; i < h.count; ++i) {
+    const auto& row = h.recent[i % h.recent.size()];
+    const auto& b = row.byte;
+    rows.push_back({{"index",i}, {"port",b.port}, {"command_phase",b.phase},
+        {"pad_rx",b.received}, {"pad_tx",b.transmitted}, {"queued_before",b.queued_before},
+        {"queued_after",b.queued_after}, {"replayed",b.replayed}, {"buttons",b.poll ? Json(b.buttons) : Json(nullptr)},
+        {"queued_buttons_reply",b.poll ? Json(b.reply) : Json(nullptr)}, {"edge_tick",row.edge.tick},
+        {"service_tick",row.service_tick}, {"next_cpu_ordinal_at_service",row.edge.ordinal}});
+  }
+  return {{"format","psx_direct_pad_bytes_v1"}, {"domain","psx.cpu_clock"},
+          {"epoch",g_native_control.Generation()}, {"valid",h.valid}, {"count",h.count},
+          {"polls",h.polls}, {"first_retained",first}, {"capacity",h.recent.size()}, {"events",rows}};
+}
+
+EmucapControl::Json ws_sound_dma_observation() {
+  const auto& history = MDFN_IEN_WSWAN::emucap_ws_dma_history();
+  const auto first = history.count > history.rows.size() ? history.count - history.rows.size() : 0;
+  auto append_hex = [](std::string& output, const auto& bytes) {
+    const char alphabet[] = "0123456789abcdef";
+    for(auto b : bytes) { output += alphabet[b >> 4]; output += alphabet[b & 15]; }
+  };
+  std::string rows, digest;
+  rows.reserve((history.count - first) * 118);
+  for(auto i = first; i < history.count; ++i) append_hex(rows, history.rows[i % history.rows.size()]);
+  append_hex(digest, history.digest);
+  return {{"format","wswan_sound_dma_v1"},{"epoch",g_native_control.Generation()},
+          {"valid",history.valid},{"count",history.count},{"first",first},
+          {"capacity",history.rows.size()},{"sha256_chain",digest},{"rows_le",rows}};
+}
+
+EmucapControl::Json ws_wave_observation() {
+  using Json = EmucapControl::Json;
+  const auto& h = MDFN_IEN_WSWAN::emucap_ws_wave_history();
+  const auto w = h.write_count > h.writes.size() ? h.write_count - h.writes.size() : 0;
+  const auto s = h.sample_count > h.samples.size() ? h.sample_count - h.samples.size() : 0;
+  auto writes = Json::array(), samples = Json::array();
+  for(auto i=w; i<h.write_count; ++i) {
+    const auto& r = h.writes[i % h.writes.size()];
+    writes.push_back({{"index",i},{"tick",r.tick},{"owner_ordinal",r.cpu.ordinal},{"owner_tick",r.cpu.tick},
+      {"pc",r.cpu.pc},{"opcode",r.cpu.opcode},{"port",r.port},{"data",r.data},{"stored",r.stored},{"next_sample",r.samples}});
+  }
+  for(auto i=s; i<h.sample_count; ++i) {
+    const auto& r = h.samples[i % h.samples.size()];
+    samples.push_back({{"index",i},{"tick",r.tick},{"position",r.index},{"ram_address",r.address},{"ram_byte",r.raw},
+      {"nibble",r.nibble},{"volume",r.volume},{"left",r.left},{"right",r.right},{"period",r.period},
+      {"volume_write",r.volume_known ? Json(r.volume_write) : Json(nullptr)}});
+  }
+  return {{"format","wswan_wave_ch1_v1"},{"epoch",g_native_control.Generation()},{"valid",h.valid},
+    {"capacity",h.writes.size()},{"write_count",h.write_count},{"sample_count",h.sample_count},
+    {"first_write",w},{"first_sample",s},{"writes",writes},{"samples",samples}};
+}
+
+EmucapControl::Json md_fm_observation() {
+  using Json = EmucapControl::Json;
+  const auto& h = emucap_md_fm_history();
+  const auto first = h.count > h.recent.size() ? h.count - h.recent.size() : 0;
+  auto events = Json::array();
+  for (auto i = first; i < h.count; ++i) {
+    const auto& r = h.recent[i % h.recent.size()];
+    Json owner = nullptr;
+    if (r.owner_valid) owner = {{"ordinal",r.owner_ordinal},{"scheduler_ordinal",r.scheduler_ordinal},
+      {"pc",r.pc},{"opcode",r.opcode},{"tick",r.owner_tick}};
+    events.push_back({{"ordinal",r.ordinal},{"z80",owner},{"address",r.address},{"data",r.data},
+      {"kind",r.kind == 0 ? "reset_ignored" : r.kind == 1 ? "address_latch" : "data"},
+      {"latch",r.latch},{"stored",r.stored < 0 ? Json(nullptr) : Json(r.stored)},
+      {"master_tick",r.master_tick},{"frame_tick",r.frame_tick},{"samples_run",r.samples_run},
+      {"next_sample_in",r.next_sample_in < 0 ? Json(nullptr) : Json(r.next_sample_in)}});
+  }
+  return {{"format","md_z80_ym2612_v1"},{"epoch",g_native_control.Generation()},
+    {"count",h.count},{"first_retained",first},{"capacity",h.recent.size()},{"valid",h.valid},{"events",events}};
+}
+
+EmucapControl::Json psx_transition_observation() {
+  using Kind = EmucapPsxTransitionKind;
+  using Json = EmucapControl::Json;
+  const auto& h = emucap_psx_transitions();
+  const auto begin = h.count > h.recent.size() ? h.count - h.recent.size() : 0;
+  auto events = Json::array();
+  for (auto i = begin; i < h.count; ++i) {
+    const auto& e = h.recent[i % h.recent.size()];
+    const bool owned = e.kind == Kind::instruction_exception || e.kind == Kind::rfe;
+    const bool fetched = e.kind != Kind::fetch_address_error;
+    const bool rfe = e.kind == Kind::rfe;
+    const char* kind = rfe ? "rfe" : e.kind == Kind::interrupt ? "interrupt" :
+                       fetched ? "instruction_exception" : "fetch_address_error";
+    events.push_back({{"index", i}, {"kind", kind}, {"next_cpu_ordinal", e.cursor.ordinal},
+      {"cpu_ordinal", owned ? Json(e.cursor.ordinal - 1) : Json(nullptr)},
+      {"fetch_tick", fetched ? Json(e.fetch_tick) : Json(nullptr)}, {"tick", e.cursor.tick},
+      {"pc", e.pc}, {"next_pc", e.next_pc}, {"opcode", fetched ? Json(e.opcode) : Json(nullptr)},
+      {"branch_delay", e.branch_delay}, {"sr_before", e.sr_before}, {"sr_after", e.sr_after},
+      {"cause", e.cause}, {"epc", e.epc}, {"tar", e.tar}, {"bad_address", e.bad_address},
+      {"code", rfe ? Json(nullptr) : Json(e.code)}, {"handler", rfe ? Json(nullptr) : Json(e.handler)}});
+  }
+  return {{"format", "psx_cop0_transitions_v1"}, {"domain", "psx.cpu_clock"},
+          {"epoch", g_native_control.Generation()}, {"valid", h.valid}, {"count", h.count},
+          {"first_retained", begin}, {"capacity", h.recent.size()}, {"events", events}};
+}
+
+EmucapControl::Json md_irq_observation() {
+  const auto& h = emucap_md_irq_history();
+  auto first = [](uint64_t count, std::size_t capacity) { return count > capacity ? count - capacity : 0; };
+  auto accepted = EmucapControl::Json::array(), returns = EmucapControl::Json::array();
+  for (uint64_t i = first(h.accepted, h.accepted_recent.size()); i < h.accepted; ++i) {
+    const auto& e = h.accepted_recent[i % h.accepted_recent.size()];
+    accepted.push_back({{"index", i}, {"next_cpu_ordinal", e.before.ordinal},
+      {"start_tick", e.before.tick}, {"end_tick", e.after.tick}, {"level", e.level}, {"vector", e.vector},
+      {"pc", e.interrupted_pc}, {"saved_sr", e.saved_sr}, {"frame", e.frame},
+      {"handler_pc", e.handler_pc}, {"handler_sr", e.handler_sr}});
+  }
+  for (uint64_t i = first(h.returns, h.rte_recent.size()); i < h.returns; ++i) {
+    const auto& e = h.rte_recent[i % h.rte_recent.size()];
+    returns.push_back({{"index", i}, {"cpu_ordinal", e.position.ordinal}, {"end_tick", e.position.tick},
+      {"frame", e.frame}, {"sr", e.sr_before}, {"restored_sr", e.restored_sr}, {"return_pc", e.return_pc}});
+  }
+  return {{"format", "m68000_interrupt_service_v1"}, {"domain", "md.m68k_clock"},
+          {"epoch", g_native_control.Generation()}, {"valid", h.valid}, {"capacity", h.accepted_recent.size()},
+          {"accepted", h.accepted}, {"first_retained_accepted", first(h.accepted, h.accepted_recent.size())},
+          {"returns", h.returns}, {"first_retained_return", first(h.returns, h.rte_recent.size())},
+          {"interrupts", accepted}, {"rte", returns}};
+}
+
+EmucapControl::Json pce_irq_observation() {
+  const auto& h = emucap_pce_irq_history();
+  const uint64_t begin = h.accepted > h.recent.size() ? h.accepted - h.recent.size() : 0;
+  auto rows = EmucapControl::Json::array();
+  for (uint64_t i = begin; i < h.accepted; ++i) {
+    const auto& e = h.recent[i % h.recent.size()];
+    rows.push_back({{"index", i}, {"next_cpu_ordinal", e.before.ordinal},
+      {"start_tick", e.before.tick}, {"end_tick", e.after.tick},
+      {"pc", e.interrupted_pc}, {"vector", e.vector}, {"handler_pc", e.handler_pc},
+      {"sp", e.sp}, {"pushed_p", e.pushed_p}, {"handler_sp", e.handler_sp}, {"handler_p", e.handler_p},
+      {"stack_mpr", e.stack_bank}, {"vector_mpr", e.vector_bank}, {"speed", e.speed}});
+  }
+  return {{"format", "huc6280_accepted_irq_v1"}, {"domain", "pce.master_clock"},
+          {"epoch", g_native_control.Generation()}, {"valid", h.valid},
+          {"accepted", h.accepted}, {"first_retained", begin}, {"capacity", h.recent.size()}, {"events", rows}};
+}
+
+EmucapControl::Json pce_rti_observation() {
+  const auto& h = emucap_pce_rti_history();
+  const uint64_t begin = h.completed > h.recent.size() ? h.completed - h.recent.size() : 0;
+  auto rows = EmucapControl::Json::array();
+  for (uint64_t i = begin; i < h.completed; ++i) {
+    const auto& e = h.recent[i % h.recent.size()];
+    rows.push_back({{"index", i}, {"cpu_ordinal", e.before.ordinal},
+      {"start_tick", e.before.tick}, {"end_tick", e.after.tick}, {"pc", e.pc},
+      {"restored_pc", e.restored_pc}, {"sp", e.sp}, {"restored_sp", e.restored_sp},
+      {"p", e.p}, {"restored_p", e.restored_p}, {"popped_p", e.popped_p},
+      {"popped_lo", e.popped_lo}, {"popped_hi", e.popped_hi},
+      {"stack_mpr", e.stack_bank}, {"speed", e.speed}});
+  }
+  return {{"format", "huc6280_rti_returns_v1"}, {"domain", "pce.master_clock"},
+          {"epoch", g_native_control.Generation()}, {"valid", h.valid},
+          {"completed", h.completed}, {"first_retained", begin}, {"capacity", h.recent.size()}, {"events", rows}};
+}
+
 void handle_get_state(long id, const std::string& line) {
   std::vector<std::string> requested;
   const EmucapJsonStringArrayStatus groups =
@@ -2471,14 +3463,129 @@ void handle_get_state(long id, const std::string& line) {
     }
     out += "]";
   }
+  if (is_ws() && native_parked()) out += ",\"wswan_wave_ch1\":" + ws_wave_observation().dump();
+  if (is_ws() && native_parked()) out += ",\"wswan_sound_dma\":" + ws_sound_dma_observation().dump();
+  if (is_md() && native_parked()) out += ",\"md_z80_ym2612\":" + md_fm_observation().dump();
+  if (is_psx() && native_parked()) {
+    out += ",\"psx_exception_transitions\":" + psx_transition_observation().dump();
+    out += ",\"psx_direct_pad_serial\":" + psx_serial_observation().dump();
+  }
+  if (is_pce() && native_parked() && MDFN_IEN_PCE::PCE_HuCardIrqAvailable()) {
+    out += ",\"pce_accepted_irqs\":" + pce_irq_observation().dump();
+    out += ",\"pce_rti_returns\":" + pce_rti_observation().dump();
+  }
+  if (is_md() && native_parked()) out += ",\"md_interrupt_service\":" + md_irq_observation().dump();
+  if (is_ss() && native_parked()) out += ",\"slave_sh2_position\":" + saturn_slave_position_json();
+  if (is_pcfx() && native_parked() && pcfx_source_first.is_object())
+    out += ",\"saved_next_v810_dispatch\":" + pcfx_source_first.dump();
+  if (is_ss() && native_parked() && saturn_source_first.is_object())
+    out += ",\"saved_next_master_dispatch\":" + saturn_source_first.dump();
+  if ((is_pcfx() || is_ss() || is_md() || is_pce() || is_ws() || is_ngp() || is_psx()) && native_parked() && !restored_first_dispatch.is_null())
+    out += ",\"restored_first_dispatch\":" + restored_first_dispatch.dump();
+  if (has_processor_clock_projection()) {
+    if (is_ngp() && native_parked()) out += ",\"sound_z80_position\":" + ngp_z80_position_json();
+    if (is_md() && native_parked()) {
+      out += ",\"sound_z80_position\":" + md_z80_position_json();
+      out += ",\"scheduler_position\":" + md_scheduler_position_json();
+    }
+    out += ",\"processor_observation\":" + processor_observation_json();
+    out += ",\"deterministic_observation\":{\"processor_clock\":" + processor_clock_projection_json() + "}";
+  }
   out += "}";
   reply_ok(id, out);
 }
 
-void handle_save_state(long id, const std::string& line) {
-  std::string path = json_str(line, "path");
+void seal_pcfx_dispatch(long id, const std::string& input, const std::string& output) {
+  try {
+    const char* launch=getenv("EMUCAP_LAUNCH_ID");
+    if(!is_pcfx() || !native_parked() || !launch || !*launch || input.empty() || output.empty() || input==output)
+      throw std::runtime_error("PC-FX calibration requires distinct paths and a parked managed launch");
+    FileStream fs(input,FileStream::MODE_READ);
+    const auto size=fs.size();
+    if(size<32 || size>64ULL*1024*1024) throw std::runtime_error("invalid PC-FX calibration input size");
+    std::vector<uint8> data(size);
+    fs.read(data.data(),size); fs.close();
+    const PcfxPacket packet(data.data(),size);
+    const auto digest=Mednafen::sha256(data.data(),size);
+    const auto sha=hex_bytes(digest.data(),32);
+    auto marker=packet.marker;
+    if (!packet.prefix) {
+      if (!pcfx_source_first.is_object() || pcfx_source_first.at("epoch")!=g_native_control.Generation() ||
+          pcfx_source_first.at("alignment").at("save_sha256")!=sha)
+        throw std::runtime_error("no actual first V810 dispatch for these original source bytes");
+      marker={{"first",pcfx_source_first.at("alignment")},{"source_launch",launch}};
+    } else {
+      if (packet.final || marker.at("source_launch")==launch || !restored_first_dispatch.is_object() ||
+          restored_first_dispatch.at("epoch")!=g_native_control.Generation() ||
+          restored_first_dispatch.at("ordinal")!=0 || restored_first_dispatch.at("alignment").at("save_sha256")!=sha)
+        throw std::runtime_error("no independently restored V810 dispatch for this source packet");
+      auto restored=restored_first_dispatch.at("alignment");
+      restored["save_sha256"]=marker.at("first").at("save_sha256");
+      restored["save_bytes"]=marker.at("first").at("save_bytes");
+      if(restored!=marker.at("first")) throw std::runtime_error("original and independently restored first V810 dispatch disagree");
+      marker["calibration_launch"]=launch;
+    }
+    const auto json=marker.dump();
+    if(json.size()>8192) throw std::runtime_error("oversize PC-FX dispatch marker");
+    const char* magic=packet.prefix ? "FXV8CAL1":"FXV8SRC1";
+    std::vector<uint8> result(magic,magic+8);
+    for(unsigned i=0;i<4;i++) result.push_back(json.size()>>(8*i));
+    result.insert(result.end(),json.begin(),json.end());
+    result.insert(result.end(),data.begin()+packet.prefix,data.end());
+    EmucapAtomicFile::write(output,result.data(),result.size());
+    reply_ok(id,packet.prefix ? "{\"status\":\"calibrated\"}" : "{\"status\":\"source_observed\"}");
+  } catch(const std::exception& e) { reply_err(id,"bad_state",e.what()); }
+}
+
+// Writes the cartridge save memory as closing the game does, and names the file written.
+void handle_save_battery(long id) {
+  if (!g_frozen) {
+    reply_err(id, "not_frozen", "save_battery requires a frozen stop; call pause first");
+    return;
+  }
+  try {
+    MDCart_SaveNV();
+    reply_ok(id, "{\"path\":\"" + json_escape(MDFN_MakeFName(MDFNMKF_SAV, 0, "sav").c_str()) + "\"}");
+  } catch (std::exception& e) {
+    reply_err(id, "emulator_error", e.what());
+  }
+}
+
+void handle_save_state(long id, const std::string& path) {
   if (path.empty()) { reply_err(id, "bad_params", "path is required"); return; }
   try {
+    using Phase = EmucapSnapshot::BoundaryOrigin::Phase;
+    using Context = EmucapControl::NativeControl::Context;
+    EmucapSnapshot::BoundaryOrigin origin;
+    const bool ws_cart = is_ws() && MDFN_IEN_WSWAN::emucap_ws_has_cartridge();
+    const auto* psx_exe = is_psx() ? MDFN_IEN_PSX::emucap_psx_executable_digest() : nullptr;
+    EmucapSnapshot::Identity graph{};
+    const auto* fx_bios = is_pcfx() && pcfx_cue_graph(graph) ? MDFN_IEN_PCFX::emucap_pcfx_inserted_bios() : nullptr;
+    const auto* ss_graph = is_ss() ? saturn_cue_graph() : nullptr;
+    const auto position = fx_bios ? MDFN_IEN_PCFX::emucap_pcfx_position() : ss_graph ? MDFN_IEN_SS::emucap_ss_master_position() : psx_exe ? psx_debug_position() : ws_cart ? MDFN_IEN_WSWAN::emucap_ws_position() :
+        is_ngp() ? TLCS900H::emucap_ngp_position() : EmucapTracePosition{};
+    std::array<uint32,23> ngp_regs{};
+    if (position.valid && native_parked()) {
+      const auto context = g_native_control.CurrentContext();
+      if (fx_bios) {
+        if (context == Context::Frame && g_frame && g_completed_frame.surface() && !g_frozen_via_cb && MDFN_IEN_PCFX::emucap_pcfx_between_frames()) origin.phase = Phase::Frame;
+      } else if (ss_graph) {
+        if (context == Context::Frame && g_frame && g_completed_frame.surface() && !g_frozen_via_cb && MDFN_IEN_SS::emucap_ss_between_frames()) origin.phase = Phase::Frame;
+      } else if (psx_exe) {
+        if (context == Context::Cpu) origin.phase = Phase::Cpu;
+        if (context == Context::Frame) origin.phase = Phase::Frame;
+      } else if (ws_cart) {
+        if (context == Context::Cpu && MDFN_IEN_WSWAN::emucap_ws_cpu_ready()) origin.phase = Phase::Cpu;
+        if (context == Context::Frame && MDFN_IEN_WSWAN::emucap_ws_frame_ready()) origin.phase = Phase::Frame;
+      } else if (is_ngp()) {
+        const bool active = MDFN_IEN_NGP::emucap_ngp_frame_state().active;
+        if (context == Context::Cpu && active) origin.phase = Phase::Cpu;
+        if (context == Context::Frame && !active) origin.phase = Phase::Frame;
+        ngp_regs = TLCS900H::emucap_ngp_parked_registers();
+      }
+      origin.tick = position.tick;
+      origin.frame = g_frame;
+    }
     MemoryStream staged;
     MDFNSS_SaveSM(&staged);
     EmucapSnapshot::Blocks blocks;
@@ -2491,32 +3598,120 @@ void handle_save_state(long id, const std::string& line) {
       auto output = emucap_capture_frame_output();
       if (output) blocks[3] = output->encode();
     }
+    const bool frame = native_parked() && !g_frozen_via_cb &&
+        g_native_control.CurrentContext() == EmucapControl::NativeControl::Context::Frame;
+    const auto card = is_pce() ? MDFN_IEN_PCE::HuC_ImageDigest() :
+        is_ws() ? MDFN_IEN_WSWAN::emucap_ws_image().image_digest :
+        is_ngp() ? MDFN_IEN_NGP::emucap_ngp_source_digest() : std::array<uint8,32>{};
+    const bool phase_bound = origin.phase != Phase::None;
+    if (phase_bound) {
+      const auto after = fx_bios ? MDFN_IEN_PCFX::emucap_pcfx_position() : ss_graph ? MDFN_IEN_SS::emucap_ss_master_position() : psx_exe ? psx_debug_position() : ws_cart ? MDFN_IEN_WSWAN::emucap_ws_position() : TLCS900H::emucap_ngp_position();
+      if (!after.valid || after.tick != origin.tick || after.ordinal != position.ordinal || g_frame != origin.frame ||
+          (is_ngp() && ngp_regs != TLCS900H::emucap_ngp_parked_registers()))
+        throw std::runtime_error("CPU advanced while serializing its state");
+    }
     const auto snapshot = EmucapSnapshot::encode(staged.map(), staged.map_size(),
-        EmucapSnapshot::identity(MDFNGameInfo->shortname, MDFNGameInfo->MD5), blocks);
+        EmucapSnapshot::identity(MDFNGameInfo->shortname, MDFNGameInfo->MD5), blocks,
+        frame && recording_repeatable_conditions() && emucap_md_frame_clocks_rebased() ? emucap_md_source_digest() :
+        (fx_bios && phase_bound) ? fx_bios : (ss_graph && phase_bound) ? ss_graph->data() : (psx_exe && phase_bound) ? psx_exe : (phase_bound || (frame && is_pce() && MDFN_IEN_PCE::PCE_HuCardFrameOwner())) ? card.data() : nullptr,
+        phase_bound ? &origin : nullptr, fx_bios && phase_bound ? &graph : nullptr,
+        fx_bios && MDFN_IEN_PCFX::emucap_pcfx_accurate(),getenv("EMUCAP_LAUNCH_ID"));
     EmucapAtomicFile::write(path, snapshot.data(), snapshot.size());
+    if ((ss_graph || fx_bios) && phase_bound) {
+      const auto digest = Mednafen::sha256(snapshot.data(), snapshot.size());
+      FrameSaveIdentity saved;
+      saved.sha = hex_bytes(digest.data(), digest.size());
+      saved.cartridge = hex_bytes(fx_bios ? fx_bios : ss_graph->data(), 32);
+      saved.md5 = hex_bytes(MDFNGameInfo->MD5, 16);
+      saved.bytes = snapshot.size(); saved.origin = origin; saved.epoch = g_native_control.Generation();
+      if (fx_bios) {
+        pcfx_saved = {std::move(saved), position, graph, MDFN_IEN_PCFX::emucap_pcfx_local_tick()};
+        pcfx_source_first = nullptr;
+        MDFN_IEN_PCFX::emucap_pcfx_observe_next(pcfx_first);
+      } else {
+        saturn_saved = {std::move(saved), position};
+        saturn_source_first = nullptr;
+        MDFN_IEN_SS::emucap_ss_observe_next_master(remember_saturn_master);
+      }
+    }
   } catch (std::exception& e) { reply_err(id, "io_error", e.what()); return; }
   reply_ok(id, "{\"status\":\"completed\"}");
 }
 
-bool restore_state_transaction(long id, const std::string& path, bool& output_history) {
+bool restore_state_transaction(long id, const std::string& path, bool& output_history,
+                               const EmucapControl::Json* declaration) {
   if (path.empty()) { reply_err(id, "bad_params", "path is required"); return false; }
   bool native_load_started = false;
   output_history = false;
   try {
     FileStream fs(path, FileStream::MODE_READ);
     const auto size = fs.size();
-    if (size < 32 || size > EmucapSnapshot::max_bytes)
+    if (size < 32 || size > EmucapSnapshot::max_bytes || (declaration && declaration->at("bytes") != size))
       throw std::runtime_error("native state file exceeds admission bounds");
     MemoryStream staged(size, -1);
     fs.read(staged.map(), size);
     fs.close();
-    auto snapshot = EmucapSnapshot::decode(staged.map(), staged.map_size(),
-        EmucapSnapshot::identity(MDFNGameInfo->shortname, MDFNGameInfo->MD5));
-    staged.truncate(snapshot.native_size);
+    const auto card = is_pce() ? MDFN_IEN_PCE::HuC_ImageDigest() :
+        is_ws() ? MDFN_IEN_WSWAN::emucap_ws_image().image_digest :
+        is_ngp() ? MDFN_IEN_NGP::emucap_ngp_source_digest() : std::array<uint8,32>{};
+    EmucapSnapshot::Identity graph{};
+    const auto* fx_bios = is_pcfx() && pcfx_cue_graph(graph) ? MDFN_IEN_PCFX::emucap_pcfx_inserted_bios() : nullptr;
+    const auto* ss_graph = is_ss() ? saturn_cue_graph() : nullptr;
+    const auto* cart = is_pcfx() ? fx_bios : ss_graph ? ss_graph->data() : is_psx() ? MDFN_IEN_PSX::emucap_psx_executable_digest() : is_md() ? emucap_md_source_digest() :
+        (is_ngp() || (is_ws() && MDFN_IEN_WSWAN::emucap_ws_has_cartridge()) ||
+         (is_pce() && MDFN_IEN_PCE::HuC_HasPrimarySource())) ? card.data() : nullptr;
+    const PcfxPacket packet(staged.map(),is_pcfx()?size:0);
+    auto snapshot = EmucapSnapshot::decode(staged.map()+packet.prefix, size-packet.prefix,
+        EmucapSnapshot::identity(MDFNGameInfo->shortname, MDFNGameInfo->MD5), cart, fx_bios ? &graph : nullptr, fx_bios && MDFN_IEN_PCFX::emucap_pcfx_accurate());
+    if (packet.prefix) {
+      const auto id=packet.marker.at("source_launch").get<std::string>();
+      const auto digest=Mednafen::sha256(id.data(),id.size());
+      if (!fx_bios || snapshot.origin.phase == EmucapSnapshot::BoundaryOrigin::Phase::None ||
+          !std::equal(digest.begin(),digest.end(),snapshot.source_launch.begin()))
+        throw std::runtime_error("PC-FX source launch differs from sealed snapshot");
+      if (declaration && (packet.marker.at("source_launch")==getenv("EMUCAP_LAUNCH_ID") ||
+                          packet.marker.at("calibration_launch")==getenv("EMUCAP_LAUNCH_ID")))
+        throw std::runtime_error("PC-FX recording requires a fresh launch");
+    }
+    FrameSaveIdentity loaded;
+    loaded.origin = snapshot.origin;
+    using Phase = EmucapSnapshot::BoundaryOrigin::Phase;
+    const bool phase_bound = loaded.origin.phase != Phase::None;
+    if ((snapshot.md_frame_owner && recording_repeatable_conditions()) || snapshot.pce_frame_owner || phase_bound || is_psx()) {
+      const auto digest = Mednafen::sha256(staged.map(), size);
+      loaded.sha = hex_bytes(digest.data(), digest.size());
+      loaded.bytes = size;
+      loaded.md5 = hex_bytes(MDFNGameInfo->MD5, 16);
+      if (cart) loaded.cartridge = hex_bytes(cart, 32);
+    }
+    if (declaration && is_pcfx()) {
+      if (!packet.final || !phase_bound || !fx_bios) throw std::runtime_error("expected independently calibrated PC-FX source");
+      auto expected=packet.marker.at("first");
+      expected["save_sha256"]=loaded.sha; expected["save_bytes"]=size;
+      if (expected!=declaration->at("alignment") || expected.at("media_graph_sha256")!=hex_bytes(graph.data(),32) ||
+          expected.at("accurate")!=MDFN_IEN_PCFX::emucap_pcfx_accurate())
+        throw std::runtime_error("PC-FX media, CPU mode or calibrated first declaration differs");
+    }
+    if (declaration && (loaded.sha.empty() || declaration->at("sha256") != loaded.sha ||
+        declaration->at("alignment").at(is_ss() || is_pcfx() ? "disc_game_md5" : "content_md5") != loaded.md5 ||
+        declaration->at("alignment").at(is_pcfx() ? "bios_sha256" : is_ss() ? "media_graph_sha256" : "content_sha256") != loaded.cartridge))
+      throw std::runtime_error("save bytes, cartridge identity or native MD frame owner differs");
+    if (declaration && is_ss() && (!phase_bound || !ss_graph || !MDFN_IEN_SS::emucap_ss_inserted_bios() ||
+        declaration->at("alignment").at("bios_sha256") != hex_bytes(MDFN_IEN_SS::emucap_ss_inserted_bios(),32)))
+      throw std::runtime_error("Saturn save requires its marked completed frame, inserted disc and loaded BIOS");
+    if (declaration && is_psx() && (!phase_bound || !cart ||
+        declaration->at("alignment").at("direct_ports") != psx_direct_ports() ||
+        declaration->at("alignment").at("bios_sha256") != hex_bytes(MDFN_IEN_PSX::emucap_psx_bios_digest().data(), 32)))
+      throw std::runtime_error("PSX save requires its marked executable origin, pad topology and loaded BIOS");
+    if (!packet.prefix) staged.truncate(snapshot.native_size);
     const auto live_input = emucap_capture_live_input();
     const auto load_guest = [&]() {
       native_load_started = true;
-      MDFNSS_LoadSM(&staged);
+      if (packet.prefix) {
+        MemoryStream raw(snapshot.native_size,-1);
+        std::memcpy(raw.map(),staged.map()+packet.prefix,snapshot.native_size);
+        MDFNSS_LoadSM(&raw);
+      } else MDFNSS_LoadSM(&staged);
       if (!emucap_restore_live_input(live_input))
         throw std::runtime_error("live input configuration changed during state load");
     };
@@ -2538,6 +3733,34 @@ bool restore_state_transaction(long id, const std::string& path, bool& output_hi
     } else {
       load_guest();
     }
+    if (!loaded.sha.empty()) {
+      if ((is_md() && !emucap_md_frame_clocks_rebased()) || (is_pce() && !MDFN_IEN_PCE::PCE_HuCardFrameOwner()))
+        throw std::runtime_error("restored save lacks native completed-frame ownership");
+      if (is_ws() && ((snapshot.origin.phase == Phase::Cpu && !MDFN_IEN_WSWAN::emucap_ws_cpu_ready()) ||
+          (snapshot.origin.phase == Phase::Frame && !MDFN_IEN_WSWAN::emucap_ws_frame_ready())))
+        throw std::runtime_error("serialized V30MZ or scanline phase differs from the marked save origin");
+      if (is_ngp() && (snapshot.origin.phase == Phase::Cpu) != MDFN_IEN_NGP::emucap_ngp_frame_state().active)
+        throw std::runtime_error("serialized NGP frame activity differs from its save origin");
+      loaded.epoch = g_native_control.Generation();
+      restored_frame_save = std::move(loaded);
+      if (is_pcfx()) {
+        const auto opening = MDFN_IEN_PCFX::emucap_pcfx_position();
+        if (!MDFN_IEN_PCFX::emucap_pcfx_between_frames() || !opening.valid || opening.ordinal)
+          throw std::runtime_error("restored PC-FX lacks its native frame origin");
+        pcfx_restored = {restored_frame_save, opening, graph, opening.tick};
+        MDFN_IEN_PCFX::emucap_pcfx_observe_next(pcfx_first);
+      } else if (is_ss()) {
+        const auto opening = MDFN_IEN_SS::emucap_ss_master_position();
+        if (!MDFN_IEN_SS::emucap_ss_between_frames() || !opening.valid || opening.ordinal || opening.tick)
+          throw std::runtime_error("restored Saturn master lacks its native frame origin");
+        saturn_restored = {restored_frame_save, opening};
+        MDFN_IEN_SS::emucap_ss_observe_next_master(remember_saturn_master);
+      } else if (is_psx()) emucap_psx_first_after_load(remember_psx_first);
+      else if (is_ngp()) TLCS900H::emucap_ngp_first_after_load(remember_ngp_first);
+      else if (is_ws()) MDFN_IEN_WSWAN::emucap_ws_first_after_load(remember_ws_first);
+      else if (is_pce()) emucap_pce_first_after_load(remember_pce_first);
+      else emucap_md_first_after_load(remember_md_first);
+    }
   } catch (std::exception& e) {
     if (native_load_started) quarantine_state_restore(e.what());
     reply_err(id, native_load_started ? "restore_unverified" : "io_error", e.what());
@@ -2551,9 +3774,9 @@ bool restore_state_transaction(long id, const std::string& path, bool& output_hi
   return true;
 }
 
-void handle_load_state(long id, const std::string& line) {
+void handle_load_state(long id, const std::string& path) {
   bool output_history = false;
-  if (!restore_state_transaction(id, json_str(line, "path"), output_history)) return;
+  if (!restore_state_transaction(id, path, output_history)) return;
   // The native CPU acknowledges replacement after discarding old callback locals.
   // WS also distinguishes an exhausted/idle slice from an instruction-ready park.
   if (defer_native_core_refresh(id, output_history ? CORE_REFRESH_LOAD_STATE_WITH_OUTPUT
@@ -3298,6 +4521,84 @@ void handle_set_trace(long id, const std::string& line) {
   reply_ok(id, std::string("{\"enabled\":") + (enabled ? "true" : "false") + "}");
 }
 
+std::string saturn_sound_json(size_t count) {
+  using namespace MDFN_IEN_SS;
+  const auto& history = emucap_ss_sound_history();
+  const uint64_t tick = emucap_ss_sound_tick();
+  const uint64_t retained = std::min<uint64_t>(history.next, history.capacity);
+  const uint64_t first = history.next - std::min<uint64_t>(retained, count);
+  std::ostringstream out;
+  out << R"({"format":"saturn_sound_m68k_v1","clock_domain":"saturn.sound_m68k_cycle","capacity":256,"epoch":)" << g_native_control.Generation()
+      << ",\"tick\":" << tick << ",\"valid\":" << (history.valid ? "true" : "false")
+      << ",\"enabled\":" << (emucap_ss_sound_enabled() ? "true" : "false")
+      << ",\"stopped\":" << (emucap_ss_sound_stopped() ? "true" : "false")
+      << ",\"first_retained\":" << history.next - retained << ",\"next\":" << history.next
+      << ",\"first_returned\":" << first << ",\"rows\":[";
+  for(uint64_t i = first; i < history.next; i++) {
+    const auto& r = history.rows[i % history.capacity];
+    if(i != first) out << ',';
+    out << "{\"ordinal\":" << i << ",\"tick\":" << r.tick << ",\"pc\":" << r.pc
+        << ",\"opcode\":" << r.opcode << ",\"sr\":" << r.sr << ",\"usp\":" << r.usp
+        << ",\"ssp\":" << r.ssp << ",\"d\":[";
+    for(unsigned j = 0; j < 8; j++) { if(j) out << ','; out << r.d[j]; }
+    out << "],\"a\":[";
+    for(unsigned j = 0; j < 8; j++) { if(j) out << ','; out << r.a[j]; }
+    const auto& origin = emucap_ss_sound_origin(i);
+    out << "],\"ram_fetch_order\":" << origin.order << ",\"ram_byte_writers\":[";
+    for(unsigned lane = 0; lane < 2; lane++) {
+      const auto& w = origin.byte[lane];
+      if(lane) out << ',';
+      if(!w.kind) { out << "null"; continue; }
+      out << "{\"source\":" << unsigned(w.kind) << ",\"order\":" << w.order;
+      if(w.kind == 6) {
+        out << ",\"sound_tick\":" << w.tick << ",\"sound_address\":" << w.bus_address
+            << ",\"instruction\":";
+        if(w.owner_ordinal != UINT64_MAX)
+          out << "{\"ordinal\":" << w.owner_ordinal << ",\"pc\":" << w.owner_pc
+              << ",\"opcode\":" << w.owner_opcode << '}';
+        else out << "null";
+      } else if(w.kind == 7) {
+        out << ",\"sound_address\":" << w.bus_address << ",\"scsp_counter\":" << w.tick
+            << ",\"register_address\":" << w.scsp_register << ",\"register_value\":" << w.register_value
+            << ",\"gate\":" << (w.dma_gate ? "true" : "false");
+      } else out << ",\"bus_tick\":" << w.tick << ",\"bus_address\":" << w.bus_address;
+      out << ",\"bytes\":" << unsigned(w.bytes) << ",\"value\":" << w.value << '}';
+    }
+    out << "]}";
+  }
+  out << "]}";
+  return out.str();
+}
+
+// Whole 32-bit CPU operands serviced through the uncached high-work-RAM alias.
+std::string saturn_shared_json(size_t count) {
+  using namespace MDFN_IEN_SS;
+  const auto& s = emucap_ss_shared_window();
+  const uint64_t retained = std::min<uint64_t>(s.next, s.capacity);
+  const uint64_t start = s.next - std::min<uint64_t>(retained, count);
+  const auto master = emucap_ss_master_position();
+  const auto slave = emucap_ss_slave_status().position;
+  std::ostringstream out;
+  out << R"({"format":"saturn_shared_longwords_v1","capacity":256,"order":"uncached_operand_service","row_fields":["sequence","cpu","owner_ordinal","owner_tick","pc","opcode","address","value","write"],"position_fields":["next_dispatch","tick","reads","writes"],"clock_domains":["saturn.master_sh2_cycle","saturn.slave_active_cycle"],"epoch":)" << g_native_control.Generation()
+      << ",\"valid\":" << (s.valid && master.valid && slave.valid ? "true" : "false")
+      << ",\"first_retained\":" << s.next - retained << ",\"next\":" << s.next
+      << ",\"between_frames\":" << (emucap_ss_between_frames() ? "true" : "false")
+      << ",\"frame\":" << g_frame << ",\"unknown\":" << s.unknown
+      << ",\"master\":[" << master.ordinal << ',' << master.tick
+      << ',' << s.total[0][0] << ',' << s.total[0][1] << ']'
+      << ",\"slave\":[" << slave.ordinal << ',' << slave.tick
+      << ',' << s.total[1][0] << ',' << s.total[1][1] << "],\"rows\":[";
+  for (uint64_t i=start; i<s.next; ++i) {
+    const auto& r = s.rows[i % s.capacity];
+    if (i != start) out << ',';
+    out << '[' << r.sequence << ',' << unsigned(r.cpu) << ',' << r.dispatch
+        << ',' << r.dispatch_tick << ',' << r.pc << ',' << r.opcode << ','
+        << r.address << ',' << r.value << ',' << unsigned(r.write) << ']';
+  }
+  out << "]}";
+  return out.str();
+}
+
 // get_trace(count): 최근 count개(기본 256) 실행 명령을 시간순(오래된→최근) [{pc,text}]로 반환. set_trace(true) 선행.
 void handle_get_trace(long id, const std::string& line) {
   long count = 256;
@@ -3324,7 +4625,12 @@ void handle_get_trace(long id, const std::string& line) {
     out += json_escape(text);
     out += "\"}";
   }
-  out += "]}";
+  out += "]";
+  if (is_ss() && native_parked()) {
+    out += ",\"shared_longwords\":" + saturn_shared_json(count);
+    out += ",\"sound_m68k\":" + saturn_sound_json(count);
+  }
+  out += "}";
   reply_ok(id, out);
 }
 
@@ -3430,8 +4736,13 @@ void handle_break_on_reset(long id, const std::string& line) {
   reply_ok(id, buf);
 }
 
+#include "emucap_ws_keypad.inl"
+#include "emucap_ngp_pad.inl"
+#include "emucap_psx_pad.inl"
+#include "emucap_saturn_pad.inl"
+
 void handle_legacy(long id, const std::string& method, const std::string& line,
-                   const EmucapControl::InputRequest& input) {
+                   const EmucapControl::Json& params, const EmucapControl::InputRequest& input) {
 
   if (g_input_control_unverified) {
     reply_err(id, "emulator_error", "native input unverified: restart the managed session");
@@ -3480,6 +4791,9 @@ void handle_legacy(long id, const std::string& method, const std::string& line,
     if (has_debugger && (is_md() || is_pce() || is_ws())) {
       methods += ",\"break_on_reset\"";
     }
+    if (is_pcfx() && (recording_trace_contracts() == &EMUCAP_PCFX_OPTICAL_PROFILE || recording_trace_contracts() == &EMUCAP_PCFX_PAD_PROFILE))
+      methods += ",\"calibrate_saved_dispatch\"";
+    if (ngp_pad_available() || ws_keypad_available() || psx_pad_available() || ss_pad_available()) methods += ",\"read_input_polls\",\"queue_input_poll_replay\"";
     if (has_debugger && is_ss()) {
       methods += ",\"get_video_state\",\"resolve_tile\"";
     }
@@ -3499,6 +4813,7 @@ void handle_legacy(long id, const std::string& method, const std::string& line,
     if (recording_identity_available()) {
       methods += ",\"record_window\"";
     }
+    if (is_md() && emucap_md_nv_size()) methods += ",\"save_battery\"";
     methods += ",\"execution_speed\"";
     const bool owned_control = owned_control_discovery_available();
     if (owned_control) methods += ",\"cancel_operation\"";
@@ -3583,13 +4898,17 @@ void handle_legacy(long id, const std::string& method, const std::string& line,
       hello_resp.pop_back();
       hello_resp += ",\"recording\":" +
           emucap_recording_capability_json(
-              recording_reset_release_available(), repeatability_conditions) +
+              recording_reset_release_available(), repeatability_conditions, recording_trace_contracts()) +
           ",\"host_build\":{\"upstream\":\"" +
           json_escape(EMUCAP_MEDNAFEN_UPSTREAM) + "\",\"commit\":\"" +
           json_escape(EMUCAP_MEDNAFEN_UPSTREAM_REVISION) +
           "\",\"patchset_sha256\":\"" + EMUCAP_MEDNAFEN_PATCHSET_SHA256 +
           "\",\"binary_sha256\":\"" + binary_sha256 + "\"}}";
     }
+    append_ws_keypad_capability(hello_resp);
+    append_ngp_pad_capability(hello_resp);
+    append_psx_pad_capability(hello_resp);
+    append_ss_pad_capability(hello_resp);
     append_owned_control_capabilities(hello_resp);
     // broker 등록용 name(EMUCAP_NAME 설정 시 포함, 직접 모드는 무시됨).
     const char* emu_name = getenv("EMUCAP_NAME");
@@ -3637,6 +4956,10 @@ void handle_legacy(long id, const std::string& method, const std::string& line,
              g_def_is_press ? "timed" : (g_input_override.engaged() ? "persistent" : "native"),
              (unsigned)g_input_override.mask(), MAX_SYNC_ADVANCE);
     std::string resp(buf);
+    append_ws_keypad_capability(resp);
+    append_ngp_pad_capability(resp);
+    append_psx_pad_capability(resp);
+    append_ss_pad_capability(resp);
     append_owned_control_capabilities(resp);
     unsigned short native_mask = 0;
     const bool native_input = emucap_native_input_read(0, &native_mask);
@@ -3649,6 +4972,15 @@ void handle_legacy(long id, const std::string& method, const std::string& line,
         + ",\"valid\":" + (g_native_control.Valid() ? "true" : "false")
         + ",\"completed_frames\":" + std::to_string(g_native_control.Frames())
         + ",\"cpu_callbacks\":" + std::to_string(g_native_control.Callbacks()) + "}}";
+    if (has_processor_clock_projection()) {
+      resp.pop_back();
+      resp += ",\"processor_clock_capability\":{";
+      resp += processor_clock_fields();
+      resp += "\"model\":\"mednafen\","
+          "\"epoch\":\"native_control.generation\",\"bulk\":\"nonpausing_exec_breakpoints\","
+          "\"event_capacity\":4096,\"overflow\":\"reported_dropped\"},"
+          "\"processor_observation\":" + processor_observation_json() + "}";
+    }
     if (has_debugger) {
       resp.pop_back();
       resp += ",\"state_groups\":" + register_group_names_json() +
@@ -3659,7 +4991,7 @@ void handle_legacy(long id, const std::string& method, const std::string& line,
       resp += ",\"recording\":{\"capability_revision\":\"" +
           std::string(emucap_recording_capability_revision(
               recording_reset_release_available(),
-              recording_repeatable_conditions() != nullptr)) +
+              recording_repeatable_conditions() != nullptr, recording_trace_contracts())) +
           "\",\"active\":" + (g_recording ? "true" : "false") +
           ",\"capture_id\":" +
           (g_recording ? "\"" + json_escape(g_recording->capture_id()) + "\"" : "null") +
@@ -3719,7 +5051,7 @@ void handle_legacy(long id, const std::string& method, const std::string& line,
   } else if (method == "find_pattern") {
     handle_find_pattern(id, line);
   } else if (method == "dump_memory") {
-    handle_dump_memory(id, line);
+    handle_dump_memory(id, EmucapControl::FilePath(params, "path"));
   } else if (method == "write_memory") {
     handle_write_memory(id, line);
   } else if (method == "get_state") {
@@ -3730,10 +5062,20 @@ void handle_legacy(long id, const std::string& method, const std::string& line,
     handle_resolve_tile(id, line);
   } else if (method == "set_layer_enable") {
     handle_set_layer_enable(id, line);
+  } else if (method == "read_input_polls" || method == "queue_input_poll_replay") {
+    if (is_ss()) handle_ss_pad(id, method, line);
+    else if (is_psx()) handle_psx_pad(id, method, line);
+    else if (is_ngp()) handle_ngp_pad(id, method, line);
+    else handle_ws_keypad(id, method, line);
+  } else if (method == "calibrate_saved_dispatch" && is_pcfx()) {
+    seal_pcfx_dispatch(id, EmucapControl::FilePath(params, "path"),
+                       EmucapControl::FilePath(params, "output_path"));
+  } else if (method == "save_battery" && is_md() && emucap_md_nv_size()) {
+    handle_save_battery(id);
   } else if (method == "save_state") {
-    handle_save_state(id, line);
+    handle_save_state(id, EmucapControl::FilePath(params, "path"));
   } else if (method == "load_state") {
-    handle_load_state(id, line);
+    handle_load_state(id, EmucapControl::FilePath(params, "path"));
   } else if (method == "run_frames") {
     long n = 1;
     json_num(line, "n", n);
@@ -3851,7 +5193,7 @@ void handle_legacy(long id, const std::string& method, const std::string& line,
     // Saturn "physical"은 미구현(read=0)이라 타깃 읽기가 조용히 all-zeros를 줘 거짓 probe 결과를 낸다 —
     // read_memory와 동일하게 거부한다(상태-파괴적 savestate 로드/프레임 진행 전에).
     if (reject_ss_physical_read(id, probe_mt)) return;
-    std::string path = json_str(line, "state");
+    const auto path = EmucapControl::FilePath(params, "state");
     long frames = 0;
     json_num(line, "frame", frames);
     if (!normalize_sync_advance(id, frames, true)) return;
@@ -4323,6 +5665,8 @@ void handle_legacy(long id, const std::string& method, const std::string& line,
       char b[192];
       snprintf(b, sizeof(b), "%s{\"pc\":%u", i ? "," : "", (unsigned)h.pc);
       arr += b;
+      if (!h.processor_observation.empty())
+        arr += ",\"processor_observation\":" + h.processor_observation;
       if (h.has_breakpoint_id) {
         snprintf(b, sizeof(b), ",\"id\":%ld,\"breakpoint_id\":%ld",
                  h.breakpoint_id, h.breakpoint_id);
@@ -4449,6 +5793,9 @@ void dispatch_request(EmucapControl::Json& value, EmucapControl::Request request
       owned_error(request.id, "restore_unverified", "state restoration is unverified; restart the managed session");
       return;
     }
+    if (md_continuation.held && request.method != "hello" && request.method != "status" &&
+        request.method != "get_state" && request.method != "get_rom_info" && request.method != "save_state" &&
+        request.method != "record_window") md_continuation.held = false;
     if (owned_dispatch(request)) return;
     if (request.id > static_cast<uint64_t>(LONG_MAX)) {
       const EmucapControl::Json response = {
@@ -4461,7 +5808,7 @@ void dispatch_request(EmucapControl::Json& value, EmucapControl::Request request
     EmucapControl::InputRequest input;
     if (!preflight_input_request(request, input)) return;
     value["params"] = request.params;
-    handle_legacy(static_cast<long>(request.id), request.method, value.dump(), input);
+    handle_legacy(static_cast<long>(request.id), request.method, value.dump(), request.params, input);
   } catch (...) {
     emucap_disconnect();
   }
@@ -4791,9 +6138,128 @@ extern "C" bool emucap_native_restore_service(bool instruction_ready) {
   return g_core_refresh_id >= 0;
 }
 
+static void publish_ss_pad(unsigned kind,std::int32_t local,unsigned selector,unsigned bus,unsigned applied,bool replayed,unsigned high,unsigned low,unsigned last) {
+  if(!g_recording || !g_recording->ss_pad_active()) return;
+  const auto c=recording_ss_pad_position();
+  auto pos=MDFN_IEN_SS::emucap_ss_master_position();
+  const auto clock=MDFN_IEN_SS::emucap_ss_scheduler_clock(local);
+  pos.tick=clock.tick; pos.valid=pos.valid && clock.valid && c.valid;
+  g_recording->ss_pad_event(kind,pos,c.samples+c.reports+c.aborts,g_native_control.Generation(),selector,bus,applied,replayed,high,low,last);
+}
+
+extern "C" void emucap_ss_pad_abort(std::int32_t local) {
+  publish_ss_pad(2,local,0,0,0,false,0,0,0);
+  if (saturn_pad.aborts==UINT64_MAX) saturn_pad.valid=false;
+  else ++saturn_pad.aborts;
+}
+extern "C" void emucap_ss_pad_report(std::int32_t local,unsigned last_oreg,std::uint8_t high,std::uint8_t low) {
+  const auto clock=MDFN_IEN_SS::emucap_ss_scheduler_clock(local);
+  if (!clock.valid || saturn_pad.reports==UINT64_MAX) { saturn_pad.valid=false; return; }
+  publish_ss_pad(1,local,0,0,0,false,high,low,last_oreg);
+  ++saturn_pad.reports;
+  saturn_pad.report={clock.tick,saturn_pad.count,last_oreg,high,low};
+}
+
+extern "C" std::uint8_t emucap_ss_poll_nibble(std::int32_t local,unsigned selector,std::uint8_t bus) {
+  auto& h=saturn_pad;
+  const auto clock=MDFN_IEN_SS::emucap_ss_scheduler_clock(local);
+  const auto cpu=MDFN_IEN_SS::emucap_ss_master_position();
+  if (!clock.valid || !cpu.valid || h.count==UINT64_MAX) { h.valid=false; return bus; }
+  unsigned applied=bus;
+  bool replayed=false;
+  if(g_recording && g_recording->ss_pad_active()) {
+    const auto before=g_recording->consumed_poll_words();
+    applied=(bus&~15u)|g_recording->direct_pad_supply(selector,bus&15u);
+    replayed=before!=g_recording->consumed_poll_words();
+  } else if (!h.plan.empty()) {
+    const auto cmd=h.plan[h.used];
+    if (cmd.selector!=selector) {
+      h.mismatch=true;
+      h.plan.clear(); h.used=0;
+    } else {
+      applied=(bus & ~15u)|cmd.nibble; replayed=true;
+      if (++h.used==h.plan.size()) { h.plan.clear(); h.used=0; }
+    }
+  }
+  publish_ss_pad(0,local,selector,bus,applied,replayed,0,0,0);
+  h.recent[h.count%h.recent.size()]={clock.tick,cpu.ordinal,selector,bus,applied,replayed};
+  ++h.count;
+  return static_cast<std::uint8_t>(applied);
+}
+
+extern "C" std::uint8_t emucap_ngp_pad_read(std::uint64_t ordinal, std::uint64_t tick, std::uint32_t pc,
+    std::uint8_t opcode, std::uint32_t address, std::uint8_t width, std::uint8_t native) {
+  return ngp_pad.read({ordinal, tick, pc, address, opcode, width, native, native, false});
+}
+
+extern "C" std::uint8_t emucap_ws_latched(const MDFN_IEN_WSWAN::EmucapWsLatch& event) {
+  return ws_keypad.latch(event);
+}
+
+void emucap_psx_clear_pad_plan() {
+  psx_serial.plan.clear();
+  psx_serial.consumed = 0;
+}
+bool emucap_psx_supply_pad(std::uint16_t& applied) {
+  auto& h = psx_serial;
+  if (g_recording && g_recording->psx_serial_active()) {
+    const auto before = g_recording->consumed_poll_words();
+    const auto word = g_recording->direct_pad_supply(0x42, 0xffff);
+    applied = uint16(~word);
+    return before != g_recording->consumed_poll_words();
+  }
+  if (h.plan.empty()) return false;
+  applied = h.plan[h.consumed++];
+  if (h.consumed == h.plan.size()) emucap_psx_clear_pad_plan();
+  return true;
+}
+
+void emucap_psx_pad_byte(std::int32_t edge_time, std::int32_t service_time, const EmucapPsxPadByte& byte) {
+  auto& h = psx_serial;
+  const auto edge = emucap_psx_position_at(edge_time);
+  const auto service = emucap_psx_position_at(service_time);
+  if (!edge.valid || !service.valid || edge.tick > service.tick || h.count == UINT64_MAX) {
+    h.valid = false;
+    return;
+  }
+  if (g_recording && g_recording->psx_serial_active())
+    g_recording->psx_pad_byte(byte, edge, service.tick, h.count, g_native_control.Generation());
+  h.recent[h.count % h.recent.size()] = {byte, edge, service.tick};
+  ++h.count;
+  if (byte.poll) {
+    h.replies[byte.port] = byte.reply;
+    ++h.polls;
+    if (!byte.port) {
+      h.port0[h.port0_count % h.port0.size()] = {byte, edge, service.tick};
+      ++h.port0_count;
+    }
+  }
+}
+
 extern "C" void emucap_native_generation_changed(void) {
+  psx_serial = {};
+  saturn_pad = {};
+  ws_keypad.new_epoch();
+  ngp_pad = {};
   emucap_invalidate_frame_output();
+  md_continuation.held = false;
+  restored_first_dispatch = nullptr;
+  restored_frame_save = {};
+  pcfx_saved = {};
+  pcfx_restored = {};
+  pcfx_source_first = nullptr;
+  saturn_saved = {};
+  saturn_restored = {};
+  saturn_source_first = nullptr;
   g_native_control.GenerationChanged();
+  MDFN_IEN_SS::emucap_ss_clock_new_epoch();
+  emucap_md_clock_new_epoch();
+  emucap_psx_new_epoch();
+  emucap_pce_new_epoch();
+  MDFN_IEN_PCFX::emucap_pcfx_new_epoch();
+  TLCS900H::emucap_ngp_new_epoch();
+  MDFN_IEN_NGP::emucap_ngp_z80_new_epoch();
+  MDFN_IEN_WSWAN::emucap_ws_new_epoch();
 }
 
 // A native idle slice is a control-service point, not a retired instruction or

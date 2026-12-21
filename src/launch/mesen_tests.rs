@@ -2,6 +2,11 @@ use super::*;
 use crate::test_env::{lock_env, private_tempdir, EnvGuard};
 use serde_json::{json, Value};
 
+const SILENT_DESKTOP: HostOutput = HostOutput {
+    display: true,
+    sound: false,
+};
+
 #[test]
 fn media_admission_rejects_scripts_and_directories_before_launch() {
     let dir = tempfile::tempdir().unwrap();
@@ -24,6 +29,7 @@ fn media_admission_rejects_scripts_and_directories_before_launch() {
             start_frozen: true,
             repeatable: false,
             sound: false,
+            battery: None,
         })
         .unwrap_err();
         assert!(error.to_string().contains("game media"));
@@ -63,6 +69,32 @@ fn with_emu_home<T>(base: &Path, f: impl FnOnce() -> T) -> T {
     crate::private_fs::verify_private_dir(base).unwrap();
     std::env::set_var("EMUCAP_EMU_HOME", base);
     f()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn staged_app_payload_is_private_and_never_follows_a_file_link() {
+    use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("Mesen");
+    let staged = dir.path().join("staged");
+    let alias = dir.path().join("alias");
+    std::fs::write(&source, b"original").unwrap();
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o755)).unwrap();
+    stage_app_file(&source, &staged).unwrap();
+    assert_eq!(std::fs::read(&staged).unwrap(), b"original");
+    assert_ne!(
+        source.metadata().unwrap().ino(),
+        staged.metadata().unwrap().ino()
+    );
+    assert_eq!(staged.metadata().unwrap().mode() & 0o777, 0o755);
+    std::fs::write(&staged, b"changed").unwrap();
+    assert_eq!(std::fs::read(&source).unwrap(), b"original");
+    symlink(&source, &alias).unwrap();
+    assert!(stage_app_file(&alias, &dir.path().join("other")).is_err());
+    assert!(stage_app_file(&staged, &alias).is_err());
+    assert_eq!(std::fs::read(&source).unwrap(), b"original");
 }
 
 #[test]
@@ -161,6 +193,7 @@ fn test_build_metadata() -> BuildMetadata {
         commit: "0123456789abcdef0123456789abcdef01234567".into(),
         host_api: REQUIRED_HOST_API,
         patchset_sha256: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".into(),
+        runtime_components: None,
         binary_sha256: "b5d54c39e66671c9731b9f471e585d8262cd4f54963f0c93082d8dcf334d4c78".into(),
     }
 }
@@ -301,6 +334,7 @@ fn repeatable_portable_is_separate_from_ordinary_guest_data() {
             start_frozen: false,
             repeatable: false,
             sound: false,
+            battery: None,
         };
         let ordinary = prepare_launch_portable(&request).unwrap();
         let ordinary_save = ordinary.settings.parent().unwrap().join("Saves/game.srm");
@@ -487,7 +521,7 @@ fn portable_app_bundle_replaces_copied_settings_without_touching_source() {
         assert!(source_plist.contains("<string>ca.mesen</string>"));
         assert!(!source_plist.contains("ca.mesen.emucap"));
     }
-    ensure_portable_settings(&portable, false, false).unwrap();
+    ensure_portable_settings(&portable, false, SILENT_DESKTOP, "emucap-snes.lua").unwrap();
 
     // The source app remains read-only input, while the emucap-owned copy gets the deterministic
     // isolated profile needed for native host input.
@@ -662,8 +696,42 @@ fn gba_provision_inputs<'a>(
         start_frozen: false,
         repeatable: false,
         sound: false,
+        battery: None,
     };
     (l, portable)
+}
+
+#[test]
+fn only_headless_launches_disable_rewind_history() {
+    for entry in [
+        "emucap-snes.lua",
+        "emucap-nes.lua",
+        "emucap-sms.lua",
+        "emucap-gb.lua",
+        "emucap-gba.lua",
+    ] {
+        for repeatable in [false, true] {
+            if repeatable && repeatable_profile(Path::new(entry)).is_none() {
+                continue;
+            }
+            for sound in [false, true] {
+                let settings = |display| -> Value {
+                    let output = HostOutput { display, sound };
+                    let bytes = portable_settings_bytes(repeatable, output, entry).unwrap();
+                    serde_json::from_slice(&bytes).unwrap()
+                };
+                let mut desktop = settings(true);
+                assert_eq!(desktop["Audio"]["EnableAudio"], sound);
+                assert!(desktop["Preferences"].get("EnableRewind").is_none());
+                desktop["Preferences"]["EnableRewind"] = json!(false);
+                assert_eq!(
+                    settings(false),
+                    desktop,
+                    "{entry}, repeatable={repeatable}, sound={sound}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -673,7 +741,7 @@ fn gba_materializes_minimal_portable_settings_for_firmware_lookup() {
     let log = dir.path().join("launch.log");
     let (_, portable) = gba_provision_inputs(dir.path(), &lua, &log);
 
-    ensure_portable_settings(&portable, false, false).unwrap();
+    ensure_portable_settings(&portable, false, SILENT_DESKTOP, "emucap-snes.lua").unwrap();
 
     let settings = read(&portable.settings);
     assert_eq!(settings["Debug"]["ScriptWindow"]["AllowIoOsAccess"], true);
@@ -707,7 +775,7 @@ fn portable_setup_replaces_build_settings_with_isolated_defaults() {
     std::fs::create_dir_all(portable.settings.parent().unwrap()).unwrap();
     std::fs::write(&portable.settings, br#"{"Video":{"Scale":4}}"#).unwrap();
 
-    ensure_portable_settings(&portable, false, false).unwrap();
+    ensure_portable_settings(&portable, false, SILENT_DESKTOP, "emucap-snes.lua").unwrap();
 
     let settings = read(&portable.settings);
     assert!(settings.get("Video").is_none());
@@ -722,7 +790,7 @@ fn non_gba_also_gets_the_portable_settings_marker() {
     let log = dir.path().join("launch.log");
     let (_, portable) = gba_provision_inputs(dir.path(), &lua, &log);
 
-    ensure_portable_settings(&portable, false, false).unwrap();
+    ensure_portable_settings(&portable, false, SILENT_DESKTOP, "emucap-snes.lua").unwrap();
 
     assert!(portable.settings.is_file());
     assert_eq!(
@@ -747,7 +815,7 @@ fn repeatable_profile_pins_power_on_settings_and_clears_prior_guest_state() {
     std::fs::write(saves.join("old.srm"), b"prior state").unwrap();
     std::fs::write(game_config.join("old.json"), b"prior config").unwrap();
 
-    ensure_portable_settings(&portable, true, false).unwrap();
+    ensure_portable_settings(&portable, true, SILENT_DESKTOP, "emucap-snes.lua").unwrap();
     clear_repeatable_persistence(&portable).unwrap();
 
     let settings = read(&portable.settings);
@@ -803,7 +871,8 @@ fn portable_setup_refuses_symlinked_settings() {
     std::fs::write(&target, b"user settings").unwrap();
     std::os::unix::fs::symlink(&target, &portable.settings).unwrap();
 
-    let err = ensure_portable_settings(&portable, false, false).unwrap_err();
+    let err =
+        ensure_portable_settings(&portable, false, SILENT_DESKTOP, "emucap-snes.lua").unwrap_err();
 
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     assert_eq!(std::fs::read(&target).unwrap(), b"user settings");
@@ -942,6 +1011,7 @@ fn launch_spec_propagates_server_and_host_build_identity() {
         start_frozen: false,
         repeatable: false,
         sound: false,
+        battery: None,
     };
     let host_build = BuildMetadata {
         upstream: "https://example.invalid/Mesen.git".into(),
@@ -949,10 +1019,23 @@ fn launch_spec_propagates_server_and_host_build_identity() {
         commit: "a".repeat(40),
         host_api: REQUIRED_HOST_API,
         patchset_sha256: "b".repeat(64),
+        runtime_components: None,
         binary_sha256: "c".repeat(64),
     };
 
-    let spec = launch_spec(&launch, &binary, &host_build);
+    let spec = launch_spec(&launch, &binary, &host_build, true);
+    assert!(spec
+        .env
+        .contains(&("EMUCAP_START_FROZEN".into(), "0".into())));
+    assert!(spec
+        .env
+        .contains(&("EMUCAP_MESEN_HEADLESS".into(), "0".into())));
+    assert!(spec
+        .env
+        .contains(&("EMUCAP_MESEN_AUDIO".into(), "0".into())));
+    let error = launch_with_display(&launch, false).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("managed launch generation"));
     assert!(spec
         .env
         .contains(&("EMUCAP_BUILD_HASH".into(), "server-build".into())));
@@ -985,14 +1068,21 @@ fn repeatable_launch_spec_implies_controlled_start_and_exact_conditions() {
         name: None,
         build: Some("server-build"),
         session_token: Some("token"),
-        runtime: None,
+        runtime: Some(crate::launch::RuntimeEnv {
+            launch_id: "launch-test",
+            adapter_failure_path: &log,
+        }),
         start_frozen: false,
         repeatable: true,
-        sound: false,
+        sound: true,
+        battery: None,
     };
-    let spec = launch_spec(&launch, &binary, &test_build_metadata());
+    let spec = launch_spec(&launch, &binary, &test_build_metadata(), false);
 
     for expected in [
+        ("EMUCAP_MESEN_HEADLESS", "1"),
+        ("EMUCAP_MESEN_AUDIO", "1"),
+        ("EMUCAP_FREEZE_KEY", "off"),
         ("EMUCAP_START_FROZEN", "1"),
         ("EMUCAP_EXECUTION_PROFILE", "repeatable"),
         (
@@ -1006,4 +1096,142 @@ fn repeatable_launch_spec_implies_controlled_start_and_exact_conditions() {
             .env
             .contains(&(expected.0.to_string(), expected.1.to_string())));
     }
+
+    for repeatable in [false, true] {
+        let gb = Launch {
+            lua: Path::new("emucap-gb.lua"),
+            repeatable,
+            ..launch
+        };
+        let spec = launch_spec(&gb, &binary, &test_build_metadata(), false);
+        let env: std::collections::HashMap<_, _> = spec.env.into_iter().collect();
+        let flag = if repeatable { "1" } else { "0" };
+        assert_eq!(env["EMUCAP_START_FROZEN"], flag);
+        assert_eq!(env["EMUCAP_MESEN_GB_REPEATABLE"], flag);
+        assert_eq!(env["EMUCAP_MESEN_NES_REPEATABLE"], "0");
+        assert_eq!(env["EMUCAP_MESEN_SMS_REPEATABLE"], "0");
+        assert_eq!(
+            env.get("EMUCAP_EXECUTION_PROFILE").map(String::as_str),
+            repeatable.then_some(GB_REPEATABLE_PROFILE_ID)
+        );
+        assert_eq!(
+            env.get("EMUCAP_REPEATABLE_CONDITIONS_SHA256")
+                .map(String::as_str),
+            repeatable.then_some(GB_REPEATABLE_CONDITIONS_SHA256)
+        );
+        assert!(!env.contains_key("EMUCAP_REPEATABLE_SEED"));
+        assert!(!env.contains_key("EMUCAP_FIXED_UNIX_TIME"));
+    }
+}
+
+#[test]
+fn sms_power_on_settings_match_the_conditions_and_remain_opt_in() {
+    let record = include_bytes!("../../adapters/mesen2/sms-repeatable-profile.json");
+    let profile: Value = serde_json::from_slice(record).unwrap();
+    assert_eq!(
+        hex::encode(Sha256::digest(record)),
+        SMS_REPEATABLE_CONDITIONS_SHA256
+    );
+    assert_eq!(profile["profile"], SMS_REPEATABLE_PROFILE_ID);
+    let selected: Value = serde_json::from_slice(
+        &portable_settings_bytes(true, SILENT_DESKTOP, "emucap-sms.lua").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(selected["Sms"], profile["settings"]);
+    assert!(selected.get("Snes").is_none());
+    let ordinary: Value = serde_json::from_slice(
+        &portable_settings_bytes(false, SILENT_DESKTOP, "emucap-sms.lua").unwrap(),
+    )
+    .unwrap();
+    assert!(ordinary.get("Sms").is_none());
+}
+
+#[test]
+fn component_approval_requires_the_extracted_core_and_matching_staged_assembly() {
+    let home = tempfile::tempdir().unwrap();
+    let binary = home.path().join("Mesen");
+    let assembly = home.path().join("Mesen.dll");
+    let core_name = if cfg!(target_os = "macos") {
+        "MesenCore.dylib"
+    } else if cfg!(windows) {
+        "MesenCore.dll"
+    } else {
+        "MesenCore.so"
+    };
+    let core = home.path().join(core_name);
+    let hash = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
+    let inventory = RuntimeComponents {
+        managed_assembly_sha256: hash(b"assembly"),
+        native_core: core_name.into(),
+        native_core_sha256: hash(b"native"),
+    };
+    std::fs::write(&assembly, b"assembly").unwrap();
+    inventory.verify(&binary, false).unwrap();
+    assert!(inventory.verify(&binary, true).is_err());
+    let portable = PreparedPortable {
+        binary,
+        home: home.path().to_owned(),
+        settings: home.path().join("settings.json"),
+    };
+    let check = components::ExtractionCheck::new(&portable).unwrap();
+    std::fs::write(check.path().join("extracted"), []).unwrap();
+    std::fs::write(&core, b"stale!").unwrap();
+    assert!(check
+        .approve(std::process::id(), &portable.binary, &inventory)
+        .is_err());
+    assert!(!check.path().join("approved").exists());
+    std::fs::write(&core, b"native").unwrap();
+    std::fs::write(&assembly, b"tampered").unwrap();
+    assert!(check
+        .approve(std::process::id(), &portable.binary, &inventory)
+        .is_err());
+    assert!(!check.path().join("approved").exists());
+    std::fs::write(&assembly, b"assembly").unwrap();
+    check
+        .approve(std::process::id(), &portable.binary, &inventory)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(check.path().join("approved")).unwrap(),
+        inventory.fingerprint()
+    );
+}
+
+#[test]
+fn nes_profile_binds_its_power_on_settings_and_topology() {
+    let raw = include_bytes!("../../adapters/mesen2/nes-repeatable-profile.json");
+    assert_eq!(
+        hex::encode(Sha256::digest(raw)),
+        NES_REPEATABLE_CONDITIONS_SHA256
+    );
+    let spec: Value = serde_json::from_slice(raw).unwrap();
+    let settings: Value = serde_json::from_slice(
+        &portable_settings_bytes(true, SILENT_DESKTOP, "emucap-nes.lua").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(settings["Nes"], spec["settings"]);
+}
+
+#[test]
+fn gb_power_on_is_opt_in_and_binds_the_same_profile_for_both_models() {
+    let raw = include_bytes!("../../adapters/mesen2/gb-repeatable-profile.json");
+    let profile: Value = serde_json::from_slice(raw).unwrap();
+    assert_eq!(profile["profile"], GB_REPEATABLE_PROFILE_ID);
+    assert_eq!(
+        hex::encode(Sha256::digest(raw)),
+        GB_REPEATABLE_CONDITIONS_SHA256
+    );
+    assert_eq!(
+        profile["portable_persistence_removed"],
+        json!(REPEATABLE_PERSISTENCE_DIRS)
+    );
+    let entry = "emucap-gb.lua";
+    assert_eq!(repeatable_profile(Path::new("emucap-gba.lua")), None);
+    let settings = |enabled| -> Value {
+        serde_json::from_slice(&portable_settings_bytes(enabled, SILENT_DESKTOP, entry).unwrap())
+            .unwrap()
+    };
+    assert_eq!(settings(true)["Gameboy"], profile["settings"]);
+    assert_eq!(profile["settings"]["RamPowerOnState"], "AllZeros");
+    assert_eq!(profile["settings"]["UseLocalLinkCable"], false);
+    assert!(settings(false)["Gameboy"]["RamPowerOnState"].is_null());
 }

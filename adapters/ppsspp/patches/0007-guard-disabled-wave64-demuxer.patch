@@ -1,0 +1,17 @@
+diff --git a/ext/ffmpeg/libavformat/wavdec.c b/ext/ffmpeg/libavformat/wavdec.c
+index d95596f6ed71643b56cac68e1f381bcae2fe5715..2c942d7ca48ff9d8162256f5a19af72b9c21ad16 100644
+--- a/ext/ffmpeg/libavformat/wavdec.c
++++ b/ext/ffmpeg/libavformat/wavdec.c
+@@ -629,9 +629,11 @@ smv_out:
+     if (wav->ignore_length)
+         left = INT_MAX;
+     if (left <= 0) {
+-        if (CONFIG_W64_DEMUXER && wav->w64)
++#if CONFIG_W64_DEMUXER
++        if (wav->w64)
+             left = find_guid(s->pb, ff_w64_guid_data) - 24;
+         else
++#endif
+             left = find_tag(wav, s->pb, MKTAG('d', 'a', 't', 'a'));
+         if (left < 0) {
+             wav->audio_eof = 1;

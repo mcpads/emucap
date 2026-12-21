@@ -1,6 +1,8 @@
+diff --git a/hw/xbox/nv2a/nv2a.c b/hw/xbox/nv2a/nv2a.c
+index 292ecca8f25d24e1689d5feb0c9e4204f3aee526..d9cf082f0b43eac843de785fbee5fb6003680233 100644
 --- a/hw/xbox/nv2a/nv2a.c
 +++ b/hw/xbox/nv2a/nv2a.c
-@@ -434,26 +434,14 @@
+@@ -447,26 +447,14 @@ static void nv2a_reset_hold(Object *obj, ResetType type)
      nv2a_reset(s);
  }
  
@@ -32,11 +34,10 @@
          nv2a_lock_fifo(d);
          qatomic_set(&d->pfifo.halt, false);
          nv2a_unlock_fifo(d);
-@@ -464,7 +452,22 @@
+@@ -477,9 +465,24 @@ static void nv2a_vm_state_change(void *opaque, bool running, RunState state)
          bql_unlock();
          pgraph_pre_shutdown_wait(d);
          bql_lock();
--    }
 +    } else {
 +        nv2a_lock_fifo(d);
 +        qatomic_set(&d->pfifo.halt, true);
@@ -45,20 +46,22 @@
 +        bql_unlock();
 +        pgraph_pre_savevm_wait(d);
 +        bql_lock();
-+    }
-+}
-+
+     }
+ }
+ 
 +static int nv2a_pre_save(void *opaque)
 +{
 +    NV2AState *d = opaque;
 +    nv2a_lock_fifo(d);
 +    return 0;
- }
- 
++}
++
  static int nv2a_post_save(void *opaque)
-@@ -528,6 +531,7 @@
+ {
+     NV2AState *d = opaque;
+@@ -548,6 +551,7 @@ static const VMStateDescription vmstate_nv2a = {
      .name = "nv2a",
-     .version_id = 3,
+     .version_id = 5,
      .minimum_version_id = 1,
 +    .pre_save = nv2a_pre_save,
      .post_save = nv2a_post_save,

@@ -113,7 +113,11 @@ fn read_entry(cue: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn tokenize_directive(line: &str, cue: &Path, line_number: usize) -> io::Result<Vec<String>> {
+pub(crate) fn tokenize_directive(
+    line: &str,
+    cue: &Path,
+    line_number: usize,
+) -> io::Result<Vec<String>> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut quoted = false;

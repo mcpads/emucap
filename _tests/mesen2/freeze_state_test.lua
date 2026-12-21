@@ -36,4 +36,22 @@ do
     "state load establishes its own next real frame boundary")
 end
 
+do
+  local dispatch = require("emucap_dispatch")
+  local counts = {generation=1, instructionBoundaries=1}
+  local epoch = 1
+  local api = {getControlState=function() return counts end, getProcessorClockEpoch=function() return epoch end}
+  local function eligible(mutations)
+    return dispatch.first_launch_halt(api, {native=1}, true, true, "launch", mutations)
+  end
+  equal(eligible(0), true, "pristine first dispatch")
+  equal(eligible(1), false, "mutated first instruction")
+  counts.instructionBoundaries = 2
+  equal(eligible(0), false, "progressed launch")
+  counts.instructionBoundaries, epoch = 1, 2
+  equal(eligible(0), false, "replaced clock epoch")
+  counts.generation, epoch = 2, 1
+  equal(eligible(0), false, "replaced debugger")
+end
+
 print("ALL EMUCAP FREEZE STATE TESTS PASSED")

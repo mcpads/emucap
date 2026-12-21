@@ -855,6 +855,13 @@ fn native_save_waits_for_backend_completion_and_publishes_the_file() {
         vec![STATE_OPERATION_TIMEOUT, Duration::from_secs(5)]
     );
     assert!(bridge.gdb.sent[1].starts_with("qEmucap,savesync,"));
+    assert!(std::fs::read_dir(dir.path()).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".emucap-neogeo-state-")
+    }));
 }
 
 #[test]

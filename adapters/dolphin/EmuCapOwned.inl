@@ -173,7 +173,8 @@ struct OwnedSession
     return true;
   }
   OwnedJson Dispatch(Core::System& system, const Temporal::Request& request,
-                     const std::shared_ptr<StateCall>& state_call)
+                     const std::shared_ptr<StateCall>& state_call, Recording::Progress& progress,
+                     OwnedClock::time_point started)
   {
     const auto failure = [&](Temporal::OwnerResult result) {
       return Temporal::Error(request.id, Temporal::OwnerError(result), "native parent ownership rejected");
@@ -242,6 +243,19 @@ struct OwnedSession
       return failure(Temporal::OwnerResult::InvalidIdentity);
     if (request.child && request.params.contains("unit") && request.params["unit"] != "frames")
       return Temporal::Error(request.id, "unsupported", "cancellation requires frame stepping");
+    if (request.method == "record_window")
+    {
+      if (!request.params.contains("launch_id") || request.params["launch_id"] != runtime)
+        return Temporal::Error(request.id, "bad_params", "recording launch identity mismatch");
+      const auto capability = RecordingCapability(system);
+      if (capability.empty())
+        return Temporal::Error(request.id, "unsupported", "native recording identity unavailable");
+      Recording::Window window(request.params, capability, progress,
+          [] { return s_request_cancelled.load() || s_stop.load() || s_control_retired.load(); }, started);
+      if (!window.Error().empty()) return Temporal::Error(request.id, "bad_params", window.Error());
+      ++s_boundary_seq;
+      return Temporal::Success(request.id, RunRecordWindow(system, request.params, window));
+    }
     Handler handler = Lookup(request.method);
     if (!handler) return Temporal::Error(request.id, "unknown_method", request.method);
     picojson::value params;
@@ -302,6 +316,11 @@ void ServeOwnedSession(Core::System& system, SOCKET sock)
     Temporal::Request request;
     if (!session.current || !Temporal::ReadRequest(value, request) ||
         !Temporal::Authenticate(request, *session.current, session.broker.has_value())) break;
+    if (request.method == "abort_recording")
+    {
+      connected = OwnedWrite(sock, Temporal::Success(request.id, {{"status", "not_active"}}));
+      continue;
+    }
     if (request.method == "cancel_operation")
     {
       Temporal::OperationKey key;
@@ -313,12 +332,29 @@ void ServeOwnedSession(Core::System& system, SOCKET sock)
     if (active && active->runtime != session.runtime) break;
     ResetRequestCancellation();
     // State I/O joins native completion before dispatch publishes its result.
-    const auto state_call = request.method == "save_state" || request.method == "load_state" ?
+    const auto state_call = request.method == "save_state" || request.method == "save_state_marked" || request.method == "load_state" ?
                                 std::make_shared<StateCall>() : nullptr;
+    const auto started = OwnedClock::now();
+    const auto& params = request.params;
+    const bool restoring = request.method == "record_window" && params.contains("origin") &&
+                           params["origin"] == "external_save_alignment";
+    Recording::Progress progress(request.method == "record_window" ? CurrentFrame(system) : 0, restoring);
+    const bool recording = request.method == "record_window" && params.contains("capture_id") &&
+        params["capture_id"].is_string() && params.contains("launch_id") && params["launch_id"] == session.runtime;
+    std::string capture;
+    auto interval = std::chrono::milliseconds(1000);
+    if (recording)
+    {
+      capture = params["capture_id"].get<std::string>();
+      if (params.contains("limits") && params["limits"].is_object() &&
+          params["limits"].contains("progress_interval_ms") && params["limits"]["progress_interval_ms"].is_number_unsigned())
+        interval = std::chrono::milliseconds(std::clamp<uint64_t>(params["limits"]["progress_interval_ms"].get<uint64_t>(), 1, 1000));
+    }
+    uint64_t sequence = 0;
     auto worker = std::async(std::launch::async, [&] {
-      return session.Dispatch(system, request, state_call);
+      return session.Dispatch(system, request, state_call, progress, started);
     });
-    auto last_progress = OwnedClock::now();
+    auto last_progress = recording ? started - interval : started;
     std::optional<Temporal::SessionEvent> detached;
     while (worker.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
     {
@@ -347,7 +383,15 @@ void ServeOwnedSession(Core::System& system, SOCKET sock)
               !Temporal::Authenticate(cancel, *session.current, session.broker.has_value()))
           { connected = false; CancelRequest(); continue; }
           OwnedJson reply;
-          if (cancel.method == "cancel_operation")
+          if (cancel.method == "abort_recording")
+          {
+            const bool matches = recording && cancel.params.contains("launch_id") &&
+                cancel.params["launch_id"] == session.runtime && cancel.params.contains("capture_id") &&
+                cancel.params["capture_id"] == capture;
+            if (matches) CancelRequest();
+            reply = Temporal::Success(cancel.id, {{"status", matches ? "requested" : "not_active"}});
+          }
+          else if (cancel.method == "cancel_operation")
           {
             Temporal::OperationKey target;
             if (!Temporal::ReadKey(cancel.params, target))
@@ -363,9 +407,10 @@ void ServeOwnedSession(Core::System& system, SOCKET sock)
           if (!OwnedWrite(sock, reply)) { connected = false; CancelRequest(); }
         }
       }
-      if (connected && !detached && OwnedClock::now() - last_progress >= std::chrono::seconds(1))
+      if (connected && !detached && OwnedClock::now() - last_progress >= interval)
       {
-        if (!OwnedWrite(sock, Temporal::Success(request.id, {{"status", "working"}})))
+        const auto heartbeat = recording ? progress.Snapshot(capture, sequence++) : OwnedJson{{"status", "working"}};
+        if (!OwnedWrite(sock, Temporal::Success(request.id, heartbeat)))
         { connected = false; CancelRequest(); }
         last_progress = OwnedClock::now();
       }

@@ -1,0 +1,188 @@
+--- a/src/api/emucap_dispatch.inc
++++ b/src/api/emucap_dispatch.inc
+@@ -1,4 +1,5 @@
+ #include <SDL_atomic.h>
++#include "emucap_dispatch.h"
+ #include <string.h>
+ 
+ #define TRACE_ROWS_PER_BLOCK 256u
+@@ -12,6 +13,10 @@
+ static unsigned int trace_size, trace_limit;
+ static uint64_t trace_open[4], trace_fence[4];
+ static int trace_in_callback, trace_lost, trace_closed;
++/* The emulation thread publishes these at successful native load and first real dispatch. */
++static uint64_t restore_fence[4];
++static unsigned char restore_first_row[TRACE_ROW_BYTES];
++static int restore_pending, restore_observed;
+ 
+ static int trace_supported(void)
+ {
+@@ -49,23 +54,8 @@
+ 
+ /* Only the emulation thread writes records. The frontend can read a completed
+  * interval while this thread is parked inside the rendered-frame callback. */
+-void emucap_trace_dispatch(struct r4300_core* r)
+-{
+-    if (!trace_limit || trace_closed || trace_lost || SDL_AtomicGet(&trace_cancel)) return;
+-    if (trace_open[1] != r->debugger_epoch || trace_size >= trace_limit) {
+-        trace_lost = 1;
+-        return;
+-    }
+-    unsigned int block = trace_size / TRACE_ROWS_PER_BLOCK;
+-    unsigned int index = trace_size % TRACE_ROWS_PER_BLOCK;
+-    if (!index) {
+-        trace_blocks[block] = malloc(TRACE_ROWS_PER_BLOCK * TRACE_ROW_BYTES);
+-        if (!trace_blocks[block]) {
+-            trace_lost = 1;
+-            return;
+-        }
+-    }
+-    unsigned char* out = trace_blocks[block] + index * TRACE_ROW_BYTES;
++static void encode_dispatch(struct r4300_core* r, unsigned char* out)
++{
+     trace_put64(&out, r->debugger_dispatches - 1);
+     trace_put64(&out, r->debugger_dispatch_tick);
+     trace_put32(&out, r->debugger_pc);
+@@ -92,7 +82,83 @@
+     trace_put32(&out, *r4300_cp1_fcr0(&r->cp1));
+     trace_put32(&out, *r4300_cp1_fcr31(&r->cp1));
+     trace_put32(&out, *r4300_llbit(r));
++}
++
++void emucap_trace_dispatch(struct r4300_core* r)
++{
++    if (restore_pending) {
++        SDL_AtomicLock(&trace_lock);
++        restore_pending = 0;
++        if (r->debugger_epoch == restore_fence[1] && r->debugger_dispatches == 1) {
++            encode_dispatch(r, restore_first_row);
++            restore_observed = 1;
++        }
++        SDL_AtomicUnlock(&trace_lock);
++    }
++    if (!trace_limit || trace_closed || trace_lost || SDL_AtomicGet(&trace_cancel)) return;
++    if (trace_open[1] != r->debugger_epoch || trace_size >= trace_limit) {
++        trace_lost = 1;
++        return;
++    }
++    unsigned int block = trace_size / TRACE_ROWS_PER_BLOCK;
++    unsigned int index = trace_size % TRACE_ROWS_PER_BLOCK;
++    if (!index) {
++        trace_blocks[block] = malloc(TRACE_ROWS_PER_BLOCK * TRACE_ROW_BYTES);
++        if (!trace_blocks[block]) {
++            trace_lost = 1;
++            return;
++        }
++    }
++    unsigned char* out = trace_blocks[block] + index * TRACE_ROW_BYTES;
++    encode_dispatch(r, out);
+     ++trace_size;
++}
++
++void emucap_trace_native_state_loaded(void)
++{
++    SDL_AtomicLock(&trace_lock);
++    if (SDL_AtomicSet(&trace_cancel, 0)) trace_release();
++    struct r4300_core* r = &g_dev.r4300;
++    restore_observed = 0;
++    restore_pending = trace_supported() && r->debugger_dispatches == 0;
++    if (restore_pending) {
++        restore_fence[0] = emucap_completed_render_frames();
++        restore_fence[1] = r->debugger_epoch;
++        restore_fence[2] = 0;
++        restore_fence[3] = r->debugger_count_ticks + cp0_pending_count(r);
++    }
++    SDL_AtomicUnlock(&trace_lock);
++}
++
++/* Only the stopped native debugger can query/arm the untouched load boundary. */
++EXPORT int CALL DebugEmucapTraceRestored(unsigned int limit, uint64_t* out, unsigned int n)
++{
++    if (!out || n != 4 || limit > TRACE_MAX_ROWS) return -1;
++    SDL_AtomicLock(&trace_lock);
++    int rc = 0;
++    if (trace_supported() && DebugGetState(M64P_DBG_RUN_STATE) == M64P_DBG_RUNSTATE_PAUSED &&
++        restore_pending && !trace_limit && !trace_in_callback &&
++        g_dev.r4300.debugger_epoch == restore_fence[1] && !g_dev.r4300.debugger_dispatches) {
++        memcpy(out, restore_fence, sizeof(restore_fence));
++        if (limit) {
++            memcpy(trace_open, restore_fence, sizeof(restore_fence));
++            trace_limit = limit;
++        }
++        rc = 1;
++    }
++    SDL_AtomicUnlock(&trace_lock);
++    return rc;
++}
++
++/* Observation survives later opcode retirement in this load epoch. */
++EXPORT int CALL DebugEmucapTraceRestoredRow(unsigned char* out, unsigned int bytes)
++{
++    if (!out || bytes != TRACE_ROW_BYTES) return -1;
++    SDL_AtomicLock(&trace_lock);
++    int rc = restore_observed && trace_supported() && restore_fence[1] == g_dev.r4300.debugger_epoch;
++    if (rc) memcpy(out, restore_first_row, TRACE_ROW_BYTES);
++    SDL_AtomicUnlock(&trace_lock);
++    return rc;
+ }
+ 
+ void emucap_trace_render_begin(uint64_t frame)
+@@ -125,6 +191,7 @@
+ void emucap_trace_shutdown(void)
+ {
+     SDL_AtomicLock(&trace_lock);
++    restore_pending = restore_observed = 0;
+     trace_in_callback = 0;
+     SDL_AtomicSet(&trace_cancel, 0);
+     trace_release();
+--- a/src/api/emucap_dispatch.h
++++ b/src/api/emucap_dispatch.h
+@@ -5,3 +5,5 @@
+ void emucap_trace_render_begin(uint64_t frame);
+ void emucap_trace_render_end(void);
+ void emucap_trace_shutdown(void);
++void emucap_trace_native_state_loaded(void);
++uint64_t emucap_completed_render_frames(void);
+--- a/src/main/main.c
++++ b/src/main/main.c
+@@ -1034,6 +1034,11 @@
+     }
+ }
+ 
++uint64_t emucap_completed_render_frames(void)
++{
++    return (uint64_t)(uint32_t)l_CurrentFrame;
++}
++
+ void new_frame(void)
+ {
+     if (g_FrameCallback != NULL) {
+--- a/src/main/savestates.c
++++ b/src/main/savestates.c
+@@ -50,6 +50,7 @@
+ #include "plugin/plugin.h"
+ #include "rom.h"
+ #include "savestates.h"
++#include "api/emucap_dispatch.h"
+ #include "util.h"
+ #include "workqueue.h"
+ 
+@@ -1486,6 +1487,7 @@
+     reset_debugger_timeline(&g_dev.r4300);
+     if (prepared_load) {
+         int ret = savestates_load_m64p(&g_dev, fname);
++        if (ret) emucap_trace_native_state_loaded();
+         StateChanged(M64CORE_STATE_LOADCOMPLETE, ret);
+         savestates_clear_job();
+         return ret;
+--- a/src/api/api_export.ver
++++ b/src/api/api_export.ver
+@@ -50,6 +50,8 @@
+ DebugEmucapLastDispatch;
+ DebugEmucapTraceVersion;
+ DebugEmucapTracePosition;
++DebugEmucapTraceRestored;
++DebugEmucapTraceRestoredRow;
+ DebugEmucapTraceStart;
+ DebugEmucapTraceFinish;
+ DebugEmucapTracePart;

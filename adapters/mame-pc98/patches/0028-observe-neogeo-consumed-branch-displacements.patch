@@ -1,0 +1,367 @@
+--- a/src/emu/emucap_m68k_trace.h
++++ b/src/emu/emucap_m68k_trace.h
+@@ -21,7 +21,7 @@
+ 		return first;
+ 	}
+ 
+-	void new_epoch() { pad.new_epoch(); invalidate_restore(); emucap_cpu_trace::new_epoch(); if (joint) joint->new_epoch(); reset_stop_phase(); }
++	void new_epoch() { clear_words(); pad.new_epoch(); invalidate_restore(); emucap_cpu_trace::new_epoch(); if (joint) joint->new_epoch(); reset_stop_phase(); }
+ 	// A mark belongs to a successful, scheduler-quiescent file load, never
+ 	// to the temporary rollback image used internally by failed loads.
+ 	void file_restored(uint64_t frame, uint64_t tick)
+@@ -45,11 +45,47 @@
+ 		if (arm && collecting()) invalidate_restore();
+ 		return result;
+ 	}
++	// Only a dedicated traceStart selects this sidecar. Each slot belongs to the
++	// matching ordinary full-handler row in the same sealed field.
++	std::string word_command(const std::string &cmd, uint64_t arg, uint64_t count, uint64_t tick)
++	{
++		if (cmd == "wordavailable") return "OK";
++		if (cmd == "wordstart") {
++			if (collecting()) return "BAD_TRACE_REQUEST";
++			auto opened = command("start", arg, count, tick);
++			if (collecting() && opened != "BAD_TRACE_REQUEST") {
++				m_words.clear();
++				m_words.reserve(count);
++				m_words_armed = true;
++			}
++			return opened;
++		}
++		if (cmd == "wordpart" && m_words_armed && command("finish", 0, 0, tick) != "TRACE_LOST"
++			&& count && count <= 256 && arg <= m_words.size() && count <= m_words.size() - arg) {
++			static constexpr char digits[] = "0123456789abcdef";
++			std::string data;
++			for (size_t i = size_t(arg); i < arg + count; ++i)
++				for (int shift = 16; shift >= 0; shift -= 4)
++					data.push_back(digits[(m_words[i] >> shift) & 15]);
++			return data;
++		}
++		return "TRACE_LOST";
++	}
++	void clear_words() { m_words_armed = false; m_words.clear(); }
++	uint16_t consume_bcc_displacement(uint16_t word)
++	{
++		if (m_words_armed && collecting()) {
++			if (m_words.empty() || m_words.back() != 0x10000) fail();
++			else m_words.back() = word;
++		}
++		return word;
++	}
+ 	void dispatch(uint64_t tick, uint32_t pc, uint16_t opcode, uint16_t sr,
+ 	              const uint32_t (&regs)[17], unsigned active_sp)
+ 	{
+ 		uint64_t ordinal;
+ 		auto *storage = append(ordinal);
++		if (storage && m_words_armed) m_words.push_back(0x10000);
+ 		std::array<uint8_t,ROW_BYTES> temporary;
+ 		if (!storage && joint && joint->instructions.collecting()) storage = &temporary;
+ 		if (!storage) { if (joint) joint->dispatch(0,storage); return; }
+@@ -69,6 +105,8 @@
+ 	}
+ 
+ private:
++	bool m_words_armed = false;
++	std::vector<uint32_t> m_words;
+ 	bool m_restored = false;
+ 	uint64_t m_restored_frame = 0, m_restored_tick = 0;
+ 	enum { FRESH, WAITING, UNKNOWN } m_stop = FRESH;
+--- a/src/frontend/mame/luaengine_debug.cpp
++++ b/src/frontend/mame/luaengine_debug.cpp
+@@ -462,6 +462,9 @@
+ 	device_debug_type.set_function("emucap_m68k_trace", [] (device_debug &debug, std::string cmd, u64 arg, u64 count) -> std::string {
+ 		auto *trace = emucap_m68k_trace::find(&debug.device());
+ 		if (!trace) return "UNAVAILABLE";
++		if (cmd.compare(0, 4, "word") == 0)
++			return static_cast<emucap_m68k_trace *>(trace)->word_command(cmd, arg, count, debug.device().execute().total_cycles());
++		if (cmd == "clear") static_cast<emucap_m68k_trace *>(trace)->clear_words();
+ 		if (cmd == "clear") static_cast<emucap_m68k_trace *>(trace)->pad.packet("clear",0,0,"",0,0,0,false,false);
+ 		if (cmd == "available") return "OK";
+ 		if (cmd.compare(0, 5, "saved") == 0) {
+--- a/src/devices/cpu/m68000/m68000-sdf.cpp
++++ b/src/devices/cpu/m68000/m68000-sdf.cpp
+@@ -120925,7 +120925,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = 1;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -121315,7 +121315,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = (m_sr & (SR_C|SR_Z)) == 0;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -121493,7 +121493,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = (m_sr & (SR_C|SR_Z)) != 0;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -121671,7 +121671,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = !(m_sr & SR_C);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -121849,7 +121849,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = m_sr & SR_C;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -122027,7 +122027,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = !(m_sr & SR_Z);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -122205,7 +122205,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = m_sr & SR_Z;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -122383,7 +122383,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = !(m_sr & SR_V);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -122561,7 +122561,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = m_sr & SR_V;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -122739,7 +122739,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = !(m_sr & SR_N);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -122917,7 +122917,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = m_sr & SR_N;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -123095,7 +123095,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = ((m_sr & (SR_N|SR_V)) == (SR_N|SR_V)) || ((m_sr & (SR_N|SR_V)) == 0);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -123273,7 +123273,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = ((m_sr & (SR_N|SR_V)) == SR_N) || ((m_sr & (SR_N|SR_V)) == SR_V);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -123451,7 +123451,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = ((m_sr & (SR_N|SR_V|SR_Z)) == (SR_N|SR_V)) || ((m_sr & (SR_N|SR_V|SR_Z)) == 0);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -123629,7 +123629,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = (m_sr & SR_Z) || ((m_sr & (SR_N|SR_V)) == SR_N) || ((m_sr & (SR_N|SR_V)) == SR_V);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+--- a/src/devices/cpu/m68000/m68000-sif.cpp
++++ b/src/devices/cpu/m68000/m68000-sif.cpp
+@@ -120925,7 +120925,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = 1;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -121315,7 +121315,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = (m_sr & (SR_C|SR_Z)) == 0;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -121493,7 +121493,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = (m_sr & (SR_C|SR_Z)) != 0;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -121671,7 +121671,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = !(m_sr & SR_C);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -121849,7 +121849,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = m_sr & SR_C;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -122027,7 +122027,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = !(m_sr & SR_Z);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -122205,7 +122205,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = m_sr & SR_Z;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -122383,7 +122383,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = !(m_sr & SR_V);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -122561,7 +122561,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = m_sr & SR_V;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -122739,7 +122739,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = !(m_sr & SR_N);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -122917,7 +122917,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = m_sr & SR_N;
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -123095,7 +123095,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = ((m_sr & (SR_N|SR_V)) == (SR_N|SR_V)) || ((m_sr & (SR_N|SR_V)) == 0);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -123273,7 +123273,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = ((m_sr & (SR_N|SR_V)) == SR_N) || ((m_sr & (SR_N|SR_V)) == SR_V);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -123451,7 +123451,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = ((m_sr & (SR_N|SR_V|SR_Z)) == (SR_N|SR_V)) || ((m_sr & (SR_N|SR_V|SR_Z)) == 0);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+@@ -123629,7 +123629,7 @@
+ {
+ 	// 068 bbcw1
+ 	m_t = (m_sr & SR_Z) || ((m_sr & (SR_N|SR_V)) == SR_N) || ((m_sr & (SR_N|SR_V)) == SR_V);
+-	m_au = ext32(m_dbin) + m_pc;
++	m_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;
+ 	m_icount -= 2;
+ 	if(m_t)
+ 		goto bbci3;
+--- a/src/devices/cpu/m68000/m68000gen.py
++++ b/src/devices/cpu/m68000/m68000gen.py
+@@ -2406,6 +2406,10 @@
+ #        print(handler_name_for_instruction(ii))
+         code = generate_intermediate_code_from_instruction(ii[0], ii[1], " ".join(ii[2]), gen_mode)
+         source = generate_source_from_code(code, gen_mode)
++        if cpu == "m68000" and gen_mode & GEN.full and ii[1] == 0xffff and ii[0] in (set(range(0x6000, 0x7000, 0x100)) - {0x6100}):
++            use = "\tm_au = ext32(m_dbin) + m_pc;"
++            assert source.count(use) == 1
++            source[source.index(use)] = "\tm_au = ext32(m_emucap_trace.consume_bcc_displacement(m_dbin)) + m_pc;"
+         print("void %s_device::%s_%s() // %04x %04x" % (cpu, handler_name_for_instruction(ii), suf, ii[0], ii[1]), file=out)
+         print("{", file=out)
+         for l in source:

@@ -10,6 +10,8 @@ code=r'''
 #include <cassert>
 #include <cstdio>
 #include <future>
+#include <fstream>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -20,7 +22,7 @@ constexpr int EMUCAP_FLYCAST_STATE_HEADER=0;
 bool g_renderer_unverified=false,g_frozen=true,g_fb_fresh=true;
 std::mutex g_fb_mtx;
 int vblank_schid=0;
-std::atomic<int> loads{0},replies{0},errors{0};int generations=0;
+std::atomic<int> loads{0},replies{0},errors{0};int generations=0,clock_epochs=0;
 bool allow=true,throw_load=false;
 std::promise<void>* pending=nullptr;std::shared_future<void> released;
 std::string json_str(const std::string& path,const char*){return path;}
@@ -31,6 +33,11 @@ bool exclude_renderer_writes(long){
  if(pending){auto p=pending;pending=nullptr;p->set_value();released.wait();}
  if(!allow)++errors;return allow;
 }
+std::vector<u8> emucap_state_read(const char* path){
+ std::ifstream input(path,std::ios::binary);
+ return {std::istreambuf_iterator<char>(input),std::istreambuf_iterator<char>()};
+}
+void emucap_clock_new_epoch(){++clock_epochs;}
 bool emucap_state_parse(const std::vector<u8>&,u32& a,u32& b){a=1;b=2;return true;}
 struct Sh4Interpreter{
  static Sh4Interpreter* Instance;
@@ -46,18 +53,18 @@ void rescheduleSPG(){}
 int main(int argc,char** argv){
  assert(argc==2);
  for(bool fail : {false,true}) {
-  loads=0;replies=0;errors=0;generations=0;allow=!fail;g_fb_fresh=true;
+  loads=0;replies=0;errors=0;generations=0;clock_epochs=0;allow=!fail;g_fb_fresh=true;
   std::promise<void> entered,release;pending=&entered;released=release.get_future().share();
   auto load=std::async(std::launch::async,[&]{handle_load_state(7,argv[1]);});
   entered.get_future().wait();assert(loads==0 && replies==0);
   assert(load.wait_for(10ms)==std::future_status::timeout);
   release.set_value();load.get();
   assert(loads==(fail?0:1) && replies==(fail?0:1) && errors==(fail?1:0));
-  assert(generations==(fail?0:1));assert(g_fb_fresh==fail);
+  assert(clock_epochs==(fail?0:1));assert(generations==(fail?0:1));assert(g_fb_fresh==fail);
  }
- allow=true;throw_load=true;loads=0;replies=0;errors=0;generations=0;
+ allow=true;throw_load=true;loads=0;replies=0;errors=0;generations=0;clock_epochs=0;
  handle_load_state(8,argv[1]);
- assert(loads==1 && replies==0 && errors==1 && generations==0);
+ assert(loads==1 && replies==0 && errors==1 && generations==0 && clock_epochs==1);
  assert(g_renderer_unverified && g_frozen);
 }
 '''

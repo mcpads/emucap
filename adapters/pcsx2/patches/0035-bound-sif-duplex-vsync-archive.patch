@@ -1,0 +1,200 @@
+diff --git i/pcsx2/EmuCapIOPWindow.inl w/pcsx2/EmuCapIOPWindow.inl
+index 65ebed955..76e82d63c 100644
+--- i/pcsx2/EmuCapIOPWindow.inl
++++ w/pcsx2/EmuCapIOPWindow.inl
+@@ -25,7 +25,7 @@ static void EmuCapIOPDispatch(bool native_delay)
+     std::copy_n(psxRegs.CP2C.r, 32, cells.begin() + 101);
+     s_iop.append(ordinal, psxRegs.cycle, cells);
+ }
+-void EmuCapIOPVSync(u64 frame) { s_iop.vsync(EmuCapIOPEligible(), frame, psxRegs.cycle); }
++void EmuCapIOPVSync(u64 frame) { s_iop.vsync(EmuCapIOPEligible(), frame, psxRegs.cycle); EmuCapSifVSync(frame); }
+ bool EmuCapIOPPosition(u64 frame, u64* p) { return s_iop.position(EmuCapIOPEligible(), frame, psxRegs.cycle, p); }
+ bool EmuCapIOPStart(u64 frame, u32 n, u64* p) { return s_iop.start(EmuCapIOPEligible(), frame, psxRegs.cycle, n, p); }
+ bool EmuCapIOPFinish(u64 frame, u64* p) { return s_iop.finish(EmuCapIOPEligible(), frame, psxRegs.cycle, p); }
+diff --git i/pcsx2/EmuCapSif1.h w/pcsx2/EmuCapSif1.h
+index 63911de09..c65db7522 100644
+--- i/pcsx2/EmuCapSif1.h
++++ w/pcsx2/EmuCapSif1.h
+@@ -22,3 +22,11 @@ constexpr u32 EmuCapSif1MaxWords = 7 + 128 * 13;
+ void EmuCapSif0Words(u32 role,u32 address,int first,const u32* values,int count);
+ u32 EmuCapSifBusSnapshot(u64* dst);
+ constexpr u32 EmuCapSifBusMaxWords = 12 + 128 * 15;
++constexpr u32 EmuCapSifCursorWords = 21;
++bool EmuCapSifCursor(u64 frame, u64* out);
++bool EmuCapSifArm(u64 frame, u64 epoch, u64 order, u32 limit, u64* out);
++bool EmuCapSifFinish(u64 frame, u64* out);
++bool EmuCapSifPage(u64 epoch, u64 first, u32 count, void* out);
++void EmuCapSifVSync(u64 frame);
++void EmuCapSifClear();
++void EmuCapSifDisconnect();
+diff --git i/pcsx2/EmuCapSif1.inl w/pcsx2/EmuCapSif1.inl
+index 54c8b5596..c20236768 100644
+--- i/pcsx2/EmuCapSif1.inl
++++ w/pcsx2/EmuCapSif1.inl
+@@ -1,5 +1,8 @@
+ // CPU-thread FIFO word observations at the completed SIF copy sites.
+ #include "EmuCapSif1.h"
++#include "EmuCapIOPWindow.h"
++#include <atomic>
++#include <vector>
+ EmuCapSif1Cpu g_emucap_sif1_ee{}, g_emucap_sif1_iop{};
+ namespace {
+     using SifRow = std::array<u64,13>;
+@@ -12,10 +15,17 @@ namespace {
+     std::array<SifHistory,2> s_channels{};
+     // Each entry points to an actual row of the corresponding channel.
+     std::array<std::array<u64,2>,128> s_order{};
++    using Captured = std::array<u64,15>;
++    std::vector<Captured> s_window;
++    std::atomic<bool> s_disconnected{false};
++    u64 s_open_frame=0, s_open_order=0;
++    u32 s_limit=0;
++    bool s_sealed=false, s_lost=false;
+     u64 s_sif_epoch=0, s_next_order=0;
+ }
+ void EmuCapSif1Reset()
+ {
++    EmuCapSifClear();
+     ++s_sif_epoch;
+     s_next_order=0;
+     for (auto& ch:s_channels) {
+@@ -44,6 +54,16 @@ static void ObserveSifWords(u32 id,u32 role,u32 address,int first,const u32* val
+         std::copy(g_emucap_sif1_ee.begin(),g_emucap_sif1_ee.end(),row.begin()+5);
+         std::copy(g_emucap_sif1_iop.begin(),g_emucap_sif1_iop.end(),row.begin()+9);
+         if (!write) ch.source[slot]=0;
++        if (s_limit && !s_sealed && !s_lost) {
++            if (s_window.size() == s_limit || s_disconnected.load(std::memory_order_acquire))
++                s_lost = true;
++            else {
++                auto& dst = s_window.emplace_back();
++                dst[0] = id;
++                dst[1] = sequence;
++                std::copy(row.begin(),row.end(),dst.begin()+2);
++            }
++        }
+         s_order[s_next_order++ % 128] = {id,sequence};
+     }
+ }
+@@ -85,3 +105,51 @@ u32 EmuCapSifBusSnapshot(u64* p)
+     }
+     return n;
+ }
++
++void EmuCapSifDisconnect() { s_disconnected.store(true,std::memory_order_release); }
++void EmuCapSifClear()
++{
++    s_limit=0; s_lost=false; s_sealed=false;
++    std::vector<Captured>().swap(s_window);
++    s_disconnected.store(false,std::memory_order_release);
++}
++void EmuCapSifVSync(u64 frame)
++{
++    if (s_limit && !s_sealed) {
++        s_sealed=true;
++        s_lost |= frame != s_open_frame+1 || s_next_order-s_open_order != s_window.size();
++    }
++}
++bool EmuCapSifCursor(u64 frame,u64* p)
++{
++    u64 iop[4];
++    if (!EmuCapSif1Enabled() || !s_sif_epoch || !EmuCapIOPPosition(frame,iop)) return false;
++    p[0]=frame; p[1]=s_sif_epoch; p[2]=s_next_order;
++    SifCounters(0,p+3); SifCounters(1,p+8);
++    std::copy(g_emucap_sif1_ee.begin(),g_emucap_sif1_ee.end(),p+13);
++    std::copy(g_emucap_sif1_iop.begin(),g_emucap_sif1_iop.end(),p+17);
++    return true;
++}
++bool EmuCapSifArm(u64 frame,u64 epoch,u64 order,u32 limit,u64* p)
++{
++    if (s_disconnected.load(std::memory_order_acquire)) EmuCapSifClear();
++    if (s_limit || !limit || limit>65536 || !EmuCapSifCursor(frame,p) ||
++        p[1]!=epoch || p[2]!=order) return false;
++    s_window.reserve(limit);
++    s_open_frame=frame; s_open_order=order; s_limit=limit;
++    return true;
++}
++bool EmuCapSifFinish(u64 frame,u64* p)
++{
++    return s_limit && s_sealed && !s_lost && !s_disconnected.load(std::memory_order_acquire) &&
++        frame==s_open_frame+1 && EmuCapSifCursor(frame,p) && p[2]-s_open_order==s_window.size();
++}
++bool EmuCapSifPage(u64 epoch,u64 first,u32 count,void* out)
++{
++    if (!s_limit || !s_sealed || s_lost || s_disconnected.load(std::memory_order_acquire) ||
++        epoch!=s_sif_epoch || first<s_open_order || !count || count>128) return false;
++    const u64 offset=first-s_open_order;
++    if (offset>s_window.size() || count>s_window.size()-offset) return false;
++    std::memcpy(out,s_window.data()+offset,count*sizeof(Captured));
++    return true;
++}
+diff --git i/pcsx2/PINE.cpp w/pcsx2/PINE.cpp
+index 0ebdd03c5..6b3f30e60 100644
+--- i/pcsx2/PINE.cpp
++++ w/pcsx2/PINE.cpp
+@@ -96,7 +96,7 @@
+ #endif
+ 
+ #define PINE_EMULATOR_NAME "pcsx2"
+-#define EMUCAP_HOST_API 21
++#define EMUCAP_HOST_API 22
+ #define EMUCAP_EE_RAM_SIZE 0x02000000
+ #define EMUCAP_MAX_MEMORY_TRANSFER 0x20000
+ #define EMUCAP_MAX_FRAME_ADVANCE 5000
+@@ -247,6 +247,7 @@ namespace PINEServer
+ 		MsgVU0Eligible = 0xB7, MsgVU0Position = 0xB8, MsgVU0Start = 0xB9,
+ 		MsgVU0Finish = 0xBA, MsgVU0Page = 0xBB, MsgVU0Clear = 0xBC,
+ 		MsgVU1Eligible = 0xBD, MsgVU1Position, MsgVU1Start, MsgVU1Finish, MsgVU1Page, MsgVU1Clear, MsgSif1Snapshot, MsgSifBusSnapshot,
++        MsgSifCursor, MsgSifArm, MsgSifFinish, MsgSifPage, MsgSifClear,
+ 		MsgUnimplemented = 0xFF /**< Unimplemented IPC message. */
+ 	};
+ 
+@@ -958,6 +959,7 @@ void PINEServer::MainLoop()
+ 			Console.WriteLn("PINE: Authenticated client connected.");
+ 			ClientLoop();
+ 			EmuCapIOPDisconnect();
++            EmuCapSifDisconnect();
+ 			EmuCapVU0Disconnect();
+ 	EmuCapVU1Disconnect();
+ 			EmuCapSio2Cancel();
+@@ -1392,6 +1394,41 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
+                 }
+                 break;
+             }
++            case MsgSifCursor:
++            case MsgSifArm:
++            case MsgSifFinish:
++            case MsgSifPage:
++            case MsgSifClear:
++            {
++                const auto op=static_cast<IPCCommand>(buf[buf_cnt-1]);
++                const u32 input=op==MsgSifArm ? 28 : op==MsgSifPage ? 20 : 0;
++                if (!SafetyChecks(buf_cnt,input,ret_cnt,4,buf_size)) goto error;
++                const u64 a=input ? FromSpan<u64>(buf,buf_cnt) : 0;
++                const u64 b=input ? FromSpan<u64>(buf,buf_cnt+8) : 0;
++                const u64 c=op==MsgSifArm ? FromSpan<u64>(buf,buf_cnt+16) : 0;
++                const u32 n=input ? FromSpan<u32>(buf,buf_cnt+input-4) : 0;
++                if (op==MsgSifPage && (!n || n>128)) goto error;
++                const u32 output=op==MsgSifPage ? n*120 : op==MsgSifClear ? 0 : EmuCapSifCursorWords*8;
++                if (!SafetyChecks(buf_cnt,input,ret_cnt,4+output,buf_size)) goto error;
++                buf_cnt+=input;
++                bool ok=false;
++                u64 cursor[EmuCapSifCursorWords]{};
++                Host::RunOnCPUThread([&]() {
++                    if (op==MsgSifClear) { EmuCapSifClear(); ok=true; return; }
++                    if (!VMManager::IsEmucapExecutionParkedOnCPUThread() || !EmuCapHasEEClock()) return;
++                    const u64 frame=VMManager::GetEmucapFrameBoundaryCount();
++                    if (op==MsgSifCursor) ok=EmuCapSifCursor(frame,cursor);
++                    if (op==MsgSifArm && frame==a) ok=EmuCapSifArm(frame,b,c,n,cursor);
++                    if (op==MsgSifFinish) ok=EmuCapSifFinish(frame,cursor);
++                    if (op==MsgSifPage) ok=EmuCapSifPage(a,b,n,ret_buffer.data()+ret_cnt+4);
++                },true);
++                ToResultVector(ret_buffer,u32(ok),ret_cnt); ret_cnt+=4;
++                if (ok) {
++                    if (output && op!=MsgSifPage) std::memcpy(ret_buffer.data()+ret_cnt,cursor,output);
++                    ret_cnt+=output;
++                }
++                break;
++            }
+             case MsgSifBusSnapshot:
+             case MsgSif1Snapshot:
+             {

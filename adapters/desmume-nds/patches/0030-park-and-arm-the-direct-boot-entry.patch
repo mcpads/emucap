@@ -1,0 +1,123 @@
+diff --git a/desmume/src/frontend/posix/cli/main.cpp b/desmume/src/frontend/posix/cli/main.cpp
+index 3722f48..bcc9e4d 100644
+--- a/desmume/src/frontend/posix/cli/main.cpp
++++ b/desmume/src/frontend/posix/cli/main.cpp
+@@ -61,6 +61,7 @@ static bool g_emucap_headless = true;
+ // Implemented by the GDB stub, which owns the agent pacing policy.
+ void emucap_pace_frames(int frames, int native_unlimited);
+ void emucap_pace_initialize(int native_unlimited);
++void emucap_park_direct_entry();
+ class CliDriver : public BaseDriver
+ {
+ private:
+@@ -496,6 +497,10 @@ int main(int argc, char ** argv) {
+     exit(-1);
+   }
+ 
++#ifdef GDB_STUB
++  const char *entry = getenv("EMUCAP_NDS_DIRECT_ENTRY");
++  if (entry && !strcmp(entry, "1")) emucap_park_direct_entry();
++#endif
+   execute = true;
+ 
+   /* emucap: window on/off is a RUNTIME choice (EMUCAP_NDS_DISPLAY=1 → open a HITL window). Default
+diff --git a/desmume/src/gdbstub/EmucapDirectEntry.h b/desmume/src/gdbstub/EmucapDirectEntry.h
+new file mode 100644
+index 0000000..fac76e3
+--- /dev/null
++++ b/desmume/src/gdbstub/EmucapDirectEntry.h
+@@ -0,0 +1,57 @@
++// The POSIX launcher calls this exactly once after NDS_LoadROM and before NDS_exec.
++// An in-process reset uses a different scheduler epoch and cannot republish it.
++static bool entry_available;
++static u64 entry_epoch;
++static u32 entry_pc[2], entry_op[2], entry_width[2];
++
++void emucap_park_direct_entry() {
++  gdbstub_mutex_lock();
++  if (nds.isFakeBooted && !emucap_global_ordinal && !emucap_vblank_clock.load() &&
++      emucap_gdb_stubs[0] && emucap_gdb_stubs[1] && emucap_interpreter_active()) {
++    NDS_header *header = NDS_getROMHeader();
++    if (header) {
++      const u32 boot_pc[2] = {header->ARM9exe, header->ARM7exe};
++      entry_available = true;
++      for (unsigned cpu = 0; cpu < 2; ++cpu) {
++        const armcpu_t &core = cpu == 0 ? NDS_ARM9 : NDS_ARM7;
++        entry_pc[cpu] = core.instruct_adr;
++        entry_width[cpu] = core.CPSR.bits.T ? 2 : 4;
++        entry_op[cpu] = core.instruction;
++        if (entry_pc[cpu] != (boot_pc[cpu] & ~1U) ||
++            bool(boot_pc[cpu] & 1) != bool(core.CPSR.bits.T)) entry_available = false;
++        auto *stub = emucap_gdb_stubs[cpu];
++        stub->cpu_ctrl->stall(stub->cpu_ctrl->data);
++        stub->emu_stub_state = gdb_stub_state::STOPPED_EMU_GDB_STATE;
++        stub->ctl_stub_state = gdb_stub_state::STOPPED_GDB_STATE;
++        stub->main_stop_flag = 1;
++      }
++      delete header;
++      entry_epoch = emucap_scheduler_epoch;
++    }
++  }
++  gdbstub_mutex_unlock();
++}
++
++static std::string emucap_entry_command(const char *cmd) {
++  if (!entry_available || !emucap_shared_halt_verified() || !emucap_interpreter_active() ||
++      entry_epoch != emucap_scheduler_epoch || emucap_vblank_clock.load() ||
++      emucap_global_ordinal || emucap_mask) return "OFF_ENTRY";
++  if (!strcmp(cmd, "Position")) {
++    std::string out = "0 " + std::to_string(entry_epoch) + " 0 0 " +
++      std::to_string(nds_arm9_timer) + " 0 " + std::to_string(nds_arm7_timer);
++    for (unsigned cpu = 0; cpu < 2; ++cpu) {
++      out += " " + std::to_string(entry_pc[cpu]) + " " + std::to_string(entry_op[cpu]) +
++        " " + std::to_string(entry_width[cpu]);
++    }
++    return out;
++  }
++  if (strcmp(cmd, "Start")) return "BAD_ARGS";
++  // traceStart arms the existing joint dispatch buffers. Keep the partial
++  // first interval private to this origin, including if the client cancels.
++  emucap_fence = {0, entry_epoch, 0, {0,0}, {nds_arm9_timer,nds_arm7_timer}};
++  emucap_fenced = true;
++  auto result = emucap_trace_command("Start:0,3,1200000", true, true);
++  emucap_fenced = false;
++  entry_available = false;
++  return result;
++}
+diff --git a/desmume/src/gdbstub/gdbstub.cpp b/desmume/src/gdbstub/gdbstub.cpp
+index caa74e9..34aec78 100644
+--- a/desmume/src/gdbstub/gdbstub.cpp
++++ b/desmume/src/gdbstub/gdbstub.cpp
+@@ -210,6 +210,8 @@ static bool emucap_shared_halt_verified() {
+       emucap_gdb_stubs[1] != NULL && NDS_ARM9.stalled && NDS_ARM7.stalled;
+ }
+ 
++#include "EmucapDirectEntry.h"
++
+ // Requests the stub answers while the guest runs: they read or set pacing and override counters
+ // only, so they neither touch guest state nor need a stopped CPU.
+ static bool emucap_running_safe_packet(const uint8_t *packet) {
+@@ -1411,6 +1413,12 @@ processPacket_gdb( SOCKET_TYPE sock, const uint8_t *packet,
+   DEBUG_LOG("Processing packet %c\n", packet[0]);
+   gdbstub_mutex_lock();
+ 
++  if (strchr("cCsSMXGP", packet[0]) != NULL ||
++      !strncmp((const char *)packet, "QEmucap,reset", 13) ||
++      !strncmp((const char *)packet, "QEmucap,loadstate:", 18) ||
++      !strncmp((const char *)packet, "QEmucap,input:", 14) ||
++      !strncmp((const char *)packet, "QEmucap,touch:", 14) ||
++      !strncmp((const char *)packet, "QEmucap,framestep:", 18)) entry_available = false;
+   if (strchr("cCsSMXGPZzQ", packet[0]) != NULL && strncmp((const char *)packet, "QEmucap,pacing:", 15) != 0 && strncmp((const char *)packet, "QEmucap,rate:", 13) != 0) ++emucap_memory_epoch;
+   switch( packet[0]) {
+   case 3:
+@@ -1451,6 +1459,10 @@ processPacket_gdb( SOCKET_TYPE sock, const uint8_t *packet,
+       emucap_big_reply = emucap_irq_command((const char *)packet + 11, emucap_shared_halt_verified(), emucap_interpreter_active());
+       emucap_have_big_reply = true; send_reply = 0;
+     }
++    else if (!strncmp((const char *)packet, "qEmucap,entry", 13)) {
++      emucap_big_reply = emucap_entry_command((const char *)packet + 13);
++      emucap_have_big_reply = true; send_reply = 0;
++    }
+     else if (!strncmp((const char *)packet, "qEmucap,keys", 12)) {
+       emucap_big_reply = emucap_keys_command((const char *)packet + 12, emucap_shared_halt_verified(), emucap_interpreter_active());
+       emucap_have_big_reply = true; send_reply = 0;

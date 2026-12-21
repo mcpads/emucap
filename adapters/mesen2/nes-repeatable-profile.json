@@ -1,0 +1,21 @@
+{
+  "profile": "mesen_nes_repeatable",
+  "system": "nes",
+  "cartridge": "standard NTSC iNES/NES2 NROM submapper 0 or UxROM submapper 0/2; no battery, trainer or extended console",
+  "settings": {
+    "Region": "Ntsc",
+    "RandomizeCpuPpuAlignment": false,
+    "RandomizeMapperPowerOnState": false,
+    "RamPowerOnState": "AllZeros",
+    "EnableHdPacks": false,
+    "DisableGameDatabase": true,
+    "AutoConfigureInput": false,
+    "Port1": {"Type": "NesController"},
+    "Port2": {"Type": "None"},
+    "ExpPort": {"Type": "None"}
+  },
+  "power_on": {"A":0,"X":0,"Y":0,"SP":253,"P":4,"PC":"mapped PRG reset vector","cycle":7,"master":108},
+  "portable_persistence_removed": ["Cheats","Debugger","GameConfig","Satellaview","Saves"],
+  "recording_origins": ["launch_first_instruction","next_frame_boundary"],
+  "requires_input_movie": false
+}

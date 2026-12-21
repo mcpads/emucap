@@ -32,10 +32,11 @@
  	// TODO only for mem read?
 --- a/core/hw/sh4/sh4_interpreter.h
 +++ b/core/hw/sh4/sh4_interpreter.h
-@@ -18,6 +18,9 @@
+@@ -18,6 +18,10 @@
  	void ExecuteDelayslot_RTE();
  	Sh4Context *getContext() { return ctx; }
  
++	u64 instructionClock() { return sh4cycles.now(); }
 +	void saveTiming(u32& unit, u32& memoryOps) const { sh4cycles.saveTiming(unit, memoryOps); }
 +	bool restoreTiming(u32 unit, u32 memoryOps) { return sh4cycles.restoreTiming(unit, memoryOps); }
 +

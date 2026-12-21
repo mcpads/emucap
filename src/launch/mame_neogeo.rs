@@ -5,6 +5,9 @@ use super::{
 };
 use std::path::{Path, PathBuf};
 
+#[path = "mame_neogeo/recording.rs"]
+mod recording;
+
 const MAX_SOFTWARE_LIST_BYTES: u64 = 16 * 1024 * 1024;
 
 pub struct Launch<'a> {
@@ -509,6 +512,10 @@ fn bridge_spec_in_home(
 }
 
 pub fn launch(launch: &Launch<'_>) -> std::io::Result<Launched> {
+    launch_with_cold_archive(launch, false)
+}
+
+pub fn launch_with_cold_archive(launch: &Launch<'_>, cold: bool) -> std::io::Result<Launched> {
     let system = NeoGeoSystem::parse(launch.system)?;
     let driver = system.driver(launch.content)?;
     if launch.bios.file_name().and_then(|v| v.to_str()) != Some(system.bios_name())
@@ -534,16 +541,31 @@ pub fn launch(launch: &Launch<'_>) -> std::io::Result<Launched> {
     for dir in ["cfg", "nvram", "inp", "sta", "snap", "diff", "comments"] {
         std::fs::create_dir_all(home.join(dir))?;
     }
-    let mame_pid = spawn_detached(&mame_spec_in_home(
-        launch,
-        &driver,
-        port,
-        &native_debug_token,
-        &home,
-    )?)?;
-    let bridge = match bridge_spec_in_home(launch, port, &native_debug_token, &home)?
-        .emulator_dependency(mame_pid)
-    {
+    let native = mame_spec_in_home(launch, &driver, port, &native_debug_token, &home)?;
+    let bridge = bridge_spec_in_home(launch, port, &native_debug_token, &home)?;
+    let (native, bridge) = recording::bind(launch, system, &home, native, bridge)?;
+    let (mut native, mut bridge) = (
+        native.env("EMUCAP_NEO_COLD", if cold { "1" } else { "0" }),
+        bridge,
+    );
+    if cold {
+        if launch.display || launch.runtime.is_none() {
+            return Err(std::io::Error::other(
+                "cold Neo Geo archive requires a managed hidden launch",
+            ));
+        }
+        let transfer = home.join("m68000-sealed-page.hex");
+        native = native
+            .env("EMUCAP_NEO_FRAME_TRANSFER", transfer.to_string_lossy())
+            .env("TZ", "UTC");
+        bridge = bridge.env("EMUCAP_NEO_FRAME_TRANSFER", transfer.to_string_lossy());
+
+        native
+            .args
+            .extend(["-rtc".to_owned(), "20000101000000".to_owned()]);
+    }
+    let mame_pid = spawn_detached(&native)?;
+    let bridge = match bridge.emulator_dependency(mame_pid) {
         Ok(spec) => spec,
         Err(error) => {
             let _ = terminate_detached(mame_pid);

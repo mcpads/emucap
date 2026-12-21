@@ -3,7 +3,7 @@ use crate::gdb_rsp::GdbError;
 use std::collections::VecDeque;
 
 #[derive(Default)]
-struct FakeGdb {
+pub(super) struct FakeGdb {
     replies: VecDeque<(String, String)>,
     calls: Vec<String>,
     nonblocking: VecDeque<String>,
@@ -29,7 +29,7 @@ impl FakeGdb {
         }
     }
 
-    fn from_pairs(replies: Vec<(String, String)>) -> Self {
+    pub(super) fn from_pairs(replies: Vec<(String, String)>) -> Self {
         Self {
             replies: replies.into_iter().collect(),
             ..Default::default()
@@ -458,6 +458,32 @@ fn step_instructions_single_steps_then_reports_pc() {
             .filter(|c| c.as_str() == "s")
             .count(),
         1
+    );
+}
+
+#[test]
+fn negotiated_instruction_steps_require_decoder_evidence_on_every_acknowledgement() {
+    let mut bridge = bridge_arm9_only(&[
+        ("?", "S05"),
+        ("s", "T05emucap:dispatch,0,1,0,2000000,4,e2800001,;"),
+        ("s", "S05"),
+    ]);
+    bridge.instruction_stops = true;
+    let response = bridge.handle_request(Request::new(9, "step_instructions", json!({"count": 3})));
+    assert!(response
+        .error
+        .unwrap()
+        .message
+        .contains("after 1 verified steps"));
+    assert_eq!(
+        bridge
+            .arm9
+            .gdb
+            .calls
+            .iter()
+            .filter(|call| *call == "s")
+            .count(),
+        2
     );
 }
 
@@ -2206,4 +2232,45 @@ fn base64_demultiplexing_flood_cannot_return_a_stop_as_data() {
     assert!(bridge.arm9.send_b64_reply("qEmucap,ss").is_err());
     assert!(bridge.backend_terminal());
     assert_eq!(bridge.arm9.gdb.resumes, 0);
+}
+
+#[test]
+fn scheduler_sample_checks_cpu_and_decodes_compact_thumb_registers() {
+    let regs = format!("{}20000000", "00000000".repeat(16));
+    let packet = format!("CLK1|arm7|5|20000000000001|20000000000003|{regs}");
+    let sample = parked_cpu_sample(&packet, CpuId::Arm7, Some("test-launch")).unwrap();
+    assert_eq!(sample["processor_observation"]["decode_mode"], "thumb");
+    assert_eq!(
+        sample["processor_observation"]["clock"]["value"],
+        9_007_199_254_740_995u64
+    );
+    assert_eq!(sample["processor_observation"]["clock_epoch"], 5);
+    assert_eq!(sample["state"]["cpu.cpsr"], 32);
+    assert!(parked_cpu_sample(&packet, CpuId::Arm9, None).is_err());
+    assert!(parked_cpu_sample(&packet[..packet.len() - 1], CpuId::Arm7, None).is_err());
+}
+
+#[test]
+fn instruction_stops_validate_decoder_width_cpu_pc_and_register_snapshot() {
+    let dispatch = "T05emucap:dispatch,0,3,20000000000001,2000000,4,e12fff11,;";
+    let (obs, regs) = instruction_stop(dispatch, CpuId::Arm9).unwrap().unwrap();
+    assert!(regs.is_none());
+    assert_eq!(obs["clock"]["value"], 9_007_199_254_740_993u64);
+    assert_eq!(obs["decode_mode"], "arm");
+    assert!(instruction_stop(dispatch, CpuId::Arm7).is_err());
+    assert!(instruction_stop("S05", CpuId::Arm9).unwrap().is_none());
+    let regs = format!("{}1000800320000000", "00000000".repeat(15));
+    let fetch = format!("T05emucap:fetch,1,4,4a,3800010,2,2207,{regs};");
+    let (obs, regs) = instruction_stop(&fetch, CpuId::Arm7).unwrap().unwrap();
+    assert_eq!(regs.unwrap()["cpu.pc"], 0x03800010);
+    assert_eq!(obs["clock"]["boundary"], "trigger_dispatch_start");
+    for invalid in [
+        fetch.replace("3800010,2", "3800012,2"),
+        fetch.replace("3800010,2", "3800011,2"),
+        fetch.replace("2207,", "10000,"),
+        fetch.replace("20000000;", "00000000;"),
+        fetch.replace("20000000;", ";"),
+    ] {
+        assert!(instruction_stop(&invalid, CpuId::Arm7).is_err());
+    }
 }

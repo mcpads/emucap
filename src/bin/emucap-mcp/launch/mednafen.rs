@@ -10,6 +10,8 @@ pub(super) fn launch_mednafen(
     runtime: RuntimeEnv<'_>,
     module: Option<&'static str>,
     a: &LaunchArgs,
+    content_graph: Option<&emucap::content_identity::ContentIdentity>,
+    battery: &super::battery::DeclaredBattery,
 ) -> serde_json::Value {
     let Some(root) = find_repo_root() else {
         return serde_json::json!({ "launched": false, "error": "emucap repository root was not found; set EMUCAP_REPO_ROOT" });
@@ -35,6 +37,7 @@ pub(super) fn launch_mednafen(
         binary: &binary,
         explicit_binary: explicit,
         content: &a.content_path,
+        content_graph,
         module,
         log_path: &log,
         port,
@@ -45,6 +48,7 @@ pub(super) fn launch_mednafen(
         sound,
         start_frozen: a.start_frozen,
         repeatable,
+        battery: battery.bytes.as_deref(),
     };
     match emucap::launch::mednafen::launch(&spec) {
         Ok(pid) => serde_json::json!({
@@ -62,8 +66,9 @@ pub(super) fn launch_mednafen(
             "isolation": "Mednafen uses an emucap-owned launch-generation home and copies known BIOS files from the shared emucap firmware inventory; the user's ~/.mednafen profile is not read or changed.",
             "execution_profile": repeatable.then(|| emucap::live::runtime::ExecutionProfileIdentity {
                 id: emucap::launch::mednafen::MD_REPEATABLE_PROFILE_ID.into(),
-                conditions_sha256: emucap::launch::mednafen::MD_REPEATABLE_CONDITIONS_SHA256.into(),
+                conditions_sha256: emucap::launch::mednafen::md_repeatable_conditions(host_build.as_ref()).into(),
             }),
+            "battery_input": battery.identity.clone(),
             "next_action": "launch returns after the adapter connects",
         }),
         Err(e) => serde_json::json!({ "launched": false, "error": e.to_string() }),

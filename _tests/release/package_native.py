@@ -15,6 +15,8 @@ import tarfile
 import tempfile
 import tomllib
 
+from release_paths import public_member, verify_native_tree
+
 
 def run(*args):
     return subprocess.check_output([str(a) for a in args], text=True).strip()
@@ -144,6 +146,13 @@ def format_of(path):
         return None
     with path.open('rb') as f:
         magic = f.read(4)
+        if magic.startswith(b'MZ'):
+            f.seek(0x3c)
+            offset = int.from_bytes(f.read(4), 'little')
+            if offset >= 64:
+                f.seek(offset)
+                if f.read(4) == b'PE\0\0':
+                    return 'pe'
     if magic == b'\x7fELF':
         return 'elf'
     if magic in (b'\xcf\xfa\xed\xfe', b'\xce\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xbe\xba\xfe\xca'):
@@ -202,9 +211,11 @@ def linux_dependencies(stage, library_dirs=()):
     return seen
 
 
-def macho_dependencies(stage, executable):
+def macho_dependencies(stage, executable, *, build_executable=None):
     lib = stage / 'lib'
     lib.mkdir(exist_ok=True)
+    brew = shutil.which('brew')
+    brew_lib = Path(run(brew, '--prefix')) / 'lib' if brew else None
     queue = [p for p in stage.rglob('*') if format_of(p) == 'macho']
     seen = set()
     origins = {p.resolve(): sha(p) for p in queue}
@@ -224,12 +235,20 @@ def macho_dependencies(stage, executable):
                 queue.append(target)
         details = run('otool', '-l', binary)
         rpaths = re.findall(r'cmd LC_RPATH\s+cmdsize \d+\s+path (.*?) \(offset', details)
+        build_rpaths = {r for r in rpaths if r.startswith('/') and
+                        not r.startswith(('/System/Library/', '/usr/lib/'))}
         owner = next((p for p in binary.parents if p.suffix == '.app'), None)
         entry = app_executable(owner) if owner else executable
         if entry != binary:
             rpaths += re.findall(r'cmd LC_RPATH\s+cmdsize \d+\s+path (.*?) \(offset', run('otool', '-l', entry))
+        # otool lists a dylib's own ID alongside the libraries it loads.
+        identities = re.findall(r'cmd LC_ID_DYLIB\s+cmdsize \d+\s+name (.*?) \(offset', details)
         for dep in [line.strip().split(' (')[0] for line in run('otool', '-L', binary).splitlines()[1:]]:
             if dep.startswith(('/System/Library/', '/usr/lib/')):
+                continue
+            if dep in identities:
+                if dep.startswith('/'):
+                    subprocess.run(['install_name_tool', '-id', '@rpath/' + Path(dep).name, str(binary)], check=True)
                 continue
             def expand(value):
                 return value.replace('@loader_path', str(binary.parent)).replace('@executable_path', str(entry.parent))
@@ -238,12 +257,21 @@ def macho_dependencies(stage, executable):
                 candidates.append(original.parent / dep[len('@loader_path/'):])
             if dep.startswith('@rpath/'):
                 candidates = [Path(expand(r)) / dep[7:] for r in rpaths]
-                candidates += [stage / 'lib' / Path(dep).name, Path('/opt/homebrew/lib') / dep[7:]]
+                # The standalone headless binary was moved without its source
+                # directory. Resolve its relative build rpath once and remove
+                # that search path after rewriting the dependency.
+                if build_executable and binary == executable:
+                    for rpath in rpaths:
+                        if not rpath.startswith(('@executable_path/', '@loader_path/')):
+                            continue
+                        build_lib = build_executable.parent / rpath.split('/', 1)[1] / dep[7:]
+                        if build_lib.is_file():
+                            candidates.insert(0, build_lib)
+                            build_rpaths.add(rpath)
+                candidates.append(lib / Path(dep).name)
+                if brew_lib:
+                    candidates.append(brew_lib / dep[7:])
             found = next((p.resolve() for p in candidates if p.is_file()), None)
-            # A dylib's install name is listed by otool alongside its dependencies.
-            identity = subprocess.run(['otool', '-D', str(binary)], capture_output=True, text=True).stdout.splitlines()[1:]
-            if dep in identity:
-                continue
             if found is None:
                 raise ValueError(f'unresolved Mach-O dependency {dep} in {binary}')
             if found.is_relative_to(stage):
@@ -267,12 +295,23 @@ def macho_dependencies(stage, executable):
             rewritten = '@loader_path/' + os.path.relpath(target, binary.parent)
             if dep != rewritten:
                 subprocess.run(['install_name_tool', '-change', dep, rewritten, str(binary)], check=True)
+        # All non-system loads now point at the package. Never search the builder's
+        # original checkout or library prefix on another machine.
+        for rpath in sorted(build_rpaths):
+            subprocess.run(['install_name_tool', '-delete_rpath', rpath, str(binary)], check=True)
     apps = sorted(stage.rglob('*.app'), key=lambda p: len(p.parts), reverse=True)
     app_mains = {app_executable(app).resolve() for app in apps}
     for binary in sorted(seen):
         # Signing a bundle main executable validates the whole bundle. Defer it
         # until nested code has been signed, then sign through the bundle path.
         if binary.resolve() in app_mains:
+            continue
+        # Keep a verified vendor signature when relocation left the library
+        # untouched. Re-signing .NET 10's libclrgc can fail on macOS 15 when
+        # the original signing time and timestamp differ.
+        if (binary.suffix == '.dylib' and origins.get(binary.resolve()) == sha(binary)
+                and subprocess.run(['codesign', '--verify', '--strict', str(binary)],
+                                   capture_output=True).returncode == 0):
             continue
         command = ['codesign', '--force', '--sign', '-']
         if subprocess.run(['codesign', '-dv', str(binary)], capture_output=True).returncode == 0:
@@ -303,20 +342,42 @@ def source_archive(source, src, adapter, output, name):
                   'ppsspp': {'build-headless'}, 'flycast': {'build'}, 'mupen64plus': {'test'},
                   'openmsx': {'derived', 'install'}, 'mame-pc98': {'build'}, 'mame-neogeo': {'build'},
                   'pcsx2': {'build-emucap'}, 'xemu': {'build', 'dist', 'macos-libs'}}.get(adapter, set())
+    # In-tree build systems also leave absolute paths and extensionless
+    # executables outside their main output directories. Ship the inputs
+    # (configure, Makefile.in, project files and recipes) that reproduce them.
+    generated = {
+        'mesen2': {'UI/obj', 'UI/bin', 'UI/Dependencies.zip'},
+        'desmume-nds': {'desmume/src/frontend/posix/build-headless'},
+        'mednafen': {'config.log', 'config.status', 'include/config.h', 'include/stamp-h1',
+                     'po/Makefile.in', 'po/POTFILES', 'src/mednafen', 'src/mednafen.emucap-build.json'},
+    }.get(adapter, set())
     external_links = {}
     def include(info):
+        public_member(info)
         rel = Path(info.name).parts[2:]
         if any(p in excluded for p in rel) or (rel and rel[0] in build_dirs):
+            return None
+        if '/'.join(rel) in generated:
+            return None
+        if adapter == 'mednafen' and rel and rel[-1] in {'Makefile', '.dirstamp'}:
             return None
         if info.issym():
             target = (src.joinpath(*rel).parent / info.linkname).resolve()
             if not target.is_relative_to(src.resolve()):
                 # Preserve the upstream reference without exporting host files or
                 # creating an unsafe link during source archive extraction.
-                external_links['/'.join(rel)] = info.linkname
+                external_links['/'.join(rel)] = None if Path(info.linkname).is_absolute() else info.linkname
                 return None
-        if info.isfile() and Path(info.name).suffix in ('.o', '.obj', '.pdb', '.exe', '.dll', '.dylib', '.so', '.a'):
-            return None
+            if Path(info.linkname).is_absolute():
+                info.linkname = os.path.relpath(target, src.joinpath(*rel).parent.resolve())
+                info.pax_headers.pop('linkpath', None)
+        if info.isfile():
+            if Path(info.name).suffix.lower() in ('.o', '.obj', '.pdb', '.exe', '.dll', '.dylib', '.so', '.a'):
+                return None
+            # Unix tools often have no extension and Windows drivers may have
+            # arbitrary names. Keep text build scripts even when executable.
+            if format_of(src.joinpath(*rel)):
+                return None
         return info
     path = output / (name + '-source.tar.gz')
     with tarfile.open(path, 'w:gz', compresslevel=3) as archive:
@@ -328,7 +389,8 @@ def source_archive(source, src, adapter, output, name):
             archive.addfile(info, io.BytesIO(data))
             data = ("EXTERNAL-SYMLINKS.json records upstream symlinks whose targets are outside "
                     "the source tree. They are not followed or created in this archive. Paths "
-                    "are relative to upstream/. Restore a listed link when building its component "
+                    "are relative to upstream/. Null denotes an omitted host-specific absolute target. "
+                    "Restore a listed link when building its component "
                     "against the corresponding system headers.\n").encode()
             info = tarfile.TarInfo(name + '-source/SOURCE-LAYOUT.txt')
             info.size = len(data)
@@ -339,8 +401,8 @@ def source_archive(source, src, adapter, output, name):
         if adapter == 'mame-neogeo':
             tracked += run('git', '-C', source, 'ls-files', 'adapters/mame-pc98').splitlines()
         for rel in sorted(set(tracked)):
-            archive.add(source / rel, arcname=name + '-source/recipes/' + rel, recursive=False)
-        archive.add(Path(__file__).with_name('native_unix_build.sh'), arcname=name + '-source/native_unix_build.sh')
+            archive.add(source / rel, arcname=name + '-source/recipes/' + rel, recursive=False, filter=public_member)
+        archive.add(Path(__file__).with_name('native_unix_build.sh'), arcname=name + '-source/native_unix_build.sh', filter=public_member)
     return path
 
 
@@ -364,10 +426,27 @@ def refresh_executable_metadata(stage, executable):
     for path in stage.rglob('*emucap*build.json'):
         value = json.loads(path.read_text())
         changed = False
+        local_digest = digest
+        if path.name == 'emucap-dolphin-build.json' and 'binary_sha256' in value:
+            # A release may contain separate signed headless and GUI frontends.
+            candidates = (path.parent / 'dolphin-emu-nogui', path.parent / 'dolphin-emu',
+                          path.parent / 'DolphinQt.app/Contents/MacOS/DolphinQt')
+            actual = [p for p in candidates if p.is_file()]
+            if len(actual) != 1:
+                raise ValueError(f'ambiguous Dolphin frontend for {path}')
+            local_digest = sha(actual[0])
         for field in ('binary_sha256', 'core_sha256'):
             if field in value:
-                value[field] = digest
+                value[field] = local_digest
                 changed = True
+        if path.name == 'emucap-mupen64plus-build.json' and 'plugin_sha256' in value:
+            plugins = ('mupen64plus-video-rice', 'mupen64plus-input-sdl', 'mupen64plus-rsp-hle')
+            if set(value['plugin_sha256']) != set(plugins):
+                raise ValueError('unexpected Mupen64Plus plugin inventory')
+            for plugin in plugins:
+                suffix = '.dylib' if executable.suffix == '.dylib' else '.so*'
+                value['plugin_sha256'][plugin] = sha(one(executable.parent, plugin + suffix))
+            changed = True
         if changed:
             path.write_text(json.dumps(value, indent=2) + '\n')
 
@@ -468,7 +547,11 @@ def main():
                 copy(src / 'hash', stage / 'hash')
         move_app_metadata(stage)
         library_dirs = [p for p in (source / 'native-dependencies' / args.adapter / 'lib',) if p.is_dir()]
-        native_files = macho_dependencies(stage, executable) if mac else linux_dependencies(stage, library_dirs)
+        if mac:
+            build_executable = binary if args.adapter == 'ppsspp' and not args.reuse else None
+            native_files = macho_dependencies(stage, executable, build_executable=build_executable)
+        else:
+            native_files = linux_dependencies(stage, library_dirs)
         for p in native_files:
             arches = run('lipo', '-archs', p) if mac else run('file', p)
             expected = 'x86_64' if mac and args.adapter == 'pcsx2' else ('arm64' if mac else 'x86-64')
@@ -485,6 +568,7 @@ def main():
             dependency_notices = source / 'native-dependencies' / args.adapter / 'share/licenses'
             if dependency_notices.is_dir():
                 copy(dependency_notices, notices / 'dependencies')
+        verify_native_tree(stage, source)
         manifest = {'adapter': args.adapter, 'target': target, 'source_revision': revision,
                     'version': version, 'executable': executable.relative_to(stage).as_posix(),
                     'packaging_revision': run('git', '-C', Path(__file__).resolve().parent, 'rev-parse', 'HEAD'),
@@ -494,7 +578,7 @@ def main():
         (stage / 'NATIVE-PACKAGE.json').write_text(json.dumps(manifest, indent=2) + '\n')
         archive_path = output / (name + '.tar.gz')
         with tarfile.open(archive_path, 'w:gz', compresslevel=3) as archive:
-            archive.add(stage, arcname=name)
+            archive.add(stage, arcname=name, filter=public_member)
         verify = Path(temporary) / 'verify'
         with tarfile.open(archive_path) as archive:
             archive.extractall(verify, filter='data')

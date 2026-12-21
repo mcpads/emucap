@@ -9,41 +9,73 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import socket
 import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / '_tests/live/mesen2'))
-from support import McpProcess  # noqa: E402
+from support import McpProcess, tool_payload  # noqa: E402
+
+
+def core_binary(directory, name):
+    """Resolve explicit core paths, including overrides checked before process creation."""
+    return directory / (name + '.exe' if os.name == 'nt' else name)
 
 
 class Witness:
     def __init__(self, out, env, binary=None):
         self.out = out
-        self.rows = []
-        name = 'emucap-mcp.exe' if os.name == 'nt' else 'emucap-mcp'
-        self.process = McpProcess(binary or ROOT / 'target/release' / name, env, out / 'mcp-stderr.log')
+        self.log_path = out / 'requests.jsonl'
+        self._last_seconds = None
+        self.process = McpProcess(binary or core_binary(ROOT / 'target/release', 'emucap-mcp'), env,
+                                  out / 'mcp-stderr.log', run_directory=out)
         self.revision = None
 
     def call_result(self, name, arguments=None):
         started = time.perf_counter()
         response = self.process.request('tools/call', {'name': name, 'arguments': arguments or {}}, timeout=300)
         elapsed = time.perf_counter() - started
-        self.rows.append({'tool': name, 'arguments': arguments, 'seconds': elapsed, 'response': response})
-        (self.out / 'requests.json').write_text(json.dumps(self.rows, indent=2))
+        row = {'tool': name, 'arguments': arguments, 'seconds': elapsed, 'response': response}
+        # Close each append before returning: evidence survives later witness/process failure
+        # without retaining responses or a file descriptor for the session lifetime.
+        with self.log_path.open('a', encoding='utf-8') as log:
+            log.write(json.dumps(row, separators=(',', ':')) + '\n')
+        self._last_seconds = elapsed
         failed = bool(response.get('error') or response.get('result', {}).get('isError'))
         if not failed and name in ('launch', 'reset', 'load_state'):
             self.revision = None
-        return response.get('result', {}).get('structuredContent', response), failed
+        return tool_payload(response.get('result', {}), response), failed
 
     def call(self, name, arguments=None, error=False):
         content, failed = self.call_result(name, arguments)
         assert failed == error, content
         return content
 
+    def launch_frozen(self, system, content, *, media_members=(), freeze_after_attach=False, execution_profile=None):
+        """Return frozen. Frame-origin campaigns can park after attaching to a running host."""
+        args = dict(system=system, content_path=str(content.resolve()))
+        if media_members:
+            plan = self.call("launch_plan", args)
+            assert plan["indirect_media"]["state"] == "review_required", plan
+            follow = plan["next_action"]["then_call"]
+            approved = follow["arguments"]["indirect_media_approval"]["members"]
+            assert sorted(approved) == sorted(media_members), approved
+            plan = self.call(follow["tool"], follow["arguments"])
+            assert plan["ready_to_launch"], plan
+            args = plan["preferred_launcher"]["args"]
+        if execution_profile is not None:
+            args["execution_profile"] = execution_profile
+        launch = self.call("launch", dict(args, start_frozen=not freeze_after_attach, sound=False, display=False))
+        if freeze_after_attach and self.call("status")["state"] != "frozen":
+            self.call("pause")
+        return launch
+
     def seconds(self):
-        return self.rows[-1]['seconds']
+        if self._last_seconds is None:
+            raise RuntimeError('no completed request timing is available')
+        return self._last_seconds
 
     def speed(self, arguments, error=False):
         if self.revision is None:
@@ -53,9 +85,24 @@ class Witness:
 
 
 def free_port():
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        return sock.getsockname()[1]
+    """Probe a control port usable even when launch_plan selects a MAME host."""
+    # MAME derives its GDB port from EMUCAP_PORT before either process starts.
+    # Ephemeral ports can exceed 64535 in sequence on Windows, so bound retries.
+    offset = 1000
+    last = 65535 - offset
+    for attempt in range(128):
+        candidate = 0 if attempt == 0 else 20000 + secrets.randbelow(last - 20000 + 1)
+        with socket.socket() as control, socket.socket() as debugger:
+            try:
+                control.bind(('127.0.0.1', candidate))
+                port = control.getsockname()[1]
+                if port > last:
+                    continue
+                debugger.bind(('127.0.0.1', port + offset))
+            except OSError:
+                continue
+            return port
+    raise RuntimeError('No available control and MAME GDB port pair')
 
 
 def warmup(w, status, frames):
@@ -90,8 +137,11 @@ def derive_ranges(capability):
 
 def check_batch(w, ranges, rejected, groups):
     before = w.call('get_state', {'groups': groups})
-    single = [w.call('read_memory', r)['hex'] for r in ranges]
-    single_seconds = sum(row['seconds'] for row in w.rows[-len(ranges):])
+    single = []
+    single_seconds = 0.0
+    for r in ranges:
+        single.append(w.call('read_memory', r)['hex'])
+        single_seconds += w.seconds()
     batch = w.call('read_memory_batch', {'ranges': ranges})
     batch_seconds = w.seconds()
     assert [r['hex'] for r in batch['reads']] == single, (batch, single)
@@ -156,6 +206,14 @@ def instruction_units(status):
     return 'instructions' in units
 
 
+def state_error_code(content):
+    # Control may return a structured tool error or a native adapter envelope.
+    if not isinstance(content, dict):
+        return None
+    error = content.get('error')
+    return error.get('code') if isinstance(error, dict) else content.get('error_code')
+
+
 def state_call(w, status, name, arguments):
     # Ask the producer at the current boundary first. Only an explicit unsafe_halt rejection
     # permits this witness to seek an instruction boundary before retrying.
@@ -168,7 +226,7 @@ def state_call(w, status, name, arguments):
         content, failed = w.call_result(name, arguments)
         if not failed:
             return content, None
-        if 'unsafe_halt' not in json.dumps(content):
+        if state_error_code(content) != 'unsafe_halt':
             return None, content
     return None, content
 
@@ -186,6 +244,7 @@ def check_lifecycle(w, out, status, checkpoint=None):
             save['snapshot_key'] = 'pacing-lifecycle'
         saved, error = state_call(w, status, 'save_state', save)
         if saved is None:
+            assert state_error_code(error) in ('unsafe_halt', 'unsupported'), error
             return {'reset_preserved': True, 'load_preserved': None, 'save_error': error}
     snapshot_hash = hashlib.sha256(state.read_bytes()).hexdigest()
     w.speed({'mode': 'limited', 'percent': 400})
@@ -207,7 +266,7 @@ def main():
     args = parser.parse_args()
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    profile = json.loads(args.profile.read_text())
+    profile = json.loads(args.profile.read_bytes())
     env = dict(os.environ, EMUCAP_REPO_ROOT=str(ROOT), EMUCAP_PORT=str(free_port()),
                EMUCAP_EMU_HOME=str(out / 'home'))
     # A profile may move the runtime home, e.g. where a Unix socket path must stay short.

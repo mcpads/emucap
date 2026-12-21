@@ -1,16 +1,18 @@
+diff --git a/hw/xbox/mcpx/apu/apu.c b/hw/xbox/mcpx/apu/apu.c
+index b1964c83b14227c5e89b0859ee1f1de62fd15590..ddac71807222d86c59f05812ce0e99216d691a53 100644
 --- a/hw/xbox/mcpx/apu/apu.c
 +++ b/hw/xbox/mcpx/apu/apu.c
-@@ -312,7 +312,8 @@
+@@ -309,7 +309,8 @@ static bool se_frame(MCPXAPUState *d)
      mcpx_apu_dsp_frame(d, mixbins);
      mcpx_apu_monitor_frame(d);
  
 -    d->ep_frame_div++;
 +    /* EP consumes eight APU quanta per frame; retain only its phase. */
 +    d->ep_frame_div = (d->ep_frame_div + 1) % 8;
+     d->frame_work_acc_us += qemu_clock_get_us(QEMU_CLOCK_REALTIME) - start_us;
  
      mcpx_debug_end_frame();
-     return true;
-@@ -660,7 +661,8 @@
+@@ -685,7 +686,8 @@ static int apu_guest_clock_post_load(void *opaque, int version_id)
      MCPXAPUState *d = opaque;
      VoiceWorkDispatch *work = &d->vp.voice_work_dispatch;
      if (work->queue_len < 0 || work->queue_len > MCPX_HW_MAX_VOICES ||

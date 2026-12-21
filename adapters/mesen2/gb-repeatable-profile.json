@@ -1,0 +1,24 @@
+{
+  "profile": "mesen_gb_repeatable",
+  "system": "gb",
+  "cartridge": "Standalone GB/GBC with ROM, MBC1, MBC2, MBC3 or MBC5. CGB flag bit 7 selects Color. Ignore SGB enhancements and use the built-in boot ROM.",
+  "settings": {
+    "Model": "AutoFavorBest",
+    "RamPowerOnState": "AllZeros",
+    "UseLocalLinkCable": false,
+    "AllowInvalidInput": false,
+    "Controller": {"Type": "GameboyController"}
+  },
+  "power_on": {
+    "PC": 0,
+    "SP": 65535,
+    "cycle": 10,
+    "zero_ram": ["work", "video", "sprite", "high"],
+    "cartridge_ram": "Zero writable bits. MBC2 reads as 0xF0.",
+    "wave_ram": "Mesen fixed preset",
+    "mbc3_clock": "Fresh registers with no RTC battery input. Advance on emulated clocks."
+  },
+  "portable_persistence_removed": ["Cheats", "Debugger", "GameConfig", "Satellaview", "Saves"],
+  "recording_origins": ["launch_first_instruction", "next_frame_boundary"],
+  "requires_input_movie": false
+}

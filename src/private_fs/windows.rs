@@ -334,6 +334,33 @@ pub(crate) fn verify_private_dir(path: &Path) -> io::Result<()> {
     verify_path(path, true)
 }
 
+/// MoveFileEx can refuse to replace a record while a concurrent observer
+/// holds it open. Keep the fully written temporary file and retry the same
+/// atomic replacement briefly. Never remove or truncate the current record.
+pub(super) fn publish_private_file(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
+
+    let deadline = Instant::now() + Duration::from_millis(125);
+    loop {
+        let Err(error) = crate::path_safety::replace_file_atomically(source, destination) else {
+            return Ok(());
+        };
+        if !matches!(
+            error.raw_os_error().map(|code| code as u32),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+        ) || Instant::now() >= deadline
+        {
+            return Err(error);
+        }
+        std::thread::sleep(Duration::from_millis(4));
+        // Only retry replacement of an existing, still-private regular file.
+        verify_private_file(destination)?;
+    }
+}
+
 pub(crate) fn verify_private_file(path: &Path) -> io::Result<()> {
     verify_path(path, false)
 }

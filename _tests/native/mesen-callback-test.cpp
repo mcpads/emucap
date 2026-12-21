@@ -9,7 +9,7 @@
 using std::vector;
 enum class CpuType { Main, Other };
 enum class MemoryType { Relative, Absolute, Ppu };
-enum class CallbackType { Read, Write, Exec };
+enum class CallbackType { Read, Write, Exec, OpcodeFetch, OperandFetch };
 enum class EventType { Frame, CodeBreakIdleSavestate, LastValue = CodeBreakIdleSavestate };
 struct AddressInfo { int32_t Address; MemoryType Type; };
 struct MemoryCallback {
@@ -21,6 +21,7 @@ struct MemoryCallback {
 struct lua_State {
     std::map<int, std::function<void()>> refs;
     int pending = 0, top = 0;
+    vector<int> arguments;
     bool fail = false;
 };
 constexpr int LUA_REGISTRYINDEX = 0, LUA_MULTRET = -1;
@@ -31,10 +32,15 @@ static void lua_settop(lua_State* lua, int top) { lua->top = top; }
 static void lua_rawgeti(lua_State* lua, int, int ref) {
     assert(lua->refs.contains(ref)); // retired references must never be dispatched
     lua->pending = ref;
+    lua->arguments.clear();
     lua->top++;
 }
-static void lua_pushinteger(lua_State* lua, int) { lua->top++; }
+static void lua_pushinteger(lua_State* lua, int value) {
+    lua->arguments.push_back(value);
+    lua->top++;
+}
 static int lua_pcall(lua_State* lua, int nargs, int, int) {
+    assert(static_cast<int>(lua->arguments.size()) == nargs);
     auto call = lua->refs.at(lua->pending);
     lua->top -= nargs + 1;
     call();
@@ -51,7 +57,7 @@ struct ScriptManager { void EnablePpuMemoryCallbacks() {} void EnableCpuMemoryCa
 struct Debugger {
     ScriptManager manager;
     ScriptManager* GetScriptManager() { return &manager; }
-    AddressInfo GetAbsoluteAddress(AddressInfo a) { a.Type = MemoryType::Absolute; return a; }
+    AddressInfo GetAbsoluteAddress(AddressInfo a) { return {a.Address & 0xffff, MemoryType::Absolute}; }
 };
 struct DebugUtilities {
     static bool IsPpuMemory(MemoryType t) { return t == MemoryType::Ppu; }
@@ -71,7 +77,7 @@ public:
     static void ExecutionCountHook(lua_State*) {}
     void ProcessLuaError() { errors++; }
 #include "mesen-members.inc"
-    vector<MemoryCallback> _callbacks[3];
+    vector<MemoryCallback> _callbacks[static_cast<int>(CallbackType::OperandFetch) + 1];
     vector<int> _eventCallbacks[2];
     void RegisterMemoryCallback(CallbackType, int, int, MemoryType, CpuType, int);
     void UnregisterMemoryCallback(CallbackType, int, int, MemoryType, CpuType, int);
@@ -103,6 +109,25 @@ ScriptingContext* ScriptingContext::_context = nullptr;
 #include "mesen-functions.inc"
 
 int main() {
+    for(auto type : {CallbackType::Exec, CallbackType::Read, CallbackType::Write,
+                     CallbackType::OpcodeFetch, CallbackType::OperandFetch}) {
+        ScriptingContext c;
+        constexpr int bus = 0x20010, offset = 0x10;
+        vector<int> expectedBus = {bus, 42}, expectedOffset = {offset, 42};
+        if(type == CallbackType::OpcodeFetch || type == CallbackType::OperandFetch) {
+            expectedBus.push_back(2);
+            expectedOffset.push_back(2);
+        }
+        expectedOffset.push_back(bus);
+        int calls = 0;
+        c.state.refs[1] = [&] { assert(c.state.arguments == expectedBus); calls++; };
+        c.state.refs[2] = [&] { assert(c.state.arguments == expectedOffset); calls++; };
+        c.RegisterMemoryCallback(type, bus, bus, MemoryType::Relative, CpuType::Main, 1);
+        c.RegisterMemoryCallback(type, offset, offset, MemoryType::Absolute, CpuType::Main, 2);
+        uint16_t value = 42;
+        c.InternalCallMemoryCallback({bus, MemoryType::Relative}, value, type, CpuType::Main);
+        assert(calls == 2 && c.state.top == 0 && value == 42);
+    }
     for(bool events : {false, true}) {
         { // All callbacks expire on the same instruction/event; no skip or stale call.
             ScriptingContext c; c.events = events; vector<int> calls;

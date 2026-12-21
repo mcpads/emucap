@@ -1,0 +1,32 @@
+diff --git a/desmume/src/saves.cpp b/desmume/src/saves.cpp
+index 5dc45db..0038a4f 100644
+--- a/desmume/src/saves.cpp
++++ b/desmume/src/saves.cpp
+@@ -196,7 +196,18 @@ public:
+ //a savestate chunk loader can set this if it wants to permit a silent failure (for compatibility)
+ static bool SAV_silent_fail_flag;
+ 
++// Managed launches pass the hashes of the staged cartridge and internal boot profile.
++static char emucap_cart_sha256[64], emucap_firmware_sha256[64];
++static void emucap_save_digest(char (&out)[64], const char *key) {
++	const char *value = getenv(key);
++	memset(out, 0, sizeof(out));
++	if (value && strlen(value) == sizeof(out) && strspn(value, "0123456789abcdef") == sizeof(out))
++		memcpy(out, value, sizeof(out));
++}
++
+ SFORMAT SF_NDS_INFO[]={
++	{ "ECAR", 1, 64, emucap_cart_sha256 },
++	{ "EFWM", 1, 64, emucap_firmware_sha256 },
+ 	{ "GINF", 1, sizeof(gameInfo.header), &gameInfo.header},
+ 	{ "GRSZ", 1, 4, &gameInfo.romsize},
+ 	{ "DVMJ", 1, 1, (void*)&DESMUME_VERSION_MAJOR},
+@@ -1323,6 +1334,8 @@ static void writechunks(EMUFILE &os)
+ 	savestate_WriteChunk(os,101,mov_savestate);
+ 	savestate_WriteChunk(os,111,&wifi_savestate);
+ 	savestate_WriteChunk(os,120,SF_RTC);
++	emucap_save_digest(emucap_cart_sha256, "EMUCAP_NDS_CARTRIDGE_SHA256");
++	emucap_save_digest(emucap_firmware_sha256, "EMUCAP_NDS_FIRMWARE_SHA256");
+ 	savestate_WriteChunk(os,130,SF_NDS_INFO);
+ 	savestate_WriteChunk(os,140,s_slot1_savestate);
+ 	savestate_WriteChunk(os,150,s_slot2_savestate);

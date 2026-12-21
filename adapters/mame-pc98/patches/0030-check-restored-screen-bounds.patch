@@ -1,0 +1,110 @@
+diff --git a/src/emu/screen.cpp b/src/emu/screen.cpp
+index 4ce4dd8..bfabd53 100644
+--- a/src/emu/screen.cpp
++++ b/src/emu/screen.cpp
+@@ -949,6 +949,16 @@ void screen_device::device_stop()
+ //  after a save state is loaded
+ //-------------------------------------------------
+ 
++bool screen_device::restored_geometry_valid() const
++{
++	return m_width > 0 && m_width <= m_restore_max_width
++		&& m_height > 0 && m_height <= m_restore_max_height
++		&& m_visarea.min_x >= 0 && m_visarea.min_y >= 0
++		&& m_visarea.min_x <= m_visarea.max_x && m_visarea.min_y <= m_visarea.max_y
++		&& m_visarea.max_x < m_width && m_visarea.max_y < m_height
++		&& m_curbitmap < 2 && m_curtexture < 2;
++}
++
+ bool screen_device::raster_state_geometry_valid() const
+ {
+ 	return m_state_bitmap_width > 0 && m_state_bitmap_height > 0
+@@ -1003,7 +1013,8 @@ void screen_device::publish_restored_raster()
+ void screen_device::device_post_load()
+ {
+ 	bool const saved_raster = !m_state_bitmap[0].empty();
+-	if (saved_raster && !raster_state_geometry_valid())
++	if ((m_restore_max_width && !restored_geometry_valid()) ||
++			(saved_raster && !raster_state_geometry_valid()))
+ 		throw emu_fatalerror("%s: invalid restored raster-state geometry", tag());
+ 	realloc_screen_bitmaps();
+ 	if (saved_raster)
+@@ -1862,8 +1873,11 @@ void screen_device::create_composited_bitmap()
+ 
+ void screen_device::presented_pixels(u32 *buffer)
+ {
++	if (m_curtexture >= 2)
++		return;
+ 	screen_bitmap &bitmap = m_bitmap[m_curtexture];
+-	if (!bitmap.valid() || bitmap.format() != BITMAP_FORMAT_RGB32)
++	if (!bitmap.valid() || bitmap.format() != BITMAP_FORMAT_RGB32 ||
++			m_visarea.empty() || !bitmap.cliprect().contains(m_visarea))
+ 		return;
+ 
+ 	for (int y = m_visarea.min_y; y <= m_visarea.max_y; y++)
+@@ -1884,13 +1898,15 @@ bool screen_device::restore_presented_pixels(void const *buffer, size_t bytes, u
+ {
+ 	if (m_type == SCREEN_TYPE_VECTOR || m_type == SCREEN_TYPE_SVG ||
+ 			(m_video_attributes & (VIDEO_SELF_RENDER | VIDEO_VARIABLE_WIDTH)) ||
++			m_curbitmap >= 2 || m_curtexture >= 2 || m_visarea.empty() ||
+ 			width != u32(m_visarea.width()) || height != u32(m_visarea.height()) ||
+ 			bytes != (size_t(width) * size_t(height) * sizeof(u32)))
+ 		return false;
+ 
+ 	for (screen_bitmap &bitmap : m_bitmap)
+ 	{
+-		if (!bitmap.valid() || bitmap.format() != BITMAP_FORMAT_RGB32)
++		if (!bitmap.valid() || bitmap.format() != BITMAP_FORMAT_RGB32 ||
++				!bitmap.cliprect().contains(m_visarea))
+ 			return false;
+ 	}
+ 
+diff --git a/src/emu/screen.h b/src/emu/screen.h
+index aaf9ee1..3ad39cc 100644
+--- a/src/emu/screen.h
++++ b/src/emu/screen.h
+@@ -200,6 +200,14 @@ public:
+ 	float yscale() const { return m_yscale; }
+ 	bool has_screen_update() const { return !m_screen_update_ind16.isnull() || !m_screen_update_rgb32.isnull(); }
+ 
++	// Limit restored timings without registering raster buffers in the save format.
++	void set_restore_geometry_bounds(s32 width, s32 height)
++	{
++		assert(!configured() && width > 0 && height > 0);
++		m_restore_max_width = width;
++		m_restore_max_height = height;
++	}
++
+ 	bool raster_state_supported() const { return !m_state_bitmap[0].empty(); }
+ 
+ 	// Native raster-state storage is bounded by the driver's physical display geometry.
+@@ -451,6 +459,7 @@ private:
+ 	// internal helpers
+ 	void set_container(render_container &container) { m_container = &container; }
+ 	void realloc_screen_bitmaps();
++	bool restored_geometry_valid() const;
+ 	bool raster_state_geometry_valid() const;
+ 	void publish_restored_raster();
+ 	TIMER_CALLBACK_MEMBER(vblank_begin);
+@@ -496,6 +505,8 @@ private:
+ 	texture_format      m_texformat;                // texture format
+ 	render_texture *    m_texture[2];               // 2x textures for the screen bitmap
+ 	// Stable native save registrations, independent of resizable live bitmap storage.
++	s32                 m_restore_max_width = 0;
++	s32                 m_restore_max_height = 0;
+ 	s32                 m_state_max_width = 0;
+ 	s32                 m_state_max_height = 0;
+ 	s32                 m_state_bitmap_width = 0;
+diff --git a/src/mame/nec/pc9801.cpp b/src/mame/nec/pc9801.cpp
+index 8b64c23..dca4e25 100644
+--- a/src/mame/nec/pc9801.cpp
++++ b/src/mame/nec/pc9801.cpp
+@@ -2070,6 +2070,8 @@ void pc9801_state::pc9801_common(machine_config &config)
+ 	/* video hardware */
+ 	SCREEN(config, m_screen, SCREEN_TYPE_RASTER);
+ 	m_screen->set_raw(21.0526_MHz_XTAL, 848, 0, 640, 440, 0, 400);
++	// Maximum programmable uPD7220 totals, including graphics and interlace multipliers.
++	m_screen->set_restore_geometry_bounds((32 + 64 + 64 + 257) * 16, (31 + 63 + 1023 + 63) * 2);
+ 	m_screen->set_screen_update(FUNC(pc9801_state::screen_update));
+ 
+ 	UPD7220(config, m_hgdc[0], 21.0526_MHz_XTAL / 8, "screen");

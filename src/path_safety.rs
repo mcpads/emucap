@@ -284,6 +284,11 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     validate_file_destination(path)?;
     let file_name = output_file_name(path)?;
     let temp = unique_output_sibling(parent, file_name, "tmp");
+    atomic_write_file_with_temp(path, bytes, &temp)
+}
+
+fn atomic_write_file_with_temp(path: &Path, bytes: &[u8], temp: &Path) -> io::Result<()> {
+    let mut temp_owned = false;
     let result = (|| {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -293,14 +298,17 @@ pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
             options.mode(0o600);
             options.custom_flags(libc::O_NOFOLLOW);
         }
-        let mut file = options.open(&temp)?;
+        let mut file = options.open(temp)?;
+        temp_owned = true;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        replace_file_atomically(&temp, path)
+        replace_file_atomically(temp, path)?;
+        temp_owned = false;
+        Ok(())
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
+    if result.is_err() && temp_owned {
+        let _ = fs::remove_file(temp);
     }
     result
 }
@@ -321,6 +329,11 @@ pub fn atomic_copy_file(source: &Path, path: &Path) -> io::Result<u64> {
     validate_file_destination(path)?;
     let file_name = output_file_name(path)?;
     let temp = unique_output_sibling(parent, file_name, "copy");
+    atomic_copy_file_with_temp(source, path, &temp)
+}
+
+fn atomic_copy_file_with_temp(source: &Path, path: &Path, temp: &Path) -> io::Result<u64> {
+    let mut temp_owned = false;
     let result = (|| {
         let mut input = fs::File::open(source)?;
         if !input.metadata()?.is_file() {
@@ -337,20 +350,42 @@ pub fn atomic_copy_file(source: &Path, path: &Path) -> io::Result<u64> {
             options.mode(0o600);
             options.custom_flags(libc::O_NOFOLLOW);
         }
-        let mut output = options.open(&temp)?;
+        let mut output = options.open(temp)?;
+        temp_owned = true;
         let copied = io::copy(&mut input, &mut output)?;
         output.sync_all()?;
         drop(output);
         if let Ok(permissions) = input.metadata().map(|metadata| metadata.permissions()) {
-            fs::set_permissions(&temp, permissions)?;
+            fs::set_permissions(temp, permissions)?;
         }
-        replace_file_atomically(&temp, path)?;
+        replace_file_atomically(temp, path)?;
+        temp_owned = false;
         Ok(copied)
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
+    if result.is_err() && temp_owned {
+        let _ = fs::remove_file(temp);
     }
     result
+}
+
+#[cfg(test)]
+pub(crate) fn atomic_write_file_with_temp_for_test(
+    path: &Path,
+    bytes: &[u8],
+    temp: &Path,
+) -> io::Result<()> {
+    validate_file_destination(path)?;
+    atomic_write_file_with_temp(path, bytes, temp)
+}
+
+#[cfg(test)]
+pub(crate) fn atomic_copy_file_with_temp_for_test(
+    source: &Path,
+    path: &Path,
+    temp: &Path,
+) -> io::Result<u64> {
+    validate_file_destination(path)?;
+    atomic_copy_file_with_temp(source, path, temp)
 }
 
 fn validate_file_destination(path: &Path) -> io::Result<()> {

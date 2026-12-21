@@ -27,10 +27,22 @@ code = r'''
 #include <stdexcept>
 #include <string>
 #include <vector>
-'''+declaration('EmuBp')+'\n'+declaration('FlyHit')+r'''
+'''+function('std::string instruction_clock(')+'\n'+declaration('EmuBp')+'\n'+declaration('FlyHit')+r'''
 std::vector<EmuBp> g_bps;
 std::vector<FlyHit> g_bp_hits;
-uint64_t g_bp_hits_dropped=0, g_frame=19;
+uint64_t g_bp_hits_dropped=0, g_frame=19, g_clock_epoch=3;
+bool g_pre_dispatch_park=false;
+struct Sh4Interpreter {
+ static Sh4Interpreter *Instance;
+ uint64_t instructionClock() { return 483; }
+};
+Sh4Interpreter stub;
+Sh4Interpreter *Sh4Interpreter::Instance=&stub;
+struct {
+ Sh4Interpreter *selected=&stub;
+ Sh4Interpreter *getSh4Executor(){return selected;}
+} emu;
+'''+function('std::string processor_clock_capability_field(')+r'''
 long g_step_id=-1,g_boundary_reply_id=-1,g_step_remaining=0;
 bool g_frozen=false, writers_verified=true;
 std::string g_boundary_reply;
@@ -43,6 +55,14 @@ void contain_service_exception(const char*,const char*){assert(false);}
 void reply_ok(long,const std::string& reply){std::cout<<reply<<'\n';}
 '''+function('void record_breakpoint_hit(')+'\n'+function('void emucap_debugger_spin(')+'\n'+function('void emucap_bp_spin(')+'\n'+function('void handle_poll_events(')+r'''
 int main(){
+ assert(processor_clock_capability_field().find("flycast.sh4_interpreter")!=std::string::npos);
+ Sh4Interpreter different_executor;
+ emu.selected=&different_executor;
+ assert(processor_clock_capability_field().empty());
+ emu.selected=&stub;
+ Sh4Interpreter::Instance=nullptr;
+ assert(processor_clock_capability_field().empty());
+ Sh4Interpreter::Instance=&stub;
  g_bps={{11,0x8c001000},{12,0x0c001000},{13,0x8c002000}};
  g_step_id=7;g_step_remaining=60;
  emucap_bp_spin(0xac001000);
@@ -75,6 +95,8 @@ with tempfile.TemporaryDirectory(prefix='flycast-events-') as directory:
 rows = [json.loads(line) for line in result.stdout.splitlines()]
 assert [event['breakpoint_id'] for event in rows[0]['events']] == [11, 12]
 assert all(event['pc'] == 0xac001000 and event['registers'] == {'r0': 42}
+           for event in rows[0]['events'])
+assert all(event['clock']['value'] == 483 and event['clock']['clock_epoch'] == 3
            for event in rows[0]['events'])
 assert rows[1] == {'events': [], 'dropped': 0}
 assert len(rows[2]['events']) == 2

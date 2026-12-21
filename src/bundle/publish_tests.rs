@@ -29,8 +29,10 @@ fn request(frames: u64) -> RecordingRequest {
             max_host_ms: 30_000,
             progress_interval_ms: 100,
         },
+        poll_replay: None,
         input_movie: None,
         initial_state: None,
+        save_start: None,
         stop_on: None,
         start_on: None,
         initial_snapshots: vec![],
@@ -67,6 +69,11 @@ fn runtime() -> RuntimeIdentity {
         emulator_build: "emulator-build".into(),
         emulator_upstream_revision: "upstream-revision".into(),
         emulator_patchset_sha256: "11".repeat(32),
+        firmware_manifest_sha256: None,
+        loaded_rom_regions_sha256: None,
+        runtime_components_sha256: None,
+        execution_profile: None,
+        battery_sha256: None,
         launch_id: "launch-01test".into(),
         capability_revision: "22".repeat(32),
         content: ContentIdentity {
@@ -78,7 +85,7 @@ fn runtime() -> RuntimeIdentity {
     }
 }
 
-fn complete_input(capture_id: &str, frames: u64, bytes: u64) -> RecordingBundleInput {
+pub(super) fn complete_input(capture_id: &str, frames: u64, bytes: u64) -> RecordingBundleInput {
     RecordingBundleInput {
         capture_id: capture_id.into(),
         created_at_unix_ms: 100,
@@ -122,7 +129,7 @@ fn complete_input(capture_id: &str, frames: u64, bytes: u64) -> RecordingBundleI
     }
 }
 
-fn write_exact(staging: &mut RecordingStaging, frames: u64) -> u64 {
+pub(super) fn write_exact(staging: &mut RecordingStaging, frames: u64) -> u64 {
     let mut writer = staging.open_event_writer(1000, 1024 * 1024, 4096).unwrap();
     for offset in 0..frames {
         writer.write_record(&record(offset, 10 + offset)).unwrap();
@@ -271,7 +278,10 @@ fn publishes_and_reverifies_event_aligned_initial_snapshot_members() {
     }));
 }
 
-fn publish_initial_snapshot(root: &std::path::Path, all_options: bool) -> PublishedRecording {
+pub(super) fn publish_initial_snapshot(
+    root: &std::path::Path,
+    all_options: bool,
+) -> PublishedRecording {
     let capture_id = "capture-initial-snapshot";
     let mut staging = RecordingStaging::prepare(root, capture_id).unwrap();
     let snapshot = InitialSnapshotRequest {
@@ -650,13 +660,30 @@ fn bounded_writer_rejects_before_starting_the_over_limit_record() {
         .open_event_writer(1, first.len() as u64, 4096)
         .unwrap();
     writer.write_record(&first).unwrap();
-    let before = fs::metadata(staging.events_path()).unwrap().len();
+    assert_eq!(writer.events(), 1);
+    assert_eq!(writer.bytes(), first.len() as u64);
     assert!(matches!(
         writer.write_record(&record(1, 11)),
         Err(super::error::PublishError::EventLimit(1))
     ));
-    assert_eq!(fs::metadata(staging.events_path()).unwrap().len(), before);
     writer.finish().unwrap();
+    assert_eq!(fs::read(staging.events_path()).unwrap(), first);
+    staging.quarantine().unwrap();
+}
+
+#[test]
+fn bounded_writer_reports_a_deferred_file_error_at_finish() {
+    let root = tempfile::tempdir().unwrap();
+    let mut staging = RecordingStaging::prepare(root.path(), "capture-flush").unwrap();
+    let mut writer = staging.open_event_writer(1, 4096, 4096).unwrap();
+    let path = staging.events_path();
+    writer.file = std::io::BufWriter::new(fs::File::open(&path).unwrap());
+    writer.write_record(&record(0, 10)).unwrap();
+    assert!(matches!(
+        writer.finish(),
+        Err(super::error::PublishError::Io(_))
+    ));
+    assert_eq!(fs::metadata(path).unwrap().len(), 0);
     staging.quarantine().unwrap();
 }
 
@@ -813,11 +840,9 @@ fn write_sync_short_write_and_rename_faults_quarantine_and_allow_retry() {
     }
 }
 
-#[test]
-fn partial_evidence_can_publish_only_as_unverifiable() {
-    let root = tempfile::tempdir().unwrap();
+pub(super) fn publish_partial(root: &std::path::Path) -> (PublishedRecording, Vec<u8>) {
     let capture_id = "capture-partial";
-    let staging = RecordingStaging::prepare(root.path(), capture_id).unwrap();
+    let staging = RecordingStaging::prepare(root, capture_id).unwrap();
     let first = record(0, 10);
     let mut raw = first.clone();
     raw.extend_from_slice(br#"{"sequence":1"#);
@@ -832,6 +857,13 @@ fn partial_evidence_can_publish_only_as_unverifiable() {
     let published = staging
         .publish(&EventContractRegistry::builtin().unwrap(), input)
         .unwrap();
+    (published, raw)
+}
+
+#[test]
+fn partial_evidence_can_publish_only_as_unverifiable() {
+    let root = tempfile::tempdir().unwrap();
+    let (published, raw) = publish_partial(root.path());
     assert_eq!(
         published.manifest.terminal.integrity,
         Integrity::Unverifiable

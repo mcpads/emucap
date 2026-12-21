@@ -19,12 +19,20 @@
   },
   "recording": {
     "origins": [
-      "reset_release"
+      "reset_release",
+      "external_save_alignment"
     ],
-    "restore_initial_state_before_each_window": true,
     "initial_state_max_bytes": 16777216,
     "non_savestate_layer_mask": "all_enabled",
     "input_movie_port": 0,
-    "requires_input_movie": true
+    "requires_input_movie": true,
+    "reset_release": "restore_initial_guest_state_then_reset",
+    "external_save_alignment": {
+      "alignment_frames": 0,
+      "frame_owner": "native_frozen_md_frame",
+      "restoration": "sha256_bound_native_state_and_cartridge",
+      "first_dispatch": "mc68000_after_successful_opcode_fetch"
+    },
+    "continuation": "immediately_adjacent_unmodified_external_save_window"
   }
 }

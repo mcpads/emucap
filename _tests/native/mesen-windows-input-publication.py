@@ -6,14 +6,16 @@ import tempfile
 
 root = Path(__file__).resolve().parents[2]
 source = root / 'adapters/mesen2/work/mesen'
-patch = root / 'adapters/mesen2/patches/0026-publish-windows-input-devices-before-use.patch'
+patches = sorted((root / 'adapters/mesen2/patches').glob('*.patch'))
 commit = next(line.split('=', 1)[1] for line in (root / 'adapters/mesen2/upstream.lock').read_text().splitlines() if line.startswith('MESEN_COMMIT='))
 with tempfile.TemporaryDirectory() as tmp:
     folder = Path(tmp)
     (folder / 'Windows').mkdir()
     for name in ('WindowsKeyManager.cpp', 'WindowsKeyManager.h'):
         (folder / 'Windows' / name).write_bytes(subprocess.check_output(['git', '-C', str(source), 'show', f'{commit}:Windows/{name}']))
-    subprocess.run(['git', 'apply', str(patch)], cwd=folder, check=True)
+    for patch in patches:
+        subprocess.run(['git', 'apply', '--include=Windows/WindowsKeyManager.*', str(patch)],
+                       cwd=folder, check=True)
     cpp = (folder / 'Windows/WindowsKeyManager.cpp').read_text()
     def function(name):
         start = cpp.index('void WindowsKeyManager::' + name)

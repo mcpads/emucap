@@ -336,13 +336,29 @@ class PayloadTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             payload.select_artifact([artifact, artifact], identity(), 'package', 'ppsspp', 'linux')
 
+    def test_archive_preserves_portable_directory_and_file_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / 'runtime.zip'
+            with zipfile.ZipFile(archive, 'w') as packed:
+                packed.writestr('host/', b'')
+                packed.writestr('host/설정.json', b'{}')
+            payload.extract_download(archive, root / 'installed')
+            self.assertEqual((root / 'installed/host/설정.json').read_bytes(), b'{}')
+
     def test_archive_traversal_aliases_links_and_budget_reject_before_extraction(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for index, names in enumerate([['../outside'], ['C:/outside'], ['a\\b'], ['x', 'X'], ['one', 'two']]):
                 archive = root / f'{index}.zip'
                 with zipfile.ZipFile(archive, 'w') as packed:
-                    for name in names: packed.writestr(name, 'data')
+                    for name in names:
+                        entry = zipfile.ZipInfo(name)
+                        # Preserve the exact test input even on a Windows writer.
+                        entry.filename = name
+                        packed.writestr(entry, 'data')
+                with zipfile.ZipFile(archive) as packed:
+                    self.assertEqual([entry.orig_filename for entry in packed.infolist()], names)
                 output = root / str(index)
                 with patch.object(payload, 'MAX_FILES', 1 if names == ['one', 'two'] else 65536), self.assertRaises(ValueError):
                     payload.extract_download(archive, output)

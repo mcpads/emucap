@@ -931,6 +931,8 @@ pub(crate) fn make_launch_plan(port: Option<u16>, args: &LaunchPlanArgs) -> serd
     if adapter == "mame_pc98" {
         preferred_launcher_args["pc98_sound_board"] = serde_json::Value::Null;
         preferred_launcher_args["pc98_backend"] = serde_json::json!("mame");
+    } else if adapter == "mesen2" {
+        preferred_launcher_args["display"] = serde_json::json!(false);
     } else if adapter == "np2kai" {
         preferred_launcher_args["pc98_backend"] = serde_json::json!("np2kai");
         preferred_launcher_args["display"] = serde_json::json!(false);
@@ -961,14 +963,6 @@ pub(crate) fn make_launch_plan(port: Option<u16>, args: &LaunchPlanArgs) -> serd
                 "default": emucap::launch::mednafen::default_firmware_root().ok().map(|path| path.display().to_string()),
                 "applies_when": "canonical Mednafen BIOS files are available",
                 "reason": "known BIOS files are copied into the emucap-owned launch-generation Mednafen home; ~/.mednafen is never used"
-            }
-        })
-    } else if adapter == "mesen2" {
-        serde_json::json!({
-            "EMUCAP_MESEN_LUA": {
-                "default": null,
-                "applies_when": "explicitly set",
-                "reason": "optional per-system Lua entry override; otherwise the launcher uses the normalized system"
             }
         })
     } else if adapter == "xemu" {
@@ -1008,7 +1002,14 @@ pub(crate) fn make_launch_plan(port: Option<u16>, args: &LaunchPlanArgs) -> serd
     }
     let mut indirect_media = serde_json::json!({"state": "not_required"});
     let mut media_review_action = None;
-    if content_exists {
+    let unsupported_pcsx2_media = if adapter == "pcsx2" {
+        pcsx2_launch::check_boot_media(Path::new(content_path)).err()
+    } else {
+        None
+    };
+    if let Some(error) = unsupported_pcsx2_media {
+        launch_blockers.push(error.to_string());
+    } else if content_exists {
         match emucap::content_identity::inspect_indirect_media(
             Path::new(content_path),
             adapter,
@@ -1125,7 +1126,9 @@ pub(crate) fn make_launch_plan(port: Option<u16>, args: &LaunchPlanArgs) -> serd
         "environment_defaults": environment_defaults,
         "inference": inference,
         "button_hint": button_hint_for_system(Some(system)),
-        "headless_contract": if adapter == "np2kai" {
+        "headless_contract": if adapter == "mesen2" {
+            "Mesen launch(display:false) runs without a window or local input devices. Use MCP input and screenshots. Omit display or set display:true for the GUI. Check status.launch_start.headless."
+        } else if adapter == "np2kai" {
             "The NP2kai compatibility backend is headless-only and runs through the emucap-owned direct libretro host. It never reads RetroArch configuration."
         } else if adapter == "mame_pc98" {
             "PC-98 Rust launch is headless by default; launch(display:true) explicitly authorizes the repo-local safe MAME wrapper to open a window. It keeps pc9801rs cbus:0 empty unless pc98_sound_board is selected; do not run work/mame.raw or system mame directly."
@@ -1168,12 +1171,8 @@ pub(crate) fn make_launch_plan(port: Option<u16>, args: &LaunchPlanArgs) -> serd
         } else {
             serde_json::Value::Null
         },
-        "start_frozen_contract": {
-            "supported": adapter == "mesen2" || adapter == "mednafen" || adapter == "np2kai" || adapter == "xemu",
-            "boundary": if adapter == "mesen2" || adapter == "mednafen" || adapter == "np2kai" || adapter == "xemu" { serde_json::json!("pre_first_instruction") } else { serde_json::Value::Null },
-            "request_with": "launch(..., start_frozen:true)",
-            "repeatable_initial_conditions": system == "snes" || system == "md" || adapter == "np2kai"
-        },
+        "start_frozen_contract": super::controlled::start_frozen_contract(adapter, system, content_path),
+        "battery_contract": super::battery::contract(adapter, system),
         "pc98_backend": if system == "pc98" {
             let geometry = emucap::launch::np2kai::inspect_hdi_geometry(Path::new(content_path)).ok().flatten();
             serde_json::json!({
