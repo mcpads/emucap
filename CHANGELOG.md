@@ -2,9 +2,9 @@
 
 Release compatibility is defined in [COMPATIBILITY.md](COMPATIBILITY.md).
 
-## Unreleased
+## 1.2.0
 
-### 1.2.0 highlights since 1.1.0
+### Highlights since 1.1.0
 
 - Run Mesen headless with `display=false`, start supported Game Boy and
   Game Boy Color games with `execution_profile="repeatable"`, and collect
