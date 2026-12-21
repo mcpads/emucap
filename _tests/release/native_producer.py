@@ -23,6 +23,15 @@ MAX_METADATA_BYTES = 16 * 1024 * 1024
 # scoped to an exact repository, revision and map; all remaining admission checks
 # still apply. Never infer approval from ancestry or a successful workflow alone.
 APPROVED_PIPELINES = {
+    # The 1.2.0 assembly and all three producer revisions share this exact pipeline.
+    ('mcpads/emucap', 'b315924903524115e9e96295b01c0ff778334257'):
+        '1ca1f3d3be2291df5a296b8c721119297832ce7e6189d29b4c8a5f322c989679',
+    ('mcpads/emucap', '22ccf24424aad7792b80eeb65415a00f273d4057'):
+        '1ca1f3d3be2291df5a296b8c721119297832ce7e6189d29b4c8a5f322c989679',
+    ('mcpads/emucap', 'c2b1e316c4ee42c100fc2b4728c6e57889b588d3'):
+        '1ca1f3d3be2291df5a296b8c721119297832ce7e6189d29b4c8a5f322c989679',
+    ('mcpads/emucap', '4480534dc4676cce9dbc7e086be985d9fd986685'):
+        '1ca1f3d3be2291df5a296b8c721119297832ce7e6189d29b4c8a5f322c989679',
     ('mcpads/emucap', 'b9ec415e3dc5be65c6d95c88ca84ce810c5e2a73'):
         '03b913c34741f0e41b20328b6a77057bd7597b03c6f0a5ac0541b1623f5069a0',
     ('mcpads/emucap', '8587968a5e77acb51fdd76caa2bf04d17ce56082'):

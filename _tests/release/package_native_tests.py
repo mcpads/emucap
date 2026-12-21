@@ -1,4 +1,6 @@
 """Native package boundaries: preserve relocatable links; reject path escape and ambiguity."""
+import io
+from release_sources import stage_sources
 import tempfile
 from pathlib import Path
 import unittest
@@ -15,6 +17,32 @@ from package_native import copy_dolphin_gui, copy_pcsx2_qt_plugins, files_manife
 
 
 class PackageBoundaries(unittest.TestCase):
+    def test_reused_source_paths_and_links_follow_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old = 'emucap-1.2.0-rc.0-mesen2-x86_64-unknown-linux-gnu-source'
+            new = old.replace('-rc.0', '')
+            source = root / (old + '.tar.gz')
+            long_path = '/upstream/' + 'x' * 120
+            with tarfile.open(source, 'w:gz') as archive:
+                data = tarfile.TarInfo(old + long_path)
+                data.size = 4
+                archive.addfile(data, io.BytesIO(b'test'))
+                for link, kind, target in [('hard', tarfile.LNKTYPE, data.name), ('sym', tarfile.SYMTYPE, 'hard')]:
+                    member = tarfile.TarInfo(old + '/' + link)
+                    member.type, member.linkname = kind, target
+                    archive.addfile(member)
+            for directory in [root / 'unix', root / 'windows']:
+                directory.mkdir()
+                result = stage_sources(source, directory, 'mesen2', '1.2.0')
+                self.assertEqual(result.name, new + '.tar.gz')
+                with tarfile.open(result) as archive:
+                    self.assertEqual(archive.getnames(), [new + long_path, new + '/hard', new + '/sym'])
+                    self.assertEqual(archive.extractfile(new + '/sym').read(), b'test')
+            self.assertEqual(sha(root / 'unix' / result.name), sha(result))
+            with self.assertRaisesRegex(ValueError, 'identity'):
+                stage_sources(source, root, 'dolphin', '1.2.0')
+
     def test_fresh_package_has_no_reuse_parent(self):
         with tempfile.TemporaryDirectory() as d, ExitStack() as mocks:
             root = Path(d).resolve()

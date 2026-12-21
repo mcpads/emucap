@@ -66,6 +66,18 @@ def core(root):
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_stale_source_name_rejected_before_publication(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            verified = assembly(Path(tmp) / 'native')
+            path = verified.directory / 'NATIVE-PACKAGES.json'
+            index = json.loads(path.read_text())
+            files = index['packages'][0]['artifacts']
+            name = next(n for n in files if n.endswith('-source.tar.gz'))
+            files[name.replace('1.0.0-', '1.0.0-rc.0-')] = files.pop(name)
+            path.write_bytes(canonical(index))
+            with self.assertRaisesRegex(ValueError, 'artifact version mismatch'):
+                native_assets(verified)
+
     def test_repreparation_preserves_bytes_for_partial_upload_resume(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
