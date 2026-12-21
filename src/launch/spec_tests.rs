@@ -21,6 +21,7 @@ fn saturn_spec_has_module_and_content_and_headless() {
         &MednafenSpecOpts {
             module: Some("ss"),
             sound: false,
+            saturn_jp_bios: None,
             pcfx_bios: None,
             start_frozen: true,
             repeatable: false,
@@ -64,6 +65,7 @@ fn md_spec_forces_six_button_pad() {
         &MednafenSpecOpts {
             module: Some("md"),
             sound: false,
+            saturn_jp_bios: None,
             pcfx_bios: None,
             start_frozen: false,
             repeatable: false,
@@ -100,6 +102,7 @@ fn repeatable_md_spec_implies_controlled_start_and_exact_conditions() {
         &MednafenSpecOpts {
             module: Some("md"),
             sound: false,
+            saturn_jp_bios: None,
             pcfx_bios: None,
             start_frozen: false,
             repeatable: true,
@@ -137,6 +140,7 @@ fn name_and_token_are_passed_when_present() {
         &MednafenSpecOpts {
             module: Some("ss"),
             sound: false,
+            saturn_jp_bios: None,
             pcfx_bios: None,
             start_frozen: false,
             repeatable: false,
@@ -160,6 +164,7 @@ fn pce_spec_enables_sound_only_when_requested() {
         &MednafenSpecOpts {
             module: Some("pce"),
             sound: true,
+            saturn_jp_bios: None,
             pcfx_bios: None,
             start_frozen: false,
             repeatable: false,
@@ -186,6 +191,7 @@ fn ngp_spec_preserves_explicit_module_with_isolated_profile() {
         &MednafenSpecOpts {
             module: Some("ngp"),
             sound: false,
+            saturn_jp_bios: None,
             pcfx_bios: None,
             start_frozen: false,
             repeatable: false,
@@ -216,6 +222,7 @@ fn pcfx_spec_preserves_explicit_module_and_sound() {
         &MednafenSpecOpts {
             module: Some("pcfx"),
             sound: true,
+            saturn_jp_bios: None,
             pcfx_bios: Some(Path::new("/firmware/pcfx.rom")),
             start_frozen: false,
             repeatable: false,
@@ -344,6 +351,64 @@ fn mesen_spec_passes_rom_lua_and_cli_config_overrides() {
     assert!(spec
         .env
         .contains(&("EMUCAP_PORT".to_string(), "47800".to_string())));
+}
+
+#[test]
+fn managed_mesen_selects_headless_without_the_test_runner_or_appkit() {
+    let mut options = opts("game.sfc");
+    options.headless = false;
+    let lua = Path::new("/a/emucap-snes.lua");
+    let build = |options: &SpecOpts<'_>| {
+        mesen_spec(
+            Path::new("/run/Mesen"),
+            Path::new("/tmp/m.log"),
+            lua,
+            options,
+        )
+    };
+    let manual = build(&options);
+    assert!(!manual
+        .args
+        .iter()
+        .any(|arg| arg == "-ApplePersistenceIgnoreState"));
+    assert!(!manual
+        .env
+        .iter()
+        .any(|(key, _)| key == "EMUCAP_MANAGED_ADAPTER_SCRIPT"));
+    options.runtime = Some(crate::launch::RuntimeEnv {
+        launch_id: "launch-test",
+        adapter_failure_path: Path::new("/tmp/failure.json"),
+    });
+    for headless in [false, true] {
+        options.headless = headless;
+        let managed = build(&options);
+        assert_eq!(
+            managed
+                .args
+                .windows(2)
+                .any(|args| args == ["-ApplePersistenceIgnoreState", "YES"]),
+            !headless && cfg!(target_os = "macos")
+        );
+        assert!(managed.env.contains(&(
+            "EMUCAP_MANAGED_ADAPTER_SCRIPT".into(),
+            "/a/emucap-snes.lua".into()
+        )));
+        assert!(managed.env.contains(&(
+            "EMUCAP_MESEN_HEADLESS".into(),
+            if headless { "1" } else { "0" }.into()
+        )));
+        assert_eq!(
+            managed
+                .env
+                .iter()
+                .any(|(key, _)| key == "EMUCAP_FREEZE_KEY"),
+            headless
+        );
+        assert!(!managed
+            .args
+            .iter()
+            .any(|arg| arg.eq_ignore_ascii_case("--testRunner")));
+    }
 }
 
 fn mame_opts<'a>(media: &'a str) -> MameOpts<'a> {

@@ -7,14 +7,21 @@ Usage: runtime-handoff-test.py <bootable.sfc|smc> [mesen-binary]
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 
-from support import McpProcess, ROOT, default_binary, terminate_owned
+from support import McpProcess, ROOT, default_binary
+
+sys.path.insert(0, str(ROOT / "_tests/live"))
+from core_identity import installed_revision  # noqa: E402
+from observation_speed import core_binary  # noqa: E402
 
 
 def free_port() -> int:
@@ -37,10 +44,16 @@ def process_env(home: Path, port: int, binary: Path, session_id: str) -> dict[st
     return env
 
 
-def require_current_build(bootstrap: dict) -> str:
-    source_revision = subprocess.check_output(
-        ["git", "rev-parse", "--short=7", "HEAD"], cwd=ROOT, text=True
-    ).strip()
+def require_current_build(bootstrap: dict, binary: Path) -> str:
+    manifest = ROOT / "CORE-BUILD.json"
+    if not (ROOT / ".git").exists() and manifest.is_file():
+        with binary.open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        source_revision = installed_revision(manifest, {binary.name: digest})[:7]
+    else:
+        source_revision = subprocess.check_output(
+            ["git", "rev-parse", "--short=7", "HEAD"], cwd=ROOT, text=True
+        ).strip()
     if bootstrap.get("server_build") != source_revision:
         raise RuntimeError(
             "release MCP does not identify the current committed source: "
@@ -60,30 +73,34 @@ def main() -> int:
     mcp_binary = (
         Path(args.mcp_binary).resolve()
         if args.mcp_binary
-        else (ROOT / "target/release/emucap-mcp").resolve()
+        else core_binary(ROOT / "target/release", "emucap-mcp").resolve()
     )
     if not content.is_file() or not binary.is_file() or not mcp_binary.is_file():
         raise SystemExit("content, compatible Mesen, and release MCP binaries must exist")
 
-    with tempfile.TemporaryDirectory(prefix="emucap-mesen-handoff-") as temp:
-        home = Path(temp)
+    home = Path(tempfile.mkdtemp(prefix="emucap-mesen-handoff-"))
+    launch_id: str | None = None
+    launch_requested = False
+    stopped = False
+    try:
         base_port = free_port()
         origin = McpProcess(
             mcp_binary,
             process_env(home, base_port, binary, "mesen-handoff-origin"),
         )
         recipient: McpProcess | None = None
-        launch_id: str | None = None
-        emulator_pid: int | None = None
-        stopped = False
         try:
             origin.initialize()
-            source_revision = require_current_build(origin.tool("bootstrap", {}))
+            source_revision = require_current_build(origin.tool("bootstrap", {}), mcp_binary)
+            plan = origin.tool("launch_plan", {"content_path": str(content), "system": "snes"})
+            if not plan.get("ready_to_launch") or plan.get("adapter") != "mesen2":
+                raise RuntimeError(f"SNES launch unavailable: {plan.get('next_action')}")
+            launch_args = plan["preferred_launcher"]["args"]
+            launch_requested = True
             launched = origin.tool(
                 "launch",
                 {
-                    "content_path": str(content),
-                    "system": "snes",
+                    **launch_args,
                     "name": "mesen-runtime-handoff-test",
                     "display": False,
                     "start_frozen": True,
@@ -91,10 +108,10 @@ def main() -> int:
                 timeout=60,
             )
             launch_id = launched["launch_id"]
-            emulator_pid = launched["pid"]
             origin_status = origin.tool("status", {})
             if (
                 origin_status.get("state") != "frozen"
+                or origin_status.get("runtime_instance", {}).get("launch_id") != launch_id
                 or origin_status.get("continuity", {})
                 .get("runtime_binding", {})
                 .get("state")
@@ -110,7 +127,7 @@ def main() -> int:
             )
             recipient.initialize()
             inventory = recipient.tool("bootstrap", {"include": ["runtimes"]})
-            require_current_build(inventory)
+            require_current_build(inventory, mcp_binary)
             candidates = [
                 item
                 for item in inventory.get("runtime_reservations", [])
@@ -128,6 +145,8 @@ def main() -> int:
             status = recipient.tool("status", {})
             if (
                 status.get("state") != "frozen"
+                or status.get("frame") != origin_status["frame"]
+                or status.get("runtime_instance", {}).get("launch_id") != launch_id
                 or status.get("emulator_identity", {}).get("launch_id") != launch_id
                 or status.get("continuity", {}).get("runtime_binding", {}).get("state")
                 != "bound"
@@ -140,10 +159,7 @@ def main() -> int:
                 guest_state.get("cpu.pc"), int
             ):
                 raise RuntimeError(f"handed-off control channel could not inspect guest state: {state}")
-            stopped_result = recipient.tool("stop", {"launch_id": launch_id}, timeout=20)
-            stopped = stopped_result.get("stopped") is True
-            if not stopped:
-                raise RuntimeError(f"exact generation cleanup failed: {stopped_result}")
+            stopped = stop_verified(recipient, launch_id)
             print(
                 json.dumps(
                     {
@@ -154,30 +170,39 @@ def main() -> int:
                         "recipient_initial_port": recipient_port,
                         "reattached_port": status.get("listening_port"),
                         "final_state": status.get("state"),
+                        "frame": status["frame"],
+                        "stopped": stopped,
                     },
                     separators=(",", ":"),
                 )
             )
             return 0
         finally:
-            if recipient is not None:
-                if launch_id is not None and not stopped:
-                    try:
-                        recipient.tool("stop", {"launch_id": launch_id}, timeout=20)
-                        stopped = True
-                    except Exception:
-                        pass
-                recipient.close()
-            elif origin.process.poll() is None:
-                if launch_id is not None and not stopped:
-                    try:
-                        origin.tool("stop", {"launch_id": launch_id}, timeout=20)
-                        stopped = True
-                    except Exception:
-                        pass
-                origin.close()
-            if not stopped and emulator_pid is not None:
-                terminate_owned(emulator_pid)
+            controller = recipient or origin
+            if controller.process.poll() is None:
+                try:
+                    if launch_id is not None and not stopped:
+                        stopped = stop_verified(controller, launch_id)
+                finally:
+                    controller.close()
+    finally:
+        # A lost launch reply may still leave a managed generation on this port.
+        if not launch_requested or stopped:
+            shutil.rmtree(home)
+        else:
+            detail = f"managed stop of {launch_id}" if launch_id else "launch status verification"
+            print(f"Retained {home} for {detail}", file=sys.stderr)
+
+
+def stop_verified(controller: McpProcess, launch_id: str) -> bool:
+    result = controller.tool("stop", {"launch_id": launch_id}, timeout=20)
+    if (
+        result.get("launch_id") != launch_id
+        or result.get("stopped") is not True
+        or result.get("processes", {}).get("completed") is not True
+    ):
+        raise RuntimeError(f"exact generation cleanup failed: {result}")
+    return True
 
 
 if __name__ == "__main__":

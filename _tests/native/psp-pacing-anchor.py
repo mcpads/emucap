@@ -33,7 +33,8 @@ constexpr int CORE_RUNNING_CPU = 0;
 static uint32_t generation;
 uint32_t __DisplayEmucapPacingGeneration() { return generation; }
 void sleep_precise(double seconds, const char *) { assert(seconds <= .01); now += seconds; waited += seconds; if(interrupt == 1) coreState = 1; if(interrupt == 2) ++generation; }
-static bool wasPaused;
+static bool wasPaused, lagSyncScheduled;
+static double lagSyncWindowStart, lagSyncWindowIdle;
 static int numSkippedFrames;
 struct { int iFrameSkip = 0; bool bLogFrameDrops = false; } g_Config;
 bool UseAutoFrameSkip() { return false; }
@@ -43,7 +44,7 @@ struct FrameTiming {
  double waitUntil_ = 0; double *curTimePtr_ = nullptr;
  void DeferWaitUntil(double, double *); void PostSubmit();
 } g_frameTiming;
-''' + function('void WaitUntil(', timing) + '\n' + function('void FrameTiming::DeferWaitUntil(', timing) + '\n' + function('void FrameTiming::PostSubmit()', timing) + '\n' + function('void __DisplaySetWasPaused()') + '\n' + function('static void DoFrameTiming(') + r'''
+''' + function('void WaitUntil(', timing) + '\n' + function('void FrameTiming::DeferWaitUntil(', timing) + '\n' + function('void FrameTiming::PostSubmit()', timing) + '\n' + function('static void ResetLagSyncWindow(') + '\n' + function('void __DisplaySetWasPaused()') + '\n' + function('static void DoFrameTiming(') + r'''
 void equal(double a, double b) { assert(std::abs(a-b) < 1e-8); }
 int main() {
  for (int rate : {1, 50, 100, 400, 1000})
@@ -51,7 +52,9 @@ int main() {
  for (bool end : {false, true}) {
   float interval = float(100.0 / (60.0 * rate));
   now = 100; lastFrameTime = now; wasPaused = false;
+  lagSyncWindowIdle = 5.0;
   now += park; __DisplaySetWasPaused();
+  equal(lagSyncWindowStart, now); equal(lagSyncWindowIdle, 0.0);
   double released = now; waited = 0; g_frameTiming = {}; bool skip = true;
   DoFrameTiming(true, &skip, interval, end);
   assert(!skip && !wasPaused); equal(lastFrameTime, released + interval);
@@ -65,6 +68,11 @@ int main() {
  wasPaused = true; waited = 0; g_frameTiming = {}; bool skip = true;
  DoFrameTiming(false, &skip, 1.0f / 60.0f, true);
  assert(!skip); equal(waited, 0); equal(g_frameTiming.waitUntil_, 0);
+ // Scheduled lag sync owns the wait. The display must not add a second one.
+ lagSyncScheduled = true; __DisplaySetWasPaused(); waited = 0; g_frameTiming = {};
+ DoFrameTiming(true, &skip, 1.0f / 60.0f, true);
+ equal(waited, 0); equal(g_frameTiming.waitUntil_, 0); equal(lagSyncWindowIdle, 0);
+ lagSyncScheduled = false;
  // Both debugger stop and policy-generation changes interrupt within one slice.
  for (int reason : {1, 2}) {
   interrupt = reason; coreState = CORE_RUNNING_CPU; waited = 0;

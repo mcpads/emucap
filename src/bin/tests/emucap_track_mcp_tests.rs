@@ -245,8 +245,154 @@ async fn bootstrap_reports_ledger_active_and_orphans() {
     assert_eq!(v["emulator_less"], true);
     assert_eq!(v["ledger_path"], root.display().to_string());
     assert_eq!(v["active_run"], serde_json::Value::Null);
+    assert_eq!(v["host_file_authority"]["memory_import"]["enabled"], false);
     // 고아 running이 노출돼야 한다(복구 후보)
     assert_eq!(v["running_runs"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn log_artifact_requires_an_explicit_import_root_without_mutating_the_ledger() {
+    let (ledger, _guard) = temp_env();
+    let server = EmucapTrack::new();
+    let started = server
+        .run_start(Parameters(TrackRunStartArgs {
+            rom_sha1: "artifact-root-required".into(),
+            connection_ref: None,
+            goal: None,
+            description: None,
+            tags: vec![],
+        }))
+        .await;
+    let started: serde_json::Value = serde_json::from_str(&body_text(&started)).unwrap();
+    let run_id = started["run_id"].as_str().unwrap();
+    let artifact = ledger.path().join("evidence.bin");
+    std::fs::write(&artifact, b"evidence").unwrap();
+
+    let rejected = server
+        .log_artifact(Parameters(LogArtifactArgs {
+            kind: "evidence".into(),
+            path: artifact.display().to_string(),
+        }))
+        .await;
+    assert_eq!(rejected.is_error, Some(true));
+    let body: serde_json::Value = serde_json::from_str(&body_text(&rejected)).unwrap();
+    assert_eq!(body["error"]["code"], "invalid_request");
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains(emucap::mcp_files::EMUCAP_MEMORY_IMPORT_ROOT));
+    assert!(
+        emucap::track::store::load_run(ledger.path(), "artifact-root-required", run_id,)
+            .unwrap()
+            .artifacts
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn log_artifact_hashes_an_authorized_member_from_the_import_handle() {
+    let (ledger, _guard) = temp_env();
+    let imports = tempfile::tempdir().unwrap();
+    let artifact = imports.path().join("evidence.bin");
+    std::fs::write(&artifact, b"evidence").unwrap();
+    let import_root = emucap::mcp_files::MemoryImportRoot::open(imports.path()).unwrap();
+    let server = EmucapTrack::with_file_roots(Some(import_root), None);
+    let started = server
+        .run_start(Parameters(TrackRunStartArgs {
+            rom_sha1: "authorized-artifact".into(),
+            connection_ref: None,
+            goal: None,
+            description: None,
+            tags: vec![],
+        }))
+        .await;
+    let started: serde_json::Value = serde_json::from_str(&body_text(&started)).unwrap();
+    let run_id = started["run_id"].as_str().unwrap();
+
+    let logged = server
+        .log_artifact(Parameters(LogArtifactArgs {
+            kind: "evidence".into(),
+            path: artifact.display().to_string(),
+        }))
+        .await;
+    assert_ne!(logged.is_error, Some(true));
+    let run = emucap::track::store::load_run(ledger.path(), "authorized-artifact", run_id).unwrap();
+    assert_eq!(run.artifacts.len(), 1);
+    assert_eq!(
+        run.artifacts[0].sha256,
+        "ee8250fb76e094b34b471f13a73dbbe51d1ae142e9df59d7c0d31ec20f0a0a8e"
+    );
+    let bootstrap = server.bootstrap(Parameters(EmptyArgs::default())).await;
+    let bootstrap: serde_json::Value = serde_json::from_str(&body_text(&bootstrap)).unwrap();
+    assert_eq!(
+        bootstrap["host_file_authority"]["memory_import"]["enabled"],
+        true
+    );
+}
+
+#[test]
+fn artifact_import_keeps_cwd_relative_support_without_a_git_root() {
+    let current = std::path::Path::new("/workspace-without-git");
+    assert_eq!(
+        resolve_artifact_import_path(std::path::Path::new("evidence/shot.png"), None, current),
+        current.join("evidence/shot.png")
+    );
+    assert_eq!(
+        resolve_artifact_import_path(
+            std::path::Path::new("evidence/shot.png"),
+            Some(std::path::Path::new("/repository")),
+            current,
+        ),
+        std::path::Path::new("/repository/evidence/shot.png")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn log_artifact_import_denials_do_not_distinguish_outside_links_or_missing_paths() {
+    use std::os::unix::fs::symlink;
+
+    let (_ledger, _guard) = temp_env();
+    let parent = tempfile::tempdir().unwrap();
+    let imports = parent.path().join("imports");
+    std::fs::create_dir(&imports).unwrap();
+    let outside = parent.path().join("outside.bin");
+    std::fs::write(&outside, b"secret").unwrap();
+    let symlink_path = imports.join("link.bin");
+    symlink(&outside, &symlink_path).unwrap();
+    let hardlink_path = imports.join("hardlink.bin");
+    std::fs::hard_link(&outside, &hardlink_path).unwrap();
+    let import_root = emucap::mcp_files::MemoryImportRoot::open(&imports).unwrap();
+    let server = EmucapTrack::with_file_roots(Some(import_root), None);
+    server
+        .run_start(Parameters(TrackRunStartArgs {
+            rom_sha1: "artifact-denials".into(),
+            connection_ref: None,
+            goal: None,
+            description: None,
+            tags: vec![],
+        }))
+        .await;
+
+    let mut messages = Vec::new();
+    for path in [
+        outside,
+        parent.path().join("missing.bin"),
+        symlink_path,
+        hardlink_path,
+    ] {
+        let rejected = server
+            .log_artifact(Parameters(LogArtifactArgs {
+                kind: "evidence".into(),
+                path: path.display().to_string(),
+            }))
+            .await;
+        assert_eq!(rejected.is_error, Some(true));
+        let body: serde_json::Value = serde_json::from_str(&body_text(&rejected)).unwrap();
+        assert_eq!(body["error"]["code"], "invalid_request");
+        messages.push(body["error"]["message"].as_str().unwrap().to_string());
+    }
+    assert!(messages.windows(2).all(|pair| pair[0] == pair[1]));
 }
 
 #[tokio::test]
@@ -495,7 +641,8 @@ fn cancelled_artifact_request_keeps_ledger_owned_until_worker_finishes() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let server = Arc::new(EmucapTrack::new());
+        let import_root = emucap::mcp_files::MemoryImportRoot::open(dir.path()).unwrap();
+        let server = Arc::new(EmucapTrack::with_file_roots(Some(import_root), None));
         server
             .run_start(Parameters(TrackRunStartArgs {
                 rom_sha1: "artifact-race".into(),
@@ -665,6 +812,40 @@ async fn direct_run_lifecycle_remains_available_above_scan_element_budget() {
     assert_eq!(run.status, emucap::track::model::RunStatus::Done);
     assert_eq!(run.metrics.len(), 1);
     assert!(server.active_run.lock().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn tracking_offload_requires_a_fresh_destination_under_the_export_root() {
+    let (_ledger, _guard) = temp_env();
+    let export = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let export_root = emucap::mcp_files::McpExportRoot::open(export.path()).unwrap();
+    let server = EmucapTrack::with_export_root(Some(export_root));
+
+    let output = export.path().join("runs.json");
+    let written = server
+        .query_runs(Parameters(QueryRunsArgs {
+            rom_sha1: None,
+            goal: None,
+            status: None,
+            output_path: Some(output.display().to_string()),
+        }))
+        .await;
+    assert_ne!(written.is_error, Some(true));
+    assert!(output.is_file());
+
+    let protected = outside.path().join("protected.json");
+    std::fs::write(&protected, b"previous").unwrap();
+    let rejected = server
+        .summarize_runs(Parameters(SummarizeRunsArgs {
+            goal: None,
+            tag: None,
+            rom_sha1: None,
+            output_path: Some(protected.display().to_string()),
+        }))
+        .await;
+    assert_eq!(rejected.is_error, Some(true));
+    assert_eq!(std::fs::read(protected).unwrap(), b"previous");
 }
 
 #[tokio::test]

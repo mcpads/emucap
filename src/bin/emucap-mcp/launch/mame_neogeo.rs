@@ -1,3 +1,5 @@
+use crate::args::LaunchExecutionProfileArgs;
+
 use super::plan::adapter_log_path;
 use super::*;
 
@@ -57,7 +59,11 @@ pub(super) fn launch_mame_neogeo(
         runtime: Some(runtime),
         display,
     };
-    match mame_neogeo_launch::launch(&launch) {
+    match mame_neogeo_launch::launch_with_cold_archive(
+        &launch,
+        args.start_frozen
+            && args.execution_profile == Some(LaunchExecutionProfileArgs::InstructionRecording),
+    ) {
         Ok(launched) => serde_json::json!({
             "launched": true,
             "adapter": "mame_neogeo",

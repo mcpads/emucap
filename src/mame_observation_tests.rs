@@ -2,6 +2,36 @@ use serde_json::{json, Value};
 
 use super::*;
 
+#[test]
+fn cpu_hook_packets_preserve_exact_cycles_and_distinguish_idle_from_opcode_zero() {
+    let (regs, opcode) = parse_clock_registers(
+        "i386;instruction|2|19|0|18446744073709551615;fF02",
+        Some("launch"),
+    )
+    .unwrap();
+    assert_eq!(regs, "fF02");
+    assert_eq!(opcode["hook_pc"], 0);
+    assert_eq!(opcode["clock"]["value"].as_u64(), Some(u64::MAX));
+    assert_eq!(opcode["runtime_generation"], "launch");
+    let (_, wait) = parse_clock_registers("i386;wait|2|20|0|200;ff", None).unwrap();
+    assert_eq!(wait["boundary"], "wait");
+    assert!(wait["hook_pc"].is_null());
+    assert_eq!(
+        parse_clock_registers("m68000;NO_SAMPLE;00", None)
+            .unwrap()
+            .1,
+        Value::Null
+    );
+    for malformed in [
+        "i386;instruction|2|3|4|18446744073709551616;00",
+        "i386;instruction|2|3|4;00",
+        "i386;NO_SAMPLE;xx",
+        "i386;NO_SAMPLE;ff;00",
+    ] {
+        assert!(parse_clock_registers(malformed, None).is_err());
+    }
+}
+
 fn range(address: u64, length: u64) -> BatchRange {
     BatchRange {
         memory_type: "ram".into(),

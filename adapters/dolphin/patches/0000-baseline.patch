@@ -1,0 +1,4776 @@
+diff --git a/Source/Core/AudioCommon/AudioCommon.cpp b/Source/Core/AudioCommon/AudioCommon.cpp
+index 73e1094a6935bb5607d14dae8f3ae48cecd36efb..ba7b3d40849d605152e6a128cd45f8776cc8a520 100644
+--- a/Source/Core/AudioCommon/AudioCommon.cpp
++++ b/Source/Core/AudioCommon/AudioCommon.cpp
+@@ -23,6 +23,13 @@
+ 
+ namespace AudioCommon
+ {
++static OutputObservationOwner s_output_observation;
++
++OutputObservation GetOutputObservation()
++{
++  return s_output_observation.Read();
++}
++
+ constexpr int AUDIO_VOLUME_MIN = 0;
+ constexpr int AUDIO_VOLUME_MAX = 100;
+ 
+@@ -47,25 +54,33 @@ static std::unique_ptr<SoundStream> CreateSoundStreamForBackend(std::string_view
+ 
+ void InitSoundStream(Core::System& system)
+ {
++  const auto token = s_output_observation.BeginInitialization();
+   std::string backend = Config::Get(Config::MAIN_AUDIO_BACKEND);
++  const char* fallback = nullptr;
+   std::unique_ptr<SoundStream> sound_stream = CreateSoundStreamForBackend(backend);
+ 
+   if (!sound_stream)
+   {
+     WARN_LOG_FMT(AUDIO, "Unknown backend {}, using {} instead.", backend, GetDefaultSoundBackend());
+     backend = GetDefaultSoundBackend();
++    fallback = "requested_backend_unavailable";
+     sound_stream = CreateSoundStreamForBackend(backend);
+   }
+-
+-  if (!sound_stream || !sound_stream->Init())
++  if (sound_stream)
++    s_output_observation.Constructed(token, backend, fallback);
++  bool initialized = sound_stream && sound_stream->Init();
++  if (!initialized)
+   {
+     WARN_LOG_FMT(AUDIO, "Could not initialize backend {}, using {} instead.", backend,
+                  BACKEND_NULLSOUND);
+     sound_stream = std::make_unique<NullSound>();
+-    sound_stream->Init();
++    backend = BACKEND_NULLSOUND;
++    s_output_observation.Constructed(token, backend, "backend_initialization_failed");
++    initialized = sound_stream->Init();
+   }
+ 
+   system.SetSoundStream(std::move(sound_stream));
++  s_output_observation.Initialized(token, initialized);
+ }
+ 
+ void PostInitSoundStream(Core::System& system)
+@@ -87,7 +102,9 @@ void ShutdownSoundStream(Core::System& system)
+     StopAudioDump(system);
+ 
+   SetSoundStreamRunning(system, false);
++  const auto token = s_output_observation.BeginClose();
+   system.SetSoundStream(nullptr);
++  s_output_observation.Closed(token);
+ 
+   INFO_LOG_FMT(AUDIO, "Done shutting down sound stream");
+ }
+@@ -184,7 +201,10 @@ void SetSoundStreamRunning(Core::System& system, bool running)
+     return;
+   system.SetSoundStreamRunning(running);
+ 
+-  if (sound_stream->SetRunning(running))
++  const auto token = s_output_observation.BeginRun(running);
++  const bool success = sound_stream->SetRunning(running);
++  s_output_observation.FinishedRun(token, running, success);
++  if (success)
+     return;
+   if (running)
+     ERROR_LOG_FMT(AUDIO, "Error starting stream.");
+diff --git a/Source/Core/AudioCommon/AudioCommon.h b/Source/Core/AudioCommon/AudioCommon.h
+index bd94ba5eba8406a21d772ce4b54b0af59b0c73db..79c07d4b9d27013ef168df9b6d6f81a26f9fd723 100644
+--- a/Source/Core/AudioCommon/AudioCommon.h
++++ b/Source/Core/AudioCommon/AudioCommon.h
+@@ -8,6 +8,7 @@
+ #include <vector>
+ 
+ #include "AudioCommon/Enums.h"
++#include "Core/EmuCapAudio.h"
+ #include "AudioCommon/SoundStream.h"
+ 
+ class Mixer;
+@@ -19,6 +20,7 @@ class System;
+ 
+ namespace AudioCommon
+ {
++OutputObservation GetOutputObservation();
+ void InitSoundStream(Core::System& system);
+ void PostInitSoundStream(Core::System& system);
+ void ShutdownSoundStream(Core::System& system);
+diff --git a/Source/Core/AudioCommon/Mixer.cpp b/Source/Core/AudioCommon/Mixer.cpp
+index a57b6024b7fcccf51c5b2462c75c68a46bb50a9b..bf69e6e7049a9e3a59a4c644126c21f974cb942c 100644
+--- a/Source/Core/AudioCommon/Mixer.cpp
++++ b/Source/Core/AudioCommon/Mixer.cpp
+@@ -61,7 +61,7 @@ void Mixer::DoState(PointerWrap& p)
+ }
+ 
+ // Executed from sound stream thread
+-void Mixer::MixerFifo::Mix(s16* samples, std::size_t num_samples)
++void Mixer::MixerFifo::Mix(s16* samples, std::size_t num_samples, const PlaybackConfig& config)
+ {
+   constexpr u32 INDEX_HALF = 0x80000000;
+   constexpr DT_s FADE_IN_RC = DT_s(0.008);
+@@ -69,10 +69,11 @@ void Mixer::MixerFifo::Mix(s16* samples, std::size_t num_samples)
+ 
+   // We need at least a double because the index jump has 24 bits of fractional precision.
+   const double out_sample_rate = m_mixer->m_output_sample_rate;
+-  double in_sample_rate = double(m_input_sample_rate_dividend) / m_input_sample_rate_divisor;
++  double in_sample_rate = double(m_input_sample_rate_dividend.load(std::memory_order_relaxed)) /
++                          m_input_sample_rate_divisor.load(std::memory_order_relaxed);
+ 
+-  const double emulation_speed = m_mixer->m_config_emulation_speed;
+-  if (!m_mixer->m_config_audio_preserve_pitch && 0 < emulation_speed && emulation_speed != 1.0)
++  const double emulation_speed = config.emulation_speed;
++  if (!config.preserve_pitch && 0 < emulation_speed && emulation_speed != 1.0)
+     in_sample_rate *= emulation_speed;
+ 
+   const double base = static_cast<double>(1 << GRANULE_FRAC_BITS);
+@@ -86,7 +87,7 @@ void Mixer::MixerFifo::Mix(s16* samples, std::size_t num_samples)
+   const StereoPair volume{m_LVolume.load() / 256.0f, m_RVolume.load() / 256.0f};
+ 
+   // Calculate the ideal length of the granule queue.
+-  const std::size_t buffer_size_ms = m_mixer->m_config_audio_buffer_ms;
++  const std::size_t buffer_size_ms = config.buffer_ms;
+   const std::size_t buffer_size_samples = std::llround(buffer_size_ms * in_sample_rate / 1000.0);
+ 
+   // Limit the possible queue sizes to any number between 4 and 64.
+@@ -109,9 +110,9 @@ void Mixer::MixerFifo::Mix(s16* samples, std::size_t num_samples)
+     // If either index is less than the index jump, that means we reached
+     // the end of the of the buffer and need to load the next granule.
+     if (front_index < index_jump)
+-      fade_audio = Dequeue(&m_front);
++      fade_audio = Dequeue(&m_front, config.fill_audio_gaps);
+     else if (back_index < index_jump)
+-      fade_audio = Dequeue(&m_back);
++      fade_audio = Dequeue(&m_back, config.fill_audio_gaps);
+ 
+     // The Granules are pre-windowed, so we can just add them together
+     const std::size_t ft = front_index >> GRANULE_FRAC_BITS;
+@@ -168,16 +169,17 @@ std::size_t Mixer::Mix(s16* samples, std::size_t num_samples)
+ 
+   memset(samples, 0, num_samples * 2 * sizeof(s16));
+ 
+-  m_dma_mixer.Mix(samples, num_samples);
+-  m_streaming_mixer.Mix(samples, num_samples);
++  const auto config = GetPlaybackConfig();
++  m_dma_mixer.Mix(samples, num_samples, config);
++  m_streaming_mixer.Mix(samples, num_samples, config);
+   for (std::size_t i = 0; i < m_wiimote_speaker_mixers.size(); ++i)
+   {
+-    if (!m_config_wiimote_routing_enabled || !m_config_wiimote_output_enabled[i])
+-      m_wiimote_speaker_mixers[i].Mix(samples, num_samples);
++    if (!config.wiimote_routing_enabled || !config.wiimote_output_enabled[i])
++      m_wiimote_speaker_mixers[i].Mix(samples, num_samples, config);
+   }
+-  m_skylander_portal_mixer.Mix(samples, num_samples);
++  m_skylander_portal_mixer.Mix(samples, num_samples, config);
+   for (auto& mixer : m_gba_mixers)
+-    mixer.Mix(samples, num_samples);
++    mixer.Mix(samples, num_samples, config);
+ 
+   return num_samples;
+ }
+@@ -282,7 +284,8 @@ std::size_t Mixer::MixWiimoteSpeaker(std::size_t wiimote_index, s16* samples,
+     return 0;
+ 
+   memset(samples, 0, num_samples * 2 * sizeof(s16));
+-  m_wiimote_speaker_mixers[wiimote_index].Mix(samples, num_samples);
++  const auto config = GetPlaybackConfig();
++  m_wiimote_speaker_mixers[wiimote_index].Mix(samples, num_samples, config);
+   return num_samples;
+ }
+ 
+@@ -424,15 +427,27 @@ void Mixer::StopLogDSPAudio()
+   }
+ }
+ 
++Mixer::PlaybackConfig Mixer::GetPlaybackConfig() const
++{
++  std::lock_guard lock(m_playback_config_mutex);
++  return m_playback_config;
++}
++
+ void Mixer::RefreshConfig()
+ {
+-  m_config_emulation_speed = Config::Get(Config::MAIN_EMULATION_SPEED);
+-  m_config_audio_preserve_pitch = Config::Get(Config::MAIN_AUDIO_PRESERVE_PITCH);
+-  m_config_fill_audio_gaps = Config::Get(Config::MAIN_AUDIO_FILL_GAPS);
+-  m_config_audio_buffer_ms = Config::Get(Config::MAIN_AUDIO_BUFFER_SIZE);
+-  m_config_wiimote_routing_enabled = Config::Get(Config::MAIN_WIIMOTE_AUDIO_ROUTING_ENABLED);
+-  for (std::size_t i = 0; i < m_config_wiimote_output_enabled.size(); ++i)
+-    m_config_wiimote_output_enabled[i] = Config::Get(Config::MAIN_WIIMOTE_AUDIO_OUTPUT_ENABLED[i]);
++  // Keep collection and publication ordered with other refreshes. Readers never acquire
++  // the settings gate while holding the cache lock, and mix without either lock held.
++  Config::SettingsTransaction transaction;
++  PlaybackConfig config;
++  config.emulation_speed = Config::Get(Config::MAIN_EMULATION_SPEED);
++  config.preserve_pitch = Config::Get(Config::MAIN_AUDIO_PRESERVE_PITCH);
++  config.fill_audio_gaps = Config::Get(Config::MAIN_AUDIO_FILL_GAPS);
++  config.buffer_ms = Config::Get(Config::MAIN_AUDIO_BUFFER_SIZE);
++  config.wiimote_routing_enabled = Config::Get(Config::MAIN_WIIMOTE_AUDIO_ROUTING_ENABLED);
++  for (std::size_t i = 0; i < config.wiimote_output_enabled.size(); ++i)
++    config.wiimote_output_enabled[i] = Config::Get(Config::MAIN_WIIMOTE_AUDIO_OUTPUT_ENABLED[i]);
++  std::lock_guard lock(m_playback_config_mutex);
++  m_playback_config = config;
+ }
+ 
+ void Mixer::MixerFifo::DoState(PointerWrap& p)
+@@ -550,7 +565,7 @@ void Mixer::MixerFifo::Enqueue()
+   m_queue_looping.store(false, std::memory_order_relaxed);
+ }
+ 
+-bool Mixer::MixerFifo::Dequeue(Granule* granule)
++bool Mixer::MixerFifo::Dequeue(Granule* granule, bool fill_audio_gaps)
+ {
+   const std::size_t granule_queue_size = m_granule_queue_size.load(std::memory_order_relaxed);
+   const std::size_t head = m_queue_head.load(std::memory_order_acquire);
+@@ -570,7 +585,7 @@ bool Mixer::MixerFifo::Dequeue(Granule* granule)
+   {
+     // Only fill gaps when running to prevent stutter on pause.
+     const bool is_running = Core::GetState(Core::System::GetInstance()) == Core::State::Running;
+-    if (m_mixer->m_config_fill_audio_gaps && is_running)
++    if (fill_audio_gaps && is_running)
+     {
+       // Jump the playhead to half the queue size behind the head.
+       // This provides smoother audio playback than suddenly stopping.
+diff --git a/Source/Core/AudioCommon/Mixer.h b/Source/Core/AudioCommon/Mixer.h
+index aca334bcf83831427b6c18eb691cc7741b73f455..956167cc307e9cee5cbb12bfc8a6ee5dc7add6f2 100644
+--- a/Source/Core/AudioCommon/Mixer.h
++++ b/Source/Core/AudioCommon/Mixer.h
+@@ -6,6 +6,7 @@
+ #include <array>
+ #include <atomic>
+ #include <bit>
++#include <mutex>
+ 
+ #include "AudioCommon/SurroundDecoder.h"
+ #include "AudioCommon/WaveFile.h"
+@@ -60,6 +61,17 @@ public:
+   static constexpr u64 FIXED_SAMPLE_RATE_DIVIDEND = 54000000 * 2;
+ 
+ private:
++  struct PlaybackConfig
++  {
++    float emulation_speed = 1.0f;
++    bool preserve_pitch = false;
++    bool fill_audio_gaps = false;
++    int buffer_ms = 0;
++    bool wiimote_routing_enabled = false;
++    std::array<bool, 4> wiimote_output_enabled{};
++  };
++
++  PlaybackConfig GetPlaybackConfig() const;
+   const std::size_t SURROUND_CHANNELS = 6;
+ 
+   class MixerFifo final
+@@ -121,7 +133,7 @@ private:
+         Enqueue();
+     }
+ 
+-    void Mix(s16* samples, std::size_t num_samples);
++    void Mix(s16* samples, std::size_t num_samples, const PlaybackConfig& config);
+ 
+     void SetInputSampleRateDividend(u32 rate_dividend);
+     u32 GetInputSampleRateDividend() const;
+@@ -136,8 +148,8 @@ private:
+     Mixer* m_mixer;
+ 
+     // All non-GBA MixerFifo instances use FIXED_SAMPLE_RATE_DIVIDEND.
+-    u32 m_input_sample_rate_dividend;
+-    u32 m_input_sample_rate_divisor;
++    std::atomic<u32> m_input_sample_rate_dividend;
++    std::atomic<u32> m_input_sample_rate_divisor;
+ 
+     Granule m_next_buffer{};
+     std::size_t m_next_buffer_index = 0;
+@@ -154,7 +166,7 @@ private:
+     float m_fade_volume = 1.0;
+ 
+     void Enqueue();
+-    bool Dequeue(Granule* granule);
++    bool Dequeue(Granule* granule, bool fill_audio_gaps);
+ 
+     // Volume ranges from 0-256
+     std::atomic<s32> m_LVolume{256};
+@@ -194,12 +206,9 @@ private:
+   bool m_log_dtk_audio = false;
+   bool m_log_dsp_audio = false;
+ 
+-  float m_config_emulation_speed;
+-  bool m_config_audio_preserve_pitch;
+-  bool m_config_fill_audio_gaps;
+-  int m_config_audio_buffer_ms;
+-  bool m_config_wiimote_routing_enabled = false;
+-  std::array<bool, 4> m_config_wiimote_output_enabled{};
++  // Settings gate -> cache lock for publication. Audio copies under the cache lock only.
++  mutable std::mutex m_playback_config_mutex;
++  PlaybackConfig m_playback_config;
+ 
+   Config::ConfigChangedCallbackID m_config_changed_callback_id;
+ };
+diff --git a/Source/Core/Common/ChunkFile.h b/Source/Core/Common/ChunkFile.h
+index 7ae4d7e778bb7351d0593833721cbaf225f90c97..91b7220bc8028bf520f324b1d97f90dcd9380579 100644
+--- a/Source/Core/Common/ChunkFile.h
++++ b/Source/Core/Common/ChunkFile.h
+@@ -20,6 +20,7 @@
+ #include <map>
+ #include <optional>
+ #include <set>
++#include <span>
+ #include <string>
+ #include <type_traits>
+ #include <utility>
+@@ -49,6 +50,7 @@ private:
+   u8** m_ptr_current;
+   u8* m_ptr_end;
+   Mode m_mode;
++  bool m_failed = false;
+ 
+ public:
+   PointerWrap(u8** ptr, size_t size, Mode mode)
+@@ -56,6 +58,14 @@ public:
+   {
+   }
+ 
++  // A failed operation is distinct from a successful size measurement.
++  void SetError()
++  {
++    m_failed = true;
++    m_mode = Mode::Measure;
++  }
++  bool HasError() const { return m_failed; }
++
+   void SetMeasureMode() { m_mode = Mode::Measure; }
+   void SetVerifyMode() { m_mode = Mode::Verify; }
+   bool IsReadMode() const { return m_mode == Mode::Read; }
+@@ -63,6 +73,14 @@ public:
+   bool IsMeasureMode() const { return m_mode == Mode::Measure; }
+   bool IsVerifyMode() const { return m_mode == Mode::Verify; }
+ 
++  // A separate preflight cursor can inspect input without advancing this reader.
++  std::optional<std::span<u8>> GetRemainingReadBytes() const
++  {
++    if (!IsReadMode() || HasError())
++      return std::nullopt;
++    return std::span<u8>(*m_ptr_current, m_ptr_end);
++  }
++
+   template <typename K, class V>
+   void Do(std::map<K, V>& x)
+   {
+@@ -220,6 +238,13 @@ public:
+   [[nodiscard]] u8* DoExternal(u32& count)
+   {
+     Do(count);
++    if (HasError())
++      return nullptr;
++    if (IsReadMode() && count > static_cast<size_t>(m_ptr_end - *m_ptr_current))
++    {
++      SetError();
++      return nullptr;
++    }
+     u8* current = *m_ptr_current;
+     *m_ptr_current += count;
+     if (!IsMeasureMode() && *m_ptr_current > m_ptr_end)
+@@ -361,6 +386,13 @@ private:
+ 
+   DOLPHIN_FORCE_INLINE void DoVoid(void* data, u32 size)
+   {
++    if (HasError())
++      return;
++    if (IsReadMode() && size > static_cast<size_t>(m_ptr_end - *m_ptr_current))
++    {
++      SetError();
++      return;
++    }
+     if (!IsMeasureMode() && (*m_ptr_current + size) > m_ptr_end)
+     {
+       // trying to read/write past the end of the buffer, prevent this
+diff --git a/Source/Core/Common/Config/Config.cpp b/Source/Core/Common/Config/Config.cpp
+index 62ac9e73c462c9782080c5a84d22694975a089f4..982e0fe9a16fd101e91ee71a15a73457d9ec73c5 100644
+--- a/Source/Core/Common/Config/Config.cpp
++++ b/Source/Core/Common/Config/Config.cpp
+@@ -7,7 +7,6 @@
+ #include <atomic>
+ #include <map>
+ #include <mutex>
+-#include <shared_mutex>
+ #include <utility>
+ #include <vector>
+ 
+@@ -17,27 +16,86 @@ namespace Config
+ {
+ using Layers = std::map<LayerType, std::shared_ptr<Layer>>;
+ 
++// Construct before s_layers so layer destructors can still take the gate at shutdown.
++static std::recursive_mutex s_settings_lock;
++static std::map<Location, u64> s_setting_revisions;
++static u64 s_write_revision = 0;
++static u64 s_layer_view_revision = 0;
++static std::atomic<u64> s_config_version = 0;
++static thread_local unsigned s_transaction_depth = 0;
++static thread_local bool s_notification_pending = false;
+ static Layers s_layers;
+ static std::vector<std::pair<ConfigChangedCallbackID, ConfigChangedCallback>> s_callbacks;
+ static size_t s_next_callback_id = 0;
+ static std::atomic<u32> s_callback_guards = 0;
+-static std::atomic<u64> s_config_version = 0;
+-
+-static std::shared_mutex s_layers_rw_lock;
+ static std::recursive_mutex s_callbacks_lock;
+ 
+-using ReadLock = std::shared_lock<std::shared_mutex>;
+-using WriteLock = std::unique_lock<std::shared_mutex>;
++SettingsTransaction::SettingsTransaction() : m_lock(s_settings_lock)
++{
++  ++s_transaction_depth;
++}
++
++SettingsTransaction::SettingsTransaction(std::try_to_lock_t) : m_lock(s_settings_lock, std::try_to_lock)
++{
++  if (m_lock.owns_lock())
++    ++s_transaction_depth;
++}
++
++SettingsTransaction::~SettingsTransaction()
++{
++  if (!m_lock.owns_lock())
++    return;
++  const bool notify = --s_transaction_depth == 0 && s_notification_pending;
++  if (notify)
++    s_notification_pending = false;
++  m_lock.unlock();
++  if (notify)
++    OnConfigChanged();
++}
++
++void NotifySettingWrite(const Location& location)
++{
++  SettingsTransaction transaction;
++  s_setting_revisions[location] = ++s_write_revision;
++  s_config_version.fetch_add(1, std::memory_order_relaxed);
++}
++
++u64 GetSettingWriteRevision(const Location& location)
++{
++  SettingsTransaction transaction;
++  const auto it = s_setting_revisions.find(location);
++  return it == s_setting_revisions.end() ? 0 : it->second;
++}
++
++u64 GetLayerViewRevision()
++{
++  SettingsTransaction transaction;
++  return s_layer_view_revision;
++}
++
++static void NotifyLayerViewChange()
++{
++  s_layer_view_revision = ++s_write_revision;
++  s_config_version.fetch_add(1, std::memory_order_relaxed);
++}
+ 
+ static void AddLayerInternal(std::shared_ptr<Layer> layer)
+ {
++  // Keep the displaced layer alive until after the gate is released: its destructor may save.
++  std::shared_ptr<Layer> retired;
+   {
+-    WriteLock lock(s_layers_rw_lock);
+-
+-    const Config::LayerType layer_type = layer->GetLayer();
+-    s_layers.insert_or_assign(layer_type, std::move(layer));
++    SettingsTransaction transaction;
++    const LayerType type = layer->GetLayer();
++    if (auto it = s_layers.find(type); it != s_layers.end())
++    {
++      retired = std::move(it->second);
++      retired->SetPublished(false);
++    }
++    layer->SetPublished(true);
++    s_layers.insert_or_assign(type, std::move(layer));
++    NotifyLayerViewChange();
++    OnConfigChanged();
+   }
+-  OnConfigChanged();
+ }
+ 
+ void AddLayer(std::unique_ptr<ConfigLayerLoader> loader)
+@@ -47,25 +105,25 @@ void AddLayer(std::unique_ptr<ConfigLayerLoader> loader)
+ 
+ std::shared_ptr<Layer> GetLayer(LayerType layer)
+ {
+-  ReadLock lock(s_layers_rw_lock);
+-
+-  std::shared_ptr<Layer> result;
++  SettingsTransaction transaction;
+   const auto it = s_layers.find(layer);
+-  if (it != s_layers.end())
+-  {
+-    result = it->second;
+-  }
+-  return result;
++  return it == s_layers.end() ? nullptr : it->second;
+ }
+ 
+ void RemoveLayer(LayerType layer)
+ {
++  std::shared_ptr<Layer> retired;
+   {
+-    WriteLock lock(s_layers_rw_lock);
+-
+-    s_layers.erase(layer);
++    SettingsTransaction transaction;
++    if (const auto it = s_layers.find(layer); it != s_layers.end())
++    {
++      retired = std::move(it->second);
++      retired->SetPublished(false);
++      s_layers.erase(it);
++      NotifyLayerViewChange();
++    }
++    OnConfigChanged();
+   }
+-  OnConfigChanged();
+ }
+ 
+ ConfigChangedCallbackID AddConfigChangedCallback(ConfigChangedCallback func)
+@@ -97,6 +155,11 @@ void OnConfigChanged()
+   // even when callbacks are suppressed.
+   s_config_version.fetch_add(1, std::memory_order_relaxed);
+ 
++  if (s_transaction_depth)
++  {
++    s_notification_pending = true;
++    return;
++  }
+   if (s_callback_guards)
+     return;
+ 
+@@ -111,47 +174,63 @@ u64 GetConfigVersion()
+   return s_config_version.load(std::memory_order_relaxed);
+ }
+ 
+-// Explicit load and save of layers
+-void Load()
++// Retain layers, not the storage gate, across file I/O.
++static std::vector<std::shared_ptr<Layer>> LayerSnapshot()
+ {
+-  {
+-    ReadLock lock(s_layers_rw_lock);
++  SettingsTransaction transaction;
++  std::vector<std::shared_ptr<Layer>> result;
++  for (const auto& [type, layer] : s_layers)
++    result.push_back(layer);
++  return result;
++}
+ 
+-    for (auto& layer : s_layers)
+-      layer.second->Load();
+-  }
++void Load()
++{
++  for (const auto& layer : LayerSnapshot())
++    layer->Load();
+   OnConfigChanged();
+ }
+ 
+ void Save()
+ {
+-  {
+-    ReadLock lock(s_layers_rw_lock);
+-
+-    for (auto& layer : s_layers)
+-      layer.second->Save();
+-  }
++  for (const auto& layer : LayerSnapshot())
++    layer->Save();
+   OnConfigChanged();
+ }
+ 
+ void Init()
+ {
+-  // These layers contain temporary values
+   ClearCurrentRunLayer();
+ }
+ 
+ void Shutdown()
+ {
+-  WriteLock lock(s_layers_rw_lock);
+-
+-  s_layers.clear();
++  Layers retired;
++  {
++    SettingsTransaction transaction;
++    retired.swap(s_layers);
++    for (const auto& [type, layer] : retired)
++      layer->SetPublished(false);
++    NotifyLayerViewChange();
++  }
+ }
+ 
+ void ClearCurrentRunLayer()
+ {
+-  WriteLock lock(s_layers_rw_lock);
+-
+-  s_layers.insert_or_assign(LayerType::CurrentRun, std::make_shared<Layer>(LayerType::CurrentRun));
++  std::shared_ptr<Layer> retired;
++  {
++    SettingsTransaction transaction;
++    const auto it = s_layers.find(LayerType::CurrentRun);
++    if (it != s_layers.end())
++    {
++      retired = std::move(it->second);
++      retired->SetPublished(false);
++    }
++    auto layer = std::make_shared<Layer>(LayerType::CurrentRun);
++    layer->SetPublished(true);
++    s_layers.insert_or_assign(LayerType::CurrentRun, std::move(layer));
++    NotifyLayerViewChange();
++  }
+ }
+ 
+ static const std::map<System, std::string> system_to_name = {
+@@ -198,7 +277,7 @@ const std::string& GetLayerName(LayerType layer)
+ 
+ LayerType GetActiveLayerForConfig(const Location& config)
+ {
+-  ReadLock lock(s_layers_rw_lock);
++  SettingsTransaction transaction;
+ 
+   for (auto layer : SEARCH_ORDER)
+   {
+@@ -217,7 +296,7 @@ LayerType GetActiveLayerForConfig(const Location& config)
+ std::optional<std::string> GetAsString(const Location& config)
+ {
+   std::optional<std::string> result;
+-  ReadLock lock(s_layers_rw_lock);
++  SettingsTransaction transaction;
+ 
+   for (auto layer : SEARCH_ORDER)
+   {
+diff --git a/Source/Core/Common/Config/Config.h b/Source/Core/Common/Config/Config.h
+index d5357e194da76d29d42e400b68b095f6a171e951..751e7c520fbeafb8c28f1e0be7e5647770f5fa99 100644
+--- a/Source/Core/Common/Config/Config.h
++++ b/Source/Core/Common/Config/Config.h
+@@ -111,6 +111,7 @@ LayerType GetActiveLayerForConfig(const Info<T>& info)
+ template <typename InfoT, typename ValueT>
+ void Set(LayerType layer, const InfoT& info, const ValueT& value)
+ {
++  SettingsTransaction transaction;
+   if (GetLayer(layer)->Set(info, value))
+     OnConfigChanged();
+ }
+@@ -130,6 +131,7 @@ void SetCurrent(const Info<InfoT>& info, const ValueT& value)
+ template <typename InfoT, typename ValueT>
+ void SetBaseOrCurrent(const Info<InfoT>& info, const ValueT& value)
+ {
++  SettingsTransaction transaction;
+   if (GetActiveLayerForConfig(info) == LayerType::Base)
+     Set(LayerType::Base, info, value);
+   else
+@@ -139,6 +141,7 @@ void SetBaseOrCurrent(const Info<InfoT>& info, const ValueT& value)
+ template <typename T>
+ void DeleteKey(LayerType layer, const Info<T>& info)
+ {
++  SettingsTransaction transaction;
+   if (GetLayer(layer)->DeleteKey(info.GetLocation()))
+     OnConfigChanged();
+ }
+diff --git a/Source/Core/Common/Config/ConfigInfo.h b/Source/Core/Common/Config/ConfigInfo.h
+index 32f5db069f5d2f1a3ee0afbf4c74f3b7aae1876e..56f1b0d4b7dd05d853e88f8b8f0c1a5a95dab3a2 100644
+--- a/Source/Core/Common/Config/ConfigInfo.h
++++ b/Source/Core/Common/Config/ConfigInfo.h
+@@ -24,6 +24,27 @@ struct Location
+   bool operator<(const Location& other) const;
+ };
+ 
++// Native settings storage owner. Nested mutations defer callbacks until the outermost
++// lock is released. A try-lock lets control requests report busy without waiting on a writer.
++class SettingsTransaction
++{
++public:
++  SettingsTransaction();
++  explicit SettingsTransaction(std::try_to_lock_t);
++  ~SettingsTransaction();
++  bool OwnsLock() const { return m_lock.owns_lock(); }
++  SettingsTransaction(const SettingsTransaction&) = delete;
++  SettingsTransaction& operator=(const SettingsTransaction&) = delete;
++
++private:
++  std::unique_lock<std::recursive_mutex> m_lock;
++};
++
++// Mutation stamps are distinct from cache invalidation and callback notification counts.
++u64 GetSettingWriteRevision(const Location& location);
++u64 GetLayerViewRevision();
++void NotifySettingWrite(const Location& location);
++
+ template <typename T>
+ struct CachedValue
+ {
+diff --git a/Source/Core/Common/Config/Layer.cpp b/Source/Core/Common/Config/Layer.cpp
+index 09cee1dfeb3a8aa41f93ac35e9edc68d22c568b0..f3dbf7529909c29a8c5b31045b0aa8e6f7645b76 100644
+--- a/Source/Core/Common/Config/Layer.cpp
++++ b/Source/Core/Common/Config/Layer.cpp
+@@ -33,18 +33,20 @@ Layer::~Layer()
+ 
+ bool Layer::Exists(const Location& location) const
+ {
++  SettingsTransaction transaction;
+   const auto iter = m_map.find(location);
+   return iter != m_map.end() && iter->second.has_value();
+ }
+ 
+ bool Layer::DeleteKey(const Location& location)
+ {
+-  m_is_dirty = true;
++  SettingsTransaction transaction;
+   bool had_value = false;
+   const auto iter = m_map.find(location);
+   if (iter != m_map.end() && iter->second.has_value())
+   {
+     iter->second.reset();
++    Changed(location);
+     had_value = true;
+   }
+ 
+@@ -53,39 +55,107 @@ bool Layer::DeleteKey(const Location& location)
+ 
+ void Layer::DeleteAllKeys()
+ {
+-  m_is_dirty = true;
++  SettingsTransaction transaction;
+   for (auto& pair : m_map)
+   {
+-    pair.second.reset();
++    if (pair.second)
++    {
++      pair.second.reset();
++      Changed(pair.first);
++    }
+   }
+ }
+ 
+ Section Layer::GetSection(System system, const std::string& section)
+ {
++  SettingsTransaction transaction;
+   return Section{m_map.lower_bound(Location{system, section, ""}),
+                  m_map.lower_bound(Location{system, section + '\001', ""})};
+ }
+ 
+ ConstSection Layer::GetSection(System system, const std::string& section) const
+ {
++  SettingsTransaction transaction;
+   return ConstSection{m_map.lower_bound(Location{system, section, ""}),
+                       m_map.lower_bound(Location{system, section + '\001', ""})};
+ }
+ 
++void Layer::Changed(const Location& location)
++{
++  m_is_dirty = true;
++  m_key_revisions[location] = ++m_write_revision;
++  if (m_published)
++    NotifySettingWrite(location);
++}
++
++void Layer::MarkAsDirty()
++{
++  SettingsTransaction transaction;
++  m_is_dirty = true;
++  ++m_write_revision;
++}
++
++void Layer::SetPublished(bool published)
++{
++  SettingsTransaction transaction;
++  m_published = published;
++}
++
+ void Layer::Load()
+ {
+-  if (m_loader)
+-    m_loader->Load(this);
+-  m_is_dirty = false;
++  if (!m_loader)
++    return;
++  std::lock_guard io_lock(m_io_mutex);
++  Layer candidate(m_layer);
++  std::map<Location, u64> key_revisions;
++  u64 revision;
++  {
++    SettingsTransaction transaction;
++    candidate.m_map = m_map;
++    key_revisions = m_key_revisions;
++    revision = m_write_revision;
++  }
++  // Parse off to the side. A file wait never owns the settings gate.
++  m_loader->Load(&candidate);
++  {
++    SettingsTransaction transaction;
++    const bool concurrent_write = m_write_revision != revision;
++    for (const auto& [location, value] : candidate.m_map)
++    {
++      // A newer write to this key wins over the earlier reload. Other keys still load.
++      if (m_key_revisions[location] != key_revisions[location])
++        continue;
++      const auto previous = m_map.find(location);
++      if (previous == m_map.end() || previous->second != value)
++      {
++        m_map.insert_or_assign(location, value);
++        Changed(location);
++      }
++    }
++    m_is_dirty = concurrent_write;
++  }
+ }
+ 
+ void Layer::Save()
+ {
+-  if (!m_loader || !m_is_dirty)
++  if (!m_loader)
+     return;
+-
+-  m_loader->Save(this);
+-  m_is_dirty = false;
++  std::lock_guard io_lock(m_io_mutex);
++  Layer snapshot(m_layer);
++  u64 revision;
++  {
++    SettingsTransaction transaction;
++    if (!m_is_dirty)
++      return;
++    snapshot.m_map = m_map;
++    revision = m_write_revision;
++  }
++  m_loader->Save(&snapshot);
++  {
++    SettingsTransaction transaction;
++    if (m_write_revision == revision)
++      m_is_dirty = false;
++  }
+ }
+ 
+ LayerType Layer::GetLayer() const
+@@ -93,8 +163,9 @@ LayerType Layer::GetLayer() const
+   return m_layer;
+ }
+ 
+-const LayerMap& Layer::GetLayerMap() const
++LayerMap Layer::GetLayerMap() const
+ {
++  SettingsTransaction transaction;
+   return m_map;
+ }
+ }  // namespace Config
+diff --git a/Source/Core/Common/Config/Layer.h b/Source/Core/Common/Config/Layer.h
+index 3234cc06381989747c3c61a1ed77291eb2cfe18a..2d355ec0a7a1864fc92c9ca9e118d63d97b9526c 100644
+--- a/Source/Core/Common/Config/Layer.h
++++ b/Source/Core/Common/Config/Layer.h
+@@ -69,31 +69,19 @@ private:
+   const LayerType m_layer;
+ };
+ 
++// Iteration owns a snapshot; no unlocked iterator into mutable native storage escapes.
+ class Section
+ {
+-public:
+-  using iterator = LayerMap::iterator;
+-  Section(iterator begin_, iterator end_) : m_begin(begin_), m_end(end_) {}
+-  iterator begin() const { return m_begin; }
+-  iterator end() const { return m_end; }
+-
+-private:
+-  iterator m_begin;
+-  iterator m_end;
+-};
+-
+-class ConstSection
+-{
+ public:
+   using iterator = LayerMap::const_iterator;
+-  ConstSection(iterator begin_, iterator end_) : m_begin(begin_), m_end(end_) {}
+-  iterator begin() const { return m_begin; }
+-  iterator end() const { return m_end; }
++  Section(iterator begin, iterator end) : m_values(begin, end) {}
++  iterator begin() const { return m_values.begin(); }
++  iterator end() const { return m_values.end(); }
+ 
+ private:
+-  iterator m_begin;
+-  iterator m_end;
++  LayerMap m_values;
+ };
++using ConstSection = Section;
+ 
+ class Layer
+ {
+@@ -116,6 +104,7 @@ public:
+   template <typename T>
+   std::optional<T> Get(const Location& location) const
+   {
++    SettingsTransaction transaction;
+     const auto iter = m_map.find(location);
+     if (iter == m_map.end() || !iter->second.has_value())
+       return std::nullopt;
+@@ -144,15 +133,18 @@ public:
+ 
+   bool Set(const Location& location, std::string new_value)
+   {
++    SettingsTransaction transaction;
+     const auto iter = m_map.find(location);
+     if (iter != m_map.end() && iter->second == new_value)
+       return false;
+-    m_is_dirty = true;
+     m_map.insert_or_assign(location, std::move(new_value));
++    Changed(location);
+     return true;
+   }
+ 
+-  void MarkAsDirty() { m_is_dirty = true; }
++  void MarkAsDirty();
++  // Only the configuration layer table changes publication. Prepared layers are private.
++  void SetPublished(bool published);
+ 
+   Section GetSection(System system, const std::string& section);
+   ConstSection GetSection(System system, const std::string& section) const;
+@@ -162,7 +154,14 @@ public:
+   void Save();
+ 
+   LayerType GetLayer() const;
+-  const LayerMap& GetLayerMap() const;
++  LayerMap GetLayerMap() const;
++
++private:
++  void Changed(const Location& location);
++  bool m_published = false;
++  u64 m_write_revision = 0;
++  std::map<Location, u64> m_key_revisions;
++  std::mutex m_io_mutex;
+ 
+ protected:
+   bool m_is_dirty = false;
+diff --git a/Source/Core/Common/FileUtil.cpp b/Source/Core/Common/FileUtil.cpp
+index 053614f31fe03506c11b835b3025421ca2c37a6d..c53207c16e976aae9b51f6e11f1453b05fe6c143 100644
+--- a/Source/Core/Common/FileUtil.cpp
++++ b/Source/Core/Common/FileUtil.cpp
+@@ -6,6 +6,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <fcntl.h>
+ #include <filesystem>
+@@ -759,6 +760,20 @@ std::string GetExeDirectory()
+ 
+ static std::string CreateSysDirectoryPath()
+ {
++  // A managed recording freezes the selected Sys asset tree before the first lookup.
++  const char* identity = std::getenv("EMUCAP_DOLPHIN_RECORDING_IDENTITY");
++  if (identity && *identity)
++  {
++#ifdef _WIN32
++    const wchar_t* managed = _wgetenv(L"EMUCAP_DOLPHIN_RECORDING_SYS_PATH");
++    if (managed && *managed)
++      return PathToString(std::filesystem::path(managed)) + DIR_SEP;
++#else
++    const char* managed = std::getenv("EMUCAP_DOLPHIN_RECORDING_SYS_PATH");
++    if (managed && *managed)
++      return std::string(managed) + DIR_SEP;
++#endif
++  }
+ #define SYS_FOLDER_NAME "Sys"
+ #if defined __APPLE__
+ #define SYSDATA_DIR "Contents/Resources/" SYS_FOLDER_NAME
+diff --git a/Source/Core/Common/x64CPUDetect.cpp b/Source/Core/Common/x64CPUDetect.cpp
+index d1e9d53273fe6a2d65a71401390a24a7a5264f5c..1b14aea5c91a4a4ef639582bbc945f6c4f78f606 100644
+--- a/Source/Core/Common/x64CPUDetect.cpp
++++ b/Source/Core/Common/x64CPUDetect.cpp
+@@ -10,6 +10,8 @@
+ 
+ #include <algorithm>
+ #include <cstring>
++#include <cstdio>
++#include <cstdlib>
+ #include <string>
+ #include <thread>
+ 
+@@ -82,6 +84,15 @@ static void WarnIfRunningUnderEmulation()
+ 
+   // The process is not native; could use IsWow64Process2 to get native machine type, but for now
+   // we can assume it is arm64.
++  // Managed startup has no operator to acknowledge a dialog before main(). Keep the
++  // architecture advisory visible in its native log instead of blocking the adapter.
++  const char* emucap_port = std::getenv("EMUCAP_PORT");
++  if (emucap_port && *emucap_port)
++  {
++    std::fputs("Dolphin: x64 build running under CPU emulation; an ARM64 build is recommended.\n",
++               stderr);
++    return;
++  }
+   PanicAlertFmtT("This build of Dolphin is not natively compiled for your CPU.\n"
+                  "Please run the ARM64 build of Dolphin for a better experience.");
+ }
+diff --git a/Source/Core/Core/AchievementManager.cpp b/Source/Core/Core/AchievementManager.cpp
+index ec0fee205924a41a2b77384cc0c26a4e3753a646..206546972d1d70f90da38154d3db69a47ab53cce 100644
+--- a/Source/Core/Core/AchievementManager.cpp
++++ b/Source/Core/Core/AchievementManager.cpp
+@@ -415,6 +415,7 @@ std::recursive_mutex& AchievementManager::GetLock()
+ void AchievementManager::SetHardcoreMode()
+ {
+   rc_client_set_hardcore_enabled(m_client, Config::Get(Config::RA_HARDCORE_ENABLED));
++  Config::SettingsTransaction transaction;
+   if (Config::Get(Config::RA_HARDCORE_ENABLED))
+   {
+     if (Config::Get(Config::MAIN_EMULATION_SPEED) < 1.0f)
+diff --git a/Source/Core/Core/CMakeLists.txt b/Source/Core/Core/CMakeLists.txt
+index 56c8dba3de8f1a653c57d65488215616f60ce445..9bdeb754a925636bc7c9a23cf5e6a9d2f8247865 100644
+--- a/Source/Core/Core/CMakeLists.txt
++++ b/Source/Core/Core/CMakeLists.txt
+@@ -1,3 +1,5 @@
++include_directories(SYSTEM "${PROJECT_SOURCE_DIR}/Externals/tinygltf/tinygltf")
++
+ add_library(core
+   AchievementManager.cpp
+   AchievementManager.h
+@@ -61,6 +63,10 @@ add_library(core
+   CoreTiming.h
+   CPUThreadConfigCallback.cpp
+   CPUThreadConfigCallback.h
++  EmuCap.cpp
++  EmuCap.h
++  EmuCapInput.cpp
++  EmuCapInput.h
+   Debugger/BranchWatch.cpp
+   Debugger/BranchWatch.h
+   Debugger/CodeTrace.cpp
+diff --git a/Source/Core/Core/Core.cpp b/Source/Core/Core/Core.cpp
+index fc614fd24c958a085e26bf246b960719db49f1b7..53b3ec2d1fe5814c6ecc67862c3876115490d15b 100644
+--- a/Source/Core/Core/Core.cpp
++++ b/Source/Core/Core/Core.cpp
+@@ -45,6 +45,7 @@
+ #include "Core/ConfigManager.h"
+ #include "Core/CoreTiming.h"
+ #include "Core/DSPEmulator.h"
++#include "Core/EmuCap.h"
+ #include "Core/DolphinAnalytics.h"
+ #include "Core/FifoPlayer/FifoPlayer.h"
+ #include "Core/FreeLookManager.h"
+@@ -100,7 +101,9 @@ static std::thread s_emu_thread;
+ static Common::HookableEvent<Core::State> s_state_changed_event;
+ 
+ static bool s_is_throttler_temp_disabled = false;
+-static bool s_frame_step = false;
++static u64 s_throttler_override_revision = 0;
++enum class FrameStepMode { Inactive, StopAudio, KeepAudio };
++static std::atomic<FrameStepMode> s_frame_step{FrameStepMode::Inactive};
+ static std::atomic<bool> s_stop_frame_step;
+ 
+ // Threads other than the CPU thread must hold this when taking on the role of the CPU thread.
+@@ -134,12 +137,24 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
+ 
+ bool GetIsThrottlerTempDisabled()
+ {
++  Config::SettingsTransaction transaction;
+   return s_is_throttler_temp_disabled;
+ }
+ 
+ void SetIsThrottlerTempDisabled(bool disable)
+ {
+-  s_is_throttler_temp_disabled = disable;
++  Config::SettingsTransaction transaction;
++  if (s_is_throttler_temp_disabled != disable)
++  {
++    s_is_throttler_temp_disabled = disable;
++    ++s_throttler_override_revision;
++  }
++}
++
++u64 GetThrottlerOverrideRevision()
++{
++  Config::SettingsTransaction transaction;
++  return s_throttler_override_revision;
+ }
+ 
+ void FrameUpdateOnCPUThread()
+@@ -312,7 +327,8 @@ void UndeclareAsGPUThread()
+ static void CPUSetInitialExecutionState(Core::System& system, bool force_paused = false)
+ {
+   // The CPU starts in stepping state, and will wait until a new state is set before executing.
+-  const bool paused = SConfig::GetInstance().bBootToPause || force_paused;
++  const bool managed_entry = EmuCap::HoldExecutableEntry(system);
++  const bool paused = managed_entry || SConfig::GetInstance().bBootToPause || force_paused;
+   SetState(system, paused ? State::Paused : State::Running, true, true);
+   Host_UpdateDisasmDialog();
+ }
+@@ -526,7 +542,7 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
+   // This will become the CPU thread.
+   DeclareAsCPUThread();
+ 
+-  s_frame_step = false;
++  s_frame_step.store(FrameStepMode::Inactive);
+ 
+   // If settings have changed since the previous run, notify callbacks.
+   CPUThreadConfigCallback::CheckForConfigChanges();
+@@ -571,9 +587,11 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
+ 
+   FreeLook::LoadInputConfig();
+ 
++  EmuCap::ObserveRecordingBoot(*boot);
+   system.GetMovie().Init(*boot);
+   Common::ScopeGuard movie_guard([&system] { system.GetMovie().Shutdown(); });
+ 
++  EmuCap::ConfigureAudioOutput();
+   AudioCommon::InitSoundStream(system);
+   Common::ScopeGuard audio_guard([&system] { AudioCommon::ShutdownSoundStream(system); });
+ 
+@@ -670,6 +688,11 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
+ 
+   UpdateTitle(system);
+ 
++  // Start the adapter after core initialization and stop it before hardware shutdown.
++  // EmuCap::Start is a no-op when EMUCAP_PORT is absent.
++  EmuCap::Start(system);
++  Common::ScopeGuard emucap_guard{[] { EmuCap::Stop(); }};
++
+   // Become the CPU thread.
+   cpu_thread_func(system, savestate_path, delete_savestate);
+ }
+@@ -848,6 +871,14 @@ void RunOnCPUThread(Core::System& system, Common::MoveOnlyFunction<void()> funct
+   RestoreStateAndUnlock(system, was_running);
+ }
+ 
++void RunOnCPUThreadWithHostLock(Core::System& system, Common::MoveOnlyFunction<void()> function)
++{
++  RunOnCPUThread(system, [function = std::move(function)]() mutable {
++    std::lock_guard lock(s_core_mutex);
++    function();
++  });
++}
++
+ // --- Callbacks for backends / engine ---
+ 
+ // Called from Renderer::Swap (GPU thread) when a frame is presented to the host screen.
+@@ -872,7 +903,7 @@ void Callback_FramePresented(const PresentInfo& present_info)
+ // Called from VideoInterface::Update (CPU thread) at emulated field boundaries
+ void Callback_NewField(Core::System& system)
+ {
+-  if (s_frame_step)
++  if (s_frame_step.load() != FrameStepMode::Inactive)
+   {
+     // To ensure that s_stop_frame_step is up to date, wait for the GPU thread queue to empty,
+     // since it is may contain a swap event (which will call Callback_FramePresented). This hurts
+@@ -881,11 +912,15 @@ void Callback_NewField(Core::System& system)
+ 
+     // Only stop the frame stepping if a new frame was displayed
+     // (as opposed to the previous frame being displayed for another frame).
+-    if (s_stop_frame_step.load())
++    if (s_stop_frame_step.load() || EmuCap::RecordEveryVIField())
+     {
+-      s_frame_step = false;
+-      system.GetCPU().Break();
+-      NotifyStateChanged(Core::GetState(system));
++      const auto mode = s_frame_step.exchange(FrameStepMode::Inactive);
++      if (mode != FrameStepMode::Inactive)
++      {
++        system.GetCPU().BreakForFrameStep(mode == FrameStepMode::KeepAudio);
++        NotifyStateChanged(Core::GetState(system));
++        EmuCap::NotifyFrameStepComplete(system);
++      }
+     }
+   }
+ 
+@@ -1001,12 +1036,12 @@ void HostDispatchJobs(Core::System& system)
+ }
+ 
+ // NOTE: Host Thread
+-void DoFrameStep(Core::System& system)
++bool DoFrameStep(Core::System& system, bool keep_audio_running)
+ {
+   if (AchievementManager::GetInstance().IsHardcoreModeActive())
+   {
+     OSD::AddMessage("Frame stepping is disabled in RetroAchievements hardcore mode");
+-    return;
++    return false;
+   }
+ 
+   std::lock_guard lock(s_core_mutex);
+@@ -1015,14 +1050,27 @@ void DoFrameStep(Core::System& system)
+   {
+     // if already paused, frame advance for 1 frame
+     s_stop_frame_step = false;
+-    s_frame_step = true;
++    s_frame_step.store(keep_audio_running ? FrameStepMode::KeepAudio : FrameStepMode::StopAudio);
+     SetState(system, State::Running, false);
++    return true;
+   }
+-  else if (!s_frame_step)
++  else if (s_frame_step.load() == FrameStepMode::Inactive)
+   {
+     // if not paused yet, pause immediately instead
+     SetState(system, State::Paused);
+   }
++  return false;
++}
++
++// NOTE: Host Thread
++void CancelFrameStep(Core::System& system)
++{
++  std::lock_guard lock(s_core_mutex);
++  s_frame_step.store(FrameStepMode::Inactive);
++  // An intermediate frame may have stopped the CPU while retaining output. Always finish
++  // the admitted operation, including when pause restrictions changed after admission.
++  if (IsRunning(system))
++    SetState(system, State::Paused, true, true);
+ }
+ 
+ void UpdateInputGate(bool require_focus, bool require_full_focus)
+@@ -1037,6 +1085,27 @@ void UpdateInputGate(bool require_focus, bool require_full_focus)
+   ControlReference::SetInputGate(focus_passes && full_focus_passes);
+ }
+ 
++u64 EmucapWithParkedMemory(System& system, u64 expected_epoch,
++                           const std::function<void()>& callback, const char** rejected_by)
++{
++  u64 verified = 0;
++  const auto reject = [&](const char* reason) {
++    if (rejected_by) *rejected_by = reason;
++    return false;
++  };
++  system.GetCPU().EmucapWithParkedCPU([&](u64 epoch) {
++    if (expected_epoch && expected_epoch != epoch) return reject("memory_epoch_changed");
++    auto* dsp = system.GetDSP().GetDSPEmulator();
++    if (!dsp || !dsp->EmucapTryLockIdle()) return reject("dsp_not_idle");
++    Common::ScopeGuard unlock([&] { dsp->EmucapUnlockIdle(); });
++    if (!system.GetFifo().EmucapMemoryIdle(rejected_by)) return false;
++    callback();
++    verified = epoch;
++    return true;
++  }, rejected_by);
++  return verified;
++}
++
+ CPUThreadGuard::CPUThreadGuard(Core::System& system)
+     : m_system(system), m_was_cpu_thread(IsCPUThread())
+ {
+diff --git a/Source/Core/Core/Core.h b/Source/Core/Core/Core.h
+index 7dff8e13d5dc95d9c95ca9fada97a1e0c8b21749..e284edc66de833616b6cdcbc28e342b4c763a1db 100644
+--- a/Source/Core/Core/Core.h
++++ b/Source/Core/Core/Core.h
+@@ -27,6 +27,7 @@ class System;
+ 
+ bool GetIsThrottlerTempDisabled();
+ void SetIsThrottlerTempDisabled(bool disable);
++u64 GetThrottlerOverrideRevision();
+ 
+ void Callback_NewField(Core::System& system);
+ 
+@@ -99,6 +100,10 @@ enum class ConsoleType : u32
+ // Some functions use a parameter of this type to indicate that the function should only be called
+ // from the CPU thread. If the parameter is a pointer, the function has a fallback for being called
+ // from the wrong thread (with the argument being set to nullptr).
++// No guest work is completed by this callback acquisition; zero means unverified park.
++u64 EmucapWithParkedMemory(System& system, u64 expected_epoch,
++                           const std::function<void()>& callback, const char** rejected_by = nullptr);
++
+ class CPUThreadGuard final
+ {
+ public:
+@@ -159,6 +164,9 @@ void OnFrameEnd(Core::System& system);
+ 
+ // Run a function on the CPU thread, asynchronously.
+ void RunOnCPUThread(Core::System& system, Common::MoveOnlyFunction<void()> function);
++// Queue native CPU work while excluding host state changes and temporary CPU guards.
++// Intended for paused state transactions; the callback must recheck its boundary.
++void RunOnCPUThreadWithHostLock(Core::System& system, Common::MoveOnlyFunction<void()> function);
+ 
+ // for calling back into UI code without introducing a dependency on it in core
+ using StateChangedCallbackFunc = std::function<void(Core::State)>;
+@@ -183,7 +191,8 @@ void QueueHostJob(std::function<void(Core::System&)> job, bool run_during_stop =
+ // WMUserJobDispatch will be sent when something is added to the queue.
+ void HostDispatchJobs(Core::System& system);
+ 
+-void DoFrameStep(Core::System& system);
++bool DoFrameStep(Core::System& system, bool keep_audio_running = false);
++void CancelFrameStep(Core::System& system);
+ 
+ void UpdateInputGate(bool require_focus, bool require_full_focus = false);
+ 
+diff --git a/Source/Core/Core/CoreTiming.cpp b/Source/Core/Core/CoreTiming.cpp
+index 1fa39d74486b5c652078c7fba67891c1e13c194f..4d24103fff12e9bd7f24c524e784bc8d1037e638 100644
+--- a/Source/Core/Core/CoreTiming.cpp
++++ b/Source/Core/Core/CoreTiming.cpp
+@@ -21,6 +21,7 @@
+ #include "Core/CPUThreadConfigCallback.h"
+ #include "Core/Config/MainSettings.h"
+ #include "Core/Core.h"
++#include "Core/HW/CPU.h"
+ #include "Core/HW/SystemTimers.h"
+ #include "Core/PowerPC/PowerPC.h"
+ #include "Core/System.h"
+@@ -156,13 +157,19 @@ void CoreTimingManager::RefreshConfig()
+ 
+   m_correct_time_drift = Config::Get(Config::MAIN_CORRECT_TIME_DRIFT);
+ 
+-  if (AchievementManager::GetInstance().IsHardcoreModeActive() &&
+-      Config::Get(Config::MAIN_EMULATION_SPEED) < 1.0f &&
+-      Config::Get(Config::MAIN_EMULATION_SPEED) > 0.0f)
++  const bool hardcore = AchievementManager::GetInstance().IsHardcoreModeActive();
++  bool clamped = false;
+   {
+-    Config::SetCurrent(Config::MAIN_EMULATION_SPEED, 1.0f);
+-    OSD::AddMessage("Minimum speed is 100% in Hardcore Mode");
++    Config::SettingsTransaction transaction;
++    const float speed = Config::Get(Config::MAIN_EMULATION_SPEED);
++    if (hardcore && speed < 1.0f && speed > 0.0f)
++    {
++      Config::SetCurrent(Config::MAIN_EMULATION_SPEED, 1.0f);
++      clamped = true;
++    }
+   }
++  if (clamped)
++    OSD::AddMessage("Minimum speed is 100% in Hardcore Mode");
+ 
+   UpdateSpeedLimit(GetTicks(), Config::Get(Config::MAIN_EMULATION_SPEED));
+ 
+@@ -235,11 +242,16 @@ void CoreTimingManager::DoState(PointerWrap& p)
+ // This should only be called from the CPU thread. If you are calling
+ // it from any other thread, you are doing something evil
+ u64 CoreTimingManager::GetTicks() const
++{
++  return GetTicksWithPendingCycles(0);
++}
++
++u64 CoreTimingManager::GetTicksWithPendingCycles(int pending_cycles) const
+ {
+   u64 ticks = static_cast<u64>(m_globals.global_timer);
+   if (!m_is_global_timer_sane)
+   {
+-    int downcount = DowncountToCycles(m_system.GetPPCState().downcount);
++    int downcount = DowncountToCycles(m_system.GetPPCState().downcount - pending_cycles);
+     ticks += m_globals.slice_length - downcount;
+   }
+   return ticks;
+@@ -415,10 +427,18 @@ void CoreTimingManager::SleepUntil(TimePoint time_point)
+   {
+     const TimePoint time = Clock::now();
+ 
+-    if (use_precision_timer)
+-      m_precision_cpu_timer.SleepUntil(time_point);
+-    else
+-      std::this_thread::sleep_until(time_point);
++    // Sleep in slices so a pause or CPU lock request is not held behind a long throttle target at
++    // a slow emulation speed. The skipped time stays owed through the throttle reference.
++    const auto& cpu = m_system.GetCPU();
++    TimePoint slice_end = time;
++    while (slice_end < time_point && cpu.GetState() == CPU::State::Running)
++    {
++      slice_end = std::min(time_point, Clock::now() + std::chrono::milliseconds(10));
++      if (use_precision_timer)
++        m_precision_cpu_timer.SleepUntil(slice_end);
++      else
++        std::this_thread::sleep_until(slice_end);
++    }
+ 
+     // Count amount of time sleeping for analytics
+     const TimePoint time_after_sleep = Clock::now();
+@@ -513,6 +533,11 @@ void CoreTimingManager::UpdateSpeedLimit(s64 cycle, double new_speed)
+   m_throttle_adj_clock_per_sec = new_clock_per_sec;
+ }
+ 
++void CoreTimingManager::RestartThrottle()
++{
++  ResetThrottle(GetTicks());
++}
++
+ void CoreTimingManager::ResetThrottle(s64 cycle)
+ {
+   m_throttle_reference_cycle = cycle;
+diff --git a/Source/Core/Core/CoreTiming.h b/Source/Core/Core/CoreTiming.h
+index 29d636e4337177ae8ac5cdc2e8db0b596a26573e..946fd3a6910df684f6678f7d77b181a2eb8edb85 100644
+--- a/Source/Core/Core/CoreTiming.h
++++ b/Source/Core/Core/CoreTiming.h
+@@ -101,9 +101,14 @@ public:
+   // This should only be called from the CPU thread, if you are calling it any other thread, you are
+   // doing something evil
+   u64 GetTicks() const;
++  u64 GetTicksWithPendingCycles(int pending_cycles) const;
+   u64 GetIdleTicks() const;
+   TimePoint GetTargetHostTime(s64 target_cycle);
+ 
++  // Restarts pacing from the current cycle without owing the time spent stopped. A frame advance
++  // from a pause does not report a state change, so its caller restarts pacing once.
++  void RestartThrottle();
++
+   void RefreshConfig();
+ 
+   void DoState(PointerWrap& p);
+diff --git a/Source/Core/Core/DSPEmulator.h b/Source/Core/Core/DSPEmulator.h
+index 2dbf405065c3d176f09c0f5b2e9bdded2f50f0e1..8b92d03d9252717a3dbb51ebb88df23851ff5ff4 100644
+--- a/Source/Core/Core/DSPEmulator.h
++++ b/Source/Core/Core/DSPEmulator.h
+@@ -17,6 +17,11 @@ class DSPEmulator
+ public:
+   virtual ~DSPEmulator();
+   virtual bool IsLLE() const = 0;
++  // Observe under Core::CPUThreadGuard, including DSP/FIFO ownership.
++  virtual bool HasWorkerThread() const { return false; }
++  // CPU admission must already be locked. HLE has no independent guest writer.
++  virtual bool EmucapTryLockIdle() { return true; }
++  virtual void EmucapUnlockIdle() {}
+ 
+   virtual bool Initialize(bool wii, bool dsp_thread) = 0;
+   virtual void Shutdown() = 0;
+diff --git a/Source/Core/Core/EmuCapWiiACL.h b/Source/Core/Core/EmuCapWiiACL.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d3acdc00f80e96c166b211b3966b365fac219660
+--- /dev/null
++++ b/Source/Core/Core/EmuCapWiiACL.h
+@@ -0,0 +1,98 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++#pragma once
++#include <array>
++#include <cstdint>
++#include <optional>
++#include <span>
++
++namespace EmuCap::WiiACL
++{
++using Byte = std::uint8_t;
++constexpr std::uint16_t Buttons = 0x9f1f;
++// Only the native v192 State::DoState call supplies this base; generic device
++// copies and size measurement cannot accidentally bind a queue in a different buffer.
++struct StateBuffer
++{
++  inline static thread_local Byte* base = nullptr;
++  Byte* previous;
++  explicit StateBuffer(Byte* bytes) : previous(base) { base = bytes; }
++  ~StateBuffer() { base = previous; }
++};
++constexpr std::uint16_t Remote1Handle = 0x100;
++
++inline unsigned ReportSize(Byte id)
++{
++  switch (id)
++  {
++  case 0x30: return 2;
++  case 0x31: return 5;
++  case 0x32: return 10;
++  case 0x33: return 17;
++  case 0x34: case 0x35: case 0x36: case 0x37: case 0x3e: case 0x3f: return 21;
++  default: return 0;
++  }
++}
++inline std::uint16_t Word(std::span<const Byte> b)
++{
++  return std::uint16_t(b[0]) | std::uint16_t(b[1] << 8);
++}
++enum class Role : Byte { Other, Remote1, Unknown };
++struct Tag
++{
++  Role role = Role::Other;
++  Byte report = 0;
++  std::uint16_t cid = 0;
++  std::uint64_t ordinal = 0, tick = 0, epoch = 0;
++  bool inherited = false;
++  bool operator==(const Tag&) const = default;
++};
++inline bool Matches(const Tag& tag, std::uint16_t handle, std::span<const Byte> acl)
++{
++  return tag.role == Role::Remote1 && handle == Remote1Handle && tag.cid >= 0x40 &&
++         tag.epoch && ReportSize(tag.report) && acl.size() == 6 + ReportSize(tag.report) &&
++         Word(acl) == acl.size() - 4 && Word(acl.subspan(2)) == tag.cid &&
++         acl[4] == 0xa1 && acl[5] == tag.report;
++}
++inline void Put(std::span<Byte> b, std::uint64_t v)
++{
++  for (auto& out : b)
++  {
++    out = static_cast<Byte>(v);
++    v >>= 8;
++  }
++}
++inline std::uint64_t Get(std::span<const Byte> b)
++{
++  std::uint64_t v = 0;
++  for (std::size_t n = b.size(); n; --n)
++    v = (v << 8) | b[n - 1];
++  return v;
++}
++inline std::array<Byte, 28> Encode(const Tag& tag)
++{
++  std::array<Byte, 28> bytes{};
++  std::span<Byte> b = bytes;
++  b[0] = static_cast<Byte>(tag.role);
++  b[1] = tag.report;
++  Put(b.subspan(2, 2), tag.cid);
++  Put(b.subspan(4, 8), tag.ordinal);
++  Put(b.subspan(12, 8), tag.tick);
++  Put(b.subspan(20, 8), tag.epoch);
++  return bytes;
++}
++inline std::optional<Tag> Decode(std::span<const Byte, 28> b)
++{
++  Tag tag{static_cast<Role>(b[0]), b[1], Word(b.subspan(2, 2)),
++          Get(b.subspan(4, 8)), Get(b.subspan(12, 8)), Get(b.subspan(20, 8))};
++  if (tag == Tag{})
++    return tag;
++  if (tag.role != Role::Remote1 || !ReportSize(tag.report) || tag.cid < 0x40 || !tag.epoch)
++    return {};
++  tag.inherited = true;
++  return tag;
++}
++inline std::uint16_t ApplyButtons(std::uint16_t native, std::uint16_t supplied)
++{
++  return (native & ~Buttons) | (supplied & Buttons);
++}
++}
+diff --git a/Source/Core/Core/HW/CPU.cpp b/Source/Core/Core/HW/CPU.cpp
+index abd632d66cc3211389b69357798cd39a36e48590..42cc20959fe12430fe11e817024e7fb9aa083afe 100644
+--- a/Source/Core/Core/HW/CPU.cpp
++++ b/Source/Core/Core/HW/CPU.cpp
+@@ -61,9 +61,11 @@ void CPUManager::ExecutePendingJobs(std::unique_lock<std::mutex>& state_lock)
+   {
+     auto callback = std::move(m_pending_jobs.front());
+     m_pending_jobs.pop();
++    m_emucap_job_active = true;
+     state_lock.unlock();
+     callback();
+     state_lock.lock();
++    m_emucap_job_active = false;
+   }
+ }
+ 
+@@ -126,6 +128,7 @@ void CPUManager::Run()
+     switch (m_state)
+     {
+     case State::Running:
++      ++m_emucap_memory_epoch;
+       m_state_cpu_thread_active = true;
+       state_lock.unlock();
+ 
+@@ -167,6 +170,7 @@ void CPUManager::Run()
+           // If we are still going to step, emulate the fact we just sent a step command
+           if (GDBStub::HasControl())
+           {
++            std::lock_guard sync_lock(m_state_change_lock);
+             // Make sure the previous step by gdb was serviced
+             if (m_state_cpu_step_instruction_sync &&
+                 m_state_cpu_step_instruction_sync != &gdb_step_sync_event)
+@@ -191,6 +195,7 @@ void CPUManager::Run()
+         continue;
+ 
+       // Do step
++      ++m_emucap_memory_epoch;
+       m_state_cpu_thread_active = true;
+       state_lock.unlock();
+ 
+@@ -221,12 +226,12 @@ void CPUManager::Run()
+ }
+ 
+ // Requires holding m_state_change_lock
+-void CPUManager::RunAdjacentSystems(bool running)
++void CPUManager::RunAdjacentSystems(bool running, bool keep_audio_running)
+ {
+   // NOTE: We're assuming these will not try to call Break or SetStepping.
+   m_system.GetFifo().EmulatorState(running);
+   // Core is responsible for shutting down the sound stream.
+-  if (m_state != State::PowerDown)
++  if (m_state != State::PowerDown && !keep_audio_running)
+     AudioCommon::SetSoundStreamRunning(m_system, running);
+ }
+ 
+@@ -282,10 +287,28 @@ void CPUManager::StepOpcode(Common::Event* event)
+   if (m_state_cpu_step_instruction_sync && m_state_cpu_step_instruction_sync != event)
+     m_state_cpu_step_instruction_sync->Set();
+ 
++  ++m_emucap_memory_epoch;
+   m_state_cpu_step_instruction = true;
+   m_state_cpu_step_instruction_sync = event;
+   m_state_cpu_cvar.notify_one();
+ }
++bool CPUManager::ReleaseStepEvent(Common::Event* event)
++{
++  std::lock_guard state_lock(m_state_change_lock);
++
++  // Even a successful Event::Wait can return before Event::Set finishes notifying. Acquiring
++  // the publisher's lock fences notification before the caller destroys the event.
++  // A completed or superseded request no longer retains this event. In that case the caller may
++  // restore the previous core mode only after the CPU thread has also become idle.
++  if (m_state_cpu_step_instruction_sync != event)
++    return !m_state_cpu_thread_active;
++
++  // Detach the caller-owned event before it leaves scope. If SingleStep is already executing, it
++  // may still finish later, so report that the caller must leave the interpreter selected.
++  m_state_cpu_step_instruction_sync = nullptr;
++  m_state_cpu_step_instruction = false;
++  return !m_state_cpu_thread_active;
++}
+ 
+ // Requires m_state_change_lock
+ bool CPUManager::SetStateLocked(State s)
+@@ -294,6 +317,7 @@ bool CPUManager::SetStateLocked(State s)
+     return false;
+   if (s == State::Stepping)
+     m_system.GetPowerPC().GetBreakPoints().ClearTemporary();
++  ++m_emucap_memory_epoch;
+   m_state = s;
+   return true;
+ }
+@@ -325,6 +349,11 @@ void CPUManager::SetStepping(bool stepping)
+ }
+ 
+ void CPUManager::Break()
++{
++  BreakForFrameStep(false);
++}
++
++void CPUManager::BreakForFrameStep(bool keep_audio_running)
+ {
+   std::lock_guard state_lock(m_state_change_lock);
+ 
+@@ -339,7 +368,7 @@ void CPUManager::Break()
+   // We'll deadlock if we synchronize, the CPU may block waiting for our caller to
+   // finish resulting in the CPU loop never terminating.
+   SetStateLocked(State::Stepping);
+-  RunAdjacentSystems(false);
++  RunAdjacentSystems(false, keep_audio_running);
+ }
+ 
+ void CPUManager::Continue()
+@@ -406,7 +435,28 @@ void CPUManager::RestoreStateAndUnlock(const bool unpause_on_unlock)
+ void CPUManager::AddCPUThreadJob(Common::MoveOnlyFunction<void()> function)
+ {
+   std::unique_lock state_lock(m_state_change_lock);
++  ++m_emucap_memory_epoch;
+   m_pending_jobs.push(std::move(function));
+ }
+ 
++bool CPUManager::EmucapWithParkedCPU(const std::function<bool(uint64_t)>& callback,
++                                    const char** rejected_by)
++{
++  std::unique_lock stepping_lock(m_stepping_lock, std::try_to_lock);
++  const auto reject = [&](const char* reason) {
++    if (rejected_by) *rejected_by = reason;
++    return false;
++  };
++  if (!stepping_lock) return reject("cpu_stepping_lock");
++  std::unique_lock state_lock(m_state_change_lock, std::try_to_lock);
++  if (!state_lock) return reject("cpu_state_lock");
++  if (m_state != State::Stepping) return reject("cpu_not_stepping");
++  if (m_state_cpu_thread_active) return reject("cpu_active");
++  if (m_state_cpu_step_instruction) return reject("cpu_pending_step");
++  if (m_state_paused_and_locked) return reject("cpu_pause_owner");
++  if (!m_pending_jobs.empty()) return reject("cpu_pending_jobs");
++  if (m_emucap_job_active && !Core::IsCPUThread()) return reject("cpu_job_active");
++  return callback(m_emucap_memory_epoch);
++}
++
+ }  // namespace CPU
+diff --git a/Source/Core/Core/HW/CPU.h b/Source/Core/Core/HW/CPU.h
+index 1cd5905d40d5fed0a21fac2506572b639494d6c9..100b37027d8de00b39534a413029bd3b4b390afb 100644
+--- a/Source/Core/Core/HW/CPU.h
++++ b/Source/Core/Core/HW/CPU.h
+@@ -4,6 +4,8 @@
+ #pragma once
+ 
+ #include <condition_variable>
++#include <cstdint>
++#include <functional>
+ #include <mutex>
+ #include <queue>
+ 
+@@ -62,6 +64,9 @@ public:
+ 
+   // StepOpcode (Steps one Opcode)
+   void StepOpcode(Common::Event* event = nullptr);
++  // Releases a caller-owned event on success or cancellation, fencing in-flight notification.
++  // Call before destroying the event. True means CPU mode can be restored immediately.
++  bool ReleaseStepEvent(Common::Event* event);
+ 
+   // Enable or Disable Stepping.
+   void SetStepping(bool stepping);
+@@ -71,6 +76,8 @@ public:
+   //   which enables it to avoid deadlocks but also makes it less safe so it
+   //   should not be used by the Host.
+   void Break();
++  // Native intermediate frame completion may retain host output while CPU/FIFO stop.
++  void BreakForFrameStep(bool keep_audio_running);
+ 
+   // This should only be called from the CPU thread
+   void Continue();
+@@ -102,12 +109,15 @@ public:
+   // Adds a job to be executed during on the CPU thread. This should be combined with
+   // PauseAndLock(), as while the CPU is in the run loop, it won't execute the function.
+   void AddCPUThreadJob(Common::MoveOnlyFunction<void()> function);
++  // No pause, wait, job execution or guest progress; callback retains CPU admission locks.
++  bool EmucapWithParkedCPU(const std::function<bool(uint64_t)>& callback,
++                           const char** rejected_by = nullptr);
+ 
+ private:
+   void FlushStepSyncEventLocked();
+   void ExecutePendingJobs(std::unique_lock<std::mutex>& state_lock);
+   void StartTimePlayedTimer();
+-  void RunAdjacentSystems(bool running);
++  void RunAdjacentSystems(bool running, bool keep_audio_running = false);
+   bool SetStateLocked(State s);
+ 
+   // CPU Thread execution state.
+@@ -134,6 +144,8 @@ private:
+   std::condition_variable m_state_cpu_idle_cvar;
+   // When m_state changes / m_state_paused_and_locked becomes false (for CPU Thread only)
+   std::condition_variable m_state_cpu_cvar;
++  uint64_t m_emucap_memory_epoch = 1;
++  bool m_emucap_job_active = false;
+   bool m_state_cpu_thread_active = false;
+   bool m_state_paused_and_locked = false;
+   bool m_state_system_request_stepping = false;
+diff --git a/Source/Core/Core/HW/DSPLLE/DSPLLE.cpp b/Source/Core/Core/HW/DSPLLE/DSPLLE.cpp
+index 7495d20fd895e2f7159dcc4098044e4349901678..128d2450c6ff7fbce1be4576e3fba151770860e5 100644
+--- a/Source/Core/Core/HW/DSPLLE/DSPLLE.cpp
++++ b/Source/Core/Core/HW/DSPLLE/DSPLLE.cpp
+@@ -284,6 +284,23 @@ u32 DSPLLE::DSP_UpdateRate()
+   return 12600;  // TO BE TWEAKED
+ }
+ 
++bool DSPLLE::EmucapTryLockIdle()
++{
++  if (!m_dsp_thread_mutex.try_lock()) return false;
++  if (m_cycle_count.load() != 0)
++  {
++    m_dsp_thread_mutex.unlock();
++    return false;
++  }
++  return true;
++}
++
++void DSPLLE::EmucapUnlockIdle()
++{
++  // Observation must not signal or schedule the DSP worker.
++  m_dsp_thread_mutex.unlock();
++}
++
+ void DSPLLE::PauseAndLock()
+ {
+   m_dsp_thread_mutex.lock();
+diff --git a/Source/Core/Core/HW/DSPLLE/DSPLLE.h b/Source/Core/Core/HW/DSPLLE/DSPLLE.h
+index 0797308feedbf339ac753ab6a96533fd83336c62..dc34d1a780c984652a8c7996fde362670db959fa 100644
+--- a/Source/Core/Core/HW/DSPLLE/DSPLLE.h
++++ b/Source/Core/Core/HW/DSPLLE/DSPLLE.h
+@@ -25,8 +25,11 @@ public:
+   bool Initialize(bool wii, bool dsp_thread) override;
+   void Shutdown() override;
+   bool IsLLE() const override { return true; }
++  bool HasWorkerThread() const override { return m_dsp_thread.joinable(); }
+   void DoState(PointerWrap& p) override;
+   void PauseAndLock() override;
++  bool EmucapTryLockIdle() override;
++  void EmucapUnlockIdle() override;
+   void UnpauseAndUnlock() override;
+ 
+   void DSP_WriteMailBoxHigh(bool cpu_mailbox, u16 value) override;
+diff --git a/Source/Core/Core/HW/DVD/DVDInterface.cpp b/Source/Core/Core/HW/DVD/DVDInterface.cpp
+index ce8cb72e424042c4d7858cfdf56aebfd8ea3bf63..e04c16e1aac95e9ffc5ce8cfcf992e4ae38d7eae 100644
+--- a/Source/Core/Core/HW/DVD/DVDInterface.cpp
++++ b/Source/Core/Core/HW/DVD/DVDInterface.cpp
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "Core/HW/DVD/DVDInterface.h"
++#include "Core/EmuCap.h"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -387,6 +388,7 @@ void DVDInterface::SetDisc(std::unique_ptr<DiscIO::VolumeDisc> disc,
+ {
+   bool had_disc = IsDiscInside();
+   bool has_disc = static_cast<bool>(disc);
++  EmuCap::ObserveRecordingDiscChange(had_disc, has_disc);
+ 
+   if (has_disc)
+   {
+diff --git a/Source/Core/Core/HW/EXI/EXI.cpp b/Source/Core/Core/HW/EXI/EXI.cpp
+index 144fdd57b9096e648beb85633c9fc91e9484549e..ad27dbe9bc3d6c4d309005e8038b0ac8b485b5ef 100644
+--- a/Source/Core/Core/HW/EXI/EXI.cpp
++++ b/Source/Core/Core/HW/EXI/EXI.cpp
+@@ -183,6 +183,30 @@ void ExpansionInterfaceManager::DoState(PointerWrap& p)
+     channel->DoState(p);
+ }
+ 
++void ExpansionInterfaceManager::BeginStateLoad()
++{
++  m_pending_memory_card_reloads.clear();
++}
++
++void ExpansionInterfaceManager::QueueMemoryCardReload(u8 channel, u8 device_num)
++{
++  m_pending_memory_card_reloads.emplace_back(channel, device_num);
++}
++
++void ExpansionInterfaceManager::FinishStateLoad(bool loaded)
++{
++  auto pending = std::exchange(m_pending_memory_card_reloads, {});
++  if (!loaded)
++    return;
++
++  for (const auto& [channel, device_num] : pending)
++  {
++    // Preserve the card migration policy, but schedule against the fully restored CPU clock.
++    m_channels.at(channel)->AddDevice(EXIDeviceType::None, device_num);
++    ChangeDevice(channel, device_num, EXIDeviceType::MemoryCardFolder, CoreTiming::FromThread::CPU);
++  }
++}
++
+ void ExpansionInterfaceManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
+ {
+   for (int i = 0; i < MAX_EXI_CHANNELS; ++i)
+diff --git a/Source/Core/Core/HW/EXI/EXI.h b/Source/Core/Core/HW/EXI/EXI.h
+index 7ded905b982e6bafe64b85c7dfb04fd41c1d5e00..d2a39b835f7b527a8dca21179a2df34d5d79eaf8 100644
+--- a/Source/Core/Core/HW/EXI/EXI.h
++++ b/Source/Core/Core/HW/EXI/EXI.h
+@@ -6,6 +6,8 @@
+ #include <array>
+ #include <initializer_list>
+ #include <memory>
++#include <utility>
++#include <vector>
+ 
+ #include "Common/CommonTypes.h"
+ #include "Common/EnumFormatter.h"
+@@ -74,6 +76,10 @@ public:
+   void Shutdown();
+   void DoState(PointerWrap& p);
+ 
++  void BeginStateLoad();
++  void QueueMemoryCardReload(u8 channel, u8 device_num);
++  void FinishStateLoad(bool loaded);
++
+   void RegisterMMIO(MMIO::Mapping* mmio, u32 base);
+ 
+   void UpdateInterrupts();
+@@ -98,6 +104,9 @@ private:
+ 
+   std::array<std::unique_ptr<CEXIChannel>, MAX_EXI_CHANNELS> m_channels;
+ 
++  // Host actions wait until timing and CPU state have both been restored. Not serialized.
++  std::vector<std::pair<u8, u8>> m_pending_memory_card_reloads;
++
+   bool m_using_overridden_sram = false;
+ 
+   Core::System& m_system;
+diff --git a/Source/Core/Core/HW/EXI/EXI_Channel.cpp b/Source/Core/Core/HW/EXI/EXI_Channel.cpp
+index 8d47a816e46e11d92928db6f47bb08644fdff840..ac65cc5dd12aeabad608fe772fd843b4b4905d56 100644
+--- a/Source/Core/Core/HW/EXI/EXI_Channel.cpp
++++ b/Source/Core/Core/HW/EXI/EXI_Channel.cpp
+@@ -263,7 +263,8 @@ void CEXIChannel::DoState(PointerWrap& p)
+       AddDevice(std::move(save_device), device_index, false);
+     }
+ 
+-    if (type == EXIDeviceType::MemoryCardFolder && old_header_data != m_memcard_header_data &&
++    if (p.IsReadMode() && type == EXIDeviceType::MemoryCardFolder &&
++        old_header_data != m_memcard_header_data &&
+         !m_system.GetMovie().IsMovieActive())
+     {
+       // We have loaded a savestate that has a GCI folder memcard that is different to the virtual
+@@ -280,9 +281,9 @@ void CEXIChannel::DoState(PointerWrap& p)
+       // notify_presence_changed flag set to true? Not sure how software behaves if the previous and
+       // the new device type are identical in this case. I assume there is a reason we have this
+       // grace period when switching in the GUI.
+-      AddDevice(EXIDeviceType::None, device_index);
+-      m_system.GetExpansionInterface().ChangeDevice(
+-          m_channel_id, device_index, EXIDeviceType::MemoryCardFolder, CoreTiming::FromThread::CPU);
++      // DoState restores hardware before CPU downcount. Defer notifications and events until
++      // the complete state has loaded, while execution is still paused.
++      m_system.GetExpansionInterface().QueueMemoryCardReload(m_channel_id, device_index);
+     }
+   }
+ }
+diff --git a/Source/Core/Core/HW/GCPad.cpp b/Source/Core/Core/HW/GCPad.cpp
+index 188882c58aff05400801110c182966c9bf090921..cb714cdcfc4969ddc20b4c4ffc694164b51d60d1 100644
+--- a/Source/Core/Core/HW/GCPad.cpp
++++ b/Source/Core/Core/HW/GCPad.cpp
+@@ -4,6 +4,7 @@
+ #include "Core/HW/GCPad.h"
+ 
+ #include "Common/Common.h"
++#include "Core/EmuCap.h"
+ #include "Core/HW/GCPadEmu.h"
+ #include "InputCommon/ControllerEmu/ControlGroup/ControlGroup.h"
+ #include "InputCommon/GCPadStatus.h"
+@@ -53,9 +54,17 @@ bool IsInitialized()
+   return !s_config.ControllersNeedToBeCreated();
+ }
+ 
++bool HasUnmappedConnectedPadZero()
++{
++  return IsInitialized() && static_cast<GCPad*>(s_config.GetController(0))->HasUnmappedConnection();
++}
++
+ GCPadStatus GetStatus(int pad_num)
+ {
+-  return static_cast<GCPad*>(s_config.GetController(pad_num))->GetInput();
++  GCPadStatus status = static_cast<GCPad*>(s_config.GetController(pad_num))->GetInput();
++  // Apply the emucap set_input override when one owns this controller.
++  EmuCap::ApplyInputOverride(pad_num, &status);
++  return status;
+ }
+ 
+ ControllerEmu::ControlGroup* GetGroup(int pad_num, PadGroup group)
+diff --git a/Source/Core/Core/HW/GCPad.h b/Source/Core/Core/HW/GCPad.h
+index 0ed5ff5d54497d9dd1cfbec5e8d2aeb1dc011b8b..51435fccc7e155e0ad631f6a37ce344ac1723c3f 100644
+--- a/Source/Core/Core/HW/GCPad.h
++++ b/Source/Core/Core/HW/GCPad.h
+@@ -22,6 +22,7 @@ void Initialize();
+ void LoadConfig();
+ void GenerateDynamicInputTextures();
+ bool IsInitialized();
++bool HasUnmappedConnectedPadZero();
+ 
+ InputConfig* GetConfig();
+ 
+diff --git a/Source/Core/Core/HW/GCPadEmu.cpp b/Source/Core/Core/HW/GCPadEmu.cpp
+index dff79653c37ad2b012a5874c66c97bd3c3568482..bb32173611a8091c950273b41a91f09380059145 100644
+--- a/Source/Core/Core/HW/GCPadEmu.cpp
++++ b/Source/Core/Core/HW/GCPadEmu.cpp
+@@ -134,6 +134,24 @@ ControllerEmu::ControlGroup* GCPad::GetGroup(PadGroup group)
+   }
+ }
+ 
++bool GCPad::HasUnmappedConnection() const
++{
++  const auto lock = GetStateLock();
++  if (!m_always_connected_setting.IsSimpleValue() || !m_always_connected_setting.GetCachedValue() ||
++      m_input_override_function || !GetDefaultDevice().ToString().empty())
++    return false;
++  for (const auto& group : groups)
++  {
++    for (const auto& setting : group->numeric_settings)
++      if (!setting->IsSimpleValue())
++        return false;
++    for (const auto& control : group->controls)
++      if (!control->control_ref->GetExpression().empty())
++        return false;
++  }
++  return true;
++}
++
+ GCPadStatus GCPad::GetInput() const
+ {
+   using ControllerEmu::MapFloat;
+diff --git a/Source/Core/Core/HW/GCPadEmu.h b/Source/Core/Core/HW/GCPadEmu.h
+index 906f7750f3a9565c46f271491ef347bae74b4102..797ca19896a9d668397f68ec32f982ed9d3bc139 100644
+--- a/Source/Core/Core/HW/GCPadEmu.h
++++ b/Source/Core/Core/HW/GCPadEmu.h
+@@ -38,6 +38,7 @@ class GCPad : public ControllerEmu::EmulatedController
+ public:
+   explicit GCPad(unsigned int index);
+   GCPadStatus GetInput() const;
++  bool HasUnmappedConnection() const;
+   void SetOutput(const ControlState strength);
+ 
+   bool GetMicButton() const;
+diff --git a/Source/Core/Core/HW/ProcessorInterface.cpp b/Source/Core/Core/HW/ProcessorInterface.cpp
+index 10cca6c1c5a463cd1c1763a2c307db5631f7e91e..3514969412eb868aa0917d31bab333c480a2882d 100644
+--- a/Source/Core/Core/HW/ProcessorInterface.cpp
++++ b/Source/Core/Core/HW/ProcessorInterface.cpp
+@@ -3,6 +3,7 @@
+ 
+ #include "Core/HW/ProcessorInterface.h"
+ 
++#include <limits>
+ #include <memory>
+ 
+ #include "Common/Assert.h"
+@@ -11,6 +12,7 @@
+ #include "Common/Logging/Log.h"
+ #include "Core/Core.h"
+ #include "Core/CoreTiming.h"
++#include "Core/EmuCap.h"
+ #include "Core/HW/DVD/DVDInterface.h"
+ #include "Core/HW/MMIO.h"
+ #include "Core/HW/SystemTimers.h"
+@@ -66,6 +68,8 @@ void ProcessorInterfaceManager::Init()
+   auto& core_timing = m_system.GetCoreTiming();
+   m_event_type_toggle_reset_button =
+       core_timing.RegisterEvent("ToggleResetButton", ToggleResetButtonCallback);
++  m_event_type_emucap_toggle_reset_button =
++      core_timing.RegisterEvent("EmucapToggleResetButton", EmucapToggleResetButtonCallback);
+   m_event_type_ios_notify_reset_button =
+       core_timing.RegisterEvent("IOSNotifyResetButton", IOSNotifyResetButtonCallback);
+   m_event_type_ios_notify_power_button =
+@@ -264,6 +268,20 @@ void ProcessorInterfaceManager::ToggleResetButtonCallback(Core::System& system,
+   system.GetProcessorInterface().SetResetButton(!!userdata);
+ }
+ 
++void ProcessorInterfaceManager::EmucapToggleResetButtonCallback(Core::System& system, u64 userdata,
++                                                                s64 cyclesLate)
++{
++  const bool pressed = (userdata & 1) != 0;
++  const u64 token = userdata >> 1;
++  if (!EmuCap::IsResetTapActive(token))
++    return;
++  system.GetProcessorInterface().SetResetButton(pressed);
++  if (pressed)
++    IOSNotifyResetButtonCallback(system, 0, cyclesLate);
++  if (!pressed)
++    EmuCap::NotifyResetTapComplete(system, token);
++}
++
+ void ProcessorInterfaceManager::IOSNotifyResetButtonCallback(Core::System& system, u64 userdata,
+                                                              s64 cyclesLate)
+ {
+@@ -301,6 +319,27 @@ void ProcessorInterfaceManager::ResetButton_Tap()
+                             m_event_type_toggle_reset_button, false, CoreTiming::FromThread::ANY);
+ }
+ 
++void ProcessorInterfaceManager::EmucapResetButtonTap(u64 token)
++{
++  ASSERT(token != 0 && token <= (std::numeric_limits<u64>::max() >> 1));
++  auto& core_timing = m_system.GetCoreTiming();
++  // Discard events restored from an earlier runtime before this token can become observable.
++  core_timing.RemoveAllEvents(m_event_type_emucap_toggle_reset_button);
++  core_timing.ScheduleEvent(0, m_event_type_emucap_toggle_reset_button, (token << 1) | 1,
++                            CoreTiming::FromThread::ANY);
++  core_timing.ScheduleEvent(m_system.GetSystemTimers().GetTicksPerSecond() / 2,
++                            m_event_type_emucap_toggle_reset_button, token << 1,
++                            CoreTiming::FromThread::ANY);
++}
++
++void ProcessorInterfaceManager::CancelEmucapResetButtonTap()
++{
++  ASSERT(Core::IsCPUThread());
++  auto& core_timing = m_system.GetCoreTiming();
++  core_timing.RemoveAllEvents(m_event_type_emucap_toggle_reset_button);
++  SetResetButton(false);
++}
++
+ void ProcessorInterfaceManager::PowerButton_Tap()
+ {
+   if (!Core::IsRunning(m_system))
+diff --git a/Source/Core/Core/HW/ProcessorInterface.h b/Source/Core/Core/HW/ProcessorInterface.h
+index 493414760919dd8e56dad4e3439602fd16b7b80e..988ba40b129dfacaea5c506b11622c666b297c8e 100644
+--- a/Source/Core/Core/HW/ProcessorInterface.h
++++ b/Source/Core/Core/HW/ProcessorInterface.h
+@@ -101,6 +101,11 @@ public:
+   // Thread-safe func which sets and clears reset button state automagically
+   void ResetButton_Tap();
+   void PowerButton_Tap();
++  // Adapter-owned reset tap with an exact release callback. Native UI/movie taps keep using the
++  // ordinary event type and cannot complete or be canceled by an emucap request.
++  void EmucapResetButtonTap(u64 token);
++  // CPU-thread only: cancel the adapter-owned release event and force the button unpressed.
++  void CancelEmucapResetButtonTap();
+ 
+   u32 m_interrupt_cause = 0;
+   u32 m_interrupt_mask = 0;
+@@ -123,10 +128,12 @@ private:
+ 
+   // ID and callback for scheduling reset button presses/releases
+   static void ToggleResetButtonCallback(Core::System& system, u64 userdata, s64 cyclesLate);
++  static void EmucapToggleResetButtonCallback(Core::System& system, u64 userdata, s64 cyclesLate);
+   static void IOSNotifyResetButtonCallback(Core::System& system, u64 userdata, s64 cyclesLate);
+   static void IOSNotifyPowerButtonCallback(Core::System& system, u64 userdata, s64 cyclesLate);
+ 
+   CoreTiming::EventType* m_event_type_toggle_reset_button = nullptr;
++  CoreTiming::EventType* m_event_type_emucap_toggle_reset_button = nullptr;
+   CoreTiming::EventType* m_event_type_ios_notify_reset_button = nullptr;
+   CoreTiming::EventType* m_event_type_ios_notify_power_button = nullptr;
+ 
+diff --git a/Source/Core/Core/HW/SI/SI.cpp b/Source/Core/Core/HW/SI/SI.cpp
+index 429897c0dbc55d4e0b67233053d6b2d7e83fc5f5..8b3a388d6009cb0e0cf45ce1d3ca646434ba1292 100644
+--- a/Source/Core/Core/HW/SI/SI.cpp
++++ b/Source/Core/Core/HW/SI/SI.cpp
+@@ -21,6 +21,7 @@
+ #include "Core/Config/MainSettings.h"
+ #include "Core/ConfigManager.h"
+ #include "Core/CoreTiming.h"
++#include "Core/EmuCap.h"
+ #include "Core/HW/MMIO.h"
+ #include "Core/HW/ProcessorInterface.h"
+ #include "Core/HW/SI/SI_DeviceGBA.h"
+@@ -155,8 +156,22 @@ void SerialInterfaceManager::RunSIBuffer(u64 user_data, s64 cycles_late)
+ #endif
+ 
+     auto* const device = m_channel[m_com_csr.CHANNEL].device.get();
++    const bool direct_pad = m_com_csr.CHANNEL == 0 &&
++        device->GetDeviceType() == SIDEVICE_GC_CONTROLLER &&
++        m_si_buffer[0] == static_cast<u8>(EBufferCommands::CMD_DIRECT);
+     const s32 actual_response_length = device->RunBuffer(m_si_buffer.data(), request_length);
+ 
++    if (direct_pad && actual_response_length == 8)
++    {
++      u32 hi = Common::swap32(m_si_buffer.data());
++      const u32 lo = Common::swap32(m_si_buffer.data() + 4);
++      if (EmuCap::ObserveGCPublication(m_system, true, &hi, lo))
++      {
++        hi = Common::swap32(hi);
++        std::memcpy(m_si_buffer.data(), &hi, sizeof(hi));
++      }
++    }
++
+     DEBUG_LOG_FMT(SERIALINTERFACE,
+                   "RunSIBuffer  chan: {}  request_length: {}  expected_response_length: {}  "
+                   "actual_response_length: {}",
+@@ -455,6 +470,7 @@ void SerialInterfaceManager::RegisterMMIO(MMIO::Mapping* mmio, u32 base)
+ void SerialInterfaceManager::RemoveDevice(int device_number)
+ {
+   m_channel.at(device_number).device.reset();
++  EmuCap::ObserveGCPort(device_number, device_number != 0);
+ }
+ 
+ void SerialInterfaceManager::AddDevice(std::unique_ptr<ISIDevice> device)
+@@ -465,7 +481,10 @@ void SerialInterfaceManager::AddDevice(std::unique_ptr<ISIDevice> device)
+   RemoveDevice(device_number);
+ 
+   // Set the new one
++  const bool qualified = device->GetDeviceType() ==
++      (device_number == 0 ? SIDEVICE_GC_CONTROLLER : SIDEVICE_NONE);
+   m_channel.at(device_number).device = std::move(device);
++  EmuCap::ObserveGCPort(device_number, qualified);
+ }
+ 
+ void SerialInterfaceManager::AddDevice(const SIDevices device, int device_number)
+@@ -530,7 +549,8 @@ void SerialInterfaceManager::UpdateDevices()
+   {
+     // ERRLATCH bit is maintained.
+     u32 errlatch = m_channel[i].in_hi.ERRLATCH.Value();
+-    switch (m_channel[i].device->GetData(m_channel[i].in_hi.hex, m_channel[i].in_lo.hex))
++    const auto response = m_channel[i].device->GetData(m_channel[i].in_hi.hex, m_channel[i].in_lo.hex);
++    switch (response)
+     {
+     case DataResponse::Success:
+       m_status_reg.hex |= GetRDSTBit(i);
+@@ -545,6 +565,9 @@ void SerialInterfaceManager::UpdateDevices()
+     }
+ 
+     m_channel[i].in_hi.ERRLATCH = errlatch;
++    if (i == 0 && response == DataResponse::Success &&
++        m_channel[i].device->GetDeviceType() == SIDEVICE_GC_CONTROLLER)
++      EmuCap::ObserveGCPublication(m_system, false, &m_channel[i].in_hi.hex, m_channel[i].in_lo.hex);
+   }
+ 
+   UpdateInterrupts();
+diff --git a/Source/Core/Core/HW/SI/SI_DeviceGCController.cpp b/Source/Core/Core/HW/SI/SI_DeviceGCController.cpp
+index 1f7a7b631b7d516048bf05400df7672c11e371b2..567781d0c7fa3b46f55ef97c5ec6e3556ab1b0a9 100644
+--- a/Source/Core/Core/HW/SI/SI_DeviceGCController.cpp
++++ b/Source/Core/Core/HW/SI/SI_DeviceGCController.cpp
+@@ -61,7 +61,8 @@ int CSIDevice_GCController::RunBuffer(u8* buffer, int request_length)
+   {
+     INFO_LOG_FMT(SERIALINTERFACE, "PAD - Direct (Request length: {})", request_length);
+     u32 high, low;
+-    GetData(high, low);
++    if (GetData(high, low) != DataResponse::Success)
++      return -1;
+     for (int i = 0; i < 4; i++)
+     {
+       buffer[i + 0] = (high >> (24 - (i * 8))) & 0xff;
+diff --git a/Source/Core/Core/HW/WiimoteEmu/WiimoteEmu.cpp b/Source/Core/Core/HW/WiimoteEmu/WiimoteEmu.cpp
+index bbbea66e37b2337822324cc92acf43b52d42dd60..97b747274d751070fa6ed74be7cd81d31c09fa78 100644
+--- a/Source/Core/Core/HW/WiimoteEmu/WiimoteEmu.cpp
++++ b/Source/Core/Core/HW/WiimoteEmu/WiimoteEmu.cpp
+@@ -21,6 +21,7 @@
+ 
+ #include "Core/Config/MainSettings.h"
+ #include "Core/Core.h"
++#include "Core/EmuCap.h"
+ #include "Core/HW/Wiimote.h"
+ 
+ #include "Core/HW/WiimoteCommon/DataReport.h"
+@@ -320,6 +321,24 @@ Wiimote::~Wiimote()
+   Config::RemoveConfigChangedCallback(m_config_changed_callback_id);
+ }
+ 
++bool Wiimote::HasUnmappedControls() const
++{
++  const auto lock = GetStateLock();
++  if (m_input_override_function || !GetDefaultDevice().ToString().empty() ||
++      m_attachments->GetSelectedAttachment() != 0)
++    return false;
++  for (const auto& group : groups)
++  {
++    for (const auto& setting : group->numeric_settings)
++      if (!setting->IsSimpleValue())
++        return false;
++    for (const auto& control : group->controls)
++      if (!control->control_ref->GetExpression().empty())
++        return false;
++  }
++  return true;
++}
++
+ std::string Wiimote::GetName() const
+ {
+   if (m_index == WIIMOTE_BALANCE_BOARD)
+@@ -495,6 +514,9 @@ void Wiimote::BuildDesiredWiimoteState(DesiredWiimoteState* target_state,
+                    IsSideways() ? dpad_sideways_bitmasks : dpad_bitmasks,
+                    m_input_override_function);
+ 
++  // Keep motion, IR, and extension ownership in Dolphin; emucap may replace core buttons only.
++  EmuCap::ApplyWiimoteInputOverride(static_cast<int>(m_index), target_state);
++
+   // Calculate accelerometer state.
+   // Calibration values are 8-bit but we want 10-bit precision, so << 2.
+   target_state->acceleration =
+diff --git a/Source/Core/Core/HW/WiimoteEmu/WiimoteEmu.h b/Source/Core/Core/HW/WiimoteEmu/WiimoteEmu.h
+index 1e07e2abca408bb9534594e79b6c503c9aab9d4c..c428eb5f4ccdd4bf0a0b691cfe8d16bcbdf60285 100644
+--- a/Source/Core/Core/HW/WiimoteEmu/WiimoteEmu.h
++++ b/Source/Core/Core/HW/WiimoteEmu/WiimoteEmu.h
+@@ -140,6 +140,7 @@ public:
+   ~Wiimote() override;
+ 
+   std::string GetName() const override;
++  bool HasUnmappedControls() const;
+ 
+   InputConfig* GetConfig() const override;
+ 
+diff --git a/Source/Core/Core/IOS/USB/Bluetooth/BTBase.h b/Source/Core/Core/IOS/USB/Bluetooth/BTBase.h
+index 7a93f4f7d4ddc8f465f93ecf026318e632988bdb..e58cea8565511c064479977337adccbb44b61d80 100644
+--- a/Source/Core/Core/IOS/USB/Bluetooth/BTBase.h
++++ b/Source/Core/Core/IOS/USB/Bluetooth/BTBase.h
+@@ -17,6 +17,13 @@ static void DoStateForMessage(EmulationKernel& ios, PointerWrap& p, std::unique_
+ {
+   u32 request_address = (message != nullptr) ? message->ios_request.address : 0;
+   p.Do(request_address);
++  if (!p.IsReadMode())
++    return;
++  if (request_address == 0)
++  {
++    message.reset();
++    return;
++  }
+   if (request_address != 0)
+   {
+     IOCtlVRequest request{ios.GetSystem(), request_address};
+diff --git a/Source/Core/Core/IOS/USB/Bluetooth/BTEmu.cpp b/Source/Core/Core/IOS/USB/Bluetooth/BTEmu.cpp
+index 000883ec3f6518a689f099afa7cf1d512b7b8658..44f5fad1f5c0c6caf9d6f40358a3cda56c883d56 100644
+--- a/Source/Core/Core/IOS/USB/Bluetooth/BTEmu.cpp
++++ b/Source/Core/Core/IOS/USB/Bluetooth/BTEmu.cpp
+@@ -4,6 +4,8 @@
+ #include "Core/IOS/USB/Bluetooth/BTEmu.h"
+ 
+ #include <algorithm>
++#include <bit>
++#include "Core/EmuCap.h"
+ #include <cstring>
+ #include <memory>
+ #include <string>
+@@ -224,7 +226,8 @@ void BluetoothEmuDevice::IncDataPacket(u16 connection_handle)
+ 
+ // Here we send ACL packets to CPU. They will consist of header + data.
+ // The header is for example 07 00 41 00 which means size 0x0007 and channel 0x0041.
+-void BluetoothEmuDevice::SendACLPacket(const bdaddr_t& source, const u8* data, u32 size)
++void BluetoothEmuDevice::SendACLPacket(const bdaddr_t& source, const u8* data, u32 size,
++                                       EmuCap::WiiACL::Tag tag)
+ {
+   const u16 connection_handle = GetConnectionHandle(source);
+ 
+@@ -246,6 +249,9 @@ void BluetoothEmuDevice::SendACLPacket(const bdaddr_t& source, const u8* data, u
+     // Write the packet to the buffer
+     memcpy(reinterpret_cast<u8*>(header) + sizeof(hci_acldata_hdr_t), data, header->length);
+ 
++    EmuCap::OnWiiIOSWrite(system, tag, false, connection_handle, m_acl_endpoint->endpoint,
++                          m_acl_endpoint->ios_request.address, m_acl_endpoint->data_address,
++                          m_acl_endpoint->length, {reinterpret_cast<u8*>(header + 1), size});
+     GetEmulationKernel().EnqueueIPCReply(m_acl_endpoint->ios_request,
+                                          sizeof(hci_acldata_hdr_t) + size);
+     m_acl_endpoint.reset();
+@@ -253,7 +259,7 @@ void BluetoothEmuDevice::SendACLPacket(const bdaddr_t& source, const u8* data, u
+   else
+   {
+     DEBUG_LOG_FMT(IOS_WIIMOTE, "ACL endpoint not currently valid, queuing...");
+-    m_acl_pool.Store(data, size, connection_handle);
++    m_acl_pool.Store(data, size, connection_handle, tag);
+   }
+ }
+ 
+@@ -399,10 +405,12 @@ void BluetoothEmuDevice::Update()
+   SendEventNumberOfCompletedPackets();
+ }
+ 
+-void BluetoothEmuDevice::ACLPool::Store(const u8* data, const u16 size, const u16 conn_handle)
++void BluetoothEmuDevice::ACLPool::Store(const u8* data, const u16 size, const u16 conn_handle,
++                                        EmuCap::WiiACL::Tag tag)
+ {
+   if (m_queue.size() >= 100)
+   {
++    EmuCap::OnWiiACLDrop(tag);
+     // Many simultaneous exchanges of ACL packets tend to cause the queue to fill up.
+     ERROR_LOG_FMT(IOS_WIIMOTE, "ACL queue size reached 100 - current packet will be dropped!");
+     return;
+@@ -416,6 +424,8 @@ void BluetoothEmuDevice::ACLPool::Store(const u8* data, const u16 size, const u1
+   std::copy_n(data, size, packet.data);
+   packet.size = size;
+   packet.conn_handle = conn_handle;
++  m_tags.push_back(tag);
++  EmuCap::OnWiiACLEnqueue(tag);
+ }
+ 
+ void BluetoothEmuDevice::ACLPool::WriteToEndpoint(const USB::V0BulkMessage& endpoint)
+@@ -440,11 +450,34 @@ void BluetoothEmuDevice::ACLPool::WriteToEndpoint(const USB::V0BulkMessage& endp
+   // Write the packet to the buffer
+   std::copy_n(data, size, (u8*)header + sizeof(hci_acldata_hdr_t));
+ 
++  EmuCap::OnWiiIOSWrite(system, m_tags.front(), true, conn_handle, endpoint.endpoint,
++                        endpoint.ios_request.address, endpoint.data_address, endpoint.length,
++                        {reinterpret_cast<u8*>(header + 1), size});
++  m_tags.pop_front();
+   m_queue.pop_front();
+ 
+   m_ios.EnqueueIPCReply(endpoint.ios_request, sizeof(hci_acldata_hdr_t) + size);
+ }
+ 
++void BluetoothEmuDevice::ACLPool::DoState(PointerWrap& p)
++{
++  // Dolphin v192 writes a u32 count followed by the native Packet objects.
++  constexpr bool wire_layout = std::endian::native == std::endian::little &&
++      sizeof(Packet) == 344 && offsetof(Packet, data) == 0 && sizeof(Packet::data) == 339 &&
++      offsetof(Packet, size) == 340 && offsetof(Packet, conn_handle) == 342;
++  auto* const base = EmuCap::WiiACL::StateBuffer::base;
++  const bool inspect = base && wire_layout && (p.IsReadMode() || p.IsWriteMode());
++  const size_t offset = inspect ? p.GetOffsetFromPreviousPosition(base) : 0;
++  p.Do(m_queue);
++  if (p.IsReadMode())
++    m_tags.assign(m_queue.size(), {EmuCap::WiiACL::Role::Unknown});
++  if (!inspect || !(p.IsReadMode() || p.IsWriteMode()) || m_queue.size() > 100 ||
++      p.GetOffsetFromPreviousPosition(base) != offset + 4 + sizeof(Packet) * m_queue.size())
++    return;
++  EmuCap::WiiACLState(offset, {base+offset, p.GetOffsetFromPreviousPosition(base)-offset},
++                      m_tags, p.IsReadMode());
++}
++
+ bool BluetoothEmuDevice::SendEventInquiryComplete(u8 num_responses)
+ {
+   SQueuedEvent event(sizeof(SHCIEventInquiryComplete), 0);
+diff --git a/Source/Core/Core/IOS/USB/Bluetooth/BTEmu.h b/Source/Core/Core/IOS/USB/Bluetooth/BTEmu.h
+index 70735d0da8ba013a0264b58c62576f4162009af3..d15cc3d7d7f8168970e6c298047b7befbb076c56 100644
+--- a/Source/Core/Core/IOS/USB/Bluetooth/BTEmu.h
++++ b/Source/Core/Core/IOS/USB/Bluetooth/BTEmu.h
+@@ -10,6 +10,7 @@
+ #include <vector>
+ 
+ #include "Common/CommonTypes.h"
++#include "Core/EmuCapWiiACL.h"
+ #include "Core/HW/Wiimote.h"
+ #include "Core/IOS/Device.h"
+ #include "Core/IOS/IOS.h"
+@@ -49,7 +50,8 @@ public:
+   void Update() override;
+ 
+   // Send ACL data back to Bluetooth stack
+-  void SendACLPacket(const bdaddr_t& source, const u8* data, u32 size);
++  void SendACLPacket(const bdaddr_t& source, const u8* data, u32 size,
++                     EmuCap::WiiACL::Tag tag = {});
+ 
+   // Returns true if controller is configured to see the connection request.
+   bool RemoteConnect(WiimoteDevice&);
+@@ -75,13 +77,14 @@ private:
+   {
+   public:
+     explicit ACLPool(EmulationKernel& ios) : m_ios(ios), m_queue() {}
+-    void Store(const u8* data, const u16 size, const u16 conn_handle);
++    void Store(const u8* data, const u16 size, const u16 conn_handle,
++               EmuCap::WiiACL::Tag tag);
+ 
+     void WriteToEndpoint(const USB::V0BulkMessage& endpoint);
+ 
+     bool IsEmpty() const { return m_queue.empty(); }
+     // For SaveStates
+-    void DoState(PointerWrap& p) { p.Do(m_queue); }
++    void DoState(PointerWrap& p);
+ 
+   private:
+     struct Packet
+@@ -93,6 +96,7 @@ private:
+ 
+     EmulationKernel& m_ios;
+     std::deque<Packet> m_queue;
++    std::deque<EmuCap::WiiACL::Tag> m_tags;
+   } m_acl_pool{GetEmulationKernel()};
+ 
+   u32 m_packet_count[MAX_BBMOTES] = {};
+diff --git a/Source/Core/Core/IOS/USB/Bluetooth/WiimoteDevice.cpp b/Source/Core/Core/IOS/USB/Bluetooth/WiimoteDevice.cpp
+index 069cd0dc9cccaf6653c4d03628925fdb1deb2cc2..e2a1f102d6a8047c7882b3661cd71132a950caaa 100644
+--- a/Source/Core/Core/IOS/USB/Bluetooth/WiimoteDevice.cpp
++++ b/Source/Core/Core/IOS/USB/Bluetooth/WiimoteDevice.cpp
+@@ -20,6 +20,9 @@
+ #include "Core/HW/WiimoteCommon/WiimoteConstants.h"
+ #include "Core/HW/WiimoteCommon/WiimoteHid.h"
+ #include "Core/HW/WiimoteEmu/DesiredWiimoteState.h"
++#include "Core/EmuCap.h"
++#include "Core/HW/WiimoteEmu/WiimoteEmu.h"
++#include "InputCommon/InputConfig.h"
+ #include "Core/Host.h"
+ #include "Core/IOS/USB/Bluetooth/BTEmu.h"
+ #include "Core/IOS/USB/Bluetooth/WiimoteHIDAttr.h"
+@@ -286,6 +289,10 @@ void WiimoteDevice::SetSource(WiimoteCommon::HIDWiimote* hid_source)
+   }
+ 
+   m_hid_source = hid_source;
++  if (GetNumber() == 0)
++    EmuCap::OnWiiSourceChanged(hid_source &&
++        hid_source == static_cast<WiimoteEmu::Wiimote*>(Wiimote::GetConfig()->GetController(0)) &&
++        hid_source == WiimoteCommon::GetHIDWiimoteSource(0));
+ 
+   if (m_hid_source)
+   {
+@@ -1000,6 +1007,12 @@ void WiimoteDevice::InterruptDataInputCallback(u8 hid_type, const u8* data, u32
+   // This should never be a problem as l2cap requires a minimum MTU of 48 bytes.
+   DEBUG_ASSERT(data_frame_size <= channel->remote_mtu);
+ 
+-  m_host->SendACLPacket(GetBD(), reinterpret_cast<const u8*>(&data_frame), data_frame_size);
++  EmuCap::WiiACL::Tag tag{};
++  if (GetNumber() == 0 && m_hid_source &&
++      m_hid_source == static_cast<WiimoteEmu::Wiimote*>(Wiimote::GetConfig()->GetController(0)) &&
++      m_hid_source == WiimoteCommon::GetHIDWiimoteSource(0) && hid_type == 0xa1 &&
++      size && EmuCap::WiiACL::ReportSize(data[0]) && size == EmuCap::WiiACL::ReportSize(data[0]) + 1)
++    tag = EmuCap::NewWiiReport(m_host->GetSystem(), channel->remote_cid, data[0]);
++  m_host->SendACLPacket(GetBD(), reinterpret_cast<const u8*>(&data_frame), data_frame_size, tag);
+ }
+ }  // namespace IOS::HLE
+diff --git a/Source/Core/Core/Movie.cpp b/Source/Core/Core/Movie.cpp
+index 6281a6ec706f1ee102fafceae8bb5e2d8b6a544a..3f9c9132f3bebef3058c958fe41264bd592fd0d6 100644
+--- a/Source/Core/Core/Movie.cpp
++++ b/Source/Core/Core/Movie.cpp
+@@ -305,7 +305,7 @@ u64 MovieManager::GetRecordingStartTime() const
+ 
+ u64 MovieManager::GetCurrentFrame() const
+ {
+-  return m_current_frame;
++  return m_current_frame.load(std::memory_order_relaxed);
+ }
+ 
+ u64 MovieManager::GetTotalFrames() const
+@@ -979,7 +979,7 @@ void MovieManager::LoadInput(const std::string& movie_path)
+     PanicAlertFmtT(
+         "Warning: You loaded a save whose movie ends before the current frame in the save "
+         "(byte {0} < {1}) (frame {2} < {3}). You should load another save before continuing.",
+-        totalSavedBytes + 256, m_current_byte + 256, m_temp_header.frameCount, m_current_frame);
++        totalSavedBytes + 256, m_current_byte + 256, m_temp_header.frameCount, GetCurrentFrame());
+     afterEnd = true;
+   }
+ 
+diff --git a/Source/Core/Core/Movie.h b/Source/Core/Core/Movie.h
+index 4183111f0b80c1cf201fcb23721fde123a06dc8e..348464ce34546ae8f6080c6cf6a8e43eb1f355dc 100644
+--- a/Source/Core/Core/Movie.h
++++ b/Source/Core/Core/Movie.h
+@@ -4,6 +4,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <atomic>
+ #include <mutex>
+ #include <optional>
+ #include <string>
+@@ -240,7 +241,9 @@ private:
+   DTMHeader m_temp_header{};
+   std::vector<u8> m_temp_input;
+   u64 m_current_byte = 0;
+-  u64 m_current_frame = 0;
++  // VI writes on the CPU thread; status and native GUI readers observe without pausing it.
++  // PointerWrap already serializes atomic values as their unchanged scalar representation.
++  std::atomic<u64> m_current_frame{0};
+   u64 m_total_frames = 0;  // VI
+   u64 m_current_lag_count = 0;
+   u64 m_total_lag_count = 0;
+diff --git a/Source/Core/Core/PowerPC/BreakPoints.cpp b/Source/Core/Core/PowerPC/BreakPoints.cpp
+index 1d55e29fd4d0efd2f632f20bbbb46c77ce0a7a37..881bf7e6d1a1c2ae62a48184e9a78fd0dd0cba0e 100644
+--- a/Source/Core/Core/PowerPC/BreakPoints.cpp
++++ b/Source/Core/Core/PowerPC/BreakPoints.cpp
+@@ -14,6 +14,7 @@
+ #include "Common/CommonTypes.h"
+ #include "Common/Logging/Log.h"
+ #include "Core/Core.h"
++#include "Core/EmuCap.h"
+ #include "Core/Debugger/DebugInterface.h"
+ #include "Core/PowerPC/Expression.h"
+ #include "Core/PowerPC/JitInterface.h"
+@@ -120,6 +121,15 @@ void BreakPoints::Add(TBreakPoint bp)
+   m_breakpoints.emplace_back(std::move(bp));
+ }
+ 
++bool BreakPoints::AddEmuCap(TBreakPoint bp)
++{
++  if (bp.emucap_breakpoint_id == 0 || GetRegularBreakpoint(bp.address) != nullptr)
++    return false;
++
++  Add(std::move(bp));
++  return true;
++}
++
+ void BreakPoints::Add(u32 address)
+ {
+   BreakPoints::Add(address, true, false, std::nullopt);
+@@ -205,6 +215,18 @@ bool BreakPoints::Remove(u32 address)
+   return true;
+ }
+ 
++bool BreakPoints::RemoveEmuCap(u64 id)
++{
++  const auto iter = std::ranges::find(m_breakpoints, id, &TBreakPoint::emucap_breakpoint_id);
++  if (iter == m_breakpoints.end())
++    return false;
++
++  const u32 address = iter->address;
++  m_breakpoints.erase(iter);
++  m_system.GetJitInterface().InvalidateICache(address, 4, true);
++  return true;
++}
++
+ void BreakPoints::Clear()
+ {
+   for (const TBreakPoint& bp : m_breakpoints)
+@@ -315,6 +337,44 @@ DelayedMemCheckUpdate MemChecks::Add(TMemCheck memory_check)
+   return DelayedMemCheckUpdate(this, true);
+ }
+ 
++bool MemChecks::AddEmuCap(TMemCheck memory_check, u32 ambiguity_margin)
++{
++  if (memory_check.emucap_breakpoint_id == 0)
++    return false;
++
++  {
++    const Core::CPUThreadGuard guard(m_system);
++    const u64 start = memory_check.start_address;
++    const u64 end = memory_check.end_address;
++    const bool conflicts = std::ranges::any_of(m_mem_checks, [&](const TMemCheck& existing) {
++      return static_cast<u64>(existing.start_address) <= end + ambiguity_margin &&
++             start <= static_cast<u64>(existing.end_address) + ambiguity_margin;
++    });
++    if (conflicts)
++      return false;
++    m_mem_checks.emplace_back(std::move(memory_check));
++  }
++  Update();
++  return true;
++}
++
++bool MemChecks::RemoveEmuCap(u64 id)
++{
++  bool removed = false;
++  {
++    const Core::CPUThreadGuard guard(m_system);
++    const auto iter = std::ranges::find(m_mem_checks, id, &TMemCheck::emucap_breakpoint_id);
++    if (iter != m_mem_checks.end())
++    {
++      m_mem_checks.erase(iter);
++      removed = true;
++    }
++  }
++  if (removed)
++    Update();
++  return removed;
++}
++
+ bool MemChecks::ToggleEnable(u32 address)
+ {
+   auto iter = std::ranges::find(m_mem_checks, address, &TMemCheck::start_address);
+@@ -437,7 +497,12 @@ bool TMemCheck::Action(Core::System& system, u64 value, u32 addr, bool write, si
+                      addr, ppc_symbol_db.GetDescription(addr));
+     }
+     if (break_on_hit)
++    {
++      if (emucap_breakpoint_id != 0)
++        EmuCap::NotifyMemoryBreakpointHit(system, value, addr, write, size, pc,
++                                          emucap_breakpoint_id);
+       return true;
++    }
+   }
+   return false;
+ }
+diff --git a/Source/Core/Core/PowerPC/BreakPoints.h b/Source/Core/Core/PowerPC/BreakPoints.h
+index da5e755dd3c01c1567cf14d4e2f928c1d1ad2896..0ff6bb15b5dba666a558ee7e58a5f818c5ab19f2 100644
+--- a/Source/Core/Core/PowerPC/BreakPoints.h
++++ b/Source/Core/Core/PowerPC/BreakPoints.h
+@@ -24,6 +24,7 @@ struct TBreakPoint
+   bool log_on_hit = false;
+   bool break_on_hit = false;
+   std::optional<Expression> condition;
++  u64 emucap_breakpoint_id = 0;
+ };
+ 
+ struct TMemCheck
+@@ -43,6 +44,7 @@ struct TMemCheck
+   u32 num_hits = 0;
+ 
+   std::optional<Expression> condition;
++  u64 emucap_breakpoint_id = 0;
+ 
+   // returns whether to break
+   bool Action(Core::System& system, u64 value, u32 addr, bool write, size_t size, u32 pc);
+@@ -77,6 +79,8 @@ public:
+   void Add(u32 address, bool break_on_hit, bool log_on_hit, std::optional<Expression> condition);
+   void Add(u32 address);
+   void Add(TBreakPoint bp);
++  bool AddEmuCap(TBreakPoint bp);
++  bool RemoveEmuCap(u64 id);
+   // Add temporary breakpoint (e.g., Step Over, Run to Here)
+   // It can be on the same address of a regular breakpoint (it will have priority in this case)
+   // It's cleared whenever the emulation is paused for any reason
+@@ -123,6 +127,8 @@ public:
+   void AddFromStrings(const TMemChecksStr& mc_strings);
+ 
+   DelayedMemCheckUpdate Add(TMemCheck memory_check);
++  bool AddEmuCap(TMemCheck memory_check, u32 ambiguity_margin);
++  bool RemoveEmuCap(u64 id);
+ 
+   bool ToggleEnable(u32 address);
+ 
+diff --git a/Source/Core/Core/PowerPC/Interpreter/Interpreter.cpp b/Source/Core/Core/PowerPC/Interpreter/Interpreter.cpp
+index 5ff6fa08cb295b0d92212009108d5cc7af6fea2c..af09db003c7faa4fd216e5ef91623c45cf58e9cb 100644
+--- a/Source/Core/Core/PowerPC/Interpreter/Interpreter.cpp
++++ b/Source/Core/Core/PowerPC/Interpreter/Interpreter.cpp
+@@ -15,6 +15,7 @@
+ #include "Core/Config/MainSettings.h"
+ #include "Core/Core.h"
+ #include "Core/CoreTiming.h"
++#include "Core/EmuCap.h"
+ #include "Core/Debugger/Debugger_SymbolMap.h"
+ #include "Core/HLE/HLE.h"
+ #include "Core/HW/CPU.h"
+@@ -39,6 +40,19 @@ bool IsPairedSingleInstruction(UGeckoInstruction inst)
+ {
+   return inst.OPCD == 4 || IsPairedSingleQuantizedNonIndexedInstruction(inst);
+ }
++
++// The plain interpreter enters nap between instructions. CoreTiming continues
++// to service VI, the decrementer and other devices. Exception entry clears POW.
++bool IdleIfNapping(Core::System& system, PowerPC::PowerPCState& state)
++{
++  if (!state.msr.POW || !state.msr.EE)
++    return false;
++  const auto hid = HID0(state);
++  if (!hid.NAP || hid.DOZE || hid.SLEEP)
++    return false;
++  system.GetCoreTiming().Idle();
++  return true;
++}
+ }  // namespace
+ 
+ // Checks if a given instruction would be illegal to execute if it's a paired single instruction.
+@@ -110,12 +124,14 @@ bool Interpreter::HandleFunctionHooking(u32 address)
+   if (!result)
+     return false;
+ 
++  if (EmuCap::g_dispatch_observer)
++    EmuCap::NotifyHLEHook(result.type != HLE::HookType::Start);
+   HLEFunction(*this, result.hook_index);
+ 
+   return result.type != HLE::HookType::Start;
+ }
+ 
+-int Interpreter::SingleStepInner()
++int Interpreter::SingleStepInner(int pending_cycles)
+ {
+   if (HandleFunctionHooking(m_ppc_state.pc))
+   {
+@@ -127,7 +143,10 @@ int Interpreter::SingleStepInner()
+   }
+ 
+   m_ppc_state.npc = m_ppc_state.pc + sizeof(UGeckoInstruction);
+-  m_prev_inst.hex = m_mmu.Read_Opcode(m_ppc_state.pc);
++  const auto fetch = m_mmu.Read_Opcode(m_ppc_state.pc);
++  m_prev_inst.hex = fetch.hex;
++  if (EmuCap::g_dispatch_observer)
++    EmuCap::ObserveInstructionFetch(m_system, fetch, pending_cycles);
+ 
+   const GekkoOPInfo* opinfo = PPCTables::GetOpInfo(m_prev_inst, m_ppc_state.pc);
+ 
+@@ -195,12 +214,16 @@ int Interpreter::SingleStepInner()
+ 
+ void Interpreter::SingleStep()
+ {
++  EmuCap::InvalidateInstructionStop();
+   auto& core_timing = m_system.GetCoreTiming();
+   auto& core_timing_globals = core_timing.GetGlobals();
+ 
+   // Declare start of new slice
+   core_timing.Advance();
+ 
++  if (IdleIfNapping(m_system, m_ppc_state))
++    return;
++
+   SingleStepInner();
+ 
+   // The interpreter ignores instruction timing information outside the 'fast runloop'.
+@@ -225,6 +248,7 @@ constexpr u32 s_show_steps = 300;
+ // FastRun - inspired by GCemu (to imitate the JIT so that they can be compared).
+ void Interpreter::Run()
+ {
++  EmuCap::InvalidateInstructionStop();
+   auto& core_timing = m_system.GetCoreTiming();
+   auto& cpu = m_system.GetCPU();
+   auto& power_pc = m_system.GetPowerPC();
+@@ -234,6 +258,10 @@ void Interpreter::Run()
+     // one so it must always be called at the start. At boot, we are in slice -1 and must
+     // advance into slice 0 to get a correct slice length before executing any cycles.
+     core_timing.Advance();
++    // A native VI callback can park the interpreter while Advance drains events.
++    // Leave the next opcode to the following recording interval.
++    if (EmuCap::RecordEveryVIField() && cpu.GetState() != CPU::State::Running)
++      return;
+ 
+     // we have to check exceptions at branches apparently (or maybe just rfi?)
+     if (Config::IsDebuggingEnabled())
+@@ -246,7 +274,7 @@ void Interpreter::Run()
+ 
+       // Debugging friendly version of inner loop. Tries to do the timing as similarly to the
+       // JIT as possible. Does not take into account that some instructions take multiple cycles.
+-      while (m_ppc_state.downcount > 0)
++      while (m_ppc_state.downcount > 0 && !IdleIfNapping(m_system, m_ppc_state))
+       {
+         m_end_block = false;
+         int cycles = 0;
+@@ -258,9 +286,13 @@ void Interpreter::Run()
+             s_pc_vec.erase(s_pc_vec.begin());
+ #endif
+ 
++          // A breakpoint can interrupt the block before the normal downcount update.
++          // Commit only previously executed instructions when stopping in this block.
++          m_ppc_state.downcount -= cycles;
+           if (power_pc.CheckAndHandleBreakPoints())
+             return;
+-          cycles += SingleStepInner();
++          m_ppc_state.downcount += cycles;
++          cycles += SingleStepInner(cycles);
+         }
+         m_ppc_state.downcount -= cycles;
+       }
+@@ -268,14 +300,14 @@ void Interpreter::Run()
+     else
+     {
+       // "fast" version of inner loop. well, it's not so fast.
+-      while (m_ppc_state.downcount > 0)
++      while (m_ppc_state.downcount > 0 && !IdleIfNapping(m_system, m_ppc_state))
+       {
+         m_end_block = false;
+ 
+         int cycles = 0;
+         while (!m_end_block)
+         {
+-          cycles += SingleStepInner();
++          cycles += SingleStepInner(cycles);
+         }
+         m_ppc_state.downcount -= cycles;
+       }
+diff --git a/Source/Core/Core/PowerPC/Interpreter/Interpreter.h b/Source/Core/Core/PowerPC/Interpreter/Interpreter.h
+index b3816e701bb842182c0bbc2f28914cc26228a4b1..ded7ba210ca96afc1f5e3ed4b932b3af4ac8fc9c 100644
+--- a/Source/Core/Core/PowerPC/Interpreter/Interpreter.h
++++ b/Source/Core/Core/PowerPC/Interpreter/Interpreter.h
+@@ -35,7 +35,7 @@ public:
+   void Init() override;
+   void Shutdown() override;
+   void SingleStep() override;
+-  int SingleStepInner();
++  int SingleStepInner(int pending_cycles = 0);
+ 
+   void Run() override;
+   void ClearCache() override;
+diff --git a/Source/Core/Core/PowerPC/MMU.cpp b/Source/Core/Core/PowerPC/MMU.cpp
+index 940e93c7ea2e020fc27647433cc8f89e538c9f1b..d58e02b3702f2b2ba9a54b2a1ff97b215b2eb854 100644
+--- a/Source/Core/Core/PowerPC/MMU.cpp
++++ b/Source/Core/Core/PowerPC/MMU.cpp
+@@ -519,15 +519,12 @@ void MMU::WriteToHardware(u32 em_address, const u32 data, const u32 size)
+    location through ReadFromHardware and WriteToHardware */
+ // ----------------
+ 
+-u32 MMU::Read_Opcode(u32 address)
++TryReadInstResult MMU::Read_Opcode(u32 address)
+ {
+   TryReadInstResult result = TryReadInstruction(address);
+   if (!result.valid)
+-  {
+     GenerateISIException(address);
+-    return 0;
+-  }
+-  return result.hex;
++  return result;
+ }
+ 
+ TryReadInstResult MMU::TryReadInstruction(u32 address)
+diff --git a/Source/Core/Core/PowerPC/MMU.h b/Source/Core/Core/PowerPC/MMU.h
+index 8c12ead73c5baffa1d7030159faf15562dcfd664..98f6de119a0ab9d3cf924261e9512c445b81dcbc 100644
+--- a/Source/Core/Core/PowerPC/MMU.h
++++ b/Source/Core/Core/PowerPC/MMU.h
+@@ -224,7 +224,7 @@ public:
+   // Routines for the CPU core to access memory.
+ 
+   // Used by interpreter to read instructions, uses iCache
+-  u32 Read_Opcode(u32 address);
++  TryReadInstResult Read_Opcode(u32 address);
+   TryReadInstResult TryReadInstruction(u32 address);
+ 
+   template <std::unsigned_integral T>
+diff --git a/Source/Core/Core/PowerPC/PPCAnalyst.cpp b/Source/Core/Core/PowerPC/PPCAnalyst.cpp
+index 386e349e3bdd26e942ffe09a7170036241c1c8cb..f1e82ead55e387b2d30a55a64424ded9236c3907 100644
+--- a/Source/Core/Core/PowerPC/PPCAnalyst.cpp
++++ b/Source/Core/Core/PowerPC/PPCAnalyst.cpp
+@@ -895,7 +895,9 @@ u32 PPCAnalyzer::Analyze(u32 address, CodeBlock* block, CodeBuffer* buffer,
+       {
+         code[i].branchTo = code[caller].address + 4;
+         if ((inst.BO & BO_DONT_DECREMENT_FLAG) && (inst.BO & BO_DONT_CHECK_CONDITION) &&
+-            numFollows < BRANCH_FOLLOWING_THRESHOLD)
++            numFollows < BRANCH_FOLLOWING_THRESHOLD &&
++            !(m_is_debugging_enabled &&
++              system.GetPowerPC().GetBreakPoints().IsAddressBreakPoint(code[i].address)))
+         {
+           // bclrx with unconditional branch = return
+           // Follow it if we can propagate the LR value of the last CALL instruction.
+diff --git a/Source/Core/Core/PowerPC/PowerPC.cpp b/Source/Core/Core/PowerPC/PowerPC.cpp
+index 564d74d1f61705fe9c7fd5b7a7090c149292d21f..3cc68e8e5f1867e76c68525e2b37de208b18e78c 100644
+--- a/Source/Core/Core/PowerPC/PowerPC.cpp
++++ b/Source/Core/Core/PowerPC/PowerPC.cpp
+@@ -18,6 +18,7 @@
+ #include "Core/CPUThreadConfigCallback.h"
+ #include "Core/Config/MainSettings.h"
+ #include "Core/Core.h"
++#include "Core/EmuCap.h"
+ #include "Core/CoreTiming.h"
+ #include "Core/HW/CPU.h"
+ #include "Core/HW/SystemTimers.h"
+@@ -110,6 +111,7 @@ void PowerPCManager::DoState(PointerWrap& p)
+   auto& mmu = m_system.GetMMU();
+   if (p.IsReadMode())
+   {
++    EmuCap::BeginProcessorClockEpoch();
+     mmu.DoState(p, old_sr != m_ppc_state.sr);
+ 
+     if (!m_ppc_state.m_enable_dcache)
+@@ -660,6 +662,9 @@ bool PowerPCManager::CheckAndHandleBreakPoints()
+ {
+   if (CheckBreakPoints())
+   {
++    const TBreakPoint* breakpoint = m_breakpoints.GetBreakpoint(m_ppc_state.pc);
++    if (breakpoint && breakpoint->emucap_breakpoint_id != 0)
++      EmuCap::NotifyBreakpointHit(m_system, m_ppc_state.pc, breakpoint->emucap_breakpoint_id);
+     m_system.GetCPU().Break();
+     if (GDBStub::IsActive())
+       GDBStub::TakeControl();
+diff --git a/Source/Core/Core/State.cpp b/Source/Core/Core/State.cpp
+index 2dcd2cae2b1591b5b00c357d17b0cd663846896f..721e9df6c5f7fdf26cfe5cf91087822076347a9f 100644
+--- a/Source/Core/Core/State.cpp
++++ b/Source/Core/Core/State.cpp
+@@ -2,8 +2,10 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include "Core/State.h"
++#include "Core/EmuCapWiiACL.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <filesystem>
+ #include <locale>
+ #include <map>
+@@ -40,6 +42,8 @@
+ #include "Core/Core.h"
+ #include "Core/CoreTiming.h"
+ #include "Core/GeckoCode.h"
++#include "Core/HW/EXI/EXI.h"
++#include "Core/HW/CPU.h"
+ #include "Core/HW/HW.h"
+ #include "Core/HW/Memmap.h"
+ #include "Core/HW/Wiimote.h"
+@@ -100,10 +104,13 @@ static Common::WorkQueueThreadSP<CompressAndDumpStateArgs> s_compress_and_dump_t
+ constexpr u32 STATE_VERSION = 192;  // Last changed in PR 14646
+ 
+ // Increase this if the StateExtendedHeader definition changes
+-constexpr u32 EXTENDED_HEADER_VERSION = 1;  // Last changed in PR 12217
++// Distinguish the presentation-preserving body from legacy extended-header version 1.
++constexpr u32 EXTENDED_HEADER_VERSION = 0x454d;
+ 
+ // Change this if we ever need to store more data in the extended header
+-constexpr u32 COMPRESSED_DATA_OFFSET = 0;
++constexpr std::array<u8, 16> PRESENTATION_SIGNATURE{
++    'E', 'M', 'U', 'C', 'A', 'P', 'P', 'S', 5, 0, 0, 0, 16, 0, 0, 0};
++constexpr u32 COMPRESSED_DATA_OFFSET = static_cast<u32>(PRESENTATION_SIGNATURE.size());
+ 
+ constexpr u32 COOKIE_BASE = 0xBAADBABE;
+ 
+@@ -135,7 +142,7 @@ static constexpr bool s_use_compression = true;
+ 
+ static bool ReadHeader(const std::string& filename, StateHeader& header);
+ 
+-static void DoState(Core::System& system, PointerWrap& p)
++static void DoState(Core::System& system, PointerWrap& p, bool presentation_history = true)
+ {
+   bool is_wii = system.IsWii() || system.IsMIOS();
+   const bool is_wii_currently = is_wii;
+@@ -175,7 +182,7 @@ static void DoState(Core::System& system, PointerWrap& p)
+ 
+   // Begin with video backend, so that it gets a chance to clear its caches and writeback modified
+   // things to RAM
+-  g_video_backend->DoState(p);
++  g_video_backend->DoState(p, presentation_history);
+   p.DoMarker("video_backend");
+ 
+   // CoreTiming needs to be restored before restoring Hardware because
+@@ -221,12 +228,21 @@ static bool CheckIfStateLoadIsAllowed(Core::System& system)
+   return true;
+ }
+ 
+-static bool LoadFromBuffer(Core::System& system, std::span<u8> buffer)
++static bool LoadFromBuffer(Core::System& system, std::span<u8> buffer,
++                           bool presentation_history = true)
+ {
+   u8* ptr = buffer.data();
+   PointerWrap p(&ptr, buffer.size(), PointerWrap::Mode::Read);
+-  DoState(system, p);
+-  return p.IsReadMode();
++  auto& exi = system.GetExpansionInterface();
++  exi.BeginStateLoad();
++  EmuCap::WiiACL::StateBuffer state_buffer(buffer.data());
++  DoState(system, p, presentation_history);
++  const bool loaded = p.IsReadMode() && !p.HasError() &&
++                      p.GetOffsetFromPreviousPosition(buffer.data()) == buffer.size();
++  exi.FinishStateLoad(loaded);
++  if (loaded)
++    g_video_backend->RestorePresentation(presentation_history);
++  return loaded;
+ }
+ 
+ // Returns the required size, or 0 on failure.
+@@ -237,7 +253,11 @@ static std::size_t SaveToBuffer(Core::System& system, Common::UniqueBuffer<u8>&
+   //  and then we have our measurement for a second attempt.
+   u8* ptr = buffer.data();
+   PointerWrap pointer_wrap(&ptr, buffer.size(), PointerWrap::Mode::Write);
++  EmuCap::WiiACL::StateBuffer state_buffer(buffer.data());
+   DoState(system, pointer_wrap);
++  if (pointer_wrap.HasError())
++    return 0;
++
+   const auto measured_size = pointer_wrap.GetOffsetFromPreviousPosition(buffer.data());
+ 
+   if (pointer_wrap.IsWriteMode())
+@@ -386,6 +406,7 @@ static void WriteHeadersToFile(size_t uncompressed_size, File::IOFile& f)
+   f.WriteString(header.version_string);
+ 
+   f.WriteArray(&extended_header.base_header, 1);
++  f.WriteBytes(PRESENTATION_SIGNATURE.data(), PRESENTATION_SIGNATURE.size());
+   // If StateExtendedHeader is amended to include more than the base, add WriteBytes() calls here.
+ }
+ 
+@@ -504,6 +525,30 @@ void SaveAs(Core::System& system, std::string filename)
+       });
+ }
+ 
++bool SaveAsSynchronous(Core::System& system, std::string filename)
++{
++  const auto buffer_size_estimate = std::size_t(s_last_state_size) * 110 / 100;
++  Common::UniqueBuffer<u8> buffer{buffer_size_estimate};
++  std::size_t actual_size = 0;
++  {
++    Core::CPUThreadGuard guard(system);
++    actual_size = SaveToBuffer(system, buffer);
++  }
++  if (actual_size == 0)
++    return false;
++
++  buffer.assign(buffer.extract().first, actual_size);
++  CompressAndDumpStateArgs dump_args{
++      .buffer = std::move(buffer),
++      .filename = filename,
++      .task_lock = GetStateSaveTaskLock(),
++  };
++  CompressAndDumpState(system, dump_args);
++
++  StateHeader header;
++  return ReadHeader(filename, header);
++}
++
+ static bool GetVersionFromLZO(StateHeader& header, File::IOFile& f)
+ {
+   // Just read the first block, since it will contain the full revision string
+@@ -740,7 +785,8 @@ static bool ValidateHeaders(const StateHeader& header)
+   return success;
+ }
+ 
+-static void LoadFileStateData(const std::string& filename, Common::UniqueBuffer<u8>& ret_data)
++static void LoadFileStateData(const std::string& filename, Common::UniqueBuffer<u8>& ret_data,
++                              bool& presentation_history)
+ {
+   File::IOFile f;
+   f.Open(filename, "rb");
+@@ -757,11 +803,22 @@ static void LoadFileStateData(const std::string& filename, Common::UniqueBuffer<
+   }
+   // If StateExtendedHeader is amended to include more than the base, add ReadBytes() calls here.
+ 
+-  if (extended_header.base_header.header_version != EXTENDED_HEADER_VERSION)
++  presentation_history = false;
++  const auto& base = extended_header.base_header;
++  if (base.header_version == EXTENDED_HEADER_VERSION)
++  {
++    std::array<u8, PRESENTATION_SIGNATURE.size()> signature{};
++    if (base.payload_offset != signature.size() ||
++        !f.ReadBytes(signature.data(), signature.size()) || signature != PRESENTATION_SIGNATURE)
++      return;
++    presentation_history = true;
++  }
++  else if (base.header_version != 1 || base.payload_offset != 0)
+   {
+-    PanicAlertFmt("State header corrupted");
+     return;
+   }
++  if (base.uncompressed_size == 0)
++    return;
+ 
+   Common::UniqueBuffer<u8> buffer;
+ 
+@@ -789,6 +846,8 @@ static void LoadFileStateData(const std::string& filename, Common::UniqueBuffer<
+     }
+ 
+     const auto size = static_cast<size_t>(file_size - header_len);
++    if (size != extended_header.base_header.uncompressed_size)
++      return;
+     buffer.reset(size);
+ 
+     if (!f.ReadBytes(buffer.data(), size))
+@@ -803,20 +862,33 @@ static void LoadFileStateData(const std::string& filename, Common::UniqueBuffer<
+     return;
+   }
+ 
++  if (f.Tell() != f.GetSize())
++    return;
+   // all good
+   ret_data.swap(buffer);
+ }
+ 
+-static void LoadAsFromCore(Core::System& system, std::string filename)
++static LoadResult UndoLoadFromCore(Core::System& system);
++
++static LoadResult LoadAsFromCore(Core::System& system, std::string filename)
+ {
+   // Ensure all data has reached the filesystem before trying to use it.
+   s_compress_and_dump_thread.WaitForCompletion();
+ 
+   // Save temp buffer for undo load state
+   auto& movie = system.GetMovie();
+-  if (!movie.IsJustStartingRecordingInputFromSaveState())
++  const bool captured_undo = !movie.IsJustStartingRecordingInputFromSaveState();
++  if (captured_undo)
+   {
+-    SaveToBuffer(system, s_undo_load_buffer);
++    Common::UniqueBuffer<u8> undo_buffer{std::size_t(s_last_state_size)};
++    const auto undo_size = SaveToBuffer(system, undo_buffer);
++    if (undo_size == 0)
++    {
++      Core::DisplayMessage("Unable to load: could not capture undo state", OSD::Duration::NORMAL);
++      return LoadResult::Rejected;
++    }
++    undo_buffer.assign(undo_buffer.extract().first, undo_size);
++    s_undo_load_buffer.swap(undo_buffer);
+     const std::string dtmpath = File::GetUserPath(D_STATESAVES_IDX) + "undo.dtm";
+     if (movie.IsMovieActive())
+       movie.SaveRecording(dtmpath);
+@@ -826,16 +898,18 @@ static void LoadAsFromCore(Core::System& system, std::string filename)
+ 
+   bool was_file_read = false;
+   bool loaded_successfully = false;
++  bool presentation_history = false;
++  LoadResult result = LoadResult::Rejected;
+ 
+   // brackets here are so buffer gets freed ASAP
+   {
+     Common::UniqueBuffer<u8> buffer;
+-    LoadFileStateData(filename, buffer);
++    LoadFileStateData(filename, buffer, presentation_history);
+ 
+     if (!buffer.empty())
+     {
+       was_file_read = true;
+-      loaded_successfully = LoadFromBuffer(system, buffer);
++      loaded_successfully = LoadFromBuffer(system, buffer, presentation_history);
+     }
+   }
+ 
+@@ -843,6 +917,7 @@ static void LoadAsFromCore(Core::System& system, std::string filename)
+   {
+     if (loaded_successfully)
+     {
++      result = presentation_history ? LoadResult::Loaded : LoadResult::LoadedLegacy;
+       const std::filesystem::path temp_filename(StringToPath(filename));
+       Core::DisplayMessage(
+           fmt::format("Loaded State from {}", PathToString(temp_filename.filename())), 2000);
+@@ -860,13 +935,23 @@ static void LoadAsFromCore(Core::System& system, std::string filename)
+     {
+       Core::DisplayMessage("The savestate could not be loaded", OSD::Duration::NORMAL);
+ 
+-      // since we could be in an inconsistent state now (and might crash or whatever), undo.
+-      UndoLoadState(system);
++      if (captured_undo && UndoLoadFromCore(system) == LoadResult::Loaded)
++      {
++        result = LoadResult::RolledBack;
++      }
++      else
++      {
++        // PowerDown is sticky until CPU initialization. Neither GUI resume nor
++        // a debugger step may execute a partially restored machine.
++        system.GetCPU().Stop();
++        result = LoadResult::Unrecoverable;
++      }
+     }
+   }
+ 
+-  if (s_on_after_load_callback)
++  if (result != LoadResult::Unrecoverable && s_on_after_load_callback)
+     s_on_after_load_callback();
++  return result;
+ }
+ 
+ void LoadAs(Core::System& system, std::string filename)
+@@ -879,6 +964,15 @@ void LoadAs(Core::System& system, std::string filename)
+   });
+ }
+ 
++LoadResult LoadAsSynchronous(Core::System& system, std::string filename)
++{
++  if (!CheckIfStateLoadIsAllowed(system))
++    return LoadResult::Rejected;
++
++  Core::CPUThreadGuard guard(system);
++  return LoadAsFromCore(system, std::move(filename));
++}
++
+ void SetOnAfterLoadCallback(AfterLoadCallbackFunc callback)
+ {
+   s_on_after_load_callback = std::move(callback);
+@@ -952,38 +1046,36 @@ void SaveFirstSaved(Core::System& system)
+   });
+ }
+ 
+-// Load the last state before loading the state
++// Called with CPU ownership; return the actual decoder outcome to the load owner.
++static LoadResult UndoLoadFromCore(Core::System& system)
++{
++  if (s_undo_load_buffer.empty())
++    return LoadResult::Rejected;
++
++  auto& movie = system.GetMovie();
++  const std::string dtmpath = File::GetUserPath(D_STATESAVES_IDX) + "undo.dtm";
++  if (movie.IsMovieActive() && !File::Exists(dtmpath))
++    return LoadResult::Rejected;
++
++  if (!LoadFromBuffer(system, s_undo_load_buffer))
++    return LoadResult::Unrecoverable;
++  if (movie.IsMovieActive())
++    movie.LoadInput(dtmpath);
++  return LoadResult::Loaded;
++}
++
++// Load the last state before loading the state.
+ void UndoLoadState(Core::System& system)
+ {
+   if (!CheckIfStateLoadIsAllowed(system))
+     return;
+ 
+   Core::RunOnCPUThread(system, [&system] {
+-    if (s_undo_load_buffer.empty())
+-    {
+-      PanicAlertFmtT("There is nothing to undo!");
+-      return;
+-    }
+-
+-    auto& movie = system.GetMovie();
+-    if (movie.IsMovieActive())
+-    {
+-      // Note: Only the CPU thread writes to "undo.dtm".
+-      const std::string dtmpath = File::GetUserPath(D_STATESAVES_IDX) + "undo.dtm";
+-      if (File::Exists(dtmpath))
+-      {
+-        LoadFromBuffer(system, s_undo_load_buffer);
+-        movie.LoadInput(dtmpath);
+-      }
+-      else
+-      {
+-        PanicAlertFmtT("No undo.dtm found, aborting undo load state to prevent movie desyncs");
+-      }
+-    }
+-    else
+-    {
+-      LoadFromBuffer(system, s_undo_load_buffer);
+-    }
++    const auto result = UndoLoadFromCore(system);
++    if (result == LoadResult::Unrecoverable)
++      system.GetCPU().Stop();
++    if (result != LoadResult::Loaded)
++      Core::DisplayMessage("Unable to restore undo state", OSD::Duration::NORMAL);
+   });
+ }
+ 
+diff --git a/Source/Core/Core/State.h b/Source/Core/Core/State.h
+index cd35ea1af0b0a1966a56ede5c54de27df6c59e2b..11e6b67e8e9d0acac5fafd8bc50e25dc7d7e92d4 100644
+--- a/Source/Core/Core/State.h
++++ b/Source/Core/Core/State.h
+@@ -98,6 +98,19 @@ void Load(Core::System& system, u32 slot);
+ void SaveAs(Core::System& system, std::string filename);
+ void LoadAs(Core::System& system, std::string filename);
+ 
++// Synchronous variants for control surfaces that must not acknowledge completion while CPU-thread
++// capture/restore or background compression is still pending.
++bool SaveAsSynchronous(Core::System& system, std::string filename);
++enum class LoadResult
++{
++  Loaded,
++  Rejected,
++  RolledBack,
++  Unrecoverable,
++  LoadedLegacy,
++};
++LoadResult LoadAsSynchronous(Core::System& system, std::string filename);
++
+ void LoadLastSaved(Core::System& system, int i = 1);
+ void SaveFirstSaved(Core::System& system);
+ void UndoSaveState(Core::System& system);
+diff --git a/Source/Core/DolphinNoGUI/MainNoGUI.cpp b/Source/Core/DolphinNoGUI/MainNoGUI.cpp
+index 3bf40ea0d42be1b3258d14efb20fe7d3614e5b52..ce6f96755a30084c87ee73aa6b7f8cc9176b268f 100644
+--- a/Source/Core/DolphinNoGUI/MainNoGUI.cpp
++++ b/Source/Core/DolphinNoGUI/MainNoGUI.cpp
+@@ -67,6 +67,8 @@ void Host_Message(const HostMessageID id)
+ {
+   if (id == HostMessageID::WMUserStop)
+     s_platform->Stop();
++  else if (id == HostMessageID::WMUserJobDispatch)
++    s_platform->WakeHostJobs();
+ }
+ 
+ void Host_UpdateTitle(const std::string& title)
+diff --git a/Source/Core/DolphinNoGUI/Platform.cpp b/Source/Core/DolphinNoGUI/Platform.cpp
+index fabb8bb924b594c75a9501c1ef7495a76b30e779..2e3c11ada3508be4b2c760e8f4729ba4bc9447fc 100644
+--- a/Source/Core/DolphinNoGUI/Platform.cpp
++++ b/Source/Core/DolphinNoGUI/Platform.cpp
+@@ -3,11 +3,21 @@
+ 
+ #include "DolphinNoGUI/Platform.h"
+ 
++#include <cstdlib>
++
+ #include "Core/HW/ProcessorInterface.h"
+ #include "Core/IOS/IOS.h"
+ #include "Core/IOS/STM/STM.h"
+ #include "Core/System.h"
+ 
++Platform::Platform()
++    : m_emucap_managed([] {
++        const char* port = std::getenv("EMUCAP_PORT");
++        return port && *port;
++      }())
++{
++}
++
+ Platform::~Platform() = default;
+ 
+ bool Platform::Init()
+@@ -23,6 +33,12 @@ void Platform::UpdateRunningFlag()
+ {
+   if (m_shutdown_requested.TestAndClear())
+   {
++    // A controlled process termination must not wait for a paced guest to handle IOS power.
++    if (m_emucap_managed)
++    {
++      m_running.Clear();
++      return;
++    }
+     const auto& system = Core::System::GetInstance();
+     const auto ios = system.GetIOS();
+     const auto stm = ios ? ios->GetDeviceByName("/dev/stm/eventhook") : nullptr;
+diff --git a/Source/Core/DolphinNoGUI/Platform.h b/Source/Core/DolphinNoGUI/Platform.h
+index f4dc8a94745ae9863d7ff1fa86bba50967090b61..f3f550f330fc787391e4433cb084752c1fdb3cc7 100644
+--- a/Source/Core/DolphinNoGUI/Platform.h
++++ b/Source/Core/DolphinNoGUI/Platform.h
+@@ -12,6 +12,7 @@
+ class Platform
+ {
+ public:
++  Platform();
+   virtual ~Platform();
+ 
+   bool IsRunning() const { return m_running.IsSet(); }
+@@ -21,6 +22,7 @@ public:
+   virtual bool Init();
+   virtual void SetTitle(const std::string& title);
+   virtual void MainLoop() = 0;
++  virtual void WakeHostJobs() {}
+ 
+   virtual WindowSystemInfo GetWindowSystemInfo() const = 0;
+ 
+@@ -47,6 +49,10 @@ public:
+   static std::unique_ptr<Platform> CreateMacOSPlatform();
+ #endif
+ 
++private:
++  // Launch mode survives startup, disconnection and control retirement.
++  const bool m_emucap_managed;
++
+ protected:
+   void UpdateRunningFlag();
+ 
+diff --git a/Source/Core/DolphinNoGUI/PlatformHeadless.cpp b/Source/Core/DolphinNoGUI/PlatformHeadless.cpp
+index 9bf33830325dd296bad5f491ef57e0941d23de39..bd242d1ef6f9cbc3660f65c743c90ed8c16ca925 100644
+--- a/Source/Core/DolphinNoGUI/PlatformHeadless.cpp
++++ b/Source/Core/DolphinNoGUI/PlatformHeadless.cpp
+@@ -2,8 +2,9 @@
+ // SPDX-License-Identifier: GPL-2.0-or-later
+ 
+ #include <cstdio>
+-#include <thread>
++#include <chrono>
+ 
++#include "Common/Event.h"
+ #include "Core/Core.h"
+ #include "Core/System.h"
+ #include "DolphinNoGUI/Platform.h"
+@@ -15,8 +16,12 @@ class PlatformHeadless final : public Platform
+ public:
+   void SetTitle(const std::string& title) override;
+   void MainLoop() override;
++  void WakeHostJobs() override { m_host_jobs.Set(); }
+ 
+   WindowSystemInfo GetWindowSystemInfo() const override;
++
++private:
++  Common::Event m_host_jobs;
+ };
+ 
+ void PlatformHeadless::SetTitle(const std::string& title)
+@@ -30,7 +35,8 @@ void PlatformHeadless::MainLoop()
+   {
+     UpdateRunningFlag();
+     Core::HostDispatchJobs(Core::System::GetInstance());
+-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
++    // Preserve shutdown polling while dispatching queued work without a per-job sleep.
++    m_host_jobs.WaitFor(std::chrono::milliseconds(100));
+   }
+ }
+ 
+diff --git a/Source/Core/DolphinQt/Config/SDLHints/SDLHintsWindow.cpp b/Source/Core/DolphinQt/Config/SDLHints/SDLHintsWindow.cpp
+index baa3a13be81403b4d03b7137c04d061207dd260d..925d08cb7796ae055e42348dd5f795c766a971c1 100644
+--- a/Source/Core/DolphinQt/Config/SDLHints/SDLHintsWindow.cpp
++++ b/Source/Core/DolphinQt/Config/SDLHints/SDLHintsWindow.cpp
+@@ -186,7 +186,7 @@ void SDLHintsWindow::SaveTable()
+   Config::Section section = layer->GetSection(Config::System::Main, "SDL_Hints");
+ 
+   for (auto& row_data : section)
+-    row_data.second.reset();
++    layer->DeleteKey(row_data.first);
+ 
+   // Add each item still in the table to the config file
+   for (int row = 0; row < m_hints_table->rowCount(); ++row)
+diff --git a/Source/Core/DolphinQt/HotkeyScheduler.cpp b/Source/Core/DolphinQt/HotkeyScheduler.cpp
+index 478454ed5abd3e55def08af2ce9617ddaed6d974..b6d6283d44ec4b0ab343d906001478f4587eb2f2 100644
+--- a/Source/Core/DolphinQt/HotkeyScheduler.cpp
++++ b/Source/Core/DolphinQt/HotkeyScheduler.cpp
+@@ -519,20 +519,26 @@ void HotkeyScheduler::Run()
+ 
+       if (IsHotkey(HK_DECREASE_EMULATION_SPEED))
+       {
+-        auto speed = Config::Get(Config::MAIN_EMULATION_SPEED) - 0.1;
+-        if (speed > 0)
+         {
+-          speed = (speed >= 0.95 && speed <= 1.05) ? 1.0 : speed;
+-          Config::SetCurrent(Config::MAIN_EMULATION_SPEED, speed);
++          Config::SettingsTransaction transaction;
++          auto speed = Config::Get(Config::MAIN_EMULATION_SPEED) - 0.1;
++          if (speed > 0)
++          {
++            speed = (speed >= 0.95 && speed <= 1.05) ? 1.0 : speed;
++            Config::SetCurrent(Config::MAIN_EMULATION_SPEED, speed);
++          }
+         }
+         ShowEmulationSpeed();
+       }
+ 
+       if (IsHotkey(HK_INCREASE_EMULATION_SPEED))
+       {
+-        auto speed = Config::Get(Config::MAIN_EMULATION_SPEED) + 0.1;
+-        speed = (speed >= 0.95 && speed <= 1.05) ? 1.0 : speed;
+-        Config::SetCurrent(Config::MAIN_EMULATION_SPEED, speed);
++        {
++          Config::SettingsTransaction transaction;
++          auto speed = Config::Get(Config::MAIN_EMULATION_SPEED) + 0.1;
++          speed = (speed >= 0.95 && speed <= 1.05) ? 1.0 : speed;
++          Config::SetCurrent(Config::MAIN_EMULATION_SPEED, speed);
++        }
+         ShowEmulationSpeed();
+       }
+ 
+diff --git a/Source/Core/DolphinQt/Settings.cpp b/Source/Core/DolphinQt/Settings.cpp
+index 618a2b5ced8299b51ce508ba84ddccc965e743e2..9be605534e1673ce4ad9e8d5ab84277e4e70a5c7 100644
+--- a/Source/Core/DolphinQt/Settings.cpp
++++ b/Source/Core/DolphinQt/Settings.cpp
+@@ -875,14 +875,14 @@ void Settings::SetShowDemangledNames(bool enabled)
+ {
+   if (IsShowDemangledNames() == enabled)
+     return;
+-  QSettings().setValue(QStringLiteral("debugger/showdemanglednames"), enabled);
++  GetQSettings().setValue(QStringLiteral("debugger/showdemanglednames"), enabled);
+ 
+   emit ShowDemangledNamesChanged(enabled);
+ }
+ 
+ bool Settings::IsShowDemangledNames() const
+ {
+-  return QSettings().value(QStringLiteral("debugger/showdemanglednames")).toBool();
++  return GetQSettings().value(QStringLiteral("debugger/showdemanglednames")).toBool();
+ }
+ 
+ void Settings::SetAutoUpdateTrack(const QString& mode)
+diff --git a/Source/Core/VideoCommon/AbstractStagingTexture.cpp b/Source/Core/VideoCommon/AbstractStagingTexture.cpp
+index c436226499a71057508356fd840aa4f3e1c612d9..142b659632ae4751a5a4b743b207ddda6dd93e6d 100644
+--- a/Source/Core/VideoCommon/AbstractStagingTexture.cpp
++++ b/Source/Core/VideoCommon/AbstractStagingTexture.cpp
+@@ -31,12 +31,12 @@ void AbstractStagingTexture::CopyToTexture(AbstractTexture* dst, u32 dst_layer,
+   CopyToTexture(src_rect, dst, dst_rect, dst_layer, dst_level);
+ }
+ 
+-void AbstractStagingTexture::ReadTexels(const MathUtil::Rectangle<int>& rect, void* out_ptr,
++bool AbstractStagingTexture::ReadTexels(const MathUtil::Rectangle<int>& rect, void* out_ptr,
+                                         u32 out_stride)
+ {
+   ASSERT(m_type != StagingTextureType::Upload);
+   if (!PrepareForAccess())
+-    return;
++    return false;
+ 
+   ASSERT(rect.left >= 0 && static_cast<u32>(rect.right) <= m_config.width && rect.top >= 0 &&
+          static_cast<u32>(rect.bottom) <= m_config.height);
+@@ -51,7 +51,7 @@ void AbstractStagingTexture::ReadTexels(const MathUtil::Rectangle<int>& rect, vo
+       m_map_stride == out_stride)
+   {
+     std::memcpy(out_ptr, current_ptr, m_map_stride * rect.GetHeight());
+-    return;
++    return true;
+   }
+ 
+   size_t copy_size = std::min(static_cast<size_t>(rect.GetWidth() * m_texel_size), m_map_stride);
+@@ -63,6 +63,7 @@ void AbstractStagingTexture::ReadTexels(const MathUtil::Rectangle<int>& rect, vo
+     current_ptr += m_map_stride;
+     dst_ptr += out_stride;
+   }
++  return true;
+ }
+ 
+ void AbstractStagingTexture::ReadTexel(u32 x, u32 y, void* out_ptr)
+diff --git a/Source/Core/VideoCommon/AbstractStagingTexture.h b/Source/Core/VideoCommon/AbstractStagingTexture.h
+index 0baf65c670bedc93019bc67daabfc671623bbe1b..1f930082c6aac2ee8222291db9b54769456d3f59 100644
+--- a/Source/Core/VideoCommon/AbstractStagingTexture.h
++++ b/Source/Core/VideoCommon/AbstractStagingTexture.h
+@@ -70,7 +70,7 @@ public:
+   // Reads the specified rectangle from the staging texture to out_ptr, with the specified stride
+   // (length in bytes of each row). CopyFromTexture must be called first. The contents of any
+   // texels outside of the rectangle used for CopyFromTexture is undefined.
+-  void ReadTexels(const MathUtil::Rectangle<int>& rect, void* out_ptr, u32 out_stride);
++  bool ReadTexels(const MathUtil::Rectangle<int>& rect, void* out_ptr, u32 out_stride);
+   void ReadTexel(u32 x, u32 y, void* out_ptr);
+ 
+   // Copies the texels from in_ptr to the staging texture, which can be read by the GPU, with the
+diff --git a/Source/Core/VideoCommon/Fifo.cpp b/Source/Core/VideoCommon/Fifo.cpp
+index d396d318c9a8754294e7faf85e3a5b1ee691b161..a5d77c11c801ab81cf7c9db8ee4bbcd8c8285b8e 100644
+--- a/Source/Core/VideoCommon/Fifo.cpp
++++ b/Source/Core/VideoCommon/Fifo.cpp
+@@ -74,6 +74,21 @@ void FifoManager::DoState(PointerWrap& p)
+   p.Do(m_syncing_suspended);
+ }
+ 
++bool FifoManager::EmucapMemoryIdle(const char** rejected_by) const
++{
++  if (m_emu_running_state.IsSet())
++  {
++    if (rejected_by) *rejected_by = "fifo_running";
++    return false;
++  }
++  if (!m_gpu_mainloop.IsDone())
++  {
++    if (rejected_by) *rejected_by = "fifo_pending_work";
++    return false;
++  }
++  return true;
++}
++
+ void FifoManager::PauseAndLock()
+ {
+   SyncGPU(SyncGPUReason::Other);
+diff --git a/Source/Core/VideoCommon/Fifo.h b/Source/Core/VideoCommon/Fifo.h
+index 2afa110532edc7120dc10ce3d56713b56c3dd1a2..2382f02e193961375f4a1189d32809d049229ce8 100644
+--- a/Source/Core/VideoCommon/Fifo.h
++++ b/Source/Core/VideoCommon/Fifo.h
+@@ -53,6 +53,7 @@ public:
+   void Prepare();  // Must be called from the CPU thread.
+   void DoState(PointerWrap& f);
+   void PauseAndLock();
++  bool EmucapMemoryIdle(const char** rejected_by = nullptr) const;
+   void RestoreState(bool was_running);
+   void UpdateWantDeterminism(bool want);
+   bool UseDeterministicGPUThread() const { return m_use_deterministic_gpu_thread; }
+diff --git a/Source/Core/VideoCommon/FrameDumper.cpp b/Source/Core/VideoCommon/FrameDumper.cpp
+index 8bb98833f25471d54a7f109e4b3a4efc1b866ecb..b44f7599363304b39140cb433551bda6ad393f90 100644
+--- a/Source/Core/VideoCommon/FrameDumper.cpp
++++ b/Source/Core/VideoCommon/FrameDumper.cpp
+@@ -342,9 +342,37 @@ void FrameDumper::SaveScreenshot(std::string filename)
+ {
+   std::lock_guard<std::mutex> lk(m_screenshot_lock);
+   m_screenshot_name = std::move(filename);
++  m_screenshot_completed.Reset();
+   m_screenshot_request.Set();
+ }
+ 
++ScreenshotWaitResult FrameDumper::SaveScreenshotAndWait(std::string filename,
++                                                        std::chrono::milliseconds timeout)
++{
++  {
++    std::lock_guard<std::mutex> lk(m_screenshot_lock);
++    if (m_screenshot_request.IsSet())
++      return ScreenshotWaitResult::Busy;
++    m_screenshot_name = filename;
++    m_screenshot_completed.Reset();
++    m_screenshot_request.Set();
++  }
++
++  if (m_screenshot_completed.WaitFor(timeout))
++    return ScreenshotWaitResult::Completed;
++
++  // If the video thread has not claimed the request, cancel it before returning. If it already
++  // claimed the request, it owns the local filename and may finish encoding, but it cannot affect
++  // a later request.
++  if (m_screenshot_request.TestAndClear())
++  {
++    std::lock_guard<std::mutex> lk(m_screenshot_lock);
++    if (m_screenshot_name == filename)
++      m_screenshot_name.clear();
++  }
++  return ScreenshotWaitResult::TimedOut;
++}
++
+ bool FrameDumper::IsFrameDumping() const
+ {
+   if (m_screenshot_request.IsSet())
+diff --git a/Source/Core/VideoCommon/FrameDumper.h b/Source/Core/VideoCommon/FrameDumper.h
+index abf3bac38a582bebddcf2481043d4c5d505c19f1..447f5be29849f252212e070bc57b91fc526db941 100644
+--- a/Source/Core/VideoCommon/FrameDumper.h
++++ b/Source/Core/VideoCommon/FrameDumper.h
+@@ -3,6 +3,8 @@
+ 
+ #pragma once
+ 
++#include <chrono>
++
+ #include "Common/CommonTypes.h"
+ #include "Common/Event.h"
+ #include "Common/Flag.h"
+@@ -16,6 +18,13 @@ class AbstractStagingTexture;
+ class AbstractTexture;
+ class AbstractFramebuffer;
+ 
++enum class ScreenshotWaitResult
++{
++  Completed,
++  TimedOut,
++  Busy,
++};
++
+ class FrameDumper
+ {
+ public:
+@@ -31,6 +40,8 @@ public:
+                         const MathUtil::Rectangle<int>& target_rect, u64 ticks, int frame_number);
+ 
+   void SaveScreenshot(std::string filename);
++  ScreenshotWaitResult SaveScreenshotAndWait(std::string filename,
++                                             std::chrono::milliseconds timeout);
+ 
+   bool IsFrameDumping() const;
+   int GetRequiredResolutionLeastCommonMultiple() const;
+diff --git a/Source/Core/VideoCommon/FramebufferManager.cpp b/Source/Core/VideoCommon/FramebufferManager.cpp
+index 6277598d9292fa57dc6cddb14e8700b6169424cb..b7fb5ab30603186c5ec0dd2698922f17b56ac74a 100644
+--- a/Source/Core/VideoCommon/FramebufferManager.cpp
++++ b/Source/Core/VideoCommon/FramebufferManager.cpp
+@@ -691,6 +691,9 @@ bool FramebufferManager::CompileReadbackPipelines()
+ 
+ void FramebufferManager::DestroyReadbackPipelines()
+ {
++  m_sample_color_pipeline.reset();
++  m_sample_depth_pipeline.reset();
++  m_sample_restore_pipeline.reset();
+   m_efb_depth_resolve_pipeline.reset();
+   m_efb_depth_cache.copy_pipeline.reset();
+   m_efb_color_cache.copy_pipeline.reset();
+@@ -1097,20 +1100,40 @@ void FramebufferManager::DestroyPokePipelines()
+   m_poke_vertex_format.reset();
+ }
+ 
+-void FramebufferManager::DoState(PointerWrap& p)
++void FramebufferManager::DoState(PointerWrap& p, bool require_contents)
+ {
+   FlushEFBPokes();
+   p.Do(m_prev_efb_format);
+ 
+-  bool save_efb_state = Config::Get(Config::GFX_SAVE_TEXTURE_CACHE_TO_STATE);
++  u8 save_efb_state = (require_contents || Config::Get(Config::GFX_SAVE_TEXTURE_CACHE_TO_STATE)) ? 1 : 0;
+   p.Do(save_efb_state);
++  if (save_efb_state > 1 || (require_contents && save_efb_state == 0))
++  {
++    p.SetError();
++    return;
++  }
+   if (!save_efb_state)
+     return;
+ 
++  if (require_contents)
++  {
++    u32 samples = GetEFBSamples();
++    p.Do(samples);
++    if (p.HasError() || samples == 0 || samples != GetEFBSamples())
++    {
++      p.SetError();
++      return;
++    }
++    if (samples > 1)
++    {
++      DoSampleState(p, samples);
++      return;
++    }
++  }
+   if (p.IsWriteMode() || p.IsMeasureMode())
+     DoSaveState(p);
+   else
+-    DoLoadState(p);
++    DoLoadState(p, require_contents);
+ }
+ 
+ void FramebufferManager::DoSaveState(PointerWrap& p)
+@@ -1134,7 +1157,7 @@ void FramebufferManager::DoSaveState(PointerWrap& p)
+   g_texture_cache->SerializeTexture(depth_texture, depth_texture_config, p);
+ }
+ 
+-void FramebufferManager::DoLoadState(PointerWrap& p)
++void FramebufferManager::DoLoadState(PointerWrap& p, bool require_contents)
+ {
+   // Invalidate any peek cache tiles.
+   InvalidatePeekCache(true);
+@@ -1147,12 +1170,33 @@ void FramebufferManager::DoLoadState(PointerWrap& p)
+   if (!color_tex || !depth_tex ||
+       color_tex->texture->GetLayers() != m_efb_color_texture->GetLayers())
+   {
++    if (require_contents)
++    {
++      p.SetError();
++      return;
++    }
+     WARN_LOG_FMT(VIDEO, "Failed to deserialize EFB contents. Clearing instead.");
+     g_gfx->SetAndClearFramebuffer(m_efb_framebuffer.get(), {{0.0f, 0.0f, 0.0f, 0.0f}},
+                                   g_backend_info.bSupportsReversedDepthRange ? 1.0f : 0.0f);
+     return;
+   }
+ 
++  if (require_contents)
++  {
++    const TextureConfig color_config(GetEFBWidth(), GetEFBHeight(), 1,
++        m_efb_color_texture->GetLayers(), 1, GetEFBColorFormat(), 0,
++        AbstractTextureType::Texture_2DArray);
++    const TextureConfig depth_config(GetEFBWidth(), GetEFBHeight(), 1,
++        m_efb_depth_texture->GetLayers(), 1, GetEFBDepthCopyFormat(), 0,
++        AbstractTextureType::Texture_2DArray);
++    if (p.HasError() || color_tex->texture->GetConfig() != color_config ||
++        depth_tex->texture->GetConfig() != depth_config)
++    {
++      p.SetError();
++      return;
++    }
++  }
++
+   // Size differences are okay here, since the linear filtering will downscale/upscale it.
+   // Depth buffer is always point sampled, since we don't want to interpolate depth values.
+   const bool rescale = color_tex->texture->GetWidth() != m_efb_color_texture->GetWidth() ||
+@@ -1171,3 +1215,144 @@ void FramebufferManager::DoLoadState(PointerWrap& p)
+   g_gfx->Draw(0, 3);
+   g_gfx->EndUtilityDrawing();
+ }
++
++bool FramebufferManager::CompileSampleStatePipelines()
++{
++  if (m_sample_color_pipeline && m_sample_depth_pipeline && m_sample_restore_pipeline)
++    return true;
++  AbstractPipelineConfig config = {};
++  config.vertex_shader = g_shader_cache->GetScreenQuadVertexShader();
++  config.geometry_shader = IsEFBStereo() ? g_shader_cache->GetTexcoordGeometryShader() : nullptr;
++  config.rasterization_state = RenderState::GetNoCullRasterizationState(PrimitiveType::Triangles);
++  config.depth_state = RenderState::GetNoDepthTestingDepthState();
++  config.blending_state = RenderState::GetNoBlendingBlendState();
++  config.usage = AbstractPipelineUsage::Utility;
++  auto color_shader = g_gfx->CreateShaderFromSource(ShaderStage::Pixel,
++      FramebufferShaderGen::GenerateEFBSamplePixelShader(false, false), nullptr, "EFB color sample");
++  auto depth_shader = g_gfx->CreateShaderFromSource(ShaderStage::Pixel,
++      FramebufferShaderGen::GenerateEFBSamplePixelShader(true, false), nullptr, "EFB depth sample");
++  auto restore_shader = g_gfx->CreateShaderFromSource(ShaderStage::Pixel,
++      FramebufferShaderGen::GenerateEFBSamplePixelShader(false, true), nullptr, "EFB sample restore");
++  if (!color_shader || !depth_shader || !restore_shader)
++    return false;
++  config.pixel_shader = color_shader.get();
++  config.framebuffer_state = RenderState::GetColorFramebufferState(GetEFBColorFormat());
++  auto color = g_gfx->CreatePipeline(config);
++  config.pixel_shader = depth_shader.get();
++  config.framebuffer_state = RenderState::GetColorFramebufferState(GetEFBDepthCopyFormat());
++  auto depth = g_gfx->CreatePipeline(config);
++  config.pixel_shader = restore_shader.get();
++  config.depth_state = RenderState::GetAlwaysWriteDepthState();
++  config.framebuffer_state = GetEFBFramebufferState();
++  config.framebuffer_state.per_sample_shading = true;
++  auto restore = g_gfx->CreatePipeline(config);
++  if (!color || !depth || !restore)
++    return false;
++  m_sample_color_pipeline = std::move(color);
++  m_sample_depth_pipeline = std::move(depth);
++  m_sample_restore_pipeline = std::move(restore);
++  return true;
++}
++
++void FramebufferManager::DoSampleState(PointerWrap& p, u32 samples)
++{
++  const TextureConfig color_config(GetEFBWidth(), GetEFBHeight(), 1,
++      m_efb_color_texture->GetLayers(), 1, GetEFBColorFormat(), 0,
++      AbstractTextureType::Texture_2DArray);
++  const TextureConfig depth_config(GetEFBWidth(), GetEFBHeight(), 1,
++      m_efb_depth_texture->GetLayers(), 1, GetEFBDepthCopyFormat(), 0,
++      AbstractTextureType::Texture_2DArray);
++  if (p.IsMeasureMode())
++  {
++    for (u32 i = 0; i < samples && !p.HasError(); ++i)
++    {
++      g_texture_cache->SerializeTexture(nullptr, color_config, p);
++      g_texture_cache->SerializeTexture(nullptr, depth_config, p);
++    }
++    return;
++  }
++  if (!CompileSampleStatePipelines())
++  {
++    p.SetError();
++    return;
++  }
++  if (p.IsWriteMode())
++  {
++    auto color_target = color_config;
++    auto depth_target = depth_config;
++    color_target.flags = AbstractTextureFlag_RenderTarget;
++    depth_target.flags = AbstractTextureFlag_RenderTarget;
++    auto color = g_gfx->CreateTexture(color_target, "EFB sample color staging source");
++    auto depth = g_gfx->CreateTexture(depth_target, "EFB sample depth staging source");
++    if (!color || !depth)
++    {
++      p.SetError();
++      return;
++    }
++    auto color_fb = g_gfx->CreateFramebuffer(color.get(), nullptr);
++    auto depth_fb = g_gfx->CreateFramebuffer(depth.get(), nullptr);
++    if (!color_fb || !depth_fb)
++    {
++      p.SetError();
++      return;
++    }
++    for (u32 i = 0; i < samples && !p.HasError(); ++i)
++    {
++      const std::array<s32, 4> uniforms{static_cast<s32>(i), 0, 0, 0};
++      for (bool is_depth : {false, true})
++      {
++        auto* source = is_depth ? m_efb_depth_texture.get() : m_efb_color_texture.get();
++        auto* destination = is_depth ? depth.get() : color.get();
++        g_gfx->BeginUtilityDrawing();
++        source->FinishedRendering();
++        g_gfx->SetAndDiscardFramebuffer(is_depth ? depth_fb.get() : color_fb.get());
++        g_gfx->SetViewportAndScissor(destination->GetRect());
++        g_gfx->SetPipeline(is_depth ? m_sample_depth_pipeline.get() : m_sample_color_pipeline.get());
++        g_gfx->SetTexture(0, source);
++        g_gfx->SetSamplerState(0, RenderState::GetPointSamplerState());
++        g_vertex_manager->UploadUtilityUniforms(uniforms.data(), sizeof(uniforms));
++        g_gfx->Draw(0, 3);
++        destination->FinishedRendering();
++        g_gfx->EndUtilityDrawing();
++        g_texture_cache->SerializeTexture(destination, is_depth ? depth_config : color_config, p);
++        if (p.HasError())
++          return;
++      }
++    }
++    return;
++  }
++  struct PlanePair
++  {
++    std::unique_ptr<AbstractTexture> color;
++    std::unique_ptr<AbstractTexture> depth;
++  };
++  std::vector<PlanePair> planes;
++  for (u32 i = 0; i < samples; ++i)
++  {
++    auto color = g_texture_cache->DeserializeTexture(p);
++    auto depth = g_texture_cache->DeserializeTexture(p);
++    if (p.HasError() || !color || !depth ||
++        color->texture->GetConfig() != color_config || depth->texture->GetConfig() != depth_config)
++    {
++      p.SetError();
++      return;
++    }
++    planes.push_back({std::move(color->texture), std::move(depth->texture)});
++  }
++  InvalidatePeekCache(true);
++  g_gfx->BeginUtilityDrawing();
++  g_gfx->SetAndDiscardFramebuffer(m_efb_framebuffer.get());
++  g_gfx->SetViewportAndScissor(m_efb_framebuffer->GetRect());
++  g_gfx->SetPipeline(m_sample_restore_pipeline.get());
++  g_gfx->SetSamplerState(0, RenderState::GetPointSamplerState());
++  g_gfx->SetSamplerState(1, RenderState::GetPointSamplerState());
++  for (u32 i = 0; i < samples; ++i)
++  {
++    const std::array<s32, 4> uniforms{static_cast<s32>(i), 0, 0, 0};
++    g_gfx->SetTexture(0, planes[i].color.get());
++    g_gfx->SetTexture(1, planes[i].depth.get());
++    g_vertex_manager->UploadUtilityUniforms(uniforms.data(), sizeof(uniforms));
++    g_gfx->Draw(0, 3);
++  }
++  g_gfx->EndUtilityDrawing();
++}
+diff --git a/Source/Core/VideoCommon/FramebufferManager.h b/Source/Core/VideoCommon/FramebufferManager.h
+index 9f10918ac227caf2126d00367f907c46e56f86b9..072774f34bbe16a3d675e30cd06a90229a88cf10 100644
+--- a/Source/Core/VideoCommon/FramebufferManager.h
++++ b/Source/Core/VideoCommon/FramebufferManager.h
+@@ -129,7 +129,7 @@ public:
+   void FlushEFBPokes();
+ 
+   // Save state load/save.
+-  void DoState(PointerWrap& p);
++  void DoState(PointerWrap& p, bool require_contents = false);
+ 
+ protected:
+   struct EFBPokeVertex
+@@ -191,8 +191,10 @@ protected:
+ 
+   std::tuple<u32, u32> CalculateTargetSize(int efb_scale);
+ 
+-  void DoLoadState(PointerWrap& p);
++  void DoLoadState(PointerWrap& p, bool require_contents);
+   void DoSaveState(PointerWrap& p);
++  void DoSampleState(PointerWrap& p, u32 samples);
++  bool CompileSampleStatePipelines();
+ 
+   float m_efb_scale = 1.0f;
+   PixelFormat m_prev_efb_format;
+@@ -212,6 +214,9 @@ protected:
+ 
+   // Pipeline for restoring the contents of the EFB from a save state
+   std::unique_ptr<AbstractPipeline> m_efb_restore_pipeline;
++  std::unique_ptr<AbstractPipeline> m_sample_color_pipeline;
++  std::unique_ptr<AbstractPipeline> m_sample_depth_pipeline;
++  std::unique_ptr<AbstractPipeline> m_sample_restore_pipeline;
+ 
+   // Format conversion shaders
+   std::array<std::unique_ptr<AbstractPipeline>, 6> m_format_conversion_pipelines;
+diff --git a/Source/Core/VideoCommon/FramebufferShaderGen.cpp b/Source/Core/VideoCommon/FramebufferShaderGen.cpp
+index 248146e2b6f9a5d3e829118dff332462dda97185..e6ba7ce68aa61017888af39b2f953dfba7984681 100644
+--- a/Source/Core/VideoCommon/FramebufferShaderGen.cpp
++++ b/Source/Core/VideoCommon/FramebufferShaderGen.cpp
+@@ -631,6 +631,28 @@ std::string GenerateTextureReinterpretShader(TextureFormat from_format, TextureF
+   return code.GetBuffer();
+ }
+ 
++std::string GenerateEFBSamplePixelShader(bool depth, bool restore)
++{
++  ShaderCode code;
++  EmitUniformBufferDeclaration(code);
++  code.Write("{{ int sample_index; int pad0; int pad1; int pad2; }};\n");
++  EmitSamplerDeclarations(code, 0, restore ? 2 : 1, !restore);
++  EmitPixelMainDeclaration(code, 1, 0, depth ? "float" : "float4", "");
++  code.Write("{{\n  int3 coords = int3(int2(gl_FragCoord.xy), int(v_tex0.z));\n");
++  if (restore)
++  {
++    code.Write("  if (gl_SampleID != sample_index) discard;\n"
++               "  ocol0 = texelFetch(samp0, coords, 0);\n"
++               "  gl_FragDepth = texelFetch(samp1, coords, 0).r;\n");
++  }
++  else
++  {
++    code.Write("  ocol0 = texelFetch(samp0, coords, sample_index){};\n", depth ? ".r" : "");
++  }
++  code.Write("}}\n");
++  return code.GetBuffer();
++}
++
+ std::string GenerateEFBRestorePixelShader()
+ {
+   ShaderCode code;
+diff --git a/Source/Core/VideoCommon/FramebufferShaderGen.h b/Source/Core/VideoCommon/FramebufferShaderGen.h
+index c97fec8991824fb4b995ba3a9fd27fa392a5cb9d..8ce34cdcf4879d8cf9c1b4ed46803d7ca89d8ed0 100644
+--- a/Source/Core/VideoCommon/FramebufferShaderGen.h
++++ b/Source/Core/VideoCommon/FramebufferShaderGen.h
+@@ -23,6 +23,7 @@ std::string GenerateColorPixelShader();
+ std::string GenerateFormatConversionShader(EFBReinterpretType convtype, u32 samples);
+ std::string GenerateTextureReinterpretShader(TextureFormat from_format, TextureFormat to_format);
+ std::string GenerateEFBRestorePixelShader();
++std::string GenerateEFBSamplePixelShader(bool depth, bool restore);
+ std::string GenerateImGuiVertexShader();
+ std::string GenerateImGuiPixelShader(bool linear_space_output = false);
+ 
+diff --git a/Source/Core/VideoCommon/Present.cpp b/Source/Core/VideoCommon/Present.cpp
+index 41d05f36520e771e0ff15c8ec07d07c21e0b18a0..0d36c0e9a674edbffca60fcf9a638506a6112e35 100644
+--- a/Source/Core/VideoCommon/Present.cpp
++++ b/Source/Core/VideoCommon/Present.cpp
+@@ -1038,7 +1038,8 @@ void Presenter::SetMousePress(u32 button_mask)
+     m_onscreen_ui->SetMousePress(button_mask);
+ }
+ 
+-void Presenter::DoState(PointerWrap& p)
++void Presenter::DoState(PointerWrap& p, bool presentation_history,
++                        const std::vector<RcTcacheEntry>& restored_entries)
+ {
+   p.Do(m_frame_count);
+   p.Do(m_last_xfb_ticks);
+@@ -1047,19 +1048,87 @@ void Presenter::DoState(PointerWrap& p)
+   p.Do(m_last_xfb_stride);
+   p.Do(m_last_xfb_height);
+ 
+-  // If we're loading and there is a last XFB, re-display it.
+-  if (p.IsReadMode() && m_last_xfb_stride != 0)
++  if (!presentation_history)
+   {
+-    // This technically counts as the end of the frame
+-    GetVideoEvents().after_frame_event.Trigger(Core::System::GetInstance());
+-
+-    m_next_swap_estimated_ticks = m_last_xfb_ticks;
+-    m_next_swap_estimated_time = Clock::now();
+-
+-    m_immediate_swap_happened_this_field.store(false, std::memory_order_relaxed);
++    if (p.IsReadMode())
++    {
++      ReleaseXFBContentLock();
++      m_xfb_entry.reset();
++      ClearLastXfbId();
++      m_xfb_rect = {};
++      m_immediate_swap_happened_this_field.store(false, std::memory_order_relaxed);
++    }
++    return;
++  }
+ 
+-    ImmediateSwap(m_last_xfb_addr, m_last_xfb_width, m_last_xfb_stride, m_last_xfb_height);
++  p.Do(m_next_swap_estimated_ticks);
++  u8 immediate = m_immediate_swap_happened_this_field.load(std::memory_order_relaxed) ? 1 : 0;
++  p.Do(immediate);
++  if (immediate > 1)
++  {
++    p.SetError();
++    return;
+   }
++  if (p.IsReadMode())
++    m_immediate_swap_happened_this_field.store(immediate != 0, std::memory_order_relaxed);
++  p.Do(m_last_xfb_id);
++  auto image_rect = m_xfb_entry ? m_xfb_rect : MathUtil::Rectangle<int>{};
++  p.Do(image_rect);
++  if (p.IsReadMode())
++    m_xfb_rect = image_rect;
++  u8 has_image = m_xfb_entry ? 1 : 0;
++  p.Do(has_image);
++  if (has_image > 1 ||
++      (has_image == 0 && (m_last_xfb_id != std::numeric_limits<u64>::max() ||
++                         image_rect.left != 0 || image_rect.top != 0 ||
++                         image_rect.right != 0 || image_rect.bottom != 0)))
++  {
++    p.SetError();
++    return;
++  }
++  if (p.IsReadMode())
++  {
++    ReleaseXFBContentLock();
++    m_xfb_entry.reset();
++    if (has_image)
++    {
++      const auto found = std::find_if(restored_entries.begin(), restored_entries.end(),
++                                      [this](const auto& entry) {
++                                        return entry->id == m_last_xfb_id;
++                                      });
++      if (found == restored_entries.end() || !(*found)->texture)
++      {
++        p.SetError();
++        return;
++      }
++      auto restored_entry = *found;
++      if (m_xfb_rect.left < 0 || m_xfb_rect.top < 0 ||
++          m_xfb_rect.right <= m_xfb_rect.left || m_xfb_rect.bottom <= m_xfb_rect.top ||
++          static_cast<u32>(m_xfb_rect.right) > restored_entry->texture->GetWidth() ||
++          static_cast<u32>(m_xfb_rect.bottom) > restored_entry->texture->GetHeight())
++      {
++        p.SetError();
++        return;
++      }
++      restored_entry->AcquireContentLock();
++      m_xfb_entry = std::move(restored_entry);
++    }
++  }
++  else if (has_image && m_xfb_entry->id != m_last_xfb_id)
++  {
++    p.SetError();
++  }
++}
++
++void Presenter::RestorePresentation(bool presentation_history)
++{
++  if (!presentation_history)
++    m_next_swap_estimated_ticks = m_last_xfb_ticks;
++  m_next_swap_estimated_time = Clock::now();
++  if (!presentation_history && m_last_xfb_stride != 0)
++    FetchXFB(m_last_xfb_addr, m_last_xfb_width, m_last_xfb_stride, m_last_xfb_height,
++             m_last_xfb_ticks);
++  Present();
+ }
+ 
+ }  // namespace VideoCommon
+diff --git a/Source/Core/VideoCommon/Present.h b/Source/Core/VideoCommon/Present.h
+index 91ba8709671047b75a42913200c3c7d82b00f469..0668053162f80f1190d0121dac72814221c17062 100644
+--- a/Source/Core/VideoCommon/Present.h
++++ b/Source/Core/VideoCommon/Present.h
+@@ -105,7 +105,10 @@ public:
+ 
+   int FrameCount() const { return m_frame_count; }
+ 
+-  void DoState(PointerWrap& p);
++  void DoState(PointerWrap& p, bool presentation_history,
++               const std::vector<RcTcacheEntry>& restored_entries);
++  void RestorePresentation(bool presentation_history);
++  RcTcacheEntry GetPresentationEntry() const { return m_xfb_entry; }
+ 
+   const MathUtil::Rectangle<int>& GetTargetRectangle() const { return m_target_rectangle; }
+ 
+diff --git a/Source/Core/VideoCommon/TextureCacheBase.cpp b/Source/Core/VideoCommon/TextureCacheBase.cpp
+index 4e4567da8e9a334f0ddb51042f32ae387436ed52..129a62f938d6489cfffb5f08f7645e0e8568619b 100644
+--- a/Source/Core/VideoCommon/TextureCacheBase.cpp
++++ b/Source/Core/VideoCommon/TextureCacheBase.cpp
+@@ -136,7 +136,11 @@ void TextureCacheBase::Invalidate()
+ {
+   FlushEFBCopies();
+   TMEM::InvalidateAll();
++  ClearCacheEntries();
++}
+ 
++void TextureCacheBase::ClearCacheEntries()
++{
+   for (auto& bind : m_bound_textures)
+     bind.reset();
+   m_textures_by_hash.clear();
+@@ -449,24 +453,16 @@ void TextureCacheBase::SerializeTexture(AbstractTexture* tex, const TextureConfi
+   // If we're in measure mode, skip the actual readback to save some time.
+   const bool skip_readback = p.IsMeasureMode();
+   p.Do(config);
++  const auto serialized_size = config.GetSerializedSize(g_backend_info.MaxTextureSize);
++  if (!serialized_size)
++  {
++    p.SetError();
++    return;
++  }
+ 
+   if (skip_readback || CheckReadbackTexture(config.width, config.height, config.format))
+   {
+-    // First, measure the amount of memory needed.
+-    u32 total_size = 0;
+-    for (u32 layer = 0; layer < config.layers; layer++)
+-    {
+-      for (u32 level = 0; level < config.levels; level++)
+-      {
+-        u32 level_width = std::max(config.width >> level, 1u);
+-        u32 level_height = std::max(config.height >> level, 1u);
+-
+-        u32 stride = AbstractTexture::CalculateStrideForFormat(config.format, level_width);
+-        u32 size = stride * level_height;
+-
+-        total_size += size;
+-      }
+-    }
++    u32 total_size = *serialized_size;
+ 
+     // Set aside total_size bytes of space for the textures.
+     // When measuring, this will be set aside and not written to,
+@@ -494,7 +490,11 @@ void TextureCacheBase::SerializeTexture(AbstractTexture* tex, const TextureConfi
+ 
+           u32 stride = AbstractTexture::CalculateStrideForFormat(config.format, level_width);
+           u32 size = stride * level_height;
+-          m_readback_texture->ReadTexels(rect, texture_data, stride);
++          if (!m_readback_texture->ReadTexels(rect, texture_data, stride))
++          {
++            p.SetError();
++            return;
++          }
+ 
+           texture_data += size;
+         }
+@@ -503,13 +503,14 @@ void TextureCacheBase::SerializeTexture(AbstractTexture* tex, const TextureConfi
+   }
+   else
+   {
++    p.SetError();
+     PanicAlertFmt("Failed to create staging texture for serialization");
+   }
+ }
+ 
+ std::optional<TextureCacheBase::TexPoolEntry> TextureCacheBase::DeserializeTexture(PointerWrap& p)
+ {
+-  TextureConfig config;
++  TextureConfig config{};
+   p.Do(config);
+ 
+   // Read in the size from the save state, then texture data will point to
+@@ -517,12 +518,19 @@ std::optional<TextureCacheBase::TexPoolEntry> TextureCacheBase::DeserializeTextu
+   u32 total_size = 0;
+   u8* texture_data = p.DoExternal(total_size);
+ 
+-  if (!p.IsReadMode() || total_size == 0)
++  if (!p.IsReadMode())
++    return std::nullopt;
++  const auto expected_size = config.GetSerializedSize(g_backend_info.MaxTextureSize);
++  if (!expected_size || total_size != *expected_size)
++  {
++    p.SetError();
+     return std::nullopt;
++  }
+ 
+   auto tex = AllocateTexture(config);
+   if (!tex)
+   {
++    p.SetError();
+     PanicAlertFmt("Failed to create texture for deserialization");
+     return std::nullopt;
+   }
+@@ -539,10 +547,12 @@ std::optional<TextureCacheBase::TexPoolEntry> TextureCacheBase::DeserializeTextu
+       if ((start + size) > total_size)
+       {
+         ERROR_LOG_FMT(VIDEO, "Insufficient texture data for layer {} level {}", layer, level);
+-        return tex;
++        p.SetError();
++        return std::nullopt;
+       }
+ 
+-      tex->texture->Load(level, level_width, level_height, level_width, &texture_data[start], size);
++      tex->texture->Load(level, level_width, level_height, level_width, &texture_data[start], size,
++                         layer);
+       start += size;
+     }
+   }
+@@ -550,7 +560,7 @@ std::optional<TextureCacheBase::TexPoolEntry> TextureCacheBase::DeserializeTextu
+   return tex;
+ }
+ 
+-void TextureCacheBase::DoState(PointerWrap& p)
++void TextureCacheBase::DoState(PointerWrap& p, std::vector<RcTcacheEntry>& restored_entries)
+ {
+   // Flush all pending XFB copies before either loading or saving.
+   FlushEFBCopies();
+@@ -560,9 +570,119 @@ void TextureCacheBase::DoState(PointerWrap& p)
+   if (p.IsWriteMode() || p.IsMeasureMode())
+     DoSaveState(p);
+   else
+-    DoLoadState(p);
++    DoLoadState(p, restored_entries);
+ }
+ 
++namespace
++{
++struct TextureStateBudget
++{
++  static constexpr u32 MaxEntries = 4096;
++  static constexpr u64 MaxBytes = u64{1} << 30;
++  static constexpr u64 MaxUploads = 65536;
++  static constexpr u32 MaxAssociations = 65536;
++  u64 serialized = 0;
++  u64 native = 0;
++  u64 uploads = 0;
++
++  bool Admit(const TextureConfig& config, u32 serialized_size)
++  {
++    const auto expected = config.GetSerializedSize(g_backend_info.MaxTextureSize);
++    if (!expected || *expected != serialized_size || serialized_size > MaxBytes - serialized)
++      return false;
++    const u64 subresources = u64{config.layers} * config.levels;
++    if (subresources > MaxUploads - uploads)
++      return false;
++    // A bounded representation estimate, not physical driver allocation size.
++    u64 layer_bytes = 0;
++    for (u32 level = 0; level < config.levels; ++level)
++    {
++      const u64 row = u64{std::max(config.width >> level, 1u)} * 8;
++      const u64 height = std::max(config.height >> level, 1u);
++      if (height > (MaxBytes - layer_bytes) / row)
++        return false;
++      layer_bytes += row * height;
++    }
++    // OpenGL cube storage allocates six faces even when fewer layers are serialized.
++    const u64 storage_layers = config.type == AbstractTextureType::Texture_CubeMap ?
++                                   std::max(u64{config.layers}, u64{6}) :
++                                   config.layers;
++    if (layer_bytes > MaxBytes / storage_layers)
++      return false;
++    const u64 native_bytes = std::max(layer_bytes * storage_layers, u64{65536});
++    if (native_bytes > MaxBytes - native)
++      return false;
++    serialized += serialized_size;
++    native += native_bytes;
++    uploads += subresources;
++    return true;
++  }
++};
++
++bool PreflightTextureState(PointerWrap& input, u64 last_entry_id, size_t bound_slots)
++{
++  const auto bytes = input.GetRemainingReadBytes();
++  if (!bytes)
++    return false;
++  u8* cursor = bytes->data();
++  PointerWrap p(&cursor, bytes->size(), PointerWrap::Mode::Read);
++  u32 entry_count = 0;
++  p.Do(entry_count);
++  if (p.HasError() || entry_count > TextureStateBudget::MaxEntries)
++    return false;
++
++  TextureStateBudget budget;
++  std::array<u64, TextureStateBudget::MaxEntries> logical_ids{};
++  for (u32 i = 0; i < entry_count; ++i)
++  {
++    TextureConfig config{};
++    p.Do(config);
++    u32 size = 0;
++    const u8* data = p.DoExternal(size);
++    if (p.HasError() || !data || !budget.Admit(config, size))
++      return false;
++    // Reuse the real field sequence without retaining a native texture or cache entry.
++    TCacheEntry metadata(nullptr, nullptr);
++    metadata.DoState(p);
++    if (p.HasError() || metadata.id >= last_entry_id)
++      return false;
++    logical_ids[i] = metadata.id;
++  }
++  std::sort(logical_ids.begin(), logical_ids.begin() + entry_count);
++  if (std::adjacent_find(logical_ids.begin(), logical_ids.begin() + entry_count) !=
++      logical_ids.begin() + entry_count)
++    return false;
++  p.DoMarker("TextureCacheEntries");
++  if (!p.IsReadMode() || p.HasError())
++    return false;
++
++  u32 remaining = TextureStateBudget::MaxAssociations;
++  for (unsigned list = 0; list < 4; ++list)
++  {
++    u32 count = 0;
++    p.Do(count);
++    if (p.HasError() || (list == 3 ? count > bound_slots : count > remaining))
++      return false;
++    if (list != 3)
++      remaining -= count;
++    for (u32 i = 0; i < count; ++i)
++    {
++      u32 first = 0, id = 0;
++      u64 hash = 0;
++      if (list == 2)
++        p.Do(hash);
++      else
++        p.Do(first);
++      p.Do(id);
++      if (p.HasError() || id >= entry_count || (list == 0 && first >= entry_count) ||
++          (list == 3 && first >= bound_slots))
++        return false;
++    }
++  }
++  return p.IsReadMode() && !p.HasError();
++}
++}  // namespace
++
+ void TextureCacheBase::DoSaveState(PointerWrap& p)
+ {
+   // Flush all stale binds
+@@ -576,8 +696,8 @@ void TextureCacheBase::DoSaveState(PointerWrap& p)
+     // We also need to store invalidated entries, as they can't be restored from RAM.
+     return entry->IsCopy() || entry->invalidated;
+   };
+-  auto AddCacheEntryToMap = [&entry_map, &entries_to_save](const RcTcacheEntry& entry) -> u32 {
+-    auto iter = entry_map.find(entry.get());
++  auto AddCacheEntryToMap = [&entry_map, &entries_to_save](TCacheEntry* entry) -> u32 {
++    auto iter = entry_map.find(entry);
+     if (iter != entry_map.end())
+       return iter->second;
+ 
+@@ -585,8 +705,8 @@ void TextureCacheBase::DoSaveState(PointerWrap& p)
+     // same order they were collected. This is because of iterating both the address and hash maps.
+     // Therefore, the map is used for fast lookup, and the vector for ordering.
+     u32 id = static_cast<u32>(entry_map.size());
+-    entry_map.emplace(entry.get(), id);
+-    entries_to_save.push_back(entry.get());
++    entry_map.emplace(entry, id);
++    entries_to_save.push_back(entry);
+     return id;
+   };
+   auto GetCacheEntryId = [&entry_map](const TCacheEntry* entry) -> std::optional<u32> {
+@@ -605,7 +725,7 @@ void TextureCacheBase::DoSaveState(PointerWrap& p)
+     {
+       if (ShouldSaveEntry(it.second))
+       {
+-        const u32 id = AddCacheEntryToMap(it.second);
++        const u32 id = AddCacheEntryToMap(it.second.get());
+         textures_by_address_list.emplace_back(it.first, id);
+       }
+     }
+@@ -613,7 +733,7 @@ void TextureCacheBase::DoSaveState(PointerWrap& p)
+     {
+       if (ShouldSaveEntry(it.second))
+       {
+-        const u32 id = AddCacheEntryToMap(it.second);
++        const u32 id = AddCacheEntryToMap(it.second.get());
+         textures_by_hash_list.emplace_back(it.first, id);
+       }
+     }
+@@ -622,21 +742,73 @@ void TextureCacheBase::DoSaveState(PointerWrap& p)
+       const auto& tentry = m_bound_textures[i];
+       if (m_bound_textures[i] && ShouldSaveEntry(tentry))
+       {
+-        const u32 id = AddCacheEntryToMap(tentry);
++        const u32 id = AddCacheEntryToMap(tentry.get());
+         bound_textures_list.emplace_back(i, id);
+       }
+     }
+   }
+ 
+-  // Save the texture cache entries out in the order the were referenced.
+-  u32 size = static_cast<u32>(entries_to_save.size());
+-  p.Do(size);
+-  for (TCacheEntry* entry : entries_to_save)
++  // Presentation is required state even when the general texture cache is optional.
++  std::set<TCacheEntry*> required_entries;
++  std::vector<TCacheEntry*> pending;
++  if (const auto presented = g_presenter->GetPresentationEntry())
++    pending.push_back(presented.get());
++  // Future XFB stitching can use copies that the previous display does not reference.
++  // StitchXFBCopy accepts any native copy, including EFB copies.
++  for (const auto& [address, entry] : m_textures_by_address)
+   {
+-    SerializeTexture(entry->texture.get(), entry->texture->GetConfig(), p);
+-    entry->DoState(p);
++    if (entry->IsCopy())
++      pending.push_back(entry.get());
++  }
++  for (const auto& [hash, entry] : m_textures_by_hash)
++  {
++    if (entry->IsCopy())
++      pending.push_back(entry.get());
++  }
++  // FlushStaleBinds left only cached TMEM bindings, whose pixels can differ from RAM.
++  for (const auto& entry : m_bound_textures)
++  {
++    if (entry)
++      pending.push_back(entry.get());
++  }
++  for (size_t i = 0; i < pending.size(); ++i)
++  {
++    TCacheEntry* entry = pending[i];
++    if (!required_entries.insert(entry).second)
++      continue;
++    AddCacheEntryToMap(entry);
++    for (TCacheEntry* reference : entry->references)
++      pending.push_back(reference);
++  }
++  for (const auto& [address, entry] : m_textures_by_address)
++  {
++    if (!required_entries.contains(entry.get()))
++      continue;
++    const auto mapping = std::pair{address, AddCacheEntryToMap(entry.get())};
++    if (std::find(textures_by_address_list.begin(), textures_by_address_list.end(), mapping) ==
++        textures_by_address_list.end())
++      textures_by_address_list.push_back(mapping);
++  }
++  for (const auto& [hash, entry] : m_textures_by_hash)
++  {
++    if (!required_entries.contains(entry.get()))
++      continue;
++    const auto mapping = std::pair{hash, AddCacheEntryToMap(entry.get())};
++    if (std::find(textures_by_hash_list.begin(), textures_by_hash_list.end(), mapping) ==
++        textures_by_hash_list.end())
++      textures_by_hash_list.push_back(mapping);
++  }
++
++  for (u32 i = 0; i < m_bound_textures.size(); ++i)
++  {
++    const auto& entry = m_bound_textures[i];
++    if (!entry || !required_entries.contains(entry.get()))
++      continue;
++    const auto mapping = std::pair{i, AddCacheEntryToMap(entry.get())};
++    if (std::find(bound_textures_list.begin(), bound_textures_list.end(), mapping) ==
++        bound_textures_list.end())
++      bound_textures_list.push_back(mapping);
+   }
+-  p.DoMarker("TextureCacheEntries");
+ 
+   // Save references for each cache entry.
+   // As references are circular, we need to have everything created before linking entries.
+@@ -661,6 +833,39 @@ void TextureCacheBase::DoSaveState(PointerWrap& p)
+     }
+   }
+ 
++  // Apply the same admission policy to saves and undo snapshots before readback.
++  if (entries_to_save.size() > TextureStateBudget::MaxEntries ||
++      reference_pairs.size() > TextureStateBudget::MaxAssociations ||
++      textures_by_address_list.size() > TextureStateBudget::MaxAssociations - reference_pairs.size() ||
++      textures_by_hash_list.size() > TextureStateBudget::MaxAssociations - reference_pairs.size() -
++                                         textures_by_address_list.size() ||
++      bound_textures_list.size() > m_bound_textures.size())
++  {
++    p.SetError();
++    return;
++  }
++  TextureStateBudget budget;
++  for (const TCacheEntry* entry : entries_to_save)
++  {
++    const auto& config = entry->texture->GetConfig();
++    const auto size = config.GetSerializedSize(g_backend_info.MaxTextureSize);
++    if (!size || !budget.Admit(config, *size))
++    {
++      p.SetError();
++      return;
++    }
++  }
++
++  // Save the texture cache entries out in the order the were referenced.
++  u32 size = static_cast<u32>(entries_to_save.size());
++  p.Do(size);
++  for (TCacheEntry* entry : entries_to_save)
++  {
++    SerializeTexture(entry->texture.get(), entry->texture->GetConfig(), p);
++    entry->DoState(p);
++  }
++  p.DoMarker("TextureCacheEntries");
++
+   auto doList = [&p](const auto& list) {
+     u32 list_size = static_cast<u32>(list.size());
+     p.Do(list_size);
+@@ -681,37 +886,63 @@ void TextureCacheBase::DoSaveState(PointerWrap& p)
+   m_readback_texture.reset();
+ }
+ 
+-void TextureCacheBase::DoLoadState(PointerWrap& p)
++void TextureCacheBase::DoLoadState(PointerWrap& p, std::vector<RcTcacheEntry>& restored_entries)
+ {
++  if (p.IsReadMode() && !PreflightTextureState(p, m_last_entry_id, m_bound_textures.size()))
++  {
++    p.SetError();
++    return;
++  }
+   // Helper for getting a cache entry from an ID.
+   std::map<u32, RcTcacheEntry> id_map;
++  std::set<u64> logical_ids;
++  restored_entries.clear();
+   RcTcacheEntry null_entry;
+-  auto GetEntry = [&id_map, &null_entry](u32 id) -> RcTcacheEntry& {
++  auto GetEntry = [&p, &id_map, &null_entry](u32 id) -> RcTcacheEntry& {
+     auto iter = id_map.find(id);
+-    return iter == id_map.end() ? null_entry : iter->second;
++    if (iter == id_map.end())
++    {
++      p.SetError();
++      return null_entry;
++    }
++    return iter->second;
+   };
+ 
+   // Only clear out state when actually restoring/loading.
+   // Since we throw away entries when not in loading mode now, we don't need to check
+   // before inserting entries into the cache, as GetEntry will always return null.
+   const bool commit_state = p.IsReadMode();
++  // TMEM was restored earlier by VideoCommon_DoState; only discard old host entries.
+   if (commit_state)
+-    Invalidate();
++    ClearCacheEntries();
+ 
+   // Preload all cache entries.
+   u32 size = 0;
+   p.Do(size);
+   for (u32 i = 0; i < size; i++)
+   {
+-    // Even if the texture isn't valid, we still need to create the cache entry object
+-    // to update the point in the state state. We'll just throw it away if it's invalid.
+     auto tex = DeserializeTexture(p);
++    if (!tex || !tex->texture || p.HasError())
++    {
++      p.SetError();
++      return;
++    }
+     auto entry =
+         std::make_shared<TCacheEntry>(std::move(tex->texture), std::move(tex->framebuffer));
+     entry->textures_by_hash_iter = m_textures_by_hash.end();
+     entry->DoState(p);
++    if (p.HasError())
++      return;
++    if (entry->id >= m_last_entry_id || !logical_ids.insert(entry->id).second)
++    {
++      p.SetError();
++      return;
++    }
+     if (entry->texture && commit_state)
++    {
+       id_map.emplace(i, entry);
++      restored_entries.push_back(entry);
++    }
+   }
+   p.DoMarker("TextureCacheEntries");
+ 
+@@ -724,6 +955,8 @@ void TextureCacheBase::DoLoadState(PointerWrap& p)
+     p.Do(id2);
+     auto e1 = GetEntry(id1);
+     auto e2 = GetEntry(id2);
++    if (p.HasError())
++      return;
+     if (e1 && e2)
+       e1->CreateReference(e2.get());
+   }
+@@ -738,6 +971,8 @@ void TextureCacheBase::DoLoadState(PointerWrap& p)
+     p.Do(id);
+ 
+     auto& entry = GetEntry(id);
++    if (p.HasError())
++      return;
+     if (entry)
+       m_textures_by_address.emplace(addr, entry);
+   }
+@@ -752,6 +987,8 @@ void TextureCacheBase::DoLoadState(PointerWrap& p)
+     p.Do(id);
+ 
+     auto& entry = GetEntry(id);
++    if (p.HasError())
++      return;
+     if (entry)
+       entry->textures_by_hash_iter = m_textures_by_hash.emplace(hash, entry);
+   }
+@@ -770,6 +1007,13 @@ void TextureCacheBase::DoLoadState(PointerWrap& p)
+     p.Do(id);
+ 
+     auto& entry = GetEntry(id);
++    if (p.HasError())
++      return;
++    if (index >= m_bound_textures.size())
++    {
++      p.SetError();
++      return;
++    }
+     if (entry)
+       m_bound_textures[index] = entry;
+   }
+diff --git a/Source/Core/VideoCommon/TextureCacheBase.h b/Source/Core/VideoCommon/TextureCacheBase.h
+index 7e9d0613d4cdcee71652b154b397f8afb1ae93dc..494dd7323f8aedffb5101cd25df1eaec7781bcfc 100644
+--- a/Source/Core/VideoCommon/TextureCacheBase.h
++++ b/Source/Core/VideoCommon/TextureCacheBase.h
+@@ -204,6 +204,9 @@ struct TCacheEntry
+   // This texture entry is used by the other entry as a sub-texture
+   void CreateReference(TCacheEntry* other_entry)
+   {
++    // A self-link carries no dependency and would invalidate destruction iteration.
++    if (other_entry == this)
++      return;
+     // References are two-way, so they can easily be destroyed later
+     this->references.emplace(other_entry);
+     other_entry->references.emplace(this);
+@@ -305,7 +308,7 @@ public:
+   std::optional<TexPoolEntry> DeserializeTexture(PointerWrap& p);
+ 
+   // Save States
+-  void DoState(PointerWrap& p);
++  void DoState(PointerWrap& p, std::vector<RcTcacheEntry>& restored_entries);
+ 
+   static bool AllCopyFilterCoefsNeeded(const std::array<u32, 3>& coefficients);
+   static bool CopyFilterCanOverflow(const std::array<u32, 3>& coefficients);
+@@ -413,7 +416,8 @@ private:
+ 
+   bool CheckReadbackTexture(u32 width, u32 height, AbstractTextureFormat format);
+   void DoSaveState(PointerWrap& p);
+-  void DoLoadState(PointerWrap& p);
++  void DoLoadState(PointerWrap& p, std::vector<RcTcacheEntry>& restored_entries);
++  void ClearCacheEntries();
+ 
+   void ApplyMaterialToCacheEntry(const VideoCommon::MaterialResource& material, TCacheEntry* entry);
+ 
+diff --git a/Source/Core/VideoCommon/TextureConfig.cpp b/Source/Core/VideoCommon/TextureConfig.cpp
+index dd1c3b991401cbd91e9ae286ad02f3afdd5129cc..1f38d995199f475c5f448b62efea2c0caa84b17a 100644
+--- a/Source/Core/VideoCommon/TextureConfig.cpp
++++ b/Source/Core/VideoCommon/TextureConfig.cpp
+@@ -3,6 +3,8 @@
+ 
+ #include "VideoCommon/TextureConfig.h"
+ 
++#include <bit>
++#include <limits>
+ #include <tuple>
+ 
+ #include "VideoCommon/AbstractTexture.h"
+@@ -33,3 +35,28 @@ size_t TextureConfig::GetMipStride(u32 level) const
+ {
+   return AbstractTexture::CalculateStrideForFormat(format, std::max(width >> level, 1u));
+ }
++
++std::optional<u32> TextureConfig::GetSerializedSize(u32 max_texture_size) const
++{
++  constexpr u32 max_size = std::numeric_limits<u32>::max();
++  constexpr u32 known_flags = AbstractTextureFlag_RenderTarget | AbstractTextureFlag_ComputeImage;
++  if (width == 0 || height == 0 || width > max_texture_size || height > max_texture_size ||
++      width > max_size / 8 || height > static_cast<u32>(std::numeric_limits<int>::max()) ||
++      levels == 0 || levels > static_cast<u32>(std::bit_width(std::max(width, height))) || layers == 0 || samples != 1 ||
++      format >= AbstractTextureFormat::Undefined || type > AbstractTextureType::Texture_CubeMap ||
++      (flags & ~known_flags) != 0)
++    return std::nullopt;
++
++  // Preserve the existing payload layout, including compressed-format row extents.
++  // Calculate one layer first so an untrusted layer count cannot drive a large loop.
++  u64 layer_size = 0;
++  for (u32 level = 0; level < levels; ++level)
++  {
++    layer_size += static_cast<u64>(GetMipStride(level)) * std::max(height >> level, 1u);
++    if (layer_size > max_size)
++      return std::nullopt;
++  }
++  if (layer_size == 0 || layer_size > max_size / layers)
++    return std::nullopt;
++  return static_cast<u32>(layer_size * layers);
++}
+diff --git a/Source/Core/VideoCommon/TextureConfig.h b/Source/Core/VideoCommon/TextureConfig.h
+index 1844a969cf04618a36855e8bab3f35bea333f850..ab0262830cdb46568efae2e5f5dbc628bd9693c7 100644
+--- a/Source/Core/VideoCommon/TextureConfig.h
++++ b/Source/Core/VideoCommon/TextureConfig.h
+@@ -5,6 +5,7 @@
+ 
+ #include <cstddef>
+ #include <functional>
++#include <optional>
+ 
+ #include "Common/CommonTypes.h"
+ #include "Common/EnumFormatter.h"
+@@ -64,6 +65,8 @@ struct TextureConfig
+   MathUtil::Rectangle<int> GetMipRect(u32 level) const;
+   size_t GetStride() const;
+   size_t GetMipStride(u32 level) const;
++  // Validates snapshot configuration and its legacy serialized byte extent.
++  std::optional<u32> GetSerializedSize(u32 max_texture_size) const;
+ 
+   bool IsMultisampled() const { return samples > 1; }
+   bool IsRenderTarget() const { return (flags & AbstractTextureFlag_RenderTarget) != 0; }
+diff --git a/Source/Core/VideoCommon/VideoBackendBase.cpp b/Source/Core/VideoCommon/VideoBackendBase.cpp
+index 7eeefb718782a57de56a4873624e539d42cbe49b..4984ee395e769f04fd7989d75b9267d3c1337f8a 100644
+--- a/Source/Core/VideoCommon/VideoBackendBase.cpp
++++ b/Source/Core/VideoCommon/VideoBackendBase.cpp
+@@ -270,22 +270,34 @@ void VideoBackendBase::PopulateBackendInfo(const WindowSystemInfo& wsi)
+   g_Config.VerifyValidity();
+ }
+ 
+-void VideoBackendBase::DoState(PointerWrap& p)
++void VideoBackendBase::DoState(PointerWrap& p, bool presentation_history)
+ {
+   auto& system = Core::System::GetInstance();
+   if (!system.IsDualCoreMode())
+   {
+-    VideoCommon_DoState(p);
++    VideoCommon_DoState(p, presentation_history);
+     return;
+   }
+ 
+-  AsyncRequests::GetInstance()->PushBlockingEvent([&] { VideoCommon_DoState(p); });
++  AsyncRequests::GetInstance()->PushBlockingEvent([&] { VideoCommon_DoState(p, presentation_history); });
+ 
+   // Let the GPU thread sleep after loading the state, so we're not spinning if paused after loading
+   // a state. The next GP burst will wake it up again.
+   system.GetFifo().GpuMaySleep();
+ }
+ 
++void VideoBackendBase::RestorePresentation(bool presentation_history)
++{
++  auto& system = Core::System::GetInstance();
++  if (!system.IsDualCoreMode())
++  {
++    g_presenter->RestorePresentation(presentation_history);
++    return;
++  }
++  AsyncRequests::GetInstance()->PushBlockingEvent([presentation_history] { g_presenter->RestorePresentation(presentation_history); });
++  system.GetFifo().GpuMaySleep();
++}
++
+ bool VideoBackendBase::InitializeShared(std::unique_ptr<AbstractGfx> gfx,
+                                         std::unique_ptr<VertexManagerBase> vertex_manager,
+                                         std::unique_ptr<PerfQueryBase> perf_query,
+diff --git a/Source/Core/VideoCommon/VideoBackendBase.h b/Source/Core/VideoCommon/VideoBackendBase.h
+index 82d9adb5893c31eba78f281b43ef3ee10303c0c2..dd29c2f54d4ce43a8013eb9c917c500725c1b9e6 100644
+--- a/Source/Core/VideoCommon/VideoBackendBase.h
++++ b/Source/Core/VideoCommon/VideoBackendBase.h
+@@ -62,7 +62,8 @@ public:
+   static void PopulateBackendInfo(const WindowSystemInfo& wsi);
+ 
+   // Wrapper function which pushes the event to the GPU thread.
+-  void DoState(PointerWrap& p);
++  void DoState(PointerWrap& p, bool presentation_history);
++  void RestorePresentation(bool presentation_history);
+ 
+ protected:
+   // For hardware backends
+diff --git a/Source/Core/VideoCommon/VideoConfig.cpp b/Source/Core/VideoCommon/VideoConfig.cpp
+index c56f32c00cbaf55df32a1215affc8aa809f0c0fa..0b86516aed1a4a990646753fc3efae65bf98c141 100644
+--- a/Source/Core/VideoCommon/VideoConfig.cpp
++++ b/Source/Core/VideoCommon/VideoConfig.cpp
+@@ -66,6 +66,7 @@ void VideoConfig::Refresh()
+       auto& system = Core::System::GetInstance();
+ 
+       const bool lock_gpu_thread = Core::IsRunning(system);
++      const bool resume_gpu_thread = Core::GetState(system) == Core::State::Running;
+       if (lock_gpu_thread)
+         system.GetFifo().PauseAndLock();
+ 
+@@ -73,7 +74,7 @@ void VideoConfig::Refresh()
+       g_Config.VerifyValidity();
+ 
+       if (lock_gpu_thread)
+-        system.GetFifo().RestoreState(true);
++        system.GetFifo().RestoreState(resume_gpu_thread);
+     };
+ 
+     s_config_changed_callback_id =
+diff --git a/Source/Core/VideoCommon/VideoState.cpp b/Source/Core/VideoCommon/VideoState.cpp
+index 4b1892ad8f13788f51b00431efdfe7a6a633ebbb..11da41a2082b61ba8204f95574d7c89a112710b2 100644
+--- a/Source/Core/VideoCommon/VideoState.cpp
++++ b/Source/Core/VideoCommon/VideoState.cpp
+@@ -27,7 +27,7 @@
+ #include "VideoCommon/XFMemory.h"
+ #include "VideoCommon/XFStateManager.h"
+ 
+-void VideoCommon_DoState(PointerWrap& p)
++void VideoCommon_DoState(PointerWrap& p, bool presentation_history)
+ {
+   bool software = false;
+   p.Do(software);
+@@ -88,13 +88,30 @@ void VideoCommon_DoState(PointerWrap& p)
+   g_vertex_manager->DoState(p);
+   p.DoMarker("VertexManager");
+ 
+-  g_framebuffer_manager->DoState(p);
++  g_framebuffer_manager->DoState(p, presentation_history);
+   p.DoMarker("FramebufferManager");
+ 
+-  g_texture_cache->DoState(p);
++  std::vector<RcTcacheEntry> restored_entries;
++  g_texture_cache->DoState(p, restored_entries);
+   p.DoMarker("TextureCache");
+ 
+-  g_presenter->DoState(p);
++  if (p.HasError())
++    return;
++  g_presenter->DoState(p, presentation_history, restored_entries);
++  if (p.HasError())
++    return;
++  if (p.IsReadMode() && presentation_history)
++  {
++    for (const auto& entry : restored_entries)
++    {
++      if (entry.use_count() == 1)
++      {
++        p.SetError();
++        return;
++      }
++    }
++  }
++  restored_entries.clear();
+   g_frame_dumper->DoState(p);
+   p.DoMarker("Presenter");
+ 
+diff --git a/Source/Core/VideoCommon/VideoState.h b/Source/Core/VideoCommon/VideoState.h
+index 39cea234bd6e75044a2ae15e67b76b9bd44cafad..bc2ba456cfd26e65e914fa72abc11281cf6f73be 100644
+--- a/Source/Core/VideoCommon/VideoState.h
++++ b/Source/Core/VideoCommon/VideoState.h
+@@ -5,4 +5,4 @@
+ 
+ class PointerWrap;
+ 
+-void VideoCommon_DoState(PointerWrap& p);
++void VideoCommon_DoState(PointerWrap& p, bool presentation_history);

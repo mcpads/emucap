@@ -480,7 +480,7 @@ pub(crate) fn prepare_media(
     })
 }
 
-fn firmware_digest(files: &[StagedFirmware]) -> String {
+pub(crate) fn firmware_digest(files: &[StagedFirmware]) -> String {
     let mut digest = Sha256::new();
     sha2::Digest::update(&mut digest, b"emucap-openmsx-firmware-v1\0");
     for file in files {

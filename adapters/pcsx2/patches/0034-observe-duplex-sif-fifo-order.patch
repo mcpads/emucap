@@ -1,0 +1,234 @@
+diff --git i/pcsx2/EmuCapSif1.h w/pcsx2/EmuCapSif1.h
+index 9aa2e4b55..63911de09 100644
+--- i/pcsx2/EmuCapSif1.h
++++ w/pcsx2/EmuCapSif1.h
+@@ -19,3 +19,6 @@ void EmuCapSif1Reset();
+ void EmuCapSif1Words(u32 role, u32 address, int first, const u32* values, int count);
+ u32 EmuCapSif1Snapshot(u64* dst);
+ constexpr u32 EmuCapSif1MaxWords = 7 + 128 * 13;
++void EmuCapSif0Words(u32 role,u32 address,int first,const u32* values,int count);
++u32 EmuCapSifBusSnapshot(u64* dst);
++constexpr u32 EmuCapSifBusMaxWords = 12 + 128 * 15;
+diff --git i/pcsx2/EmuCapSif1.inl w/pcsx2/EmuCapSif1.inl
+index d9dca02e9..54c8b5596 100644
+--- i/pcsx2/EmuCapSif1.inl
++++ w/pcsx2/EmuCapSif1.inl
+@@ -1,51 +1,87 @@
+-// Included once by Sif1.cpp, with access to the actual SIF1 FIFO.
++// CPU-thread FIFO word observations at the completed SIF copy sites.
+ #include "EmuCapSif1.h"
+ EmuCapSif1Cpu g_emucap_sif1_ee{}, g_emucap_sif1_iop{};
+-namespace
+-{
+-    using Sif1Row = std::array<u64,13>;
+-    std::array<Sif1Row,128> s_edges{};
+-    std::array<u64,128> s_source{};
+-    u64 s_sif_epoch=0, s_written=0, s_read=0;
++namespace {
++    using SifRow = std::array<u64,13>;
++    struct SifHistory {
++        std::array<SifRow,128> edges{};
++        std::array<u64,128> source{};
++        u64 written=0, read=0;
++        u64 end() const { return written+read; }
++    };
++    std::array<SifHistory,2> s_channels{};
++    // Each entry points to an actual row of the corresponding channel.
++    std::array<std::array<u64,2>,128> s_order{};
++    u64 s_sif_epoch=0, s_next_order=0;
+ }
+ void EmuCapSif1Reset()
+ {
+     ++s_sif_epoch;
+-    s_written=s_read=0;
+-    s_source.fill(0);
++    s_next_order=0;
++    for (auto& ch:s_channels) {
++        ch.written=ch.read=0;
++        ch.source.fill(0);
++    }
+     g_emucap_sif1_ee={}; g_emucap_sif1_iop={};
+ }
+-void EmuCapSif1Words(u32 role,u32 address,int first,const u32* values,int count)
++static void ObserveSifWords(u32 id,u32 role,u32 address,int first,const u32* values,int count)
+ {
+     if (!EmuCapSif1Enabled()) return;
++    const bool write=role<=2 || role==5;
++    auto& ch=s_channels[id];
++    const auto& fifo=id ? sif1.fifo : sif0.fifo;
+     for (int i=0;i<count;++i)
+     {
+         const u32 slot=(first+i)&127;
+-        const u64 sequence=s_written+s_read;
+-        auto& row=s_edges[sequence%128];
+-        if (role<=2) {s_source[slot]=sequence+1; ++s_written;} else {++s_read;}
+-        row[0]=role; row[1]=role==4 ? UINT32_MAX : address+4*i; row[2]=slot;
++        const u64 sequence=ch.end();
++        auto& row=ch.edges[sequence%128];
++        if (write) {ch.source[slot]=sequence+1; ++ch.written;} else {++ch.read;}
++        row[0]=role; row[1]=(role==4 || role==5) ? UINT32_MAX : address+4*i; row[2]=slot;
+         u32 word;
+-        if (role<=2) word=sif1.fifo.data[slot];
++        if (write) word=fifo.data[slot];
+         else std::memcpy(&word, reinterpret_cast<const u8*>(values)+4*i, sizeof(word));
+-        row[3]=word; row[4]=s_source[slot];
++        row[3]=word; row[4]=ch.source[slot];
+         std::copy(g_emucap_sif1_ee.begin(),g_emucap_sif1_ee.end(),row.begin()+5);
+         std::copy(g_emucap_sif1_iop.begin(),g_emucap_sif1_iop.end(),row.begin()+9);
+-        if (role>2) s_source[slot]=0;
++        if (!write) ch.source[slot]=0;
++        s_order[s_next_order++ % 128] = {id,sequence};
+     }
+ }
++void EmuCapSif1Words(u32 role,u32 address,int first,const u32* values,int count)
++{ ObserveSifWords(1,role,address,first,values,count); }
++void EmuCapSif0Words(u32 role,u32 address,int first,const u32* values,int count)
++{ ObserveSifWords(0,role,address,first,values,count); }
++static void SifCounters(u32 id,u64* p)
++{
++    const auto& ch=s_channels[id];
++    const auto& fifo=id ? sif1.fifo : sif0.fifo;
++    p[0]=ch.written; p[1]=ch.read; p[2]=fifo.size; p[3]=fifo.readPos; p[4]=fifo.writePos;
++}
+ u32 EmuCapSif1Snapshot(u64* p)
+ {
+     if (!EmuCapSif1Enabled() || !s_sif_epoch) return 0;
+-    const u64 end=s_written+s_read, first=end>128 ? end-128 : 0;
+-    p[0]=s_sif_epoch; p[1]=s_written; p[2]=s_read; p[3]=sif1.fifo.size;
+-    p[4]=sif1.fifo.readPos; p[5]=sif1.fifo.writePos; p[6]=first;
++    const auto& ch=s_channels[1];
++    const u64 end=ch.end(), first=end>128 ? end-128 : 0;
++    p[0]=s_sif_epoch; SifCounters(1,p+1); p[6]=first;
+     u32 n=7;
+-    for (u64 seq=first;seq<end;++seq)
+-    {
+-        const auto& row=s_edges[seq%128];
+-        std::copy(row.begin(),row.end(),p+n);
+-        n+=row.size();
++    for (u64 seq=first;seq<end;++seq) {
++        const auto& row=ch.edges[seq%128];
++        std::copy(row.begin(),row.end(),p+n); n+=row.size();
++    }
++    return n;
++}
++u32 EmuCapSifBusSnapshot(u64* p)
++{
++    if (!EmuCapSif1Enabled() || !s_sif_epoch) return 0;
++    const u64 first=s_next_order>128 ? s_next_order-128 : 0;
++    p[0]=s_sif_epoch; p[1]=s_next_order;
++    SifCounters(0,p+2); SifCounters(1,p+7);
++    u32 n=12;
++    for (u64 i=first;i<s_next_order;++i) {
++        const auto& index=s_order[i%128];
++        p[n++]=index[0]; p[n++]=index[1];
++        const auto& row=s_channels[index[0]].edges[index[1]%128];
++        std::copy(row.begin(),row.end(),p+n); n+=row.size();
+     }
+     return n;
+ }
+diff --git i/pcsx2/PINE.cpp w/pcsx2/PINE.cpp
+index 85cad6c5a..0ebdd03c5 100644
+--- i/pcsx2/PINE.cpp
++++ w/pcsx2/PINE.cpp
+@@ -96,7 +96,7 @@
+ #endif
+ 
+ #define PINE_EMULATOR_NAME "pcsx2"
+-#define EMUCAP_HOST_API 20
++#define EMUCAP_HOST_API 21
+ #define EMUCAP_EE_RAM_SIZE 0x02000000
+ #define EMUCAP_MAX_MEMORY_TRANSFER 0x20000
+ #define EMUCAP_MAX_FRAME_ADVANCE 5000
+@@ -246,7 +246,7 @@ namespace PINEServer
+ 		MsgIOPFinish = 0xB4, MsgIOPPage = 0xB5, MsgIOPClear = 0xB6,
+ 		MsgVU0Eligible = 0xB7, MsgVU0Position = 0xB8, MsgVU0Start = 0xB9,
+ 		MsgVU0Finish = 0xBA, MsgVU0Page = 0xBB, MsgVU0Clear = 0xBC,
+-		MsgVU1Eligible = 0xBD, MsgVU1Position, MsgVU1Start, MsgVU1Finish, MsgVU1Page, MsgVU1Clear, MsgSif1Snapshot,
++		MsgVU1Eligible = 0xBD, MsgVU1Position, MsgVU1Start, MsgVU1Finish, MsgVU1Page, MsgVU1Clear, MsgSif1Snapshot, MsgSifBusSnapshot,
+ 		MsgUnimplemented = 0xFF /**< Unimplemented IPC message. */
+ 	};
+ 
+@@ -1392,15 +1392,17 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
+                 }
+                 break;
+             }
++            case MsgSifBusSnapshot:
+             case MsgSif1Snapshot:
+             {
+-                constexpr u32 maximum = EmuCapSif1MaxWords * sizeof(u64);
++                const bool both = buf[buf_cnt-1] == MsgSifBusSnapshot;
++                const u32 maximum = (both ? EmuCapSifBusMaxWords : EmuCapSif1MaxWords) * sizeof(u64);
+                 if (!SafetyChecks(buf_cnt, 0, ret_cnt, 4+maximum, buf_size)) goto error;
+-                std::array<u64,EmuCapSif1MaxWords> snapshot;
++                std::array<u64,EmuCapSifBusMaxWords> snapshot;
+                 u32 count=0;
+                 Host::RunOnCPUThread([&]() {
+                     if (VMManager::IsEmucapExecutionParkedOnCPUThread() && EmuCapIOPEligible() && EmuCapHasEEClock())
+-                        count=EmuCapSif1Snapshot(snapshot.data());
++                        count=both ? EmuCapSifBusSnapshot(snapshot.data()) : EmuCapSif1Snapshot(snapshot.data());
+                 }, true);
+                 ToResultVector(ret_buffer,count,ret_cnt); ret_cnt+=4;
+                 if (count) { std::memcpy(ret_buffer.data()+ret_cnt,snapshot.data(),count*sizeof(u64)); ret_cnt+=count*sizeof(u64); }
+diff --git i/pcsx2/Sif0.cpp w/pcsx2/Sif0.cpp
+index ef096b492..be7880083 100644
+--- i/pcsx2/Sif0.cpp
++++ w/pcsx2/Sif0.cpp
+@@ -6,6 +6,7 @@
+ #include "R3000A.h"
+ #include "Common.h"
+ #include "Sif.h"
++#include "EmuCapSif1.h"
+ #include "IopHw.h"
+ 
+ _sif sif0;
+@@ -37,7 +38,9 @@ static __fi bool WriteFifoToEE()
+ 		return false;
+ 	}
+ 
++	const auto first = sif0.fifo.readPos;
+ 	sif0.fifo.read((u32*)ptag, readSize << 2);
++	EmuCapSif0Words(3, sif0ch.madr, first, (u32*)ptag, readSize << 2);
+ 
+ 	// Clearing handled by vtlb memory protection and manual blocks.
+ 	//Cpu->Clear(sif0ch.madr, readSize*4);
+@@ -64,7 +67,9 @@ static __fi bool WriteIOPtoFifo()
+ 
+ 	SIF_LOG("Write IOP to Fifo: +++++++++++ %lX of %lX", writeSize, sif0.iop.counter);
+ 
++	const auto first = sif0.fifo.writePos;
+ 	sif0.fifo.write((u32*)iopPhysMem(hw_dma9.madr), writeSize);
++	EmuCapSif0Words(1, hw_dma9.madr, first, nullptr, writeSize);
+ 	hw_dma9.madr += writeSize << 2;
+ 
+ 	// iop is 1/8th the clock rate of the EE and psxcycles is in words (not quadwords).
+@@ -81,7 +86,9 @@ static __fi bool ProcessEETag()
+ 	alignas(16) static u32 tag[4];
+ 	tDMA_TAG& ptag(*(tDMA_TAG*)tag);
+ 
+-	sif0.fifo.read((u32*)&tag[0], 4); // Tag
++	const auto first = sif0.fifo.readPos;
++	sif0.fifo.read((u32*)&tag[0], 4);
++	EmuCapSif0Words(4, 0, first, tag, 4); // Tag
+ 	SIF_LOG("SIF0 EE read tag: %x %x %x %x", tag[0], tag[1], tag[2], tag[3]);
+ 
+ 	sif0ch.unsafeTransfer(&ptag);
+@@ -121,7 +128,9 @@ static __fi bool ProcessIOPTag()
+ 
+ 	// send the EE's side of the DMAtag.  The tag is only 64 bits, with the upper 64 bits being the next IOP tag
+ 	// ignored by the EE, however required for alignment and used as junk data in small packets.
++	const auto first = sif0.fifo.writePos;
+ 	sif0.fifo.write((u32*)iopPhysMem(hw_dma9.tadr + 8), 4);
++	EmuCapSif0Words(2, hw_dma9.tadr + 8, first, nullptr, 4);
+ 
+ 	// I know we just sent 1QW, because of the size of the EE read, but only 64bits was valid
+ 	// so we advance by 64bits after the EE tag to get the next IOP tag.
+@@ -303,7 +312,9 @@ __fi void SIF0Dma()
+ 		if (sif0.iop.counter == 0 && sif0.iop.writeJunk && sif0.fifo.sif_free() >= sif0.iop.writeJunk)
+ 		{
+ 			SIF_LOG("Writing Junk %d", sif0.iop.writeJunk);
++			const auto first = sif0.fifo.writePos;
+ 			sif0.fifo.writeJunk(sif0.iop.writeJunk);
++			EmuCapSif0Words(5, 0, first, nullptr, sif0.iop.writeJunk);
+ 			sif0.iop.writeJunk = 0;
+ 		}
+ 

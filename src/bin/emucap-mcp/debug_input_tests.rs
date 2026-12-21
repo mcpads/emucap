@@ -48,3 +48,11 @@ fn axis_validation_accepts_only_the_advertised_port_names_and_ranges() {
     }
     assert!(validate_controller_axes(&Value::Null, 0, &BTreeMap::new()).is_ok());
 }
+
+#[test]
+fn replay_argument_retains_all_four_native_controller_bytes() {
+    let arguments = serde_json::json!({"generation":"run", "clock_epoch":1,"after_sequence":0,
+        "entries":[{"selector":1,"controller_word":0x817f3280_u32}]});
+    let parsed: QueueInputPollReplayArgs = serde_json::from_value(arguments.clone()).unwrap();
+    assert_eq!(serde_json::to_value(parsed).unwrap(), arguments);
+}

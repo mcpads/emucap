@@ -43,6 +43,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args_os()
         .nth(1)
         .ok_or("usage: dolphin-pacing-fixture OUTPUT.dol")?;
+    let check_carry =
+        std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("--carry"));
     let mut a = GekkoAssembler::new();
     imm(&mut a, 3, 0xcc002000); // VI MMIO
     imm(&mut a, 4, 0x80100000); // CPU-owned XFB, 320 x 240 YUYV
@@ -88,18 +90,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     mem(&mut a, F::Lhz, 8, 3, 0x2c);
     a.label("poll");
-    emit(
-        &mut a,
-        F::Mftb,
-        vec![r(11), O::TimeBaseRegister(TimeBaseRegister::Lower)],
-    );
+    if check_carry {
+        emit(&mut a, F::Addic, vec![r(11), r(5), O::SignedImmediate(0)]);
+    } else {
+        emit(
+            &mut a,
+            F::Mftb,
+            vec![r(11), O::TimeBaseRegister(TimeBaseRegister::Lower)],
+        );
+    }
     mem(&mut a, F::Lhz, 9, 3, 0x2c);
-    emit(
-        &mut a,
-        F::Mftb,
-        vec![r(17), O::TimeBaseRegister(TimeBaseRegister::Lower)],
-    );
-    emit(&mut a, F::Ori, vec![r(15), r(16), O::UnsignedImmediate(0)]);
+    if check_carry {
+        emit(&mut a, F::Addi, vec![r(17), r(0), O::SignedImmediate(-1)]);
+        emit(&mut a, F::Addic, vec![r(15), r(17), O::SignedImmediate(1)]);
+    } else {
+        emit(
+            &mut a,
+            F::Mftb,
+            vec![r(17), O::TimeBaseRegister(TimeBaseRegister::Lower)],
+        );
+        emit(&mut a, F::Ori, vec![r(15), r(16), O::UnsignedImmediate(0)]);
+    }
     emit(&mut a, F::Ori, vec![r(16), r(11), O::UnsignedImmediate(0)]);
     emit(
         &mut a,

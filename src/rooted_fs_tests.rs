@@ -118,3 +118,34 @@ fn output_slot_ancestor_substitution_cannot_redirect_publication() {
         b"snapshot"
     );
 }
+
+#[test]
+fn output_slot_removes_only_an_empty_regular_leaf() {
+    let parent = tempfile::tempdir().unwrap();
+    let path = parent.path().join("state.bin");
+    let slot = OutputSlot::admit(&path).unwrap();
+
+    assert!(!slot.remove_if_empty().unwrap());
+    slot.publish_new(&[]).unwrap();
+    assert!(slot.remove_if_empty().unwrap());
+    assert!(!path.exists());
+
+    slot.publish_new(b"saved").unwrap();
+    assert!(!slot.remove_if_empty().unwrap());
+    assert_eq!(std::fs::read(&path).unwrap(), b"saved");
+}
+
+#[cfg(unix)]
+#[test]
+fn output_slot_keeps_a_link_that_replaced_the_leaf() {
+    let parent = tempfile::tempdir().unwrap();
+    let target = parent.path().join("target.bin");
+    let path = parent.path().join("state.bin");
+    let slot = OutputSlot::admit(&path).unwrap();
+    std::fs::write(&target, b"").unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+
+    assert!(!slot.remove_if_empty().unwrap());
+    assert!(target.exists());
+    assert!(path.symlink_metadata().is_ok());
+}

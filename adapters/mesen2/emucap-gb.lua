@@ -85,9 +85,7 @@ end
 -- GB VDP(포트 $FF40~)는 SNES식 데이터-포트→VRAM 워드주소 매핑을 런타임 상태로 노출하지 않는다 → nil(누수 방지).
 SYS.port_semantics = nil
 
--- ROM 뱅크 태깅: 0x0000-0x3FFF는 뱅크0, 0x4000-0x7FFF는 스위처블 MBC 뱅크(getState cart.prgBank).
--- SM83 버스는 16비트라 주소만으론 어느 뱅크인지 모른다 — pc에 뱅크를 붙인다.
--- 범위 밖: MBC1 mode-1 / MBC1M(저역이 0x20/40/60로 페이징) → 저역을 0으로 보고(문서화된 한계).
+-- Older hosts without address translation retain their mapper-register tags.
 SYS.read_banks = function(st)
   return { switch = st["cart.prgBank"], mode = st["cart.mode"] }
 end
@@ -102,7 +100,10 @@ SYS.bank_of = function(addr, banks)
   return nil                                    -- 0x8000+ VRAM/RAM 등
 end
 -- 이 카트가 뱅크 태깅되는가(status.bank_tagging): 뱅크 필드가 실제로 노출될 때만. 필드를 안 내는 매퍼는 false.
-SYS.bank_tagging_active = function(st) return st["cart.prgBank"] ~= nil end
+SYS.bank_tagging_active = function(st)
+  if SYS.rom_bank_at then return SYS.rom_bank_at(0x4000) ~= nil end
+  return st["cart.prgBank"] ~= nil
+end
 -- get_trace 뱅크 섀도용: MBC 제어 write 범위. 0x0000-0x7FFF 전체(모든 MBC 뱅크셀렉트 포함) — ROM 영역
 -- write지만 Mesen이 write 콜백을 발화함(실측 확인: 0x3000 뱅크셀렉트 write 256회 잡힘). 여기 write 시
 -- 다음 명령에서 cur_banks를 refresh(MBC를 직접 디코드하지 않고 Mesen이 resolve한 cart.prgBank 재읽기).
@@ -268,4 +269,5 @@ if not dir or dir == "" then
 end
 assert(dir and dir ~= "", "emucap-gb: EMUCAP_ADAPTER_DIR is unset and the script path could not be derived; use launch or load this script from a file")
 package.path = dir .. "/?.lua;" .. package.path
+SYS.rom_bank_at = require("emucap_execution_mapping").cartridge_bank_reader(emu, "gameboy", "gameboyMemory", "gbPrgRom", 0x8000)
 require("emucap-core")

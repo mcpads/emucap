@@ -32,13 +32,23 @@ void emucap_capture_latest();
 // there, so a state saved or loaded while parked is the whole machine and execution resumes from it
 // exactly; parking inside the vblank callback let the scheduler continue with the pre-load timeline.
 extern bool g_emucap_park_pending;
-void emucap_park();
+void emucap_park(bool post_opcode = false);
+bool emucap_fixed_boot_rtc(uint32_t& rtc);
 
 // exec breakpoint 훅 — sh4_interpreter Run() 루프(주입)가 매 명령 전 사용한다. g_emucap_bp_armed가
 // true일 때만 emucap_exec_bp_check(pc)를 보고(핫루프 비용 0), 히트면 emucap_bp_spin(pc)로 명령-정밀 정지.
 extern bool g_emucap_bp_armed;
 bool emucap_exec_bp_check(uint32_t pc);
 void emucap_bp_spin(uint32_t pc);
+void emucap_clock_new_epoch();
+
+// Interpreter owner only. The ordinal counts every successfully fetched opcode
+// entering ExecuteOpcode, including nested branch and RTE delay slots.
+struct Sh4Context;
+extern uint64_t g_emucap_dispatch_ordinal;
+extern bool g_emucap_dispatch_enabled;
+void emucap_sh4_dispatch(uint64_t ordinal, Sh4Context& ctx, uint16_t op, uint8_t slot,
+                         uint32_t fetch_sr, uint64_t tick);
 
 // 크래시경로 관측 훅(set_trace/get_trace/watch_register/call_stack) — 같은 Run() 루프(주입)가 매 명령 전 사용한다.
 // g_emucap_trace_armed(trace 또는 watch 활성 시 true)일 때만 emucap_trace_hook(pc)를 호출해(핫루프 비용 0)
@@ -77,3 +87,20 @@ void emucap_notify_shutdown() noexcept;
 
 // Renderer-thread failure publication; does not access socket-owner state.
 void emucap_renderer_failed(const char* reason) noexcept;
+
+void emucap_firmware_loaded(bool hle);
+void emucap_record_disc_change(bool loaded);
+
+extern bool g_emucap_elf_entry_pending;
+void emucap_elf_loaded();
+void emucap_elf_entry_before_fetch(uint32_t pc);
+
+void emucap_sh4_arm_upload(uint32_t pc, uint16_t op, uint32_t address, uint32_t data);
+
+bool emucap_wave_dma_range(uint32_t src, uint32_t dst, uint32_t size);
+void emucap_wave_dma_copied(uint32_t src,uint32_t dst,uint32_t size,uint64_t scheduler,
+                            const uint8_t* source, const uint8_t* stored);
+void emucap_wave_dma_completed(uint64_t scheduler, uint32_t interrupts, uint32_t status, uint32_t suspend);
+
+bool emucap_fixed_aica_profile();
+bool emucap_aica_fixed_topology();

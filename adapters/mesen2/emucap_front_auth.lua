@@ -51,6 +51,10 @@ local function sha256(message)
   return table.concat(out)
 end
 
+function M.sha256_hex(message)
+  return (sha256(message):gsub(".", function(c) return string.format("%02x", c:byte()) end))
+end
+
 local function hmac(key, fields)
   if #key > 64 then key = sha256(key) end
   key = key .. string.rep("\0", 64 - #key)

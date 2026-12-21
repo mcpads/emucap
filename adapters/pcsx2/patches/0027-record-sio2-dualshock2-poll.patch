@@ -1,0 +1,292 @@
+diff --git i/pcsx2/EmuCapEEClock.h w/pcsx2/EmuCapEEClock.h
+index 157cfae..9d08bfc 100644
+--- i/pcsx2/EmuCapEEClock.h
++++ w/pcsx2/EmuCapEEClock.h
+@@ -28,3 +28,12 @@ u32 EmuCapEEBlockPage(u32 index, void* dst);
+ bool EmuCapEERecordFinish(u64 frame, u64* p, bool blocks = false);
+ bool EmuCapEERecordPage(u32 offset, u32 count, void* dst);
+ void EmuCapEERecordClear();
++
++// All commands and SIO2 publication hooks run on the VM CPU thread.
++bool EmuCapSio2Eligible();
++bool EmuCapSio2Position(u64 frame, u64* cursor);
++bool EmuCapSio2Start(u64 frame, u32 replay, const u16* plan, u32 count, u64* cursor);
++bool EmuCapSio2Finish(u64 frame, u64* cursor);
++bool EmuCapSio2Page(u32 offset, u32 count, void* dest);
++u16 EmuCapSio2Buttons(u64 iop_cycle, u8 mode, u32 length, bool dma, u16 native);
++void EmuCapSio2Cancel();
+diff --git i/pcsx2/Interpreter.cpp w/pcsx2/Interpreter.cpp
+index b8b71b7..027acac 100644
+--- i/pcsx2/Interpreter.cpp
++++ w/pcsx2/Interpreter.cpp
+@@ -5,6 +5,7 @@
+ #include "R5900OpcodeTables.h"
+ #include "VMManager.h"
+ #include "EmuCapEEClock.h"
++#include <atomic>
+ #include "EmuCapEEBlocks.h"
+ #include "Elfheader.h"
+ #include "Cache.h"
+@@ -55,6 +56,82 @@ static u64 EERecordTick()
+ 	return (cpuRegs.cycle << 3) + cpuBlockCycles;
+ }
+ 
++// The ordinal counts successful port-0 DualShock2 POLL responses throughout
++// this EE epoch, including periods when no archive is armed.
++using Sio2Row = std::array<u64, 12>;
++static std::vector<Sio2Row> s_sio_rows;
++static std::vector<u16> s_sio_plan;
++static u64 s_sio_count;
++static bool s_sio_open, s_sio_replay, s_sio_lost;
++static std::atomic_bool s_sio_cancelled{false};
++
++// Called on the PINE thread after the authenticated owner disconnects. The CPU
++// thread retains the buffer until its normal release, but stops applying input.
++void EmuCapSio2Cancel()
++{
++    s_sio_cancelled.store(true, std::memory_order_release);
++}
++
++static void Sio2Clear()
++{
++    s_sio_open = s_sio_replay = s_sio_lost = false;
++    s_sio_rows.clear();
++    s_sio_plan.clear();
++}
++
++bool EmuCapSio2Position(u64 frame, u64* cursor)
++{
++    if (!EmuCapSio2Eligible() || !EmuCapEERecordPosition(frame, cursor)) return false;
++    cursor[4] = s_sio_count;
++    return true;
++}
++
++bool EmuCapSio2Start(u64 frame, u32 replay, const u16* plan, u32 count, u64* cursor)
++{
++    if (!s_ee_open || !s_ee_block_mode || s_sio_open || replay > 1 || count > 1024 ||
++        (!replay && count) || !EmuCapSio2Position(frame, cursor)) return false;
++    Sio2Clear();
++    if (count) s_sio_plan.assign(plan, plan + count);
++    s_sio_replay = replay != 0;
++    s_sio_cancelled.store(false, std::memory_order_release);
++    s_sio_open = true;
++    return true;
++}
++
++u16 EmuCapSio2Buttons(u64 iop_cycle, u8 mode, u32 length, bool dma, u16 native)
++{
++    const u64 ordinal = s_sio_count++;
++    if (!s_sio_open || s_sio_lost) return native;
++    if (s_sio_cancelled.load(std::memory_order_acquire) || !s_ee_open || !EmuCapSio2Eligible() || s_sio_rows.size() >= 8192 ||
++        (s_sio_replay && s_sio_rows.size() >= s_sio_plan.size()) || !s_ee_blocks.seal())
++    {
++        s_sio_lost = true;
++        return native;
++    }
++    const u16 supplied = s_sio_replay ? s_sio_plan[s_sio_rows.size()] : 0;
++    const u16 applied = s_sio_replay ? supplied : native;
++    s_sio_rows.push_back({s_ee_clock_epoch, ordinal, s_ee_count, EERecordTick(),
++        iop_cycle, mode, length, dma, native, applied, supplied, s_sio_replay});
++    return applied;
++}
++
++bool EmuCapSio2Finish(u64 frame, u64* cursor)
++{
++    if (!s_sio_open || !EmuCapSio2Position(frame, cursor)) return false;
++    s_sio_open = false;
++    cursor[5] = s_sio_rows.size();
++    cursor[6] = s_sio_lost || s_sio_cancelled.load(std::memory_order_acquire);
++    return true;
++}
++
++bool EmuCapSio2Page(u32 offset, u32 count, void* dest)
++{
++    if (s_sio_open || s_sio_lost || count == 0 || count > 128 ||
++        offset > s_sio_rows.size() || count > s_sio_rows.size() - offset) return false;
++    std::memcpy(dest, s_sio_rows.data() + offset, count * sizeof(Sio2Row));
++    return true;
++}
++
+ void EmuCapEERecordInvalidateDelay()
+ {
+ 	s_ee_delay_pending = false;
+@@ -62,6 +139,8 @@ void EmuCapEERecordInvalidateDelay()
+ 
+ static void EERecordEpoch()
+ {
++    Sio2Clear();
++    s_sio_count = 0;
+ 	s_ee_count = 0;
+ 	s_ee_source_vsync = false;
+ 	s_ee_fenced = s_ee_open = s_ee_lost = s_ee_delay_pending = false;
+@@ -196,6 +275,7 @@ u32 EmuCapEEBlockPage(u32 index, void* dst)
+ 
+ void EmuCapEERecordClear()
+ {
++    Sio2Clear();
+ 	s_ee_open = false;
+ 	s_ee_pages.clear();
+ 	s_ee_block_mode = false;
+diff --git i/pcsx2/PINE.cpp w/pcsx2/PINE.cpp
+index abe47ca..bbdf741 100644
+--- i/pcsx2/PINE.cpp
++++ w/pcsx2/PINE.cpp
+@@ -91,7 +91,7 @@
+ #endif
+ 
+ #define PINE_EMULATOR_NAME "pcsx2"
+-#define EMUCAP_HOST_API 13
++#define EMUCAP_HOST_API 14
+ #define EMUCAP_EE_RAM_SIZE 0x02000000
+ #define EMUCAP_MAX_MEMORY_TRANSFER 0x20000
+ #define EMUCAP_MAX_FRAME_ADVANCE 5000
+@@ -234,6 +234,8 @@ namespace PINEServer
+ 		MsgEERecordPage = 0xA1, MsgEERecordClear = 0xA2, MsgEERecordFrame = 0xA3, MsgEERecordBootPath = 0xA4,
+ 		MsgEEBlockStart = 0xA5, MsgEEBlockFinish = 0xA6, MsgEEBlockPage = 0xA7,
+ 		MsgEEMarkedSave = 0xA8, MsgEEMarkedLoad = 0xA9,
++		MsgPadEligible = 0xAA, MsgPadPosition = 0xAB, MsgPadStart = 0xAC,
++		MsgPadFinish = 0xAD, MsgPadPage = 0xAE,
+ 		MsgUnimplemented = 0xFF /**< Unimplemented IPC message. */
+ 	};
+ 
+@@ -944,6 +946,7 @@ void PINEServer::MainLoop()
+ 			s_msgsock = selected;
+ 			Console.WriteLn("PINE: Authenticated client connected.");
+ 			ClientLoop();
++			EmuCapSio2Cancel();
+ 			Console.WriteLn("PINE: Client disconnected.");
+ 			ClearEmuCapState();
+ 			safe_close_portable(s_msgsock);
+@@ -1315,6 +1318,62 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
+ 				break;
+ 			}
+ 
++            case MsgPadEligible:
++            case MsgPadPosition:
++            case MsgPadStart:
++            case MsgPadFinish:
++            case MsgPadPage:
++            {
++                const auto op = static_cast<IPCCommand>(buf[buf_cnt - 1]);
++                u32 need = op == MsgPadStart ? 16 : op == MsgPadPage ? 8 : 0;
++                if (!SafetyChecks(buf_cnt, need, ret_cnt, 0, buf_size)) goto error;
++                u64 requested = 0;
++                u32 replay = 0, count = 0, offset = 0;
++                std::array<u16, 1024> plan{};
++                if (op == MsgPadStart)
++                {
++                    requested = FromSpan<u64>(buf, buf_cnt);
++                    replay = FromSpan<u32>(buf, buf_cnt + 8);
++                    count = FromSpan<u32>(buf, buf_cnt + 12);
++                    if (count > plan.size() || replay > 1 || (!replay && count)) goto error;
++                    need += 2 * count;
++                    if (!SafetyChecks(buf_cnt, need, ret_cnt, 0, buf_size)) goto error;
++                    for (u32 i = 0; i < count; ++i)
++                        plan[i] = FromSpan<u16>(buf, buf_cnt + 16 + i * 2);
++                }
++                if (op == MsgPadPage)
++                {
++                    offset = FromSpan<u32>(buf, buf_cnt);
++                    count = FromSpan<u32>(buf, buf_cnt + 4);
++                    if (!count || count > 128) goto error;
++                }
++                const u32 size = op == MsgPadEligible ? 0 : op == MsgPadFinish ? 56 :
++                    op == MsgPadPage ? count * 96 : 40;
++                if (!SafetyChecks(buf_cnt, need, ret_cnt, 4 + size, buf_size)) goto error;
++                buf_cnt += need;
++                u64 cursor[7]{};
++                bool ok = false;
++                Host::RunOnCPUThread([&]() {
++                    if (op == MsgPadEligible) { ok = EmuCapSio2Eligible(); return; }
++                    if (!VMManager::IsEmucapExecutionParkedOnCPUThread()) return;
++                    const u64 frame = VMManager::GetEmucapFrameBoundaryCount();
++                    if (op == MsgPadPosition) ok = EmuCapSio2Position(frame, cursor);
++                    if (op == MsgPadStart && frame == requested)
++                        ok = EmuCapSio2Start(frame, replay, plan.data(), count, cursor);
++                    if (op == MsgPadFinish) ok = EmuCapSio2Finish(frame, cursor);
++                    if (op == MsgPadPage)
++                        ok = EmuCapSio2Page(offset, count, ret_buffer.data() + ret_cnt + 4);
++                }, true);
++                ToResultVector(ret_buffer, u32(ok), ret_cnt);
++                ret_cnt += 4;
++                if (ok)
++                {
++                    if (size && op != MsgPadPage)
++                        std::memcpy(ret_buffer.data() + ret_cnt, cursor, size);
++                    ret_cnt += size;
++                }
++                break;
++            }
+             case MsgEEBlockStart:
+             case MsgEEBlockFinish:
+             case MsgEEBlockPage:
+diff --git i/pcsx2/SIO/Sio2.cpp w/pcsx2/SIO/Sio2.cpp
+index ed79008..160ae9c 100644
+--- i/pcsx2/SIO/Sio2.cpp
++++ w/pcsx2/SIO/Sio2.cpp
+@@ -2,6 +2,8 @@
+ // SPDX-License-Identifier: GPL-3.0+
+ 
+ #include "Common.h"
++#include "EmuCapEEClock.h"
++#include "R3000A.h"
+ #include "Host.h"
+ #include "IopDma.h"
+ #include "Recording/InputRecording.h"
+@@ -133,6 +135,15 @@ void Sio2::SetCmdStat(u32 value)
+ 	this->CmdStat = value;
+ }
+ 
++bool EmuCapSio2Eligible()
++{
++    auto* pad = Pad::GetPad(0, 0);
++    return !EmuConfig.Pad.IsMultitapPortEnabled(0) && pad &&
++        pad->GetType() == Pad::ControllerType::DualShock2 && !pad->ejectTicks &&
++        g_MultitapArr.at(0).GetPadSlot() == 0 && !Pad::GetEmuCapInputStatus().engaged &&
++        !g_InputRecording.isActive();
++}
++
+ void Sio2::Pad()
+ {
+ 	MultitapProtocol& mtap = g_MultitapArr.at(port);
+@@ -165,8 +176,13 @@ void Sio2::Pad()
+ 		}
+ 	}
+ 
+-	g_Sio2FifoOut.push_back(0xff);
+-	pad->SoftReset();
++	const size_t start = g_Sio2FifoOut.size();
++    const u32 length = static_cast<u32>(g_Sio2FifoIn.size()) + 1;
++    const bool digital_poll = port == 0 && !EmuConfig.Pad.IsMultitapPortEnabled(0) &&
++        mtap.GetPadSlot() == 0 && pad->GetType() == Pad::ControllerType::DualShock2 &&
++        !pad->ejectTicks && length >= 5 && g_Sio2FifoIn.front() == 0x42;
++    g_Sio2FifoOut.push_back(0xff);
++    pad->SoftReset();
+ 
+ 	// Then for every byte in g_Sio2FifoIn, pass to PAD and see what it kicks back to us.
+ 	while (!g_Sio2FifoIn.empty())
+@@ -187,7 +203,23 @@ void Sio2::Pad()
+ 		}
+ 	}
+ 
+-	// If the pad is "ejected", then decrement one tick.
++	// The complete transaction is published to the output FIFO before the
++    // IOP can read it. Preserve the pad's motor side effects and other bytes.
++    if (digital_poll && g_Sio2FifoOut[start + 2] == 0x5a)
++    {
++        const u8 mode = g_Sio2FifoOut[start + 1];
++        if (mode == 0x41 || mode == 0x73 || mode == 0x79)
++        {
++            auto& high = g_Sio2FifoOut[start + 3];
++            auto& low = g_Sio2FifoOut[start + 4];
++            const u16 applied = EmuCapSio2Buttons(psxRegs.cycle, mode, length,
++                dmaBlockSize != 0, static_cast<u16>((high << 8) | low));
++            high = static_cast<u8>(applied >> 8);
++            low = static_cast<u8>(applied);
++        }
++    }
++
++    // If the pad is "ejected", then decrement one tick.
+ 	// This needs to happen AFTER anything else which might
+ 	// consider if the pad is "ejected"!
+ 	if (pad->ejectTicks)

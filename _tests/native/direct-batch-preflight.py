@@ -28,6 +28,9 @@ std::string error_code;
 u8* memory;
 std::size_t page_size;
 std::string runtime_generation() { return "fixture-generation"; }
+struct NativeControlFixture { std::uint64_t Generation() const { return 11; } } g_native_control;
+bool has_processor_clock_projection() { return false; }
+std::string processor_clock_projection_json() { std::abort(); }
 std::string json_escape(const std::string& s) { return s; }
 void reply_ok(long,const std::string& value) { ++sends;success=true;reply=json::parse(value); }
 void reply_err(long,const char* code,const char*) { ++sends;success=false;error_code=code;reply=nullptr; }
@@ -97,6 +100,7 @@ for adapter in ['mednafen','flycast']:
     start=source.index('void handle_read_memory_batch(')
     handler=source[start:source.index('\n}',start)+2]
     failure=r"""
+    assert(reply["boundary"]["native_generation"] == 11);
     fail_read=true;run(json::array({first,first}),false);assert(payload_reads==2);
     fail_read=false;throw_read=true;bool caught=false;
     try{run(json::array({first,first}),true);}catch(const std::runtime_error&){caught=true;}

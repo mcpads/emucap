@@ -1,0 +1,106 @@
+diff --git i/sdl/libretro/emucap_debug.c w/sdl/libretro/emucap_debug.c
+index 1efe200..7f0c226 100644
+--- i/sdl/libretro/emucap_debug.c
++++ w/sdl/libretro/emucap_debug.c
+@@ -59,6 +59,7 @@ void emucap_debug_clock_new_epoch(void) {
+   if (pad_active) pad_lost = 1;
+   pad_next = 0;
+   rc_at_fence = 0;
++  rc_launch_epoch = 0;
+   if (rc_limit) rc_lost = 1;
+   clock_valid = clock_epoch != UINT64_MAX;
+   if (clock_valid) ++clock_epoch;
+diff --git i/sdl/libretro/emucap_debug.h w/sdl/libretro/emucap_debug.h
+index 1246482..e9e2226 100644
+--- i/sdl/libretro/emucap_debug.h
++++ w/sdl/libretro/emucap_debug.h
+@@ -130,6 +130,8 @@ EMUCAP_NP2_API int emucap_np2_opna_position(uint64_t *, uint32_t);
+ EMUCAP_NP2_API int emucap_np2_opna_start(const uint8_t *, uint32_t, int);
+ EMUCAP_NP2_API int emucap_np2_opna_finish(uint64_t *, uint32_t);
+ EMUCAP_NP2_API int emucap_np2_opna_part(uint32_t, uint32_t, uint8_t *, uint32_t);
++void emucap_record_cold_reset_complete(void);
++EMUCAP_NP2_API int emucap_np2_record_launch(uint32_t limit, uint64_t *p, uint32_t n);
+ void emucap_record_run_begin(void);
+ void emucap_record_run_end(int emulated);
+ void emucap_record_init(void);
+diff --git i/sdl/libretro/emucap_record.inc w/sdl/libretro/emucap_record.inc
+index 0a6ec1a..be43463 100644
+--- i/sdl/libretro/emucap_record.inc
++++ w/sdl/libretro/emucap_record.inc
+@@ -18,9 +18,11 @@ static struct rc_instruction rc_now, rc_yield;
+ static uint8_t *rc_blocks[(RC_MAX+RC_BLOCK-1)/RC_BLOCK];
+ static uint64_t rc_frame, rc_next, rc_open[4], rc_fence[4];
+ static uint32_t rc_size, rc_limit;
++static uint64_t rc_launch_epoch;
+ static int rc_at_fence, rc_lost, rc_closed, rc_decode, rc_read, rc_was_halt, rc_wait, rc_string, rc_has_yield;
+ 
+ static void rc_invalidate(void) {
++  rc_launch_epoch = 0;
+   rc_at_fence = rc_has_yield = 0;
+   if (rc_limit) rc_lost = 1;
+ }
+@@ -33,6 +35,7 @@ static void rc_put64(uint8_t **p, uint64_t x) {
+ }
+ 
+ void emucap_record_begin_decode(void) {
++  rc_launch_epoch = 0;
+   rc_at_fence = 0;
+   rc_decode = 1; rc_read = rc_wait = rc_string = 0;
+   rc_was_halt = CPU_STAT_HLT;
+@@ -120,7 +123,7 @@ void emucap_record_end_decode(unsigned outcome, unsigned vector) {
+   ++rc_size;
+ }
+ 
+-void emucap_record_run_begin(void) { rc_at_fence = 0; rc_has_yield = 0; }
++void emucap_record_run_begin(void) { rc_launch_epoch = 0; rc_at_fence = 0; rc_has_yield = 0; }
+ 
+ void emucap_record_run_end(int emulated) {
+   /* A debugger break may still emit a framebuffer callback; it does not
+@@ -144,6 +147,28 @@ EMUCAP_NP2_API int emucap_np2_record_position(uint64_t *p, uint32_t n) {
+       rc_fence[1] != clock_epoch || rc_fence[2] != rc_next || rc_fence[3] != work_clock) return 0;
+   memcpy(p, rc_fence, sizeof(rc_fence)); return 1;
+ }
++/* Only the initialization-only libretro callback can create this origin.
++ * A later reset or load at identical register values cannot recreate it. */
++void emucap_record_cold_reset_complete(void) {
++  if (clock_valid && !rc_decode && !rc_next && !rc_frame && !work_clock &&
++      !(CPU_TYPE & CPUTYPE_V30) && CPU_CS == 0xf000 &&
++      CS_BASE == 0xf0000u && CPU_EIP == 0xfff0)
++    rc_launch_epoch = clock_epoch;
++}
++
++EMUCAP_NP2_API int emucap_np2_record_launch(uint32_t limit, uint64_t *p, uint32_t n) {
++  if (!p || n != 4 || limit > RC_MAX) return -1;
++  if (!rc_launch_epoch || rc_launch_epoch != clock_epoch || rc_frame || rc_next ||
++      work_clock || !clock_valid || rc_limit) return 0;
++  p[0] = rc_frame; p[1] = clock_epoch; p[2] = rc_next; p[3] = work_clock;
++  if (limit) {
++    memcpy(rc_open, p, sizeof(rc_open));
++    rc_size = 0; rc_lost = rc_closed = rc_has_yield = 0;
++    rc_limit = limit; rc_launch_epoch = 0;
++  }
++  return 1;
++}
++
+ EMUCAP_NP2_API int emucap_np2_record_start(uint64_t frame, uint32_t limit, uint64_t *p, uint32_t n) {
+   if (!limit || limit > RC_MAX) return -1;
+   int rc = emucap_np2_record_position(p,n);
+@@ -175,5 +200,6 @@ EMUCAP_NP2_API int emucap_np2_record_clear(void) {
+ }
+ 
+ void emucap_record_init(void) {
++  rc_launch_epoch = 0;
+   emucap_np2_record_clear(); rc_frame = rc_next = 0; rc_at_fence = rc_decode = 0;
+ }
+diff --git i/sdl/libretro/libretro.c w/sdl/libretro/libretro.c
+index 3d20a24..9ea5d9e 100755
+--- i/sdl/libretro/libretro.c
++++ w/sdl/libretro/libretro.c
+@@ -1734,6 +1734,7 @@ void retro_run (void)
+       update_variables();
+       pccore_cfgupdate();
+       pccore_reset();
++      emucap_record_cold_reset_complete();
+       firstcall=0;
+       printf("INIT done\n");
+       return;

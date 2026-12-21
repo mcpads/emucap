@@ -1,0 +1,71 @@
+--- a/src/main/main.c
++++ b/src/main/main.c
+@@ -119,6 +119,16 @@
+ int g_gs_vi_counter = 0;
+ 
+ /** static (local) variables **/
++/* The recording boundary is fixed for one execution. Render and VI callbacks
++ * still reach the frontend independently in either mode. */
++static int l_TraceOnVi;
++static uint64_t l_TraceVi;
++
++EXPORT int CALL DebugEmucapTraceBoundaryDomain(void)
++{
++    return g_EmulatorRunning ? l_TraceOnVi : -1;
++}
++
+ static int   l_CurrentFrame = 0;         // frame counter
+ static int   l_TakeScreenshot = 0;       // Tell OSD Rendering callback to take a screenshot just before drawing the OSD
+ static int   l_FrameAdvance = 0;         // variable to check if we pause on next frame
+@@ -433,6 +443,7 @@
+     ConfigSetDefaultString(g_CoreConfig, "SaveStatePath", "", "Path to directory where emulator save states (snapshots) are saved. If this is blank, the default value of ${UserDataPath}/save will be used");
+     ConfigSetDefaultString(g_CoreConfig, "SaveSRAMPath", "", "Path to directory where SRAM/EEPROM data (in-game saves) are stored. If this is blank, the default value of ${UserDataPath}/save will be used");
+     ConfigSetDefaultString(g_CoreConfig, "SharedDataPath", "", "Path to a directory to search when looking for shared data files");
++    ConfigSetDefaultBool(g_CoreConfig, "EmucapTraceOnVI", 0, "Seal debugger instruction intervals at vertical interrupts");
+     ConfigSetDefaultBool(g_CoreConfig, "RandomizeInterrupt", 1, "Randomize PI/SI Interrupt Timing");
+     ConfigSetDefaultInt(g_CoreConfig, "SiDmaDuration", -1, "Duration of SI DMA (-1: use per game settings)");
+     ConfigSetDefaultString(g_CoreConfig, "GbCameraVideoCaptureBackend1", DEFAULT_VIDEO_CAPTURE_BACKEND, "Gameboy Camera Video Capture backend");
+@@ -1042,9 +1053,9 @@
+ void new_frame(void)
+ {
+     if (g_FrameCallback != NULL) {
+-        emucap_trace_render_begin((uint64_t)(uint32_t)l_CurrentFrame + 1);
++        if (!l_TraceOnVi) emucap_trace_render_begin((uint64_t)(uint32_t)l_CurrentFrame + 1);
+         (*g_FrameCallback)(l_CurrentFrame);
+-        emucap_trace_render_end();
++        if (!l_TraceOnVi) emucap_trace_render_end();
+     }
+ 
+     /* advance the current frame */
+@@ -1114,7 +1125,11 @@
+ #endif
+ 
+ #ifdef DBG
+-    if(g_DebuggerActive) DebuggerCallback(DEBUG_UI_VI, 0);
++    if (g_DebuggerActive) {
++        if (l_TraceOnVi) emucap_trace_render_begin(++l_TraceVi);
++        DebuggerCallback(DEBUG_UI_VI, 0);
++        if (l_TraceOnVi) emucap_trace_render_end();
++    }
+ #endif
+ 
+     double totalElapsedGameTime = AdjustedLimit*totalVIs;
+@@ -2066,6 +2081,8 @@
+ 
+     /* initialize frame counter */
+     l_CurrentFrame = 0;
++    l_TraceVi = 0;
++    l_TraceOnVi = !!ConfigGetParamBool(g_CoreConfig, "EmucapTraceOnVI");
+ 
+     /* initialize the on-screen display */
+     if (ConfigGetParamBool(g_CoreConfig, "OnScreenDisplay"))
+--- a/src/api/api_export.ver
++++ b/src/api/api_export.ver
+@@ -54,6 +54,7 @@
+ DebugEmucapTraceBlockPart;
+ DebugEmucapTraceBlockStart;
+ DebugEmucapTraceVersion;
++DebugEmucapTraceBoundaryDomain;
+ DebugEmucapTracePosition;
+ DebugEmucapTraceRestored;
+ DebugEmucapTraceRestoredRow;

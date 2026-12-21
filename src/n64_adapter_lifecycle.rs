@@ -57,6 +57,67 @@ pub(super) fn current_readiness(display: bool) -> AdapterReadiness {
     )
 }
 
+// Mupen64Plus 2.6.0 sends DEBUG_UI_INIT before creating the semaphore
+// used by DebugStep. The first DEBUG_UI_UPDATE comes from the interpreter
+// after init_debugger has returned, while execution is still paused.
+pub(super) fn initial_stop_seen(initialized: bool, updates: u64) -> bool {
+    initialized && updates != 0
+}
+
+impl Mupen64PlusHost {
+    pub fn release_initial_pause(&self) -> N64Result<()> {
+        wait_until("first debugger stop", OPERATION_DEADLINE, || {
+            initial_stop_seen(
+                DEBUG_READY.load(Ordering::Acquire),
+                UPDATE_COUNT.load(Ordering::Acquire),
+            ) && (!self.entry_requested || self.cold_entry(0).is_some())
+        })?;
+        if self.entry_requested {
+            return Ok(());
+        }
+        check_core("DebugSetRunState(running)", unsafe {
+            (self.api.debug_set_run_state)(M64P_DBG_RUNSTATE_RUNNING)
+        })?;
+        check_core("DebugStep(initial release)", unsafe {
+            (self.api.debug_step)()
+        })?;
+        INITIAL_RELEASED.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub(super) fn readiness(&self) -> lifecycle::AdapterReadiness {
+        if self.entry_requested
+            && UPDATE_COUNT.load(Ordering::Acquire) != 0
+            && !EXECUTION_TERMINAL.load(Ordering::Acquire)
+        {
+            lifecycle::AdapterReadiness::Ready
+        } else {
+            current_readiness(self.display)
+        }
+    }
+    pub(super) fn describe_cold_launch(&self, value: &mut Value) {
+        if self.entry_requested {
+            value["host_features"] = json!(["scoped_controller_input", "controlled_start"]);
+            if let Some(f) = self.cold_entry(0) {
+                value["launch_start"] = json!({"controlled":true,"boundary":"pre_first_instruction",
+                    "boot":"pif_hle_cartridge_ipl3_in_sp_dmem","pc":0xa4000040u32,"physical_address":0x04000040,
+                    "entry_opcode":f[4],"ipl3_copy_source":self.recording_identity.as_ref().and_then(|v|v.fetch_source(0x10000040,f[4])),"ordinal":0,"epoch":f[1],"tick":f[3]});
+                if self.recording_identity.as_ref().is_some_and(|identity| {
+                    let components = &identity.host["runtime_components"];
+                    components["randomize_pi_si_interrupt"] == false
+                        && components["save_storage"] == "empty_generation"
+                        && components["mempak_seed"] == 0
+                        && components["plugins"]["mupen64plus-rsp-hle"].is_string()
+                }) {
+                    let profile = crate::launch::mupen64plus::RspProfile::HleRecording.identity();
+                    value["launch_start"]["execution_profile"] = json!(profile.id);
+                    value["launch_start"]["conditions_sha256"] = json!(profile.conditions_sha256);
+                }
+            }
+        }
+    }
+}
+
 impl Drop for Mupen64PlusHost {
     fn drop(&mut self) {
         frame::shutdown_frame_gate();
@@ -146,5 +207,6 @@ pub(super) extern "C" fn debug_update_callback(pc: u32) {
 }
 
 pub(super) extern "C" fn debug_vi_callback() {
-    VI_COUNT.fetch_add(1, Ordering::AcqRel);
+    let sequence = VI_COUNT.fetch_add(1, Ordering::AcqRel) + 1;
+    frame::vi_callback(sequence);
 }

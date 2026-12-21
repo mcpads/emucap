@@ -124,7 +124,7 @@ fn generation_preparation_copies_mutable_state_and_writes_isolated_config() {
     let launch = launch_fixture(&temporary, &firmware, runtime);
     let runtime_home = emu_home.join("sessions/47800/generations/launch-01TEST/emulators/xemu");
     crate::private_fs::ensure_private_dir_tree(&emu_home, &runtime_home).unwrap();
-    let prepared = prepare_generation_in_home(&launch, runtime_home).unwrap();
+    let prepared = prepare_generation_in_home(&launch, runtime_home, false).unwrap();
     assert!(prepared
         .runtime_home
         .ends_with("sessions/47800/generations/launch-01TEST/emulators/xemu"));
@@ -194,7 +194,7 @@ fn generation_settings_enable_audio_only_when_requested() {
     let home = temporary.path().join("home");
     let runtime_home = home.join("xemu-test");
     crate::private_fs::ensure_private_dir_tree(&home, &runtime_home).unwrap();
-    let prepared = prepare_generation_in_home(&launch, runtime_home).unwrap();
+    let prepared = prepare_generation_in_home(&launch, runtime_home, false).unwrap();
     let config = fs::read_to_string(&prepared.settings).unwrap();
     assert!(config.contains("[audio]\nvolume_limit = 1.0"));
 }
@@ -215,7 +215,7 @@ fn failed_generation_preparation_removes_only_its_new_directory() {
     let emu_home = temporary.path().join("home");
     let runtime_home = emu_home.join("xemu-test");
     crate::private_fs::ensure_private_dir_tree(&emu_home, &runtime_home).unwrap();
-    assert!(prepare_generation_in_home(&launch, runtime_home.clone()).is_err());
+    assert!(prepare_generation_in_home(&launch, runtime_home.clone(), false).is_err());
     assert!(!runtime_home.exists());
 }
 
@@ -232,14 +232,57 @@ fn emulator_spec_uses_hidden_rendering_and_controlled_start() {
     };
     let launch = launch_fixture(&temporary, &firmware, runtime);
     let home = temporary.path().join("home");
-    let runtime_home = home.join("xemu-test");
+    let runtime_home = home.join("실행 xemu-test");
     crate::private_fs::ensure_private_dir_tree(&home, &runtime_home).unwrap();
-    let prepared = prepare_generation_in_home(&launch, runtime_home).unwrap();
-    let spec = emulator_spec(&launch, &prepared, 48123, 48124, "native-token");
-    assert!(spec
-        .args
-        .iter()
-        .any(|argument| Path::new(argument) == prepared.dvd.as_path()));
+    let prepared = prepare_generation_in_home(&launch, runtime_home, false).unwrap();
+    let spec = emulator_spec(&launch, &prepared, 48123, 48124, "native-token", false);
+    for selected in [false, true] {
+        let native = emulator_spec(&launch, &prepared, 48123, 48124, "native-token", selected);
+        let bridge = bridge_spec(
+            &launch,
+            &prepared,
+            48123,
+            48124,
+            &prepared.dvd_identity,
+            "native-token",
+            selected,
+        );
+        for child in [native, bridge] {
+            assert!(child
+                .env
+                .iter()
+                .any(|(k, v)| k == "EMUCAP_XEMU_GUEST_DISPATCH"
+                    && v == if selected { "1" } else { "0" }));
+        }
+    }
+    let arg = |flag: &str| {
+        spec.args
+            .windows(2)
+            .find(|arg| arg[0] == flag)
+            .map(|arg| Path::new(&arg[1]))
+    };
+    let config = fs::read_to_string(&prepared.settings).unwrap();
+    let settings = arg("-config_path").unwrap();
+    if cfg!(windows) {
+        assert_eq!(spec.cwd.as_ref(), Some(&prepared.runtime_home));
+        assert_eq!(settings, Path::new("xemu.toml"));
+        assert_eq!(prepared.runtime_home.join(settings), prepared.settings);
+        assert_eq!(arg("-dvd_path"), None);
+        assert!(spec.args.iter().all(|value| value.is_ascii()));
+        let path = config
+            .split_once("[sys.files]\n")
+            .unwrap()
+            .1
+            .lines()
+            .find_map(|line| line.strip_prefix("dvd_path = "))
+            .unwrap();
+        assert_eq!(serde_json::from_str::<PathBuf>(path).unwrap(), prepared.dvd);
+    } else {
+        assert!(spec.cwd.is_none());
+        assert_eq!(settings, prepared.settings);
+        assert_eq!(arg("-dvd_path"), Some(prepared.dvd.as_path()));
+        assert!(!config.contains("dvd_path"));
+    }
     assert!(spec.args.iter().any(|argument| argument == "-S"));
     assert!(spec
         .args
@@ -262,6 +305,40 @@ fn emulator_spec_uses_hidden_rendering_and_controlled_start() {
 }
 
 #[test]
+fn recording_profile_binds_the_qualified_clock_shift_and_rejects_running_launches() {
+    let default = crate::xemu_bridge::XemuClockProfile::candidate(3).unwrap();
+    let shift_zero = crate::xemu_bridge::XemuClockProfile::candidate(0).unwrap();
+    let profile = instruction_recording_profile(&default);
+    assert_eq!(profile.id, INSTRUCTION_RECORDING_PROFILE_ID);
+    assert_ne!(
+        profile.conditions_sha256,
+        instruction_recording_profile(&shift_zero).conditions_sha256
+    );
+
+    let temporary = TempDir::new().unwrap();
+    let directory = temporary.path().join("firmware");
+    fs::create_dir(&directory).unwrap();
+    let firmware = firmware_fixture(&directory, true);
+    let path = temporary.path().join("failure.json");
+    let runtime = RuntimeEnv {
+        launch_id: "test",
+        adapter_failure_path: &path,
+    };
+    let mut launch = launch_fixture(&temporary, &firmware, runtime);
+    launch.start_frozen = false;
+    assert!(launch_with_instruction_recording(&launch, true)
+        .unwrap_err()
+        .to_string()
+        .contains("start_frozen"));
+    launch.start_frozen = true;
+    launch.display = true;
+    assert!(launch_with_instruction_recording(&launch, true)
+        .unwrap_err()
+        .to_string()
+        .contains("hidden"));
+}
+
+#[test]
 fn bridge_spec_binds_state_storage_and_exact_host_build() {
     let temporary = TempDir::new().unwrap();
     let firmware_root = temporary.path().join("firmware");
@@ -276,7 +353,7 @@ fn bridge_spec_binds_state_storage_and_exact_host_build() {
     let home = temporary.path().join("home");
     let runtime_home = home.join("xemu-test");
     crate::private_fs::ensure_private_dir_tree(&home, &runtime_home).unwrap();
-    let prepared = prepare_generation_in_home(&launch, runtime_home).unwrap();
+    let prepared = prepare_generation_in_home(&launch, runtime_home, false).unwrap();
     let eeprom_identity = identity_for_regular_file(&prepared.eeprom).unwrap();
     let spec = bridge_spec(
         &launch,
@@ -285,6 +362,7 @@ fn bridge_spec_binds_state_storage_and_exact_host_build() {
         48124,
         &eeprom_identity,
         "native-token",
+        false,
     );
     let env = spec
         .env
@@ -324,4 +402,33 @@ fn generation_ids_cannot_escape_the_managed_root() {
     let launch = launch_fixture(&temporary, &firmware, runtime);
     let error = prepare_generation(&launch).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn recording_hdd_identity_requires_every_sector_to_come_from_the_staged_file() {
+    let temp = TempDir::new().unwrap();
+    let disk = temp.path().join("game.qcow2");
+    for version in [2u32, 3] {
+        let mut header = [0u8; 104];
+        header[..4].copy_from_slice(b"QFI\xfb");
+        header[4..8].copy_from_slice(&version.to_be_bytes());
+        fs::write(&disk, header).unwrap();
+        files::verify_standalone_hdd(&disk).unwrap();
+        header[8..16].copy_from_slice(&104u64.to_be_bytes());
+        header[16..20].copy_from_slice(&12u32.to_be_bytes());
+        fs::write(&disk, header).unwrap();
+        assert!(files::verify_standalone_hdd(&disk)
+            .unwrap_err()
+            .to_string()
+            .contains("backing file"));
+        if version == 3 {
+            header[8..20].fill(0);
+            header[72..80].copy_from_slice(&4u64.to_be_bytes());
+            fs::write(&disk, header).unwrap();
+            assert!(files::verify_standalone_hdd(&disk)
+                .unwrap_err()
+                .to_string()
+                .contains("external data file"));
+        }
+    }
 }

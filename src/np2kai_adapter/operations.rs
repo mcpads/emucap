@@ -14,6 +14,14 @@ pub(super) fn launch_start_value(controlled_start: bool) -> Value {
 }
 
 impl Np2kaiHost {
+    fn host_features(&self) -> &'static [&'static str] {
+        if self.fixed_rtc {
+            &["controlled_start", "repeatable_recording"]
+        } else {
+            HOST_FEATURES
+        }
+    }
+
     fn launch_start(&self) -> Value {
         launch_start_value(self.controlled_start)
     }
@@ -25,7 +33,8 @@ impl Np2kaiHost {
             "adapter": "np2kai-libretro",
             "backend": "np2kai-libretro",
             "debugger": true,
-            "host_features": HOST_FEATURES,
+            "host_features": self.host_features(),
+            "processor_clock_capability": Self::processor_clock_capability(),
             "methods": METHODS,
             "memory_types": debug::memory_type_names(),
             "state_groups": ["cpu"],
@@ -58,7 +67,7 @@ impl Np2kaiHost {
                 "patchset_sha256": self.patchset_sha256,
                 "build_profile": self.build_profile,
                 "core_sha256": self.core_sha256,
-                "host_api": 3
+                "host_api": DEBUG_API_VERSION
             },
             "capability_notes": {
                 "backend_role": "pc98_hdi_compatibility_and_debugging",
@@ -81,6 +90,22 @@ impl Np2kaiHost {
             "memory_batch_capability": Self::memory_batch_capability(),
             "execution_speed_capability": Self::execution_speed_capability()
         });
+        if self.fixed_rtc {
+            value["capability_notes"]["fixed_calendar_profile"] =
+                json!(crate::launch::np2kai::REPEATABLE_PROFILE_ID);
+        }
+        if let Some(cap) = &self.recording {
+            self.recording_methods(&mut value);
+            value["recording"] = json!(cap);
+            value["host_build"]["upstream"] =
+                json!(include_str!("../../adapters/np2kai/upstream.lock")
+                    .lines()
+                    .find_map(|line| line.strip_prefix("NP2KAI_ARCHIVE_URL="))
+                    .expect("pinned NP2kai archive"));
+            value["host_build"]["commit"] = json!(self.upstream_commit);
+            value["host_build"]["binary_sha256"] = json!(self.core_sha256);
+            value["host_build"]["firmware_manifest_sha256"] = json!(self.firmware_sha256);
+        }
         let object = value.as_object_mut().expect("NP2kai hello object");
         if let Some(name) = &self.name {
             object.insert("name".into(), json!(name));
@@ -92,13 +117,14 @@ impl Np2kaiHost {
     }
 
     pub(super) fn status(&self) -> Np2kaiResult<Value> {
-        Ok(json!({
+        let mut value = json!({
             "connected": true,
             "system": "pc98",
             "adapter": "np2kai-libretro",
             "backend": "np2kai-libretro",
             "debugger": true,
-            "host_features": HOST_FEATURES,
+            "host_features": self.host_features(),
+            "processor_clock_capability": Self::processor_clock_capability(),
             "methods": METHODS,
             "memory_types": debug::memory_type_names(),
             "region_sizes": debug::region_sizes_value(),
@@ -146,7 +172,18 @@ impl Np2kaiHost {
                 "breakpoint_value_filters": ["write"],
                 "audio_output": false
             }
-        }))
+        });
+        if self.fixed_rtc {
+            value["capability_notes"]["fixed_calendar_profile"] =
+                json!(crate::launch::np2kai::REPEATABLE_PROFILE_ID);
+            value["fixed_calendar"] = rtc::readback(&self.api)?;
+        }
+        if let Some(cap) = &self.recording {
+            self.recording_methods(&mut value);
+            value["recording"] = json!({"capability_revision":cap.revision,"active":false,
+                "capture_id":null,"frame":self.frame,"frame_domain":"np2kai.retro_frame","last":self.last_recording});
+        }
+        Ok(value)
     }
 
     pub(super) fn get_rom_info(&self) -> Np2kaiResult<Value> {
@@ -316,13 +353,20 @@ impl Np2kaiHost {
         atomic_write(&path, &data)?;
         let state_sha256 = hex::encode(Sha256::digest(&data));
         let identity = self.state_identity(state_sha256.clone());
-        atomic_write(
-            &state_sidecar(&path),
-            &serde_json::to_vec_pretty(&identity)?,
-        )?;
+        let sidecar = state_sidecar(&path);
+        let identity = serde_json::to_vec_pretty(&identity)?;
+        if params
+            .get("require_fresh_outputs")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            write_new(&sidecar, &identity)?;
+        } else {
+            atomic_write(&sidecar, &identity)?;
+        }
         Ok(json!({
             "status":"completed", "path":path.display().to_string(),
-            "sidecar":state_sidecar(&path).display().to_string(), "format":"np2kai-libretro-state",
+            "sidecar":sidecar.display().to_string(), "format":"np2kai-libretro-state",
             "bytes":data.len(), "sha256":state_sha256, "state":"frozen", "frame":self.frame
         }))
     }
@@ -447,6 +491,9 @@ impl Np2kaiHost {
             patchset_sha256: self.patchset_sha256.clone(),
             build_profile: self.build_profile.clone(),
             frontend_build: self.frontend_build.clone(),
+            rtc_conditions_sha256: self
+                .fixed_rtc
+                .then(|| crate::launch::np2kai::REPEATABLE_CONDITIONS_SHA256.into()),
             state_sha256,
         }
     }

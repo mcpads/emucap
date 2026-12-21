@@ -1,0 +1,198 @@
+--- a/hw/xbox/xid.c
++++ b/hw/xbox/xid.c
+@@ -20,6 +20,8 @@
+  */
+ 
+ #include "xid.h"
++#include "ui/xemu-emucap-dispatch.h"
++#include "exec/icount.h"
+ #include "ui/xemu-emucap.h"
+ 
+ /*
+@@ -135,7 +137,13 @@
+         update_input(s);
+         if (value == 0x0100) { /* input */
+             if (length <= s->in_state.bLength) {
+-                memcpy(data, &s->in_state, s->in_state.bLength);
++                memcpy(data, &s->in_state, length);
++                if (length && xemu_dispatch_enabled() && s->device_index == 0) {
++                    uint8_t report[sizeof(s->in_state)];
++                    memcpy(report, &s->in_state, sizeof(report));
++                    xemu_xid_report(0, length, icount_get_raw(), report);
++                    memcpy(data, report, length);
++                }
+                 p->actual_length = length;
+             } else {
+                 p->status = USB_RET_STALL;
+--- a/hw/xbox/xid-gamepad.c
++++ b/hw/xbox/xid-gamepad.c
+@@ -20,6 +20,8 @@
+  */
+ 
+ #include "xid.h"
++#include "ui/xemu-emucap-dispatch.h"
++#include "exec/icount.h"
+ 
+ // #define DEBUG_XID
+ #ifdef DEBUG_XID
+@@ -137,7 +139,11 @@
+     case USB_TOKEN_IN:
+         if (p->ep->nr == GAMEPAD_IN_ENDPOINT_ID) {
+             update_input(s);
+-            usb_packet_copy(p, &s->in_state, s->in_state.bLength);
++            uint8_t report[sizeof(s->in_state)];
++            memcpy(report, &s->in_state, sizeof(report));
++            if (xemu_dispatch_enabled() && s->device_index == 0)
++                xemu_xid_report(1, sizeof(report), icount_get_raw(), report);
++            usb_packet_copy(p, report, sizeof(report));
+         } else {
+             assert(!"Invalid GAMEPAD_IN_ENDPOINT_ID");
+         }
+--- a/ui/xemu-emucap-dispatch.h
++++ b/ui/xemu-emucap-dispatch.h
+@@ -7,6 +7,7 @@
+ #endif
+ #define XEMU_DISPATCH_CELLS 145
+ bool xemu_dispatch_enabled(void);
++void xemu_xid_report(unsigned transfer, unsigned length, uint64_t raw_tick, uint8_t report[20]);
+ enum XemuDeviceEvent {
+     XEMU_DMA_PUT_KICK, XEMU_FIFO_PULL, XEMU_PGRAPH_METHOD, XEMU_PGRAPH_PENDING,
+     XEMU_PGRAPH_PCI_IRQ, XEMU_CPU_HW_INTERRUPT
+--- a/ui/xemu-emucap-dispatch.cpp
++++ b/ui/xemu-emucap-dispatch.cpp
+@@ -138,6 +138,8 @@
+                            next_ordinal, tick);
+ }
+ } // namespace
++#include "xemu-emucap-xid.inc"
++
+ extern "C" bool xemu_dispatch_enabled() {
+     static const bool on = g_strcmp0(g_getenv("EMUCAP_XEMU_GUEST_DISPATCH"), "1") == 0;
+     return on;
+@@ -162,6 +164,7 @@
+         return;
+     std::lock_guard<std::mutex> guard(gate);
+     ++epoch;
++    xid_reset_epoch();
+     device_epoch_begin = device_next;
+     last_put.fill(0);
+     next_ordinal = ordinal;
+@@ -220,6 +223,8 @@
+     if (!xemu_dispatch_enabled())
+         return g_strdup("disabled");
+     std::lock_guard<std::mutex> guard(gate);
++    if (g_str_has_prefix(op, "xid-"))
++        return xid_command(op, arg, budget);
+     if (!strcmp(op, "device-events-v1"))
+         return device_snapshot();
+     if (!strcmp(op, "images"))
+@@ -247,6 +252,7 @@
+     if (!strcmp(op, "start") && !armed && blocks.empty() && exact && arg == frame && budget > 0 &&
+         budget <= 8000000) {
+         clear();
++        xid_rows.clear();
+         armed = true;
+         first = next_ordinal;
+         open_frame = frame;
+--- /dev/null
++++ b/ui/xemu-emucap-xid.inc
+@@ -0,0 +1,99 @@
++// Port zero XID USB input report production. Access is serialized by the dispatch gate.
++namespace {
++using XidBytes = std::array<uint8_t, 20>;
++struct XidEntry {
++    uint64_t ordinal, next_cpu, tick, transfer, length;
++    XidBytes native, applied;
++    bool replayed;
++};
++struct XidPlan {
++    unsigned transfer, length;
++    XidBytes report;
++};
++constexpr size_t xid_limit = 8192;
++bool xid_armed, xid_replay, xid_failed;
++uint64_t xid_next;
++size_t xid_used;
++std::vector<XidEntry> xid_rows;
++std::vector<XidPlan> xid_plan;
++
++void xid_end() {
++    xid_armed = xid_replay = xid_failed = false;
++    xid_used = 0;
++    xid_plan.clear();
++    xid_rows.clear();
++}
++void xid_reset_epoch() {
++    xid_end();
++    xid_next = 0;
++}
++
++char *xid_command(const char *op, uint64_t arg, uint64_t limit_arg) {
++    if (!strcmp(op, "xid-status"))
++        return g_strdup_printf("%" PRIu64 " %" PRIu64 " %" PRIu64 " %zu %zu %u",
++            epoch, xid_next, next_ordinal, xid_rows.size(), xid_used, xid_failed);
++    if (!strcmp(op, "xid-clear")) {
++        xid_end();
++        return g_strdup("ok");
++    }
++    if (!strcmp(op, "xid-arm") && exact && !armed && !xid_armed && arg == epoch && limit_arg <= 1) {
++        xid_end();
++        xid_armed = true;
++        xid_replay = limit_arg != 0;
++        return g_strdup("ok");
++    }
++    if (g_str_has_prefix(op, "xid-plan:") && exact && !armed && xid_armed && xid_replay &&
++        !xid_used && xid_plan.size() < 1024 && arg < 2 && limit_arg >= 1 && limit_arg <= 20) {
++        const char *bytes = op + strlen("xid-plan:");
++        if (strlen(bytes) != 40) return g_strdup("refused");
++        XidPlan p{unsigned(arg), unsigned(limit_arg), {}};
++        for (size_t i = 0; i < p.report.size(); ++i) {
++            int hi = g_ascii_xdigit_value(bytes[2*i]), lo = g_ascii_xdigit_value(bytes[2*i+1]);
++            if (hi < 0 || lo < 0) return g_strdup("refused");
++            p.report[i] = uint8_t((hi << 4) | lo);
++        }
++        if (p.report[0] || p.report[1] != 20 || p.report[3] || (arg == 1 && limit_arg != 20))
++            return g_strdup("refused");
++        xid_plan.push_back(p);
++        return g_strdup("ok");
++    }
++    if (!strcmp(op, "xid-row") && xid_armed && !armed && arg < xid_rows.size()) {
++        const auto &r = xid_rows[arg];
++        char *before = hex(r.native.data(), r.native.size());
++        char *after = hex(r.applied.data(), r.applied.size());
++        char *result = g_strdup_printf("%" PRIu64 " %" PRIu64 " %" PRIu64 " %" PRIu64
++            " %" PRIu64 " %u %s %s", r.ordinal, r.next_cpu, r.tick, r.transfer,
++            r.length, unsigned(r.replayed), before, after);
++        g_free(before);
++        g_free(after);
++        return result;
++    }
++    return g_strdup("refused");
++}
++} // namespace
++
++extern "C" void xemu_xid_report(unsigned transfer, unsigned length, uint64_t raw_tick, uint8_t report[20]) {
++    std::lock_guard<std::mutex> guard(gate);
++    const uint64_t ordinal = xid_next++;
++    if (!xid_armed) return;
++    if (!armed || xid_rows.size() >= xid_limit || !length || length > 20 || report[0] || report[1] != 20 || report[3]) {
++        xid_failed = true;
++        return;
++    }
++    // A report can arrive between two guest instructions or in a CPU-empty field.
++    // Seal the preceding block before emitting the USB event at its native frontier.
++    flush();
++    XidEntry r{ordinal, next_ordinal, raw_tick, transfer, length, {}, {}, false};
++    memcpy(r.native.data(), report, 20);
++    if (xid_replay) {
++        if (xid_used >= xid_plan.size() || xid_plan[xid_used].transfer != transfer ||
++            xid_plan[xid_used].length != length) {
++            xid_failed = true;
++        } else if (!xid_failed) {
++            memcpy(report + 2, xid_plan[xid_used++].report.data() + 2, 18);
++            r.replayed = true;
++        }
++    }
++    memcpy(r.applied.data(), report, 20);
++    xid_rows.push_back(r);
++}

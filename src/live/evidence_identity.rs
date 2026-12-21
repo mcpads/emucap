@@ -1,13 +1,7 @@
 use super::{link::EmulatorIdentity, runtime::CurrentManifest};
 use crate::bundle::recording_manifest::{ContentIdentity, RuntimeIdentity};
 use serde_json::Value;
-use sha1::Sha1;
-use sha2::{Digest, Sha256};
-use std::{
-    fs,
-    io::{self, Read},
-    path::Path,
-};
+use std::{fs, path::Path};
 
 pub(super) fn runtime_identity(
     identity: &EmulatorIdentity,
@@ -16,7 +10,27 @@ pub(super) fn runtime_identity(
     max_bytes: u64,
 ) -> Result<RuntimeIdentity, std::io::Error> {
     let content_path = Path::new(&current.content);
-    let content = if let Some(graph) = current.content_identity.as_ref() {
+    let content = if let Some(initial) = &current.initial_file_identity {
+        let digest_is_valid = |digest: &Option<String>, length: usize| {
+            digest
+                .as_ref()
+                .is_some_and(|s| s.len() == length && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        };
+        if current.content_identity.is_some()
+            || !digest_is_valid(&initial.sha256, 64)
+            || !digest_is_valid(&initial.sha1, 40)
+            || initial.bytes == 0
+        {
+            return Err(std::io::Error::other(
+                "invalid initial writable-media identity",
+            ));
+        }
+        initial.clone()
+    } else if current.adapter == "np2kai" {
+        return Err(std::io::Error::other(
+            "NP2kai launch lacks its initial HDI identity",
+        ));
+    } else if let Some(graph) = current.content_identity.as_ref() {
         ContentIdentity {
             sha1: None,
             sha256: Some(graph.digest.clone()),
@@ -31,7 +45,8 @@ pub(super) fn runtime_identity(
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             return Err(std::io::Error::other("artifact must be a regular file"));
         }
-        let (sha1, sha256, bytes) = hash_content(content_path, max_bytes)?;
+        let (sha1, sha256, bytes) =
+            crate::content_identity::hash_regular_file(content_path, max_bytes)?;
         ContentIdentity {
             sha1: Some(sha1),
             sha256: Some(sha256),
@@ -76,35 +91,25 @@ pub(super) fn runtime_identity(
         emulator_build: binary,
         emulator_upstream_revision: upstream,
         emulator_patchset_sha256: patchset,
+        firmware_manifest_sha256: host
+            .get("firmware_manifest_sha256")
+            .map(|_| field("firmware_manifest_sha256"))
+            .transpose()?,
+        loaded_rom_regions_sha256: host
+            .get("loaded_rom_regions_sha256")
+            .map(|_| field("loaded_rom_regions_sha256"))
+            .transpose()?,
+        runtime_components_sha256: host
+            .get("runtime_components_sha256")
+            .map(|_| field("runtime_components_sha256"))
+            .transpose()?,
+        execution_profile: current.execution_profile.clone(),
+        battery_sha256: current
+            .battery_input
+            .as_ref()
+            .map(|battery| battery.sha256.clone()),
         launch_id: current.launch_id.clone(),
         capability_revision: revision.into(),
         content,
     })
-}
-
-fn hash_content(path: &Path, max_bytes: u64) -> io::Result<(String, String, u64)> {
-    let mut file = crate::path_safety::open_regular_file_no_follow(path)?;
-    let mut sha1 = Sha1::new();
-    let mut sha256 = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
-    let mut bytes = 0_u64;
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        bytes = bytes
-            .checked_add(read as u64)
-            .ok_or_else(|| io::Error::other("artifact too large"))?;
-        if bytes > max_bytes {
-            return Err(io::Error::other("artifact exceeds byte bound"));
-        }
-        sha1.update(&buffer[..read]);
-        sha256.update(&buffer[..read]);
-    }
-    Ok((
-        hex::encode(sha1.finalize()),
-        hex::encode(sha256.finalize()),
-        bytes,
-    ))
 }

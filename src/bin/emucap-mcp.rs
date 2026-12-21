@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use emucap::live::broker_link;
 use emucap::live::continuity;
 use emucap::live::link::{EmulatorIdentity, EmulatorLink, LinkError};
@@ -10,7 +11,7 @@ use emucap::mcp_result::{
     boolean_outcome_result, error_result, link_error_result, tool_output_result,
 };
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
-use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerInfo};
+use rmcp::model::{CallToolResult, Implementation, ServerCapabilities, ServerConfig};
 use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{tool, tool_handler, tool_router, ServerHandler, ServiceExt};
 
@@ -36,8 +37,17 @@ mod reattach;
 mod recording;
 #[path = "emucap-mcp/regression.rs"]
 mod regression;
+#[path = "emucap-mcp/regression_import.rs"]
+mod regression_import;
+#[cfg(test)]
+#[path = "emucap-mcp/regression_import_tests.rs"]
+mod regression_import_tests;
+#[path = "emucap-mcp/regression_tools.rs"]
+mod regression_tools;
 #[path = "emucap-mcp/request_ownership.rs"]
 mod request_ownership;
+#[path = "emucap-mcp/server_handler.rs"]
+mod server_handler;
 #[path = "emucap-mcp/state_snapshot.rs"]
 mod state_snapshot;
 #[path = "emucap-mcp/status.rs"]
@@ -46,20 +56,24 @@ mod status;
 mod stop;
 #[path = "emucap-mcp/temporal.rs"]
 mod temporal;
-
 #[cfg(test)]
 #[path = "emucap-mcp/tests.rs"]
 mod tests;
+#[cfg(windows)]
+#[path = "emucap-mcp/windows.rs"]
+mod windows;
 
 use crate::args::*;
 use crate::instructions::SERVER_INSTRUCTIONS;
-use crate::launch::{apply_task_entry_transition, make_launch, make_launch_plan};
+use crate::launch::{apply_task_entry_transition, make_launch_plan, make_launch_with_import_root};
 use crate::reattach::make_reattach;
 use crate::regression::{
     default_session_port, determinism_preflight_failure, ensure_capabilities_loaded,
     ensure_capabilities_loaded_before, parse_observe_spec, prepare_case, prepare_suite,
     regression_deadline, run_prepared_case, verify_determinism_prepared_core, DetOutcome,
 };
+#[cfg(test)]
+use crate::server_handler::{broker_session_ready, spawn_reaped};
 use crate::status::{
     apply_capability_revision, content_identity_for_rom_info, make_bootstrap_value,
     normalize_rom_sha1, observe_control_state,
@@ -83,6 +97,8 @@ struct SurfaceStatusCache {
 #[derive(Clone)]
 struct Emucap {
     link: SharedLink,
+    memory_import_root: Option<emucap::mcp_files::MemoryImportRoot>,
+    export_root: Option<emucap::mcp_files::McpExportRoot>,
     control_slot: Arc<tokio::sync::Semaphore>,
     connection: request_ownership::Connection,
     last_full_surface_status: Arc<Mutex<Option<SurfaceStatusCache>>>,
@@ -91,14 +107,114 @@ struct Emucap {
 
 #[tool_router(router = tool_router)]
 impl Emucap {
+    #[cfg(test)]
     fn new(link: SharedLink) -> Self {
+        Self::with_file_roots(link, None, None)
+    }
+
+    fn with_file_roots(
+        link: SharedLink,
+        memory_import_root: Option<emucap::mcp_files::MemoryImportRoot>,
+        export_root: Option<emucap::mcp_files::McpExportRoot>,
+    ) -> Self {
         Self {
             link,
+            memory_import_root,
+            export_root,
             control_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             connection: Default::default(),
             last_full_surface_status: Arc::new(Mutex::new(None)),
             tool_router: Self::tool_router(),
         }
+    }
+
+    fn apply_file_authority(&self, value: &mut serde_json::Value) {
+        let import_enabled = self.memory_import_root.is_some();
+        value["host_file_authority"] = serde_json::json!({
+            "memory_import": {
+                "enabled": import_enabled,
+                "root_env": emucap::mcp_files::EMUCAP_MEMORY_IMPORT_ROOT,
+                "purposes": [
+                    "write_memory.input_file",
+                    "launch.battery_path",
+                    "record_window.input_path",
+                    "record_window.save_start.path",
+                    "analysis.regression_run.suite_dir",
+                    "analysis.verify_determinism.case_dir",
+                    "snapshot_receipt.path"
+                ],
+                "file_policy": "regular_single_link_no_symlink_components",
+                "directory_policy": "existing_real_no_symlink_directory_with_bounded_retained_handle_staging",
+            },
+            "export": {
+                "enabled": self.export_root.is_some(),
+                "root_env": emucap::mcp_files::EMUCAP_EXPORT_ROOT,
+                "destination_policy": "create_new_under_existing_parent",
+            }
+        });
+        if let Some(constraints) = value
+            .pointer_mut("/contracts/constraints")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            constraints.insert(
+                "memory.write.input_sources".into(),
+                if import_enabled {
+                    serde_json::json!(["hex", "file"])
+                } else {
+                    serde_json::json!(["hex"])
+                },
+            );
+            constraints.insert(
+                "memory.write.file_root_env".into(),
+                serde_json::json!(emucap::mcp_files::EMUCAP_MEMORY_IMPORT_ROOT),
+            );
+            constraints.insert(
+                "memory.write.file_policy".into(),
+                serde_json::json!("regular_single_link_no_symlink_components"),
+            );
+        }
+    }
+
+    fn admit_export_file(
+        &self,
+        path: &str,
+    ) -> Result<emucap::mcp_files::McpExportSlot, CallToolResult> {
+        let root = self.export_root.as_ref().ok_or_else(|| {
+            invalid_request_result(format!(
+                "file export is disabled; set {} to an existing directory and restart the MCP server",
+                emucap::mcp_files::EMUCAP_EXPORT_ROOT
+            ))
+        })?;
+        root.admit_new_file(std::path::Path::new(path))
+            .map_err(|error| invalid_request_result(format!("file export rejected: {error}")))
+    }
+
+    fn authorize_export_directory(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<emucap::mcp_files::McpExportDirectory, CallToolResult> {
+        let root = self.export_root.as_ref().ok_or_else(|| {
+            invalid_request_result(format!(
+                "file export is disabled; set {} to an existing directory and restart the MCP server",
+                emucap::mcp_files::EMUCAP_EXPORT_ROOT
+            ))
+        })?;
+        root.admit_existing_directory(path)
+            .map_err(|error| invalid_request_result(format!("export directory rejected: {error}")))
+    }
+
+    fn admit_export_directory_leaf(
+        &self,
+        path: &str,
+    ) -> Result<emucap::mcp_files::McpExportDirectorySlot, CallToolResult> {
+        let root = self.export_root.as_ref().ok_or_else(|| {
+            invalid_request_result(format!(
+                "directory export is disabled; set {} to an existing directory and restart the MCP server",
+                emucap::mcp_files::EMUCAP_EXPORT_ROOT
+            ))
+        })?;
+        root.admit_new_directory(std::path::Path::new(path))
+            .map_err(|error| invalid_request_result(format!("directory export rejected: {error}")))
     }
 
     fn visible_tools(&self) -> Vec<rmcp::model::Tool> {
@@ -124,6 +240,7 @@ impl Emucap {
     ) -> Result<serde_json::Value, CallToolResult> {
         match observe_control_state(link) {
             Ok(mut observation) => {
+                self.apply_file_authority(&mut observation.status);
                 apply_capability_revision(&mut observation.status, None);
                 if observation
                     .status
@@ -152,8 +269,8 @@ impl Emucap {
         });
     }
 
-    fn surface_description_status(&self) -> serde_json::Value {
-        let link = self.link();
+    fn surface_description_status(&self) -> Result<serde_json::Value, CallToolResult> {
+        let mut link = self.link();
         let connected = link.continuity().transport.state
             == emucap::live::continuity::TransportState::Connected;
         if connected {
@@ -165,8 +282,11 @@ impl Emucap {
                 .as_ref()
                 .filter(|cached| &cached.identity == current_identity)
             {
-                return cached.status.clone();
+                return Ok(cached.status.clone());
             }
+            // A successful launch negotiates identity before any public status call.
+            // Populate this generation's full catalog on first discovery.
+            return self.surface_status_with_link(&mut *link);
         }
         let mut status = serde_json::json!({
             "connected": false,
@@ -176,8 +296,9 @@ impl Emucap {
                 "state": "unreported"
             }
         });
+        self.apply_file_authority(&mut status);
         apply_capability_revision(&mut status, None);
-        status
+        Ok(status)
     }
 
     fn validate_routed_operation(
@@ -232,7 +353,10 @@ impl Emucap {
             a.includes(BootstrapDetail::Installation),
             a.includes(BootstrapDetail::Runtimes),
         ) {
-            Ok(v) => tool_output_result(ToolOutput::Json(v)),
+            Ok(mut v) => {
+                self.apply_file_authority(&mut v);
+                tool_output_result(ToolOutput::Json(v))
+            }
             Err(e) => link_error_result(e),
         }
     }
@@ -243,7 +367,8 @@ impl Emucap {
     async fn launch_plan(&self, Parameters(a): Parameters<LaunchPlanArgs>) -> CallToolResult {
         let mut link = self.link();
         match make_bootstrap_value(&mut *link, false, false, false) {
-            Ok(bootstrap) => {
+            Ok(mut bootstrap) => {
+                self.apply_file_authority(&mut bootstrap);
                 let port = bootstrap
                     .pointer("/listener/port")
                     .and_then(|v| v.as_u64())
@@ -261,7 +386,10 @@ impl Emucap {
     )]
     async fn launch(&self, Parameters(a): Parameters<LaunchArgs>) -> CallToolResult {
         let mut link = self.link();
-        boolean_outcome_result(make_launch(&mut *link, &a), "launched")
+        boolean_outcome_result(
+            make_launch_with_import_root(&mut *link, &a, self.memory_import_root.as_ref()),
+            "launched",
+        )
     }
 
     #[tool(
@@ -313,6 +441,13 @@ impl Emucap {
     }
 
     async fn find_pattern(&self, Parameters(a): Parameters<FindPatternArgs>) -> CallToolResult {
+        let export = match a.output_path.as_deref() {
+            Some(path) => match self.admit_export_file(path) {
+                Ok(slot) => Some(slot),
+                Err(error) => return error,
+            },
+            None => None,
+        };
         let mut link = self.link();
         match tools::find_pattern(
             &mut *link,
@@ -323,8 +458,8 @@ impl Emucap {
             a.max_matches,
             a.align,
         ) {
-            Ok(ToolOutput::Json(v)) => match a.output_path.as_deref() {
-                Some(p) => match emucap::offload::offload_result(&v, std::path::Path::new(p)) {
+            Ok(ToolOutput::Json(v)) => match export.as_ref() {
+                Some(slot) => match emucap::offload::offload_result_to_slot(&v, slot) {
                     Ok(s) => tool_output_result(ToolOutput::Json(s)),
                     Err(e) => link_error_result(LinkError::Protocol(e)),
                 },
@@ -339,10 +474,46 @@ impl Emucap {
         description = "Capture the screen with a hash and available frame and freshness provenance."
     )]
     async fn screenshot(&self, Parameters(a): Parameters<ScreenshotArgs>) -> CallToolResult {
+        let export = match a.save_path.as_deref() {
+            Some(path) => match self.admit_export_file(path) {
+                Ok(slot) => Some(slot),
+                Err(error) => return error,
+            },
+            None => None,
+        };
         let mut link = self.link();
-        let path = a.save_path.as_ref().map(std::path::Path::new);
-        match tools::screenshot(&mut *link, path) {
-            Ok(o) => tool_output_result(o),
+        match tools::screenshot(&mut *link, None) {
+            Ok(mut output) => {
+                if let Some(slot) = export.as_ref() {
+                    let ToolOutput::Image {
+                        png_base64,
+                        saved_path,
+                        ..
+                    } = &mut output
+                    else {
+                        return link_error_result(LinkError::Protocol(
+                            "screenshot returned a non-image result".into(),
+                        ));
+                    };
+                    let bytes = match base64::engine::general_purpose::STANDARD
+                        .decode(png_base64.as_bytes())
+                    {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            return link_error_result(LinkError::Protocol(format!(
+                                "failed to decode verified screenshot: {error}"
+                            )))
+                        }
+                    };
+                    if let Err(error) = slot.publish_new(&bytes) {
+                        return link_error_result(LinkError::Protocol(format!(
+                            "failed to publish screenshot: {error}"
+                        )));
+                    }
+                    *saved_path = Some(slot.path().display().to_string());
+                }
+                tool_output_result(output)
+            }
             Err(e) => link_error_result(e),
         }
     }
@@ -464,8 +635,16 @@ impl Emucap {
                         }
                     }
                     let mut full_status = observation.status.clone();
+                    self.apply_file_authority(&mut full_status);
                     apply_capability_revision(&mut full_status, None);
                     self.remember_surface_status(&link.capabilities().identity, &full_status);
+                    self.apply_file_authority(&mut observation.status);
+                    apply_capability_revision(
+                        &mut observation.status,
+                        a.known_capability_revision.as_deref(),
+                    );
+                } else {
+                    self.apply_file_authority(&mut observation.status);
                     apply_capability_revision(
                         &mut observation.status,
                         a.known_capability_revision.as_deref(),
@@ -513,7 +692,8 @@ impl Emucap {
         } else {
             None
         };
-        let prepared = match memory_write::prepare_write(&a).await {
+        let prepared = match memory_write::prepare_write(&a, self.memory_import_root.as_ref()).await
+        {
             Ok(prepared) => prepared,
             Err(error) => return link_error_result(error),
         };
@@ -627,14 +807,33 @@ impl Emucap {
     }
 
     #[tool(
-        description = "Save emulator state. Profiles advertising instruction_snapshot_capture require snapshot_key and issue a retained instruction receipt without recording. Reusing a key observes the original attempt. preserve_for_recording is separate and requires advertised state_load."
+        description = "Save emulator state. Profiles advertising instruction_snapshot_capture require snapshot_key and issue a retained instruction receipt without recording. Reusing a key observes the original attempt. preserve_for_recording requires advertised state_load. Use mark_external_origin at an advertised screen boundary. Neo Geo previews the first dispatch and returns to the saved state. Dolphin writes a pending marker for calibration on a separate managed launch."
     )]
     async fn save_state(
         &self,
         Parameters(a): Parameters<SaveStateArgs>,
         context: RequestContext<RoleServer>,
     ) -> CallToolResult {
-        state_snapshot::save(self.link.clone(), a, context).await
+        if a.mark_external_origin && (a.preserve_for_recording || a.snapshot_key.is_some()) {
+            return invalid_request_result(
+                "mark_external_origin is distinct from recording and instruction receipts",
+            );
+        }
+        if a.preserve_for_recording && a.snapshot_key.is_some() {
+            return invalid_request_result(
+                "snapshot_key and preserve_for_recording are distinct receipt classes",
+            );
+        }
+        let export_root = match self.export_root.clone() {
+            Some(root) => root,
+            None => {
+                return invalid_request_result(format!(
+                    "file export is disabled; set {} to an existing directory and restart the MCP server",
+                    emucap::mcp_files::EMUCAP_EXPORT_ROOT
+                ))
+            }
+        };
+        state_snapshot::save(self.link.clone(), a, export_root, context).await
     }
 
     #[tool(
@@ -644,9 +843,16 @@ impl Emucap {
         &self,
         Parameters(a): Parameters<SnapshotReceiptArgs>,
     ) -> CallToolResult {
-        match emucap::live::snapshot::verify(
-            &a.snapshot_key,
+        let copy = match state_snapshot::read_snapshot_copy(
+            self.memory_import_root.as_ref(),
             a.path.as_deref(),
+        ) {
+            Ok(copy) => copy,
+            Err(error) => return error,
+        };
+        match emucap::live::snapshot::verify_with_copy_bytes(
+            &a.snapshot_key,
+            copy.as_deref(),
             a.expected_launch_id.as_deref(),
         ) {
             Ok(o) => tool_output_result(o),
@@ -654,10 +860,12 @@ impl Emucap {
         }
     }
 
-    #[tool(description = "Load emulator state from a file.")]
-    async fn load_state(&self, Parameters(a): Parameters<PathArgs>) -> CallToolResult {
+    #[tool(
+        description = "Load emulator state from a file. With expected_sha256, require status.verified_state_load and restore the exact matching bytes."
+    )]
+    async fn load_state(&self, Parameters(a): Parameters<LoadStateArgs>) -> CallToolResult {
         let mut l = self.link();
-        match tools::load_state(&mut *l, &a.path) {
+        match tools::load_state_with_digest(&mut *l, &a.path, a.expected_sha256.as_deref()) {
             Ok(o) => tool_output_result(o),
             Err(e) => link_error_result(e),
         }
@@ -711,6 +919,14 @@ impl Emucap {
         }
     }
 
+    async fn save_battery(&self, Parameters(_): Parameters<EmptyArgs>) -> CallToolResult {
+        let mut l = self.link();
+        match tools::save_battery(&mut *l) {
+            Ok(o) => tool_output_result(o),
+            Err(e) => link_error_result(e),
+        }
+    }
+
     #[tool(description = "Install one advertised breakpoint kind.")]
     async fn set_breakpoint(&self, Parameters(a): Parameters<BreakpointArgs>) -> CallToolResult {
         let mut l = self.link();
@@ -736,6 +952,13 @@ impl Emucap {
 
     #[tool(description = "Decode instructions from an advertised address domain.")]
     async fn disassemble(&self, Parameters(a): Parameters<DisassembleArgs>) -> CallToolResult {
+        let export = match a.output_path.as_deref() {
+            Some(path) => match self.admit_export_file(path) {
+                Ok(slot) => Some(slot),
+                Err(error) => return error,
+            },
+            None => None,
+        };
         let mut l = self.link();
         match tools::disassemble(
             &mut *l,
@@ -744,8 +967,8 @@ impl Emucap {
             a.cpu.as_deref(),
             a.mode.as_deref(),
         ) {
-            Ok(ToolOutput::Json(v)) => match a.output_path.as_deref() {
-                Some(p) => match emucap::offload::offload_result(&v, std::path::Path::new(p)) {
+            Ok(ToolOutput::Json(v)) => match export.as_ref() {
+                Some(slot) => match emucap::offload::offload_result_to_slot(&v, slot) {
                     Ok(s) => tool_output_result(ToolOutput::Json(s)),
                     Err(e) => link_error_result(LinkError::Protocol(e)),
                 },
@@ -800,10 +1023,17 @@ impl Emucap {
 
     #[tool(description = "Drain queued debugger events once.")]
     async fn poll_events(&self, Parameters(a): Parameters<PollEventsArgs>) -> CallToolResult {
+        let export = match a.output_path.as_deref() {
+            Some(path) => match self.admit_export_file(path) {
+                Ok(slot) => Some(slot),
+                Err(error) => return error,
+            },
+            None => None,
+        };
         let mut l = self.link();
         match tools::poll_events(&mut *l) {
-            Ok(ToolOutput::Json(v)) => match a.output_path.as_deref() {
-                Some(p) => match emucap::offload::offload_result(&v, std::path::Path::new(p)) {
+            Ok(ToolOutput::Json(v)) => match export.as_ref() {
+                Some(slot) => match emucap::offload::offload_result_to_slot(&v, slot) {
                     Ok(s) => tool_output_result(ToolOutput::Json(s)),
                     Err(e) => link_error_result(LinkError::Protocol(e)),
                 },
@@ -823,10 +1053,17 @@ impl Emucap {
     }
 
     async fn get_trace(&self, Parameters(a): Parameters<GetTraceArgs>) -> CallToolResult {
+        let export = match a.output_path.as_deref() {
+            Some(path) => match self.admit_export_file(path) {
+                Ok(slot) => Some(slot),
+                Err(error) => return error,
+            },
+            None => None,
+        };
         let mut l = self.link();
         match tools::get_trace(&mut *l, a.count) {
-            Ok(ToolOutput::Json(v)) => match a.output_path.as_deref() {
-                Some(p) => match emucap::offload::offload_result(&v, std::path::Path::new(p)) {
+            Ok(ToolOutput::Json(v)) => match export.as_ref() {
+                Some(slot) => match emucap::offload::offload_result_to_slot(&v, slot) {
                     Ok(s) => tool_output_result(ToolOutput::Json(s)),
                     Err(e) => link_error_result(LinkError::Protocol(e)),
                 },
@@ -855,8 +1092,12 @@ impl Emucap {
     }
 
     async fn dump_memory(&self, Parameters(a): Parameters<PathArgs>) -> CallToolResult {
+        let export = match self.admit_export_directory_leaf(&a.path) {
+            Ok(slot) => slot,
+            Err(error) => return error,
+        };
         let mut l = self.link();
-        match tools::dump_memory(&mut *l, &a.path) {
+        match tools::dump_memory(&mut *l, &export.path().display().to_string()) {
             Ok(o) => tool_output_result(o),
             Err(e) => link_error_result(e),
         }
@@ -903,271 +1144,22 @@ impl Emucap {
     }
 
     fn regression_run_impl(&self, a: RegressionRunArgs) -> CallToolResult {
-        let suite = std::path::PathBuf::from(&a.suite_dir);
-        let cases = match regression::load_suite(&suite) {
-            Ok(c) => c,
-            Err(e) => return link_error_result(LinkError::Protocol(e)),
-        };
-        let planned = match prepare_suite(&cases) {
-            Ok(planned) => planned,
-            Err(e) => return link_error_result(LinkError::Protocol(e)),
-        };
-        let deadline = regression_deadline();
-        let mut l = self.link();
-        if let Err(e) = ensure_capabilities_loaded_before(&mut *l, deadline) {
-            return link_error_result(e);
-        }
-        let started_running = match analysis_started_running(&mut *l, deadline) {
-            Ok(value) => value,
-            Err(error) => return link_error_result(error),
-        };
-        let rom_check_unsupported = !l.capabilities().methods.iter().any(|m| m == "get_rom_info");
-        let mut results = Vec::new();
-        for planned_case in &planned {
-            let verdict = match &planned_case.prepared {
-                Ok(prepared) => run_prepared_case(&mut *l, prepared, deadline),
-                Err(verdict) => verdict.clone(),
-            };
-            results.push(regression::CaseResult {
-                id: planned_case.id.clone(),
-                verdict,
-            });
-        }
-        if let Err(error) = restore_analysis_execution(&mut *l, started_running) {
-            return link_error_result(error);
-        }
-        let summary = regression::Summary::from_results(results);
-        let body = serde_json::json!({
-            "passed": summary.passed, "failed": summary.failed, "invalid": summary.invalid,
-            "ok": summary.ok(),
-            "rom_check_unsupported": rom_check_unsupported,
-            "cases": summary.results.iter()
-                .map(|r| serde_json::json!({"id": r.id, "verdict": r.verdict.code()}))
-                .collect::<Vec<_>>(),
-        });
-        tool_output_result(ToolOutput::Json(body))
+        regression_tools::regression_run(self, a)
     }
 
     fn verify_determinism_impl(&self, a: VerifyDeterminismArgs) -> CallToolResult {
-        let replays = a.replays.unwrap_or(2);
-        if !(2..=5).contains(&replays) {
-            return invalid_request_result("replays must be between 2 and 5");
-        }
-        let observe = match parse_observe_spec(
-            a.observe.as_deref(),
-            a.memory_type.clone(),
-            a.address.map(|n| n.get()),
-            a.length.map(|n| n.get()),
-        ) {
-            Ok(o) => o,
-            Err(e) => return invalid_request_result(e),
-        };
-        let dir = std::path::PathBuf::from(&a.case_dir);
-        let case = match regression::load_case(&dir) {
-            Ok(c) => c,
-            Err(e) => return link_error_result(LinkError::Protocol(e)),
-        };
-        let prepared = prepare_case(&dir, &case);
-
-        let result = match prepared {
-            Err(verdict) => determinism_preflight_failure(verdict, replays),
-            Ok(prepared) => {
-                let deadline = regression_deadline();
-                let mut l = self.link();
-                if let Err(e) = ensure_capabilities_loaded_before(&mut *l, deadline) {
-                    return link_error_result(e);
-                }
-                let started_running = match analysis_started_running(&mut *l, deadline) {
-                    Ok(value) => value,
-                    Err(error) => return link_error_result(error),
-                };
-                let r = verify_determinism_prepared_core(
-                    &mut *l, &prepared, &observe, replays, deadline,
-                );
-                if let Err(error) = restore_analysis_execution(&mut *l, started_running) {
-                    return link_error_result(error);
-                }
-                r
-            }
-        };
-
-        // 단일-writer: 원장에 쓰지 않고 결과만 반환한다. 에이전트가 추적 MCP의
-        // log_gate(determinism_replay, machine, passed)로 기록한다.
-        let body = serde_json::json!({
-            "outcome": result.outcome.code(),
-            "reproducible": result.outcome == DetOutcome::Reproducible,
-            "passed": result.outcome.passed(),
-            "observe_kind": result.observe_kind,
-            "replays": result.replays,
-            "hashes": result.hashes,
-            "case_id": case.id,
-            "note": "Scope: reproducibility of this harness path, not game or engine determinism. Startup gaps and same-process entropy remain limitations. Record the result with Tracking MCP log_gate(name=determinism_replay, kind=machine, passed).",
-        });
-        tool_output_result(ToolOutput::Json(body))
+        regression_tools::verify_determinism(self, a)
     }
-}
-
-// Analysis may replay from reset or a snapshot; preserve execution mode, not guest state.
-fn analysis_started_running(
-    link: &mut dyn EmulatorLink,
-    deadline: Instant,
-) -> Result<bool, LinkError> {
-    if Instant::now() >= deadline {
-        return Err(LinkError::Protocol(format!(
-            "regression operation exceeded {} ms",
-            emucap::live::temporal::MAX_SYNC_OPERATION_MS
-        )));
-    }
-    let status = link.call("status", serde_json::json!({}))?;
-    match status.get("state").and_then(serde_json::Value::as_str) {
-        Some("running") => Ok(true),
-        Some("frozen") => Ok(false),
-        _ => Err(LinkError::Protocol(
-            "analysis requires a running or frozen runtime".into(),
-        )),
-    }
-}
-
-fn restore_analysis_execution(link: &mut dyn EmulatorLink, running: bool) -> Result<(), LinkError> {
-    let expected = if running { "running" } else { "frozen" };
-    let result = (|| {
-        link.call(
-            if running { "resume" } else { "pause" },
-            serde_json::json!({}),
-        )?;
-        let status = link.call("status", serde_json::json!({}))?;
-        if status.get("state").and_then(serde_json::Value::as_str) != Some(expected) {
-            return Err(LinkError::Protocol(format!(
-                "analysis cleanup did not establish {expected}"
-            )));
-        }
-        Ok(())
-    })();
-    result.map_err(|error: LinkError| LinkError::Emulator {
-        kind: "cleanup_failed".into(),
-        message: format!("restoring analysis execution mode: {error}"),
-    })
-}
-
-#[tool_handler(router = self.tool_router)]
-impl ServerHandler for Emucap {
-    async fn call_tool(
-        &self,
-        request: rmcp::model::CallToolRequestParams,
-        mut context: RequestContext<RoleServer>,
-    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
-        let permit = match self.control_slot.clone().try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(_) => {
-                return Ok(error_result(
-                    "busy",
-                    "active_operation: another Control operation is in progress",
-                )
-                .into())
-            }
-        };
-        context.extensions.insert(request_ownership::Admission::new(
-            permit,
-            self.connection.register(),
-        ));
-        let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        self.tool_router.call(call).await
-    }
-
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new("emucap-mcp", env!("CARGO_PKG_VERSION")))
-            .with_instructions(SERVER_INSTRUCTIONS)
-    }
-
-    async fn discover(
-        &self,
-        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<rmcp::model::DiscoverResult, rmcp::ErrorData> {
-        Ok(rmcp::model::DiscoverResult::from_server_info(
-            self.supported_protocol_versions().into_owned(),
-            self.get_info(),
-        )
-        .with_ttl_ms(STATIC_MCP_METADATA_TTL_MS)
-        .with_cache_scope(rmcp::model::CacheScope::Public))
-    }
-
-    async fn list_tools(
-        &self,
-        _request: Option<rmcp::model::PaginatedRequestParams>,
-        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
-        Ok(
-            rmcp::model::ListToolsResult::with_all_items(self.visible_tools())
-                .with_ttl_ms(STATIC_MCP_METADATA_TTL_MS)
-                .with_cache_scope(rmcp::model::CacheScope::Public),
-        )
-    }
-
-    fn get_tool(&self, name: &str) -> Option<rmcp::model::Tool> {
-        self.tool_router.get(name).cloned()
-    }
-}
-
-fn broker_session_ready(address: &str) -> bool {
-    broker_link::probe_session(address, Duration::from_millis(100)).is_ok()
-}
-
-fn spawn_reaped(
-    mut command: std::process::Command,
-) -> std::thread::JoinHandle<std::io::Result<std::process::ExitStatus>> {
-    std::thread::spawn(move || {
-        let result = command.status();
-        match &result {
-            Ok(status) if !status.success() => eprintln!("broker: helper exited with {status}"),
-            Err(error) => eprintln!("broker: could not start helper ({error})"),
-            _ => {}
-        }
-        result
-    })
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let emu_port: u16 = std::env::var("EMUCAP_PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(47800);
-    let broker_mode = std::env::var("EMUCAP_BROKER")
-        .map(|v| v == "1")
-        .unwrap_or(false);
-
-    let store = emucap::live::runtime::RuntimeStore::discover()?;
-    let link: SharedLink = if broker_mode {
-        let sess_port: u16 = std::env::var("EMUCAP_BROKER_SESSION_PORT")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(default_session_port(emu_port));
-        let sess_addr = format!("127.0.0.1:{sess_port}");
-        let name = std::env::var("EMUCAP_NAME").ok();
-        // broker 없으면 auto-spawn 후 lazy link로 접속을 미룬다.
-        // 직접 모드로 폴백하지 않는다 — broker를 선택한 세션은 그 연결 경로만 사용한다.
-        if !broker_session_ready(&sess_addr) {
-            if let Ok(exe) = std::env::current_exe() {
-                let broker_bin = exe.with_file_name("emucap-broker");
-                let command = std::process::Command::new(broker_bin);
-                let _ = spawn_reaped(command);
-            }
-        }
-        Arc::new(Mutex::new(continuity::ObservedLink::with_store(
-            broker_link::lazy(&sess_addr, name, Duration::from_secs(5)),
-            store,
-        )))
-    } else {
-        // 직접 모드(기본): 지연 바인드로 포트를 즉시 잡지 않아 MCP 핸드셰이크가 항상 성공하고,
-        // 다른 인스턴스가 포트를 쥐고 있어도 서버가 죽지 않는다.
-        Arc::new(Mutex::new(continuity::ObservedLink::with_store(
-            tcp::lazy(&format!("127.0.0.1:{emu_port}"), Duration::from_secs(5))?,
-            store,
-        )))
-    };
-
-    let server = Emucap::new(link);
+    #[cfg(windows)]
+    windows::isolate_stdio()?;
+    let memory_import_root = emucap::mcp_files::memory_import_root_from_env()?;
+    let export_root = emucap::mcp_files::mcp_export_root_from_env()?;
+    let link = server_handler::open_link()?;
+    let server = Emucap::with_file_roots(link, memory_import_root, export_root);
     let transport = server
         .connection
         .transport(emucap::mcp_stdio::bounded_stdio());

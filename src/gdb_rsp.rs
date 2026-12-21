@@ -399,10 +399,10 @@ impl GdbRspClient {
         result
     }
 
-    fn read_byte(&mut self) -> std::io::Result<u8> {
+    fn fill_input(&mut self) -> std::io::Result<()> {
         let remaining = self.remaining_budget()?;
-        if let Some(b) = self.buf.pop_front() {
-            return Ok(b);
+        if !self.buf.is_empty() {
+            return Ok(());
         }
         if let Some(remaining) = remaining {
             self.stream
@@ -423,6 +423,11 @@ impl GdbRspClient {
             ));
         }
         self.buf.extend(&chunk[..n]);
+        Ok(())
+    }
+
+    fn read_byte(&mut self) -> std::io::Result<u8> {
+        self.fill_input()?;
         Ok(self.buf.pop_front().expect("buffer was just filled"))
     }
 
@@ -466,17 +471,25 @@ impl GdbRspClient {
 
         let mut raw = Vec::new();
         loop {
-            let b = self.read_byte()?;
-            if b == b'#' {
-                break;
-            }
-            if raw.len() == MAX_RSP_PAYLOAD_BYTES {
+            // A large trace page may already be buffered alongside the next reply.
+            // Check the exchange deadline once per bounded scan and consume only this frame.
+            self.fill_input()?;
+            let (first, second) = self.buf.as_slices();
+            let slice = if first.is_empty() { second } else { first };
+            let chunk = &slice[..slice.len().min(64 * 1024)];
+            let delimiter = chunk.iter().position(|byte| *byte == b'#');
+            let length = delimiter.unwrap_or(chunk.len());
+            if length > MAX_RSP_PAYLOAD_BYTES - raw.len() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "GDB payload exceeds 8 MiB",
                 ));
             }
-            raw.push(b);
+            raw.extend_from_slice(&chunk[..length]);
+            self.buf.drain(..length + usize::from(delimiter.is_some()));
+            if delimiter.is_some() {
+                break;
+            }
         }
         let mut checksum = [0u8; 2];
         checksum[0] = self.read_byte()?;

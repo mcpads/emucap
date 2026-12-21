@@ -1,0 +1,356 @@
+diff --git a/desmume/src/NDSSystem.cpp b/desmume/src/NDSSystem.cpp
+index 3006b4d..b90e191 100755
+--- a/desmume/src/NDSSystem.cpp
++++ b/desmume/src/NDSSystem.cpp
+@@ -69,6 +69,7 @@ extern HWND DisViewWnd[2];
+ #include "gdbstub.h"
+ // Implemented by the GDB stub; advances emucap's shared-scheduler frame clock
+ // after this file completes one VBlank-start event.
++void emucap_irq_taken(unsigned cpu, unsigned pc, unsigned cpsr, unsigned pending, unsigned enabled, unsigned ime);
+ void emucap_gdbstub_vblank_start_complete();
+ void emucap_gdbstub_scheduler_parked(bool parked);
+ u64 emucap_dispatch_start_tick[2];
+@@ -2295,7 +2296,12 @@ template<int PROCNUM> static void execHardware_interrupts_core()
+ 	if(masked && MMU.reg_IME[PROCNUM] && !ARMPROC.CPSR.bits.I)
+ 	{
+ 		//printf("Executing IRQ on procnum %d with IF = %08X and IE = %08X\n",PROCNUM,IF,IE);
++#ifdef GDB_STUB
++		const u32 pc = ARMPROC.instruct_adr, cpsr = ARMPROC.CPSR.val, ime = MMU.reg_IME[PROCNUM];
++		if (armcpu_irqException(&ARMPROC)) emucap_irq_taken(PROCNUM, pc, cpsr, IF, IE, ime);
++#else
+ 		armcpu_irqException(&ARMPROC);
++#endif
+ 	}
+ }
+ 
+diff --git a/desmume/src/arm_instructions.cpp b/desmume/src/arm_instructions.cpp
+index b1da7bd..da430f9 100644
+--- a/desmume/src/arm_instructions.cpp
++++ b/desmume/src/arm_instructions.cpp
+@@ -36,6 +36,16 @@
+ #include "MMU_timing.h"
+ #include "bios.h"
+ 
++#ifdef GDB_STUB
++void emucap_irq_spsr_restored(unsigned cpu_id);
++#endif
++static inline void restoreExceptionStatus(armcpu_t *core, Status_Reg saved) {
++	core->CPSR = saved;
++#ifdef GDB_STUB
++	emucap_irq_spsr_restored(core->proc_ID);
++#endif
++}
++
+ #define cpu (&ARMPROC)
+ #define TEMPLATE template<int PROCNUM> 
+ 
+@@ -278,7 +288,7 @@ TEMPLATE static u32 DESMUME_FASTCALL  OP_UND(const u32 i)
+ 	{ \
+ 		Status_Reg SPSR = cpu->SPSR; \
+ 		armcpu_switchMode(cpu, SPSR.bits.mode); \
+-		cpu->CPSR=SPSR; \
++		restoreExceptionStatus(cpu, SPSR); \
+ 		armcpu_changeCPSR(); \
+ 		cpu->R[15] &= (0xFFFFFFFC|(((u32)cpu->CPSR.bits.T)<<1)); \
+ 		cpu->next_instruction = cpu->R[15]; \
+@@ -417,7 +427,7 @@ TEMPLATE static u32 DESMUME_FASTCALL  OP_AND_S_IMM_VAL(const u32 i)
+ 	{ \
+ 		Status_Reg SPSR = cpu->SPSR; \
+ 		armcpu_switchMode(cpu, SPSR.bits.mode); \
+-		cpu->CPSR=SPSR; \
++		restoreExceptionStatus(cpu, SPSR); \
+ 		armcpu_changeCPSR(); \
+ 		cpu->R[15] &= (0xFFFFFFFC|(((u32)cpu->CPSR.bits.T)<<1)); \
+ 		cpu->next_instruction = cpu->R[15]; \
+@@ -556,7 +566,7 @@ TEMPLATE static u32 DESMUME_FASTCALL  OP_EOR_S_IMM_VAL(const u32 i)
+ 	{ \
+ 		Status_Reg SPSR = cpu->SPSR; \
+ 		armcpu_switchMode(cpu, SPSR.bits.mode); \
+-		cpu->CPSR=SPSR; \
++		restoreExceptionStatus(cpu, SPSR); \
+ 		armcpu_changeCPSR(); \
+ 		cpu->R[15] &= (0xFFFFFFFC|(((u32)cpu->CPSR.bits.T)<<1)); \
+ 		cpu->next_instruction = cpu->R[15]; \
+@@ -705,7 +715,7 @@ TEMPLATE static u32 DESMUME_FASTCALL  OP_SUB_S_IMM_VAL(const u32 i)
+ 	{ \
+ 		Status_Reg SPSR = cpu->SPSR; \
+ 		armcpu_switchMode(cpu, SPSR.bits.mode); \
+-		cpu->CPSR=SPSR; \
++		restoreExceptionStatus(cpu, SPSR); \
+ 		armcpu_changeCPSR(); \
+ 		cpu->R[15] &= (0xFFFFFFFC|(((u32)cpu->CPSR.bits.T)<<1)); \
+ 		cpu->next_instruction = cpu->R[15]; \
+@@ -854,7 +864,7 @@ TEMPLATE static u32 DESMUME_FASTCALL  OP_RSB_S_IMM_VAL(const u32 i)
+ 	{ \
+ 		Status_Reg SPSR = cpu->SPSR; \
+ 		armcpu_switchMode(cpu, SPSR.bits.mode); \
+-		cpu->CPSR=SPSR; \
++		restoreExceptionStatus(cpu, SPSR); \
+ 		armcpu_changeCPSR(); \
+ 		cpu->R[15] &= (0xFFFFFFFC|(((u32)cpu->CPSR.bits.T)<<1)); \
+ 		cpu->next_instruction = cpu->R[15]; \
+@@ -1003,7 +1013,7 @@ TEMPLATE static u32 DESMUME_FASTCALL  OP_ADD_S_IMM_VAL(const u32 i)
+ 		cpu->R[REG_POS(i,12)] = v + shift_op + cpu->CPSR.bits.C; \
+ 		Status_Reg SPSR = cpu->SPSR; \
+ 		armcpu_switchMode(cpu, SPSR.bits.mode); \
+-		cpu->CPSR=SPSR; \
++		restoreExceptionStatus(cpu, SPSR); \
+ 		armcpu_changeCPSR(); \
+ 		cpu->R[15] &= (0xFFFFFFFC|(((u32)cpu->CPSR.bits.T)<<1)); \
+ 		cpu->next_instruction = cpu->R[15]; \
+@@ -1163,7 +1173,7 @@ TEMPLATE static u32 DESMUME_FASTCALL  OP_ADC_S_IMM_VAL(const u32 i)
+ 		cpu->R[REG_POS(i,12)] = v - shift_op - !cpu->CPSR.bits.C; \
+ 		Status_Reg SPSR = cpu->SPSR; \
+ 		armcpu_switchMode(cpu, SPSR.bits.mode); \
+-		cpu->CPSR=SPSR; \
++		restoreExceptionStatus(cpu, SPSR); \
+ 		armcpu_changeCPSR(); \
+ 		cpu->R[15] &= (0xFFFFFFFC|(((u32)cpu->CPSR.bits.T)<<1)); \
+ 		cpu->next_instruction = cpu->R[15]; \
+@@ -1323,7 +1333,7 @@ TEMPLATE static u32 DESMUME_FASTCALL  OP_SBC_S_IMM_VAL(const u32 i)
+ 		cpu->R[REG_POS(i,12)] = shift_op - v - !cpu->CPSR.bits.C; \
+ 		Status_Reg SPSR = cpu->SPSR; \
+ 		armcpu_switchMode(cpu, SPSR.bits.mode); \
+-		cpu->CPSR=SPSR; \
++		restoreExceptionStatus(cpu, SPSR); \
+ 		armcpu_changeCPSR(); \
+ 		cpu->R[15] &= (0xFFFFFFFC|(((u32)cpu->CPSR.bits.T)<<1)); \
+ 		cpu->next_instruction = cpu->R[15]; \
+@@ -1753,7 +1763,7 @@ TEMPLATE static u32 DESMUME_FASTCALL  OP_CMN_IMM_VAL(const u32 i)
+ 	{ \
+ 		Status_Reg SPSR = cpu->SPSR; \
+ 		armcpu_switchMode(cpu, SPSR.bits.mode); \
+-		cpu->CPSR=SPSR; \
++		restoreExceptionStatus(cpu, SPSR); \
+ 		armcpu_changeCPSR(); \
+ 		cpu->R[15] &= (0xFFFFFFFC|(((u32)cpu->CPSR.bits.T)<<1)); \
+ 		cpu->next_instruction = cpu->R[15]; \
+@@ -1893,7 +1903,7 @@ TEMPLATE static u32 DESMUME_FASTCALL  OP_ORR_S_IMM_VAL(const u32 i)
+ 	{ \
+ 		Status_Reg SPSR = cpu->SPSR; \
+ 		armcpu_switchMode(cpu, SPSR.bits.mode); \
+-		cpu->CPSR=SPSR; \
++		restoreExceptionStatus(cpu, SPSR); \
+ 		armcpu_changeCPSR(); \
+ 		cpu->R[15] &= (0xFFFFFFFC|(((u32)cpu->CPSR.bits.T)<<1)); \
+ 		cpu->next_instruction = cpu->R[15]; \
+@@ -2039,7 +2049,7 @@ TEMPLATE static u32 DESMUME_FASTCALL  OP_MOV_S_IMM_VAL(const u32 i)
+ 	{ \
+ 		Status_Reg SPSR = cpu->SPSR; \
+ 		armcpu_switchMode(cpu, SPSR.bits.mode); \
+-		cpu->CPSR=SPSR; \
++		restoreExceptionStatus(cpu, SPSR); \
+ 		armcpu_changeCPSR(); \
+ 		cpu->R[15] &= (0xFFFFFFFC|(((u32)cpu->CPSR.bits.T)<<1)); \
+ 		cpu->next_instruction = cpu->R[15]; \
+@@ -2178,7 +2188,7 @@ TEMPLATE static u32 DESMUME_FASTCALL  OP_BIC_S_IMM_VAL(const u32 i)
+ 	{ \
+ 		Status_Reg SPSR = cpu->SPSR; \
+ 		armcpu_switchMode(cpu, SPSR.bits.mode); \
+-		cpu->CPSR=SPSR; \
++		restoreExceptionStatus(cpu, SPSR); \
+ 		armcpu_changeCPSR(); \
+ 		cpu->R[15] &= (0xFFFFFFFC|(((u32)cpu->CPSR.bits.T)<<1)); \
+ 		cpu->next_instruction = cpu->R[15]; \
+@@ -5176,7 +5186,7 @@ TEMPLATE static u32 DESMUME_FASTCALL  OP_LDMIA2(const u32 i)
+ 		cpu->R[15] = tmp & (0XFFFFFFFC | (BIT0(tmp)<<1));
+ 		SPSR = cpu->SPSR;
+ 		armcpu_switchMode(cpu, SPSR.bits.mode);
+-		cpu->CPSR=SPSR;
++		restoreExceptionStatus(cpu, SPSR);
+ 		armcpu_changeCPSR();
+ 		//start += 4;
+ 		cpu->next_instruction = cpu->R[15];
+@@ -5238,7 +5248,7 @@ TEMPLATE static u32 DESMUME_FASTCALL  OP_LDMIB2(const u32 i)
+ 		registres[15] = tmp & (0XFFFFFFFC | (BIT0(tmp)<<1));
+ 		SPSR = cpu->SPSR;
+ 		armcpu_switchMode(cpu, SPSR.bits.mode);
+-		cpu->CPSR=SPSR;
++		restoreExceptionStatus(cpu, SPSR);
+ 		armcpu_changeCPSR();
+ 		cpu->next_instruction = registres[15];
+ 		c += MMU_memAccessCycles<PROCNUM,32,MMU_AD_READ>(start);
+@@ -5312,7 +5322,7 @@ TEMPLATE static u32 DESMUME_FASTCALL  OP_LDMDA2(const u32 i)
+ 	{
+ 		Status_Reg SPSR = cpu->SPSR;
+ 		armcpu_switchMode(cpu, SPSR.bits.mode);
+-		cpu->CPSR=SPSR;
++		restoreExceptionStatus(cpu, SPSR);
+ 		armcpu_changeCPSR();
+ 	}
+ 	
+@@ -5376,7 +5386,7 @@ TEMPLATE static u32 DESMUME_FASTCALL  OP_LDMDB2(const u32 i)
+ 	{
+ 		Status_Reg SPSR = cpu->SPSR;
+ 		armcpu_switchMode(cpu, SPSR.bits.mode);
+-		cpu->CPSR=SPSR;
++		restoreExceptionStatus(cpu, SPSR);
+ 		armcpu_changeCPSR();
+ 	}
+ 	
+@@ -5431,7 +5441,7 @@ TEMPLATE static u32 DESMUME_FASTCALL  OP_LDMIA2_W(const u32 i)
+ 	registres[15] = tmp & (0XFFFFFFFC | (BIT0(tmp)<<1));
+ 	SPSR = cpu->SPSR;
+ 	armcpu_switchMode(cpu, SPSR.bits.mode);
+-	cpu->CPSR=SPSR;
++	restoreExceptionStatus(cpu, SPSR);
+ 	armcpu_changeCPSR();
+ 	cpu->next_instruction = registres[15];
+ 	c += MMU_memAccessCycles<PROCNUM,32,MMU_AD_READ>(start);
+@@ -5491,7 +5501,7 @@ TEMPLATE static u32 DESMUME_FASTCALL  OP_LDMIB2_W(const u32 i)
+ 	cpu->next_instruction = registres[15];
+ 	SPSR = cpu->SPSR;
+ 	armcpu_switchMode(cpu, SPSR.bits.mode);
+-	cpu->CPSR=SPSR;
++	restoreExceptionStatus(cpu, SPSR);
+ 	armcpu_changeCPSR();
+ 	c += MMU_memAccessCycles<PROCNUM,32,MMU_AD_READ>(start);
+ 	
+@@ -5552,7 +5562,7 @@ TEMPLATE static u32 DESMUME_FASTCALL  OP_LDMDA2_W(const u32 i)
+ 
+ 	SPSR = cpu->SPSR;
+ 	armcpu_switchMode(cpu, SPSR.bits.mode);
+-	cpu->CPSR=SPSR;
++	restoreExceptionStatus(cpu, SPSR);
+ 	armcpu_changeCPSR();
+ 	return MMU_aluMemCycles<PROCNUM>(2, c);
+ }
+@@ -5614,7 +5624,7 @@ TEMPLATE static u32 DESMUME_FASTCALL  OP_LDMDB2_W(const u32 i)
+ 
+ 	SPSR = cpu->SPSR;
+ 	armcpu_switchMode(cpu, SPSR.bits.mode);
+-	cpu->CPSR=SPSR;
++	restoreExceptionStatus(cpu, SPSR);
+ 	armcpu_changeCPSR();
+ 	return MMU_aluMemCycles<PROCNUM>(2, c);
+ }
+diff --git a/desmume/src/gdbstub/EmucapIrq.h b/desmume/src/gdbstub/EmucapIrq.h
+new file mode 100644
+index 0000000..181dde6
+--- /dev/null
++++ b/desmume/src/gdbstub/EmucapIrq.h
+@@ -0,0 +1,80 @@
++// The scheduler writes entries under the same mutex used by a parked RSP reader.
++// Ordinals on acceptance name the next dispatch. A return names the instruction
++// that actually copied SPSR to CPSR and the destination before prefetch.
++struct EmucapIrqTransition {
++  u64 cpu, returning, global, local, tick, pc, destination, opcode;
++  u64 old_cpsr, new_cpsr, spsr, lr, pending, enabled, ime;
++};
++static std::array<EmucapIrqTransition, 1024> irq_history;
++static u64 irq_epoch, irq_count;
++static struct {
++  bool in_irq, restored;
++  u32 pc, opcode, cpsr, spsr, lr;
++} irq_decoder[2];
++
++static void emucap_irq_sync_epoch() {
++  if (irq_epoch != emucap_scheduler_epoch) {
++    irq_epoch = emucap_scheduler_epoch;
++    irq_count = 0;
++  }
++}
++static void emucap_append_irq(const EmucapIrqTransition &row) {
++  emucap_irq_sync_epoch();
++  irq_history[irq_count % irq_history.size()] = row;
++  ++irq_count;
++}
++
++void emucap_irq_taken(unsigned cpu, unsigned pc, unsigned cpsr,
++                      unsigned pending, unsigned enabled, unsigned ime) {
++  const armcpu_t &core = cpu == 0 ? NDS_ARM9 : NDS_ARM7;
++  emucap_append_irq({cpu, 0, emucap_global_ordinal, emucap_cpu_ordinals[cpu],
++    cpu == 0 ? nds_arm9_timer : nds_arm7_timer, pc, core.instruct_adr, core.instruction,
++    cpsr, core.CPSR.val, core.SPSR.val, core.R[14], pending, enabled, ime});
++}
++
++static void emucap_irq_decode(unsigned cpu, const armcpu_t &core) {
++  auto &d = irq_decoder[cpu];
++  d.in_irq = core.CPSR.bits.mode == IRQ;
++  d.restored = false;
++  if (d.in_irq) {
++    d.pc = core.instruct_adr; d.opcode = core.instruction;
++    d.cpsr = core.CPSR.val; d.spsr = core.SPSR.val; d.lr = core.R[14];
++  }
++}
++void emucap_irq_spsr_restored(unsigned cpu) {
++  irq_decoder[cpu].restored = irq_decoder[cpu].in_irq;
++}
++static void emucap_irq_decode_done(unsigned cpu) {
++  const auto &d = irq_decoder[cpu];
++  if (!d.restored) return;
++  const armcpu_t &core = cpu == 0 ? NDS_ARM9 : NDS_ARM7;
++  emucap_append_irq({cpu, 1, emucap_global_ordinal - 1, emucap_cpu_ordinals[cpu] - 1,
++    emucap_dispatch_start_tick[cpu], d.pc, core.next_instruction, d.opcode,
++    d.cpsr, core.CPSR.val, d.spsr, d.lr, 0, 0, 0});
++}
++
++static std::string emucap_irq_command(const char *cmd, bool parked, bool interpreter) {
++  if (!strcmp(cmd, "Version")) return interpreter ? "NIRQ1" : "NONE";
++  if (!parked || !interpreter) return "OFF_FENCE";
++  emucap_irq_sync_epoch();
++  const u64 first = irq_count > irq_history.size() ? irq_count - irq_history.size() : 0;
++  if (!strcmp(cmd, "Cursor"))
++    return std::to_string(irq_epoch) + " " + std::to_string(first) + " " + std::to_string(irq_count);
++  if (strncmp(cmd, "Read:", 5)) return "BAD_ARGS";
++  const char *args = cmd + 5;
++  u64 epoch, start, count;
++  if (!emucap_read_decimal(args, epoch, ',') || !emucap_read_decimal(args, start, ',') ||
++      !emucap_read_decimal(args, count, 0) || !count || count > 32) return "BAD_ARGS";
++  if (epoch != irq_epoch || start < first || start > irq_count || count > irq_count - start)
++    return "OFF_FENCE";
++  std::string out;
++  for (u64 i = start; i < start + count; ++i) {
++    const auto &r = irq_history[i % irq_history.size()];
++    for (u64 value : std::array<u64,16>{{i, r.cpu,r.returning,r.global,r.local,r.tick,r.pc,r.destination,
++         r.opcode,r.old_cpsr,r.new_cpsr,r.spsr,r.lr,r.pending,r.enabled,r.ime}}) {
++      if (!out.empty()) out += ' ';
++      out += std::to_string(value);
++    }
++  }
++  return out;
++}
+diff --git a/desmume/src/gdbstub/gdbstub.cpp b/desmume/src/gdbstub/gdbstub.cpp
+index 93ccaa7..caa74e9 100644
+--- a/desmume/src/gdbstub/gdbstub.cpp
++++ b/desmume/src/gdbstub/gdbstub.cpp
+@@ -82,7 +82,11 @@ struct EmucapDecoderInput {
+ static EmucapDecoderInput emucap_decoder_input[2];
+ static char emucap_instruction_stop[2][256];
+ #include "EmucapKeyReads.h"
+-void emucap_gdbstub_decoder_done(unsigned cpu) { key_executing[cpu] = false; }
++#include "EmucapIrq.h"
++void emucap_gdbstub_decoder_done(unsigned cpu) {
++  emucap_irq_decode_done(cpu);
++  key_executing[cpu] = false;
++}
+ 
+ static bool emucap_interpreter_active() {
+ #ifdef HAVE_JIT
+@@ -94,6 +98,7 @@ static bool emucap_interpreter_active() {
+ 
+ void emucap_gdbstub_decoder_input(unsigned cpu) {
+   const armcpu_t &core = cpu == 0 ? NDS_ARM9 : NDS_ARM7;
++  emucap_irq_decode(cpu, core);
+   emucap_trace_dispatch(cpu, core);
+   key_executing[cpu] = true;
+   if (!emucap_gdb_stubs[cpu] || !emucap_gdb_stubs[cpu]->active) return;
+@@ -208,6 +213,7 @@ static bool emucap_shared_halt_verified() {
+ // Requests the stub answers while the guest runs: they read or set pacing and override counters
+ // only, so they neither touch guest state nor need a stopped CPU.
+ static bool emucap_running_safe_packet(const uint8_t *packet) {
++  if (strcmp((const char *)packet, "qEmucap,irqVersion") == 0) return true;
+   if (strcmp((const char *)packet, "qEmucap,keysVersion") == 0) return true;
+   if (strcmp((const char *)packet, "qEmucap,traceVersion") == 0) return true;
+   if (strcmp((const char *)packet, "qEmucap,decodeVersion") == 0) return true;
+@@ -1441,6 +1447,10 @@ processPacket_gdb( SOCKET_TYPE sock, const uint8_t *packet,
+           emucap_shared_halt_verified() ? "parked" : "running",
+           (unsigned long long)emucap_vblank_clock.load());
+     }
++    else if (!strncmp((const char *)packet, "qEmucap,irq", 11)) {
++      emucap_big_reply = emucap_irq_command((const char *)packet + 11, emucap_shared_halt_verified(), emucap_interpreter_active());
++      emucap_have_big_reply = true; send_reply = 0;
++    }
+     else if (!strncmp((const char *)packet, "qEmucap,keys", 12)) {
+       emucap_big_reply = emucap_keys_command((const char *)packet + 12, emucap_shared_halt_verified(), emucap_interpreter_active());
+       emucap_have_big_reply = true; send_reply = 0;

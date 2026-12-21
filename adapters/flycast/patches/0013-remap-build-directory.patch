@@ -1,0 +1,15 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -48,6 +48,11 @@
+ 	project(flycast)
+ endif()
+ 
++# Map source locations in diagnostics and debug records before hashing the binary.
++if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
++	add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX,OBJC,OBJCXX>:-ffile-prefix-map=${CMAKE_SOURCE_DIR}=flycast>")
++endif()
++
+ option(FLYCAST_PRESEED_DARWIN_XCODE_CHECKS "Pre-seed stable macOS feature checks for faster Xcode generation" ON)
+ if(FLYCAST_PRESEED_DARWIN_XCODE_CHECKS)
+ 	include(DarwinXcodeProbeCache)

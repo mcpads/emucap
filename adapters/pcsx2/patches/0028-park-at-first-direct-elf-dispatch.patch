@@ -1,0 +1,243 @@
+diff --git i/pcsx2/EmuCapEEClock.h w/pcsx2/EmuCapEEClock.h
+index 9d08bfc4f..df0dfd0ec 100644
+--- i/pcsx2/EmuCapEEClock.h
++++ w/pcsx2/EmuCapEEClock.h
+@@ -21,8 +21,10 @@ void EmuCapEERestorePhase(const u32* phase, u64 frame);
+ void EmuCapEERecordInvalidateDelay();
+ void EmuCapEERecordVSync(u64 frame, bool original = true);
+ bool EmuCapEECanMark(bool require_original = false);
++void EmuCapEEInvalidateEntry();
++bool EmuCapEEEntryPosition(u64 frame, u64* p);
+ bool EmuCapEERecordPosition(u64 frame, u64* p);
+-bool EmuCapEERecordStart(u64 frame, u32 limit, u64* p, bool blocks = false);
++bool EmuCapEERecordStart(u64 frame, u32 limit, u64* p, bool blocks = false, bool entry = false);
+ u32 EmuCapEEBlockCount();
+ u32 EmuCapEEBlockPage(u32 index, void* dst);
+ bool EmuCapEERecordFinish(u64 frame, u64* p, bool blocks = false);
+diff --git i/pcsx2/Interpreter.cpp w/pcsx2/Interpreter.cpp
+index 027acaca1..ef710b13d 100644
+--- i/pcsx2/Interpreter.cpp
++++ w/pcsx2/Interpreter.cpp
+@@ -1,3 +1,5 @@
++#include <atomic>
++#include <cstdlib>
+ // SPDX-FileCopyrightText: 2002-2026 PCSX2 Dev Team
+ // SPDX-License-Identifier: GPL-3.0+
+ 
+@@ -42,6 +44,18 @@ static u32 s_ee_row_count;
+ static u64 s_ee_count, s_ee_frame, s_ee_frame_count, s_ee_frame_tick;
+ static u32 s_ee_limit, s_ee_delay_pc;
+ static bool s_ee_source_vsync;
++// A launch can issue exactly one ELF entry. EE epochs invalidate the parked edge.
++static bool s_elf_entry_issued;
++// The coordinate still belongs to the loader after a debugger write revokes entry admission.
++// It may only become an ordinary VSync coordinate at the next native VSync callback.
++static bool s_ee_loader_origin;
++static std::atomic<bool> s_elf_entry_parked{false};
++static u32 s_elf_entry_pc, s_elf_entry_word;
++void EmuCapEEInvalidateEntry()
++{
++    s_elf_entry_parked.store(false);
++}
++
+ static bool s_ee_fenced, s_ee_open, s_ee_lost, s_ee_delay_pending;
+ 
+ static bool s_ee_fetch_fault;
+@@ -139,6 +153,8 @@ void EmuCapEERecordInvalidateDelay()
+ 
+ static void EERecordEpoch()
+ {
++    s_ee_loader_origin = false;
++    EmuCapEEInvalidateEntry();
+     Sio2Clear();
+     s_sio_count = 0;
+ 	s_ee_count = 0;
+@@ -152,6 +168,7 @@ static void EERecordEpoch()
+ 
+ static void EERecordDispatch(u32 pc, const OPCODE& opcode)
+ {
++    if (s_elf_entry_parked.load(std::memory_order_relaxed)) EmuCapEEInvalidateEntry();
+ 	const bool delay = s_ee_delay_pending && s_ee_delay_pc == pc;
+ 	const u32 branch_type = opcode.flags & BRANCHTYPE_MASK;
+ 	s_ee_delay_pending = (opcode.flags & IS_BRANCH) && branch_type != BRANCHTYPE_ERET &&
+@@ -203,6 +220,7 @@ static void EERecordDispatch(u32 pc, const OPCODE& opcode)
+ 
+ void EmuCapEERecordVSync(u64 frame, bool original)
+ {
++    s_ee_loader_origin = false;
+ 	s_ee_source_vsync = original;
+ 	s_ee_frame = frame;
+ 	s_ee_frame_count = s_ee_count;
+@@ -212,10 +230,10 @@ void EmuCapEERecordVSync(u64 frame, bool original)
+ 
+ bool EmuCapEECanMark(bool require_original)
+ {
+-	return !s_ee_open && EmuCapHasEEClock() && (!require_original || s_ee_source_vsync);
++	return !s_ee_loader_origin && !s_ee_open && EmuCapHasEEClock() && (!require_original || s_ee_source_vsync);
+ }
+ 
+-bool EmuCapEERecordPosition(u64 frame, u64* p)
++static bool EEFrozenPosition(u64 frame, u64* p)
+ {
+ 	if (!s_ee_fenced || s_ee_frame != frame || s_ee_frame_count != s_ee_count ||
+ 		s_ee_frame_tick != EERecordTick() || !EmuCapHasEEClock()) return false;
+@@ -223,9 +241,42 @@ bool EmuCapEERecordPosition(u64 frame, u64* p)
+ 	return true;
+ }
+ 
+-bool EmuCapEERecordStart(u64 frame, u32 limit, u64* p, bool blocks)
++bool EmuCapEERecordPosition(u64 frame, u64* p)
+ {
+-	if (!limit || limit > (blocks ? 16000000u : 1120384u) || s_ee_open || !EmuCapEERecordPosition(frame, p)) return false;
++    return !s_ee_loader_origin && EEFrozenPosition(frame, p);
++}
++
++bool EmuCapEEEntryPosition(u64 frame, u64* p)
++{
++    if (!s_elf_entry_parked.load() || cpuRegs.pc != s_elf_entry_pc ||
++        memRead32(cpuRegs.pc) != s_elf_entry_word || !EEFrozenPosition(frame, p))
++        return false;
++    p[4] = s_elf_entry_pc;
++    p[5] = s_elf_entry_word;
++    return true;
++}
++
++static bool EEParkAtELF(u32 entry)
++{
++    const char* expected = std::getenv("EMUCAP_PCSX2_ELF_ENTRY");
++    if (s_elf_entry_issued || !expected || !*expected ||
++        !EmuCapHasEEClock() || !VMManager::GetDiscPath().empty() ||
++        VMManager::Internal::GetELFOverride() != expected ||
++        entry != cpuRegs.pc || entry < 0x80000 || entry > 0x1fffffc || (entry & 3))
++        return false;
++    s_elf_entry_issued = true;
++    s_elf_entry_pc = entry;
++    s_elf_entry_word = memRead32(entry); // limited to the direct ELF's low EE RAM.
++    EmuCapEERecordVSync(VMManager::GetEmucapFrameBoundaryCount(), false);
++    s_ee_loader_origin = true;
++    s_elf_entry_parked.store(true);
++    VMManager::SetPaused(true);
++    return true;
++}
++
++bool EmuCapEERecordStart(u64 frame, u32 limit, u64* p, bool blocks, bool entry)
++{
++	if (!limit || limit > (blocks ? 16000000u : 1120384u) || s_ee_open || !(entry ? EmuCapEEEntryPosition(frame, p) : EmuCapEERecordPosition(frame, p))) return false;
+ 	s_ee_pages.clear();
+ 	s_ee_block_mode = false;
+ 	s_ee_blocks.reset();
+@@ -306,7 +357,7 @@ void EmuCapEEGetPhase(u32* phase)
+     phase[1] = intLastBranchTo;
+     phase[2] = s_ee_delay_pc;
+     phase[3] = s_ee_delay_pending;
+-    phase[4] = s_ee_fenced && s_ee_frame_tick == EERecordTick();
++    phase[4] = !s_ee_loader_origin && s_ee_fenced && s_ee_frame_tick == EERecordTick();
+ }
+ 
+ void EmuCapEERestorePhase(const u32* phase, u64 frame)
+@@ -966,6 +1017,7 @@ static void intExecute()
+ 				else if (cpuRegs.pc == elf_entry_point)
+ 				{
+ 					VMManager::Internal::EntryPointCompilingOnCPUThread();
++                    if (EEParkAtELF(elf_entry_point)) return;
+ 					break;
+ 				}
+ 			}
+diff --git i/pcsx2/PINE.cpp w/pcsx2/PINE.cpp
+index bbdf74177..a94910fcc 100644
+--- i/pcsx2/PINE.cpp
++++ w/pcsx2/PINE.cpp
+@@ -91,7 +91,7 @@
+ #endif
+ 
+ #define PINE_EMULATOR_NAME "pcsx2"
+-#define EMUCAP_HOST_API 14
++#define EMUCAP_HOST_API 15
+ #define EMUCAP_EE_RAM_SIZE 0x02000000
+ #define EMUCAP_MAX_MEMORY_TRANSFER 0x20000
+ #define EMUCAP_MAX_FRAME_ADVANCE 5000
+@@ -236,6 +236,7 @@ namespace PINEServer
+ 		MsgEEMarkedSave = 0xA8, MsgEEMarkedLoad = 0xA9,
+ 		MsgPadEligible = 0xAA, MsgPadPosition = 0xAB, MsgPadStart = 0xAC,
+ 		MsgPadFinish = 0xAD, MsgPadPage = 0xAE,
++		MsgEEEntryPosition = 0xAF, MsgEEEntryStart = 0xB0,
+ 		MsgUnimplemented = 0xFF /**< Unimplemented IPC message. */
+ 	};
+ 
+@@ -1148,6 +1149,7 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
+ 				if (!SafetyChecks(buf_cnt, 1 + 4, ret_cnt, 0, buf_size)) [[unlikely]]
+ 					goto error;
+ 				const u32 a = FromSpan<u32>(buf, buf_cnt);
++				EmuCapEEInvalidateEntry();
+ 				vtlb_ramWrite<mem8_t>(a, FromSpan<u8>(buf, buf_cnt + 4));
+ 				buf_cnt += 5;
+ 				break;
+@@ -1159,6 +1161,7 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
+ 				if (!SafetyChecks(buf_cnt, 2 + 4, ret_cnt, 0, buf_size)) [[unlikely]]
+ 					goto error;
+ 				const u32 a = FromSpan<u32>(buf, buf_cnt);
++				EmuCapEEInvalidateEntry();
+ 				vtlb_ramWrite<mem16_t>(a, FromSpan<u16>(buf, buf_cnt + 4));
+ 				buf_cnt += 6;
+ 				break;
+@@ -1170,6 +1173,7 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
+ 				if (!SafetyChecks(buf_cnt, 4 + 4, ret_cnt, 0, buf_size)) [[unlikely]]
+ 					goto error;
+ 				const u32 a = FromSpan<u32>(buf, buf_cnt);
++				EmuCapEEInvalidateEntry();
+ 				vtlb_ramWrite<mem32_t>(a, FromSpan<u32>(buf, buf_cnt + 4));
+ 				buf_cnt += 8;
+ 				break;
+@@ -1181,6 +1185,7 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
+ 				if (!SafetyChecks(buf_cnt, 8 + 4, ret_cnt, 0, buf_size)) [[unlikely]]
+ 					goto error;
+ 				const u32 a = FromSpan<u32>(buf, buf_cnt);
++				EmuCapEEInvalidateEntry();
+ 				vtlb_ramWrite<mem64_t>(a, FromSpan<u64>(buf, buf_cnt + 4));
+ 				buf_cnt += 12;
+ 				break;
+@@ -1374,16 +1379,19 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
+                 }
+                 break;
+             }
++            case MsgEEEntryPosition:
++            case MsgEEEntryStart:
+             case MsgEEBlockStart:
+             case MsgEEBlockFinish:
+             case MsgEEBlockPage:
+             {
+                 const auto op = static_cast<IPCCommand>(buf[buf_cnt - 1]);
+-                const u32 need = op == MsgEEBlockStart ? 12 : op == MsgEEBlockPage ? 4 : 0;
+-                const u32 max_reply = op == MsgEEBlockStart ? 32 : op == MsgEEBlockPage ? 24576 : 56;
++                const bool start = op == MsgEEBlockStart || op == MsgEEEntryStart;
++                const u32 need = start ? 12 : op == MsgEEBlockPage ? 4 : 0;
++                const u32 max_reply = op == MsgEEEntryPosition || op == MsgEEEntryStart ? 48 : op == MsgEEBlockStart ? 32 : op == MsgEEBlockPage ? 24576 : 56;
+                 if (!SafetyChecks(buf_cnt, need, ret_cnt, 4 + max_reply, buf_size)) goto error;
+-                const u64 requested = op == MsgEEBlockStart ? FromSpan<u64>(buf, buf_cnt) : 0;
+-                const u32 limit = op == MsgEEBlockStart ? FromSpan<u32>(buf, buf_cnt + 8) : 0;
++                const u64 requested = start ? FromSpan<u64>(buf, buf_cnt) : 0;
++                const u32 limit = start ? FromSpan<u32>(buf, buf_cnt + 8) : 0;
+                 const u32 index = op == MsgEEBlockPage ? FromSpan<u32>(buf, buf_cnt) : 0;
+                 buf_cnt += need;
+                 u64 fence[7]{};
+@@ -1391,7 +1399,11 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
+                 Host::RunOnCPUThread([&]() {
+                     if (!VMManager::IsEmucapExecutionParkedOnCPUThread()) return;
+                     const u64 frame = VMManager::GetEmucapFrameBoundaryCount();
+-                    if (op == MsgEEBlockStart && requested == frame && EmuCapEERecordStart(frame, limit, fence, true))
++                    if (op == MsgEEEntryPosition && EmuCapEEEntryPosition(frame, fence))
++                        size = 48;
++                    else if (op == MsgEEEntryStart && requested == frame && EmuCapEERecordStart(frame, limit, fence, true, true))
++                        size = 48;
++                    else if (op == MsgEEBlockStart && requested == frame && EmuCapEERecordStart(frame, limit, fence, true))
+                         size = 32;
+                     else if (op == MsgEEBlockFinish && EmuCapEERecordFinish(frame, fence, true))
+                     {
+@@ -1680,6 +1692,7 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
+ 				Host::RunOnCPUThread([&buf, buf_cnt, address, length, &success]() {
+ 					if (!eeMem)
+ 						return;
++					EmuCapEEInvalidateEntry();
+ 					std::memcpy(&eeMem->Main[address], &buf[buf_cnt], length);
+ 					VMManager::Internal::ClearCPUExecutionCaches();
+ 					success = true;

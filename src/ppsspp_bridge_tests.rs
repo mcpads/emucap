@@ -848,6 +848,25 @@ fn get_state_flattens_gpr_category_into_cpu_prefixed_map() {
 }
 
 #[test]
+fn parked_clock_keeps_large_cycle_count_and_decode_context() {
+    let mut bridge = PpssppBridge::new(FakeWs::with(&[(
+        "cpu.getAllRegs",
+        json!({
+            "processorClock":{"ticks":"9007199254740993", "epoch":"7", "frequencyHz":222000000,
+                              "inDelaySlot":true, "sPrefix":5, "tPrefix":6, "dPrefix":7},
+            "categories":[{"id":0,"registerNames":["pc"],"uintValues":[32]}]
+        }),
+    )]));
+    let packet = bridge.get_state(&json!({})).unwrap();
+    let sample = &packet["processor_observation"];
+    assert_eq!(packet["state"]["cpu.pc"], 32);
+    assert_eq!(sample["clock"]["value"], 9_007_199_254_740_993u64);
+    assert_eq!(sample["clock_epoch"], 7);
+    assert_eq!(sample["vfpu_prefix"], json!({"s":5,"t":6,"d":7}));
+    assert_eq!(sample["in_delay_slot"], true);
+}
+
+#[test]
 fn get_state_errors_when_gpr_category_missing() {
     let mut bridge = PpssppBridge::new(FakeWs::with(&[(
         "cpu.getAllRegs",
@@ -2689,14 +2708,35 @@ fn load_state_calls_savestate_load_with_path() {
 }
 
 #[test]
-fn load_state_unverified_memory_park_retires_control() {
+fn unverified_savestate_retires_control() {
+    for (method, event, error) in [
+        (
+            "load_state",
+            "savestate.load",
+            "emucap memory park unverified after state load",
+        ),
+        (
+            "load_state",
+            "savestate.load",
+            "emucap renderer apply unverified",
+        ),
+        ("load_state", "savestate.load", "Timed out loading state"),
+        ("save_state", "savestate.save", "Timed out saving state"),
+        (
+            "save_state",
+            "savestate.save",
+            "emucap memory park unverified after state operation",
+        ),
+    ] {
+        assert_savestate_retired(method, event, error);
+    }
+}
+
+fn assert_savestate_retired(method: &str, event: &str, error: &str) {
     use crate::live::control_session::{Attachment, EventKind, SessionEvent};
     use crate::live::reconnect::{owned::OwnedHandler, BridgeDirective};
     let mut ws = FakeWs::default();
-    ws.scripted_errors.insert(
-        "savestate.load".into(),
-        "emucap memory park unverified after state load".into(),
-    );
+    ws.scripted_errors.insert(event.into(), error.into());
     let mut bridge = PpssppBridge::new(ws);
     bridge.launch_id = Some("runtime".into());
     let attachment = Attachment {
@@ -2713,7 +2753,7 @@ fn load_state_unverified_memory_park_retires_control() {
         .unwrap();
     let reply = bridge.request(
         &attachment,
-        Request::new(1, "load_state", json!({"path": "/tmp/x.ppst"})),
+        Request::new(1, method, json!({"path": "/tmp/x.ppst"})),
         Default::default(),
     );
     assert!(!reply.response.ok);
@@ -2723,9 +2763,15 @@ fn load_state_unverified_memory_park_retires_control() {
 
 #[test]
 fn load_state_rejected_file_preserves_control() {
+    for error in ["state file missing", "emucap state preflight rejected"] {
+        assert_state_rejection_preserves_control(error);
+    }
+}
+
+fn assert_state_rejection_preserves_control(error: &str) {
     let mut ws = FakeWs::default();
     ws.scripted_errors
-        .insert("savestate.load".into(), "state file missing".into());
+        .insert("savestate.load".into(), error.into());
     let mut bridge = PpssppBridge::new(ws);
     let response = bridge.handle_request(Request::new(
         1,
@@ -2746,6 +2792,7 @@ fn load_state_rejects_missing_or_running_native_completion() {
         let response =
             bridge.handle_request(Request::new(1, "load_state", json!({"path":"/tmp/x.ppst"})));
         assert!(!response.ok);
+        assert!(bridge.backend_terminal());
         assert_eq!(response.error.unwrap().kind, "bad_state");
     }
 }

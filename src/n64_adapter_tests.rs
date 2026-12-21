@@ -9,6 +9,15 @@ fn frame_gate_test_lock() -> &'static std::sync::Mutex<()> {
 }
 
 #[test]
+fn debugger_initialization_alone_cannot_release_the_boot_pause() {
+    use super::lifecycle::initial_stop_seen;
+    assert!(!initial_stop_seen(false, 0));
+    assert!(!initial_stop_seen(true, 0));
+    assert!(!initial_stop_seen(false, 1));
+    assert!(initial_stop_seen(true, 1));
+}
+
+#[test]
 fn readiness_requires_the_first_rendered_frame_in_both_modes() {
     assert_eq!(
         readiness_for(true, false, false, false, false),
@@ -208,7 +217,13 @@ fn screenshot_gate_waits_for_completion_before_freezing_a_frame() {
         .unwrap_or_else(|error| error.into_inner());
     reset_frame_gate();
     SCREENSHOT_RESULT.store(-1, Ordering::Release);
-    arm_frame_gate(FrameGateTrigger::ScreenshotCompleted).unwrap();
+    let trigger = FrameGateTrigger::ScreenshotCompleted;
+    let (unit, counter, rendering) = trigger.clock();
+    assert!(rendering && unit == "frames" && std::ptr::eq(counter, &FRAME_COUNT));
+    arm_frame_gate(trigger).unwrap();
+    frame::vi_callback(1);
+    frame::poll_callback(1);
+    assert!(!frame_gate_is_blocked());
 
     let first = std::thread::spawn(|| frame::frame_callback(0));
     first.join().unwrap();
@@ -372,17 +387,29 @@ fn png_header_validation_reports_dimensions() {
 }
 
 #[test]
-fn state_partial_path_stays_beside_the_destination() {
+fn state_staging_directory_is_owned_and_preserves_caller_siblings() {
     let temp = tempfile::tempdir().unwrap();
     let destination = temp.path().join("slot.m64p");
-    let partial = control::state_partial_sibling(&destination).unwrap();
-    assert_eq!(partial.parent(), destination.parent());
-    assert_ne!(partial, destination);
-    assert!(partial
+    let caller_sibling = temp.path().join(".slot.m64p.partial.caller");
+    std::fs::write(&destination, b"").unwrap();
+    std::fs::write(&caller_sibling, b"caller sentinel").unwrap();
+
+    let staging = control::state_staging_directory(&destination).unwrap();
+    let staging_path = staging.path().to_path_buf();
+    assert_eq!(staging_path.parent(), destination.parent());
+    assert!(staging_path
         .file_name()
         .unwrap()
         .to_string_lossy()
-        .contains(".slot.m64p.partial."));
+        .starts_with(".emucap-n64-state-"));
+    let partial = staging_path.join("state.partial");
+    assert!(!partial.exists());
+    std::fs::write(&partial, b"native state").unwrap();
+    drop(staging);
+
+    assert!(!staging_path.exists());
+    assert_eq!(std::fs::read(&caller_sibling).unwrap(), b"caller sentinel");
+    assert_eq!(std::fs::metadata(&destination).unwrap().len(), 0);
 }
 
 #[test]
@@ -454,12 +481,13 @@ fn frame_resume_hook_runs_on_the_parked_thread_and_is_retired_before_shutdown() 
 }
 
 #[test]
-fn poll_and_render_barriers_do_not_consume_each_others_callbacks() {
+fn poll_render_and_vi_barriers_only_consume_the_requested_callback() {
     let _guard = frame_gate_test_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     reset_frame_gate();
     arm_frame_gate(FrameGateTrigger::NextPoll).unwrap();
+    frame::vi_callback(4);
     frame::frame_callback(42);
     assert!(!frame_gate_is_blocked());
     let worker = std::thread::spawn(|| frame::poll_callback(7));
@@ -467,11 +495,62 @@ fn poll_and_render_barriers_do_not_consume_each_others_callbacks() {
     assert_eq!(release_frame_gate().unwrap(), 7);
     worker.join().unwrap();
     arm_frame_gate(FrameGateTrigger::NextFrame).unwrap();
+    frame::vi_callback(5);
     frame::poll_callback(8);
     assert!(!frame_gate_is_blocked());
     let worker = std::thread::spawn(|| frame::frame_callback(43));
     assert_eq!(wait_frame_gate(Duration::from_secs(1)).unwrap(), 44);
     release_frame_gate().unwrap();
     worker.join().unwrap();
+    arm_frame_gate(FrameGateTrigger::NextVi).unwrap();
+    frame::frame_callback(44);
+    frame::poll_callback(9);
+    assert!(!frame_gate_is_blocked());
+    let worker = std::thread::spawn(|| frame::vi_callback(6));
+    assert_eq!(wait_frame_gate(Duration::from_secs(1)).unwrap(), 6);
+    release_frame_gate().unwrap();
+    worker.join().unwrap();
     reset_frame_gate();
+}
+
+#[test]
+fn frozen_context_decodes_fr_and_direct_segments_without_tlb_side_effects() {
+    let mut cp0 = [0; 32];
+    cp0[12] = 1 << 26;
+    let kseg0 = debug::r4300_execution_context(0x8123_4560, &cp0);
+    let kseg1 = debug::r4300_execution_context(0xa123_4560, &cp0);
+    assert_eq!(kseg0["fr"], true);
+    assert_eq!(
+        kseg0["address_translation"]["physical_address"],
+        0x0123_4560u32
+    );
+    assert_eq!(
+        kseg1["address_translation"]["physical_address"],
+        kseg0["address_translation"]["physical_address"]
+    );
+    cp0[12] = 0;
+    let mapped = debug::r4300_execution_context(0x1000, &cp0);
+    assert_eq!(mapped["fr"], false);
+    assert!(mapped["address_translation"]["physical_address"].is_null());
+}
+
+#[test]
+fn verified_native_state_keeps_accepted_bytes_after_source_replacement() {
+    let home = tempfile::tempdir().unwrap();
+    let source = home.path().join("guest.state");
+    let bytes = b"\x1f\x8baccepted";
+    std::fs::write(&source, bytes).unwrap();
+    use sha2::{Digest, Sha256};
+    let digest = hex::encode(Sha256::digest(bytes));
+    let snapshot = control::verified_native_state(&source, &digest, home.path()).unwrap();
+    std::fs::write(&source, b"changed").unwrap();
+    let private_path = snapshot.file.path().to_owned();
+    assert_eq!(std::fs::read(&private_path).unwrap(), bytes);
+    assert_eq!(snapshot.bytes, bytes.len());
+    assert_eq!(snapshot.sha256, digest);
+    assert!(control::verified_native_state(&source, &digest, home.path()).is_err());
+    let non_native = hex::encode(Sha256::digest(b"changed"));
+    assert!(control::verified_native_state(&source, &non_native, home.path()).is_err());
+    drop(snapshot);
+    assert!(!private_path.exists());
 }

@@ -83,6 +83,7 @@ fn build_sidecar_binds_the_exact_mednafen_binary() {
         upstream: "https://example.invalid/mednafen.tar.xz".into(),
         upstream_revision: "1.2.3@sha256:archive".into(),
         patchset_sha256: "a".repeat(64),
+        md_repeatable_conditions_sha256: None,
         binary_sha256,
     };
     std::fs::write(
@@ -103,6 +104,7 @@ fn build_sidecar_rejects_a_replaced_binary() {
         upstream: "https://example.invalid/mednafen.tar.xz".into(),
         upstream_revision: "1.2.3@sha256:archive".into(),
         patchset_sha256: "a".repeat(64),
+        md_repeatable_conditions_sha256: None,
         binary_sha256: hex::encode(Sha256::digest(b"first")),
     };
     std::fs::write(
@@ -242,14 +244,20 @@ fn repeatable_md_profile_identity_matches_its_condition_record() {
     ));
     assert_eq!(
         hex::encode(Sha256::digest(bytes)),
-        MD_REPEATABLE_CONDITIONS_SHA256
+        MD_SAVE_CONDITIONS_SHA256
+    );
+    assert_eq!(
+        hex::encode(Sha256::digest(include_bytes!(
+            "../../adapters/mednafen/md-repeatable-reset-profile.json"
+        ))),
+        md_repeatable_conditions(None)
     );
     let profile: Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(profile["profile"], MD_REPEATABLE_PROFILE_ID);
     assert_eq!(profile["system"], "md");
     assert_eq!(
         profile["recording"]["origins"],
-        serde_json::json!(["reset_release"])
+        serde_json::json!(["reset_release", "external_save_alignment"])
     );
     assert_eq!(profile["recording"]["requires_input_movie"], true);
 }
@@ -293,4 +301,57 @@ fn runtime_home_refuses_an_unsafe_managed_root() {
     let error = prepare_runtime_home(47803).unwrap_err();
 
     assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+}
+
+#[test]
+fn saved_cue_binds_staged_track_bytes_and_implicit_sidecar() {
+    use crate::content_identity::{
+        identify_composite_content_for_adapter, stage_verified_composite_content,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let cue = dir.path().join("disc.cue");
+    std::fs::write(&cue, "FILE \"track.bin\" BINARY\nTRACK 01 MODE1/2352\n").unwrap();
+    std::fs::write(dir.path().join("track.bin"), [1; 2352]).unwrap();
+    let graph = identify_composite_content_for_adapter(&cue, Some("mednafen"))
+        .unwrap()
+        .unwrap();
+    let stage = dir.path().join("generation");
+    let staged = stage_verified_composite_content(&cue, "mednafen", &graph, &stage).unwrap();
+    for module in ["ss", "pcfx"] {
+        assert_eq!(
+            saved_cue_digest(Some(module), &staged, Some(&graph)).unwrap(),
+            graph.digest
+        );
+        assert_eq!(saved_cue_digest(Some(module), &staged, None).unwrap(), "");
+    }
+    assert_eq!(
+        saved_cue_digest(Some("psx"), &staged, Some(&graph)).unwrap(),
+        ""
+    );
+    // Generation copies are read-only. Present a second loader-visible graph with
+    // the same CUE and track lengths but different bytes to the admission check.
+    std::fs::write(dir.path().join("track.bin"), [2; 2352]).unwrap();
+    assert!(saved_cue_digest(Some("ss"), &cue, Some(&graph)).is_err());
+    assert_eq!(
+        saved_cue_digest(Some("ss"), &staged, Some(&graph)).unwrap(),
+        graph.digest
+    );
+    std::fs::write(dir.path().join("track.bin"), [1; 2352]).unwrap();
+    std::fs::write(dir.path().join("disc.sbi"), b"SBI\0").unwrap();
+    assert!(saved_cue_digest(Some("pcfx"), &cue, Some(&graph)).is_err());
+}
+
+#[test]
+fn selected_saturn_bios_keeps_its_source_name_and_stages_an_independent_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("generation");
+    let source = tmp.path().join("jp-test-rom.bin");
+    std::fs::write(&source, [0; 8]).unwrap();
+    assert!(stage_saturn_jp_bios(&source, &home).is_err());
+    let image = vec![0x5a; 512 * 1024];
+    std::fs::write(&source, &image).unwrap();
+    let staged = stage_saturn_jp_bios(&source, &home).unwrap();
+    assert_eq!(staged, home.join("firmware/selected-jp/jp-test-rom.bin"));
+    std::fs::write(source, []).unwrap();
+    assert_eq!(std::fs::read(staged).unwrap(), image);
 }

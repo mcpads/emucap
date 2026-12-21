@@ -1,0 +1,164 @@
+--- a/calendar.c
++++ b/calendar.c
+@@ -3,9 +3,48 @@
+ #include	<timemng.h>
+ #include	<pccore.h>
+ #include	<calendar.h>
+-
+-
+-	_CALENDAR	cal;
++#include "sdl/libretro/emucap_debug.h"
++
++
++_CALENDAR cal;
++static int fixed_rtc, calendar_started;
++
++static void seed_fixed_calendar(void) {
++    static const _SYSTIME seed = {2000, 1, 6, 1, 0, 0, 0, 0};
++    cal.dt = seed;
++    cal.realc = seed;
++    cal.steps = 0;
++    cal.realchg = 0;
++}
++
++EMUCAP_NP2_API int emucap_np2_fixed_rtc_configure(void) {
++    if (calendar_started) return 0;
++    fixed_rtc = 1;
++    seed_fixed_calendar();
++    return 1;
++}
++
++EMUCAP_NP2_API int emucap_np2_fixed_rtc_status(uint32_t *fields, uint32_t n) {
++    if (!fields || n != 11) return 0;
++    fields[0] = fixed_rtc;
++    fields[1] = calendar_started;
++    fields[2] = cal.dt.year;
++    fields[3] = cal.dt.month;
++    fields[4] = cal.dt.week;
++    fields[5] = cal.dt.day;
++    fields[6] = cal.dt.hour;
++    fields[7] = cal.dt.minute;
++    fields[8] = cal.dt.second;
++    fields[9] = cal.steps * 1000u / 564u;
++    fields[10] = cal.steps;
++    return 1;
++}
++
++void emucap_calendar_frontend_init(void) {
++    fixed_rtc = calendar_started = 0;
++}
++
++int emucap_calendar_is_fixed(void) { return fixed_rtc; }
+ 
+ 
+ static const UINT8 days[12] = {	31, 28, 31, 30, 31, 30,
+@@ -191,6 +230,11 @@
+ // -----
+ 
+ void calendar_initialize(void) {
++    calendar_started = 1;
++    if (fixed_rtc) {
++        seed_fixed_calendar();
++        return;
++    }
+ 
+ 	timemng_gettime(&cal.dt);
+ 	addtimediff(&cal.dt, np2cfg.cal_vofs); // 仮想カレンダオフセット適用
+@@ -216,6 +260,11 @@
+ 	_SYSTIME	realc;
+ 
+ 	date2deg(&cal.dt, bcd);
++    if (fixed_rtc) {
++        cal.steps = 0;
++        cal.dt.milli = 0;
++        return;
++    }
+ 
+ 	if (!np2cfg.calendar)
+ 	{
+@@ -230,6 +279,10 @@
+ }
+ 
+ void calendar_getreal(UINT8 *bcd) {
++    if (fixed_rtc) {
++        date2bcd(bcd, &cal.dt);
++        return;
++    }
+ 
+ 	timemng_gettime(&cal.realc);
+ 	date2bcd(bcd, &cal.realc);
+@@ -237,7 +290,7 @@
+ 
+ void calendar_get(UINT8 *bcd) {
+ 
+-	if (!np2cfg.calendar) {
++	if (fixed_rtc || !np2cfg.calendar) {
+ 		date2bcd(bcd, &cal.dt);
+ 	}
+ 	else {
+@@ -251,8 +304,9 @@
+ 
+ void calendar_getdt(_SYSTIME* dt) {
+ 
+-	if (!np2cfg.calendar) {
++	if (fixed_rtc || !np2cfg.calendar) {
+ 		*dt = cal.dt;
++        if (fixed_rtc) dt->milli = (UINT16)(cal.steps * 1000u / 564u);
+ 	}
+ 	else {
+ 		if (cal.realchg) {
+--- a/io/np2sysp.c
++++ b/io/np2sysp.c
+@@ -42,6 +42,8 @@
+ #include "np2.h"
+ #if defined(SUPPORT_HRTIMER)
+ #include <timemng.h>
++#include <calendar.h>
++#include "sdl/libretro/emucap_debug.h"
+ #endif
+ #if defined(SUPPORT_LGY98)
+ #include <network/lgy98.h>
+@@ -445,7 +447,10 @@
+       _SYSTIME hrtimertime;
+       UINT32 hrtimertimeuint;
+ 
+-      timemng_gettime(&hrtimertime);
++      if (emucap_calendar_is_fixed())
++        calendar_getdt(&hrtimertime);
++      else
++        timemng_gettime(&hrtimertime);
+       hrtimertimeuint =
+           (((UINT32)hrtimertime.hour * 60 + (UINT32)hrtimertime.minute) * 60 +
+            (UINT32)hrtimertime.second) *
+@@ -570,7 +575,7 @@
+     return;
+   case NP21W_SWITCH_ASYNCCPU:
+ #if defined(SUPPORT_ASYNC_CPU)
+-    np2cfg.asynccpu = configvalue ? 1 : 0;
++    np2cfg.asynccpu = !emucap_calendar_is_fixed() && configvalue ? 1 : 0;
+     configvalue = np2cfg.asynccpu ? 1 : 0;
+ #endif /* defined(SUPPORT_ASYNC_CPU) */
+     break;
+--- a/sdl/libretro/emucap_debug.h
++++ b/sdl/libretro/emucap_debug.h
+@@ -102,6 +102,10 @@
+ EMUCAP_NP2_API int emucap_np2_change_hdd(const char *path);
+ EMUCAP_NP2_API const char *emucap_np2_current_hdd(void);
+ 
++EMUCAP_NP2_API int emucap_np2_fixed_rtc_configure(void);
++EMUCAP_NP2_API int emucap_np2_fixed_rtc_status(uint32_t *fields, uint32_t n);
++void emucap_calendar_frontend_init(void);
++int emucap_calendar_is_fixed(void);
+ EMUCAP_NP2_API int emucap_np2_record_version(void);
+ EMUCAP_NP2_API int emucap_np2_record_position(uint64_t *fields, uint32_t n);
+ EMUCAP_NP2_API int emucap_np2_record_start(uint64_t frame, uint32_t limit, uint64_t *fields, uint32_t n);
+--- a/sdl/libretro/libretro.c
++++ b/sdl/libretro/libretro.c
+@@ -1653,6 +1653,7 @@
+ 
+ void retro_init (void)
+ {
++   emucap_calendar_frontend_init();
+    emucap_record_init();
+    enum retro_pixel_format rgb;
+ 

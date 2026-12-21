@@ -25,6 +25,23 @@ assert(read(dir .. "/item_000000.bin") == "fresh", "stale derived buffer saved")
 assert(read(dir .. "/item_000002.bin") == "tail", "trailing device state missing")
 local restored = states.load(dir)
 assert(restored == 2 and writes[0] == string.byte("f") and writes[8] == string.byte("l"))
+local expected_manifest = read(dir .. "/manifest.txt")
+assert(os.remove(dir .. "/item_000000.bin"))
+assert(os.remove(dir .. "/item_000002.bin"))
+local packed, ignored = states.save(dir, true)
+assert(packed == 2 and ignored == 0)
+assert(read(dir .. "/manifest.txt") == expected_manifest)
+assert(read(dir .. "/items.bin") == "freshtail")
+assert(not io.open(dir .. "/item_000000.bin", "rb"), "packed save leaked loose items")
+writes = {}
+assert(states.load(dir, true) == 2 and writes[0] == 102 and writes[8] == 108)
+for _, corrupt in ipairs({ "freshtai", "freshtail!" }) do
+  local file = assert(io.open(dir .. "/items.bin", "wb"))
+  assert(file:write(corrupt)); assert(file:close())
+  writes = {}
+  local result, why = states.load(dir, true)
+  assert(not result and why:find("length") and next(writes) == nil)
+end
 items[2].read_block = function() error("device read failed") end
 local failed, reason = states.save(dir)
 assert(failed == nil and reason:find("device read failed", 1, true))
@@ -67,6 +84,9 @@ io.open = function()
   return { write = function() return nil, "disk full" end,
            close = function() closed = closed + 1; return true end }
 end
+failed, reason = states.save("virtual", true)
+assert(failed == nil and reason:find("disk full", 1, true) and closed == 2)
+closed = 0
 failed, reason = states.save("virtual")
 io.open = original_open
 assert(failed == nil and reason:find("disk full", 1, true) and closed == 2)

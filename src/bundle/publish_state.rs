@@ -8,10 +8,10 @@ use super::error::PublishError;
 use super::publish::{valid_hex_digest, valid_profile_id};
 use super::recording_manifest::{
     FinalExecutionState, MemberDescriptor, MemberRole, RecordingRequest, RuntimeIdentity,
-    StateArtifactIdentity, StateSnapshotBoundary, StateSnapshotReceipt,
+    StateArtifactIdentity, StateSnapshotBoundary,
 };
 
-const INITIAL_STATE_MEMBER: &str = "initial.state";
+pub(super) const INITIAL_STATE_MEMBER: &str = "initial.state";
 
 pub(super) fn write_initial_state(
     staging_path: &Path,
@@ -49,6 +49,23 @@ pub(super) fn validate_initial_state_member(
     runtime: &RuntimeIdentity,
 ) -> Result<(), PublishError> {
     let path = bundle_path.join(INITIAL_STATE_MEMBER);
+    if let Some(save) = &request.save_start {
+        if !save.matches_runtime(runtime) || request.initial_state.is_some() {
+            return Err(PublishError::InvalidIdentity(
+                "external save conflicts with recording source".into(),
+            ));
+        }
+        save.validate()
+            .map_err(|e| PublishError::InvalidIdentity(e.to_string()))?;
+        let bytes = crate::path_safety::read_bounded_regular_member(
+            bundle_path,
+            INITIAL_STATE_MEMBER,
+            save.bytes,
+        )?;
+        return save
+            .check_bytes_for_media(&bytes, Some(runtime))
+            .map_err(|e| PublishError::InvalidIdentity(e.to_string()));
+    }
     let Some(receipt) = &request.initial_state else {
         if fs::symlink_metadata(&path).is_ok() {
             return Err(PublishError::InvalidIdentity(
@@ -72,16 +89,7 @@ pub(super) fn validate_initial_state_member(
         ));
     }
     let source = &receipt.source;
-    if source.system != runtime.system
-        || source.adapter_id != runtime.adapter_id
-        || source.adapter_build != runtime.adapter_build
-        || source.emulator_id != runtime.emulator_id
-        || source.emulator_build != runtime.emulator_build
-        || source.emulator_upstream_revision != runtime.emulator_upstream_revision
-        || source.emulator_patchset_sha256 != runtime.emulator_patchset_sha256
-        || source.launch_id != runtime.launch_id
-        || source.content != runtime.content
-    {
+    if !source.can_restore_into(runtime) {
         return Err(PublishError::InvalidIdentity(
             "initial state receipt belongs to a different runtime generation".into(),
         ));
@@ -104,23 +112,23 @@ pub(super) fn validate_initial_state_member(
     Ok(())
 }
 
-pub(super) fn member_descriptor(receipt: &StateSnapshotReceipt) -> MemberDescriptor {
+pub(super) fn member_descriptor(identity: &StateArtifactIdentity) -> MemberDescriptor {
     MemberDescriptor {
         role: MemberRole::InitialState,
         path: INITIAL_STATE_MEMBER.into(),
-        sha256: receipt.snapshot.sha256.clone(),
-        bytes: receipt.snapshot.bytes,
+        sha256: identity.sha256.clone(),
+        bytes: identity.bytes,
         records: None,
     }
 }
 
 pub(super) fn descriptor_matches(
     members: &[MemberDescriptor],
-    receipt: &StateSnapshotReceipt,
+    identity: &StateArtifactIdentity,
 ) -> bool {
     let state_members: Vec<_> = members
         .iter()
         .filter(|member| member.role == MemberRole::InitialState)
         .collect();
-    state_members.len() == 1 && state_members[0] == &member_descriptor(receipt)
+    state_members.len() == 1 && state_members[0] == &member_descriptor(identity)
 }

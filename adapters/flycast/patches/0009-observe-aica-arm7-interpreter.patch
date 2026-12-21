@@ -1,0 +1,112 @@
+--- a/core/hw/arm7/arm7.h
++++ b/core/hw/arm7/arm7.h
+@@ -8,6 +8,7 @@
+ void term();
+ void reset();
+ void run(u32 samples);
++void runAicaInterpreter(u32 cycles);
+ void enable(bool enabled);
+ // Called when the arm interrupts the SH4 to make sure it has enough cycles to finish what it's doing.
+ void avoidRaceCondition();
+--- a/core/hw/arm7/arm7.cpp
++++ b/core/hw/arm7/arm7.cpp
+@@ -1,4 +1,5 @@
+ #include "arm7.h"
++#include "emucap_aica_trace.h"
+ #include "arm_mem.h"
+ #include "arm7_rec.h"
+ 
+@@ -54,9 +55,7 @@
+ //
+ int arm7ClockTicks;
+ 
+-#if FEAT_AREC == DYNAREC_NONE
+-
+-static void runInterpreter(u32 CycleCount)
++void runAicaInterpreter(u32 CycleCount)
+ {
+ 	if (!Arm7Enabled)
+ 		return;
+@@ -69,11 +68,13 @@
+ 
+ 		reg[15].I = armNextPC + 8;
+ 
+-		int& clockTicks = arm7ClockTicks;
++		const uint64_t emucapDispatchTick = emucap_aica_work_cycles;
++		EmucapAicaCharge clockTicks(arm7ClockTicks);
+ 		#include "arm-new.h"
+ 	}
+ }
+ 
++#if FEAT_AREC == DYNAREC_NONE
+ void avoidRaceCondition()
+ {
+ 	arm7ClockTicks = std::min(arm7ClockTicks, -50);
+@@ -83,7 +84,7 @@
+ {
+ 	for (u32 i = 0; i < samples; i++)
+ 	{
+-		runInterpreter(ARM_CYCLES_PER_SAMPLE);
++		runAicaInterpreter(ARM_CYCLES_PER_SAMPLE);
+ 		timeStep();
+ 	}
+ }
+@@ -285,6 +286,7 @@
+ void reset()
+ {
+ 	INFO_LOG(AICA_ARM, "AICA ARM Reset");
++	if (emucap_aica_interpreter_selected()) emucap_aica_reset();
+ #if FEAT_AREC != DYNAREC_NONE
+ 	recompiler::flush();
+ #endif
+--- a/core/hw/arm7/arm7_rec.cpp
++++ b/core/hw/arm7/arm7_rec.cpp
+@@ -22,6 +22,7 @@
+ #if	FEAT_AREC != DYNAREC_NONE
+ 
+ #include "arm7_rec.h"
++#include "emucap_aica_trace.h"
+ #include "arm7.h"
+ #include "hw/aica/aica_if.h"
+ #include "oslib/virtmem.h"
+@@ -736,7 +737,9 @@
+ {
+ 	for (u32 i = 0; i < samples; i++)
+ 	{
+-		if (Arm7Enabled)
++		if (emucap_aica_interpreter_selected())
++			runAicaInterpreter(ARM_CYCLES_PER_SAMPLE);
++		else if (Arm7Enabled)
+ 		{
+ 			arm_Reg[CYCL_CNT].I += ARM_CYCLES_PER_SAMPLE;
+ 			arm_mainloop(arm_Reg, recompiler::EntryPoints);
+@@ -747,6 +750,10 @@
+ 
+ void avoidRaceCondition()
+ {
++	if (emucap_aica_interpreter_selected()) {
++		arm7ClockTicks = std::min(arm7ClockTicks, -50);
++		return;
++	}
+ 	arm_Reg[CYCL_CNT].I = std::max((int)arm_Reg[CYCL_CNT].I, 50);
+ }
+ 
+--- a/core/hw/arm7/arm-new.h
++++ b/core/hw/arm7/arm-new.h
+@@ -1389,6 +1389,16 @@
+     }
+   }
+   
++#ifndef NO_OPCODE_READ
++  if (emucap_aica_interpreter_selected())
++  {
++    // Register 15 already holds PC+8. Combine flags exactly as CPUUpdateCPSR
++    // does, without changing the emulated CPSR during observation.
++    const u32 cpsr = (reg[RN_CPSR].I & 0x40) | (reg[RN_PSR_FLAGS].I & 0xf0000000)
++        | (armFiqEnable ? 0 : 0x40) | (armIrqEnable ? 0 : 0x80) | armMode;
++    emucap_aica_dispatch(emucapDispatchTick, armNextPC - 4, opcode, cond_res, cpsr, arm_Reg);
++  }
++#endif
+ if(cond_res) {
+   switch(opcode_hash) {
+     LOGICAL_DATA_OPCODE_WITHOUT_base(OP_AND,  OP_AND, 0x000);

@@ -26,8 +26,12 @@ mod tests;
 
 #[path = "launch/actions.rs"]
 mod actions;
+#[path = "launch/battery.rs"]
+mod battery;
 #[path = "launch/controlled.rs"]
 mod controlled;
+#[path = "launch/log_tail.rs"]
+mod log_tail;
 #[path = "launch/mame_neogeo.rs"]
 mod mame_neogeo;
 #[path = "launch/media.rs"]
@@ -42,8 +46,12 @@ mod openmsx;
 mod pc98;
 #[path = "launch/pc98_preconditions.rs"]
 mod pc98_preconditions;
+#[path = "launch/pcsx2.rs"]
+mod pcsx2;
 #[path = "launch/plan.rs"]
 mod plan;
+#[path = "launch/ppsspp.rs"]
+mod ppsspp;
 #[path = "launch/recording.rs"]
 mod recording;
 #[path = "launch/run.rs"]
@@ -55,7 +63,7 @@ mod xemu;
 
 pub(crate) use actions::apply_task_entry_transition;
 pub(crate) use plan::make_launch_plan;
-pub(crate) use run::{make_launch, occupied_graceful};
+pub(crate) use run::{make_launch_with_import_root, occupied_graceful};
 
 use controlled::*;
 use mednafen::*;

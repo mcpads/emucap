@@ -22,7 +22,7 @@ struct Pine {
 impl PineTransport for Pine {
     fn transact(&mut self, request: &[u8]) -> BridgeResult<Vec<u8>> {
         if request == [MSG_EMUCAP_VERSION] {
-            return Ok(REQUIRED_HOST_API.to_le_bytes().to_vec());
+            return Ok([REQUIRED_HOST_API.to_le_bytes(), 1u32.to_le_bytes()].concat());
         }
         let (opcode, reply) = self.replies.pop_front().expect("unexpected native request");
         assert_eq!(request[0], opcode);

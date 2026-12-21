@@ -1,0 +1,27 @@
+{
+  "profile": "np2kai_pc98_repeatable",
+  "system": "pc98",
+  "adapter": "np2kai-libretro",
+  "entry_boundary": "pre_first_instruction_frozen",
+  "media": "single_generation_private_hdi",
+  "firmware": "verified_generation_copy",
+  "rtc": {
+    "cold_boot_and_reset": "2000-01-01T00:00:00",
+    "weekday": "Saturday",
+    "timebase": "guest_calendar_steps",
+    "guest_calendar_writes": "virtual_clock",
+    "np21_sync_command": "virtual_clock",
+    "restore": "saved_guest_time_and_fractional_phase"
+  },
+  "frontend": {
+    "display": false,
+    "host_audio": false,
+    "async_cpu": false,
+    "reuse_previous_disk": false,
+    "initial_controller_input": "neutral"
+  },
+  "recording": {
+    "origins": ["next_frame_boundary"],
+    "requires_input_movie": false
+  }
+}

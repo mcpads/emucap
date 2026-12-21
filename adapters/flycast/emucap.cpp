@@ -5,7 +5,12 @@
 // 빌드/주입은 adapters/flycast/build.sh. 광고 메서드는 런타임에 hello/status.methods로 확인한다.
 #include "emulator.h"
 #include "emucap_atomic_file.h"
-#include "emucap_failure.h"
+#include "emucap.h"
+#include "emucap_sh4_dispatch.h"
+#include "emucap_aica_window.h"
+#include "emucap_record_window.h"
+#include "emucap_recording_identity.h"
+#include "hw/flashrom/nvmem.h"
 #include "emucap_front_auth.h"
 #include "emucap_input.h"
 #include "emucap_pattern.h"
@@ -41,6 +46,7 @@ static_assert(MT == 0 && EX == 1 && BR == 2 && LS == 3 && FE == 4 && CO == 5,
 #endif
 
 #include <string>
+#include <filesystem>
 #include <vector>
 #include <set>
 #include <algorithm>
@@ -100,14 +106,91 @@ void emucap_encode_png(const unsigned char* raw, int w, int h, std::vector<unsig
 // 있을 때만 true → 없으면 인터프리터 핫루프는 bool 한 번만 본다(조회 비용 0). emucap.cpp가 갱신.
 bool g_emucap_bp_armed = false;
 bool g_emucap_park_pending = false;
-// 실행추적/레지스터워치 armed 플래그(전역 — 같은 Run() 훅이 extern으로 읽는다). set_trace 또는
-// watch_register가 켜졌을 때만 true → 셋 다 off면 인터프리터 핫루프는 bool 한 번만 봐서 훅 비용 0.
-// rebuild_trace_armed()가 g_trace_enabled||g_watch_enabled로 매번 재계산해 갱신한다.
+// The outer pre-fetch hook handles register watches. Opcode observation uses ExecuteOpcode.
 bool g_emucap_trace_armed = false;
+bool g_emucap_dispatch_enabled = false;
+uint64_t g_emucap_dispatch_ordinal = 0;
 uint32_t g_emucap_crash_pc_ring[EMUCAP_CRASH_PC_CAP]{};
 uint64_t g_emucap_crash_pc_sequence = 0;
 
+uint64_t emucap_aica_work_cycles = 0;
+static EmucapAicaWindow aica_trace;
+bool emucap_aica_interpreter_selected() {
+    static const bool selected = [] {
+        const char* v = std::getenv("EMUCAP_FLYCAST_AICA_INTERPRETER");
+        return v && !std::strcmp(v,"1");
+    }();
+    return selected;
+}
+void emucap_aica_reset() { ++aica_trace.resets; }
+
 namespace {
+using flycast_recording::Json;
+std::unique_ptr<flycast_recording::Window> g_recording;
+}
+void emucap_aica_dispatch(uint64_t tick, uint32_t pc,uint32_t op,bool condition,uint32_t cpsr,
+                          const aica::arm::reg_pair* regs) {
+    if (g_recording && g_recording->arm7)
+        g_recording->arm_dispatch(aica_trace.ordinal,tick,aica_trace.resets,pc,op,condition,cpsr,regs);
+    aica_trace.dispatch(tick,pc,op,condition,cpsr,regs);
+}
+
+namespace {
+Json g_recording_last = nullptr, g_firmware = nullptr;
+unsigned g_record_media_changes = 0;
+bool g_elf_entry_park = false;
+bool g_recording_at_vblank = false;
+
+// One retained observation for the first field after a digest-verified load.
+// The frame coordinate belongs to this receiving generation.
+struct VerifiedRestoreField {
+	std::string digest;
+	size_t bytes = 0;
+	uint64_t start_frame = 0, start_tick = 0, epoch = 0;
+	EmucapSh4Dispatch first{};
+	bool has_first = false, closed = false;
+	uint64_t end_tick = 0, end_ordinal = 0;
+	bool observing() const { return !digest.empty() && !closed; }
+	bool needs_first() const { return observing() && !has_first; }
+} g_restored_field;
+bool g_restore_field_sample_only = false;
+const char* g_park_kind = nullptr;
+bool g_issued_save_marker = false;
+bool g_save_park_valid = false;
+struct Calibration {
+	std::string output;
+	Json marker;
+	std::vector<uint8_t> raw;
+};
+std::unique_ptr<Calibration> g_calibration;
+bool g_record_disc = false;
+bool g_fixed_boot_rtc_observed = false;
+bool g_aica_fixed_state_replaced = false;
+const Json& launch_recording() {
+    static const Json launch = []() -> Json {
+        const auto* raw = getenv("EMUCAP_FLYCAST_RECORDING");
+        return raw && *raw ? Json::parse(raw,nullptr,false) : Json(nullptr);
+    }();
+    return launch;
+}
+bool recording_available() {
+    const auto& launch=launch_recording();
+    return launch.is_object() && launch.value("aica_archive",false) == emucap_aica_interpreter_selected()
+        && (!emucap_fixed_aica_profile() || (g_fixed_boot_rtc_observed && !g_aica_fixed_state_replaced && emucap_aica_fixed_topology())) && !g_firmware.is_null() && Sh4Interpreter::Instance &&
+        emu.getSh4Executor()==Sh4Interpreter::Instance && launch.at("path")==settings.content.path &&
+        (g_record_disc ? g_record_media_changes==1 : g_record_media_changes==0);
+}
+Json recording_host() {
+    Json host=launch_recording().at("host_build");
+    auto firmware=g_firmware;
+    if (emucap_fixed_aica_profile() && g_fixed_boot_rtc_observed && emucap_aica_fixed_topology())
+        firmware["aica_input"]="one-standard-pad-neutral;no-expansion";
+    auto bytes=firmware.dump();
+    host["firmware_manifest_sha256"]=flycast_recording::sha256(bytes.data(),bytes.size());
+    host["firmware_manifest"]=firmware;
+    return host;
+}
+
 
 int g_fd = -1;            // emucap-mcp 서버 소켓(클라이언트). <0이면 미연결.
 std::string g_rx;         // 수신 라인 버퍼
@@ -141,19 +224,19 @@ bool g_fb_fresh = false;      // load_state 뒤 새 render capture가 오기 전
 struct EmuBp { long id; uint32_t addr; };
 std::vector<EmuBp> g_bps;
 std::set<uint32_t> g_bp_addrs;   // 빠른 히트 조회(Run 루프가 매 명령 확인)
-struct FlyHit { long breakpoint_id; uint32_t pc; std::string registers; };
+struct FlyHit { long breakpoint_id; uint32_t pc; std::string registers; uint64_t clock, epoch, ordinal; };
 std::vector<FlyHit> g_bp_hits;   // 히트 누적(poll_events가 드레인)
 uint64_t g_bp_hits_dropped = 0;
 long g_bp_next_id = 1;
 
 // ── 크래시경로 관측(set_trace/get_trace/watch_register/call_stack) ─────────────
-// 실행추적(set_trace/get_trace): trace armed면 인터프리터 Run() 훅이 매 명령 PC를 원형버퍼에 기록한다 —
-// 크래시 직전 실행 경로("어떻게 여기 왔나") 역추적용. exec BP와 같은 훅 자리를 공유한다(PC만 — arch 독립).
+// Opt-in pre-handler samples from the native SH4 decoder, retained across epochs.
 bool g_trace_enabled = false;
 static const size_t TRACE_CAP = 4096;
-std::vector<uint32_t> g_trace_ring;  // 최근 실행 PC(원형; 크기 TRACE_CAP)
-size_t g_trace_head = 0;             // 다음 기록 위치
-size_t g_trace_count = 0;            // 채워진 개수(≤ TRACE_CAP)
+std::vector<EmucapSh4Dispatch> g_trace_ring;
+size_t g_trace_head = 0;
+size_t g_trace_count = 0;
+uint64_t g_trace_overwritten = 0;
 // 레지스터 워치(watch_register): trace armed면 훅이 매 명령 register 값을 읽어 [min,max]를 벗어나면 그
 // 명령에서 freeze한다(SP 폭주 등 derail을 발생 지점에서 포착). 히트 시 1회성 해제(resume 재발화 방지).
 bool g_watch_enabled = false;
@@ -165,7 +248,7 @@ bool g_watch_pause = true;
 // JSR @Rn 간접·수동 스택조작 등 *모든 반환*을 SP로 감지해 루프 중복누적 폴루션을 없앤다. "어떻게 여기 왔나"를
 // 스택 메모리 손상과 독립적으로 답한다. set_trace(true) 선행 필요. ISA 분류는 emucap_classify(SH-4). SH-4는
 // SP(R15)가 항상 Sh4cntx에서 읽히므로(디버거 불필요) SP-기반 반환 감지가 언제나 유효(opcode 폴백 불필요).
-struct CSFrame { uint32_t pc, sp; bool established = false; };
+struct CSFrame { uint32_t pc, sp; uint16_t opcode; bool established = false; };
 std::vector<CSFrame> g_callstack;
 static const size_t CALLSTACK_CAP = 256;
 
@@ -196,6 +279,19 @@ uint64_t g_pacing_reconnect_ms = 0;
 // Bumped by every request outside the observation set, since those can change memory or the stop
 // without changing the frame count.
 uint64_t g_boundary_seq = 0;
+uint64_t g_clock_epoch = 0;
+bool g_pre_dispatch_park = false;
+
+std::string instruction_clock(uint64_t value, uint64_t epoch) {
+	return "{\"domain\":\"flycast.sh4_interpreter\",\"unit\":\"modeled_sh4_cycle\",\"value\":"
+		+ std::to_string(value) + ",\"clock_epoch\":" + std::to_string(epoch) + "}";
+}
+
+std::string processor_clock_capability_field() {
+	if (!Sh4Interpreter::Instance || emu.getSh4Executor() != Sh4Interpreter::Instance)
+		return {};
+	return R"(,"processor_clock_capability":{"domain":"flycast.sh4_interpreter","unit":"modeled_sh4_cycle","cpu_target":"main","boundary":"pre_outer_dispatch","delay_slot_hook":false,"diagnostic_trace":{"boundary":"post_fetch_pre_handler","ordinary_delay_slot":true,"rte_delay_slot":true,"ring_capacity":4096}})";
+}
 // Host budget for one synchronous advance; a paced advance stops with host_deadline instead of
 // outliving the transport deadline.
 const uint64_t ADVANCE_BUDGET_MS = 245000;
@@ -266,6 +362,12 @@ int emucap_port() {
 	return (port > 0 && port < 65536) ? port : 47800;
 }
 void emucap_disconnect() {
+	g_calibration.reset();
+    if (g_recording) {
+        g_recording.reset();
+        g_emucap_dispatch_enabled = g_trace_enabled;
+        g_frozen = true;
+    }
 	// Request ids are scoped to one TCP session. An unfinished frame command cannot answer on the
 	// replacement session before its hello; cancel only request-scoped work and preserve emulator,
 	// input-hold, breakpoint, and fatal-quarantine state.
@@ -956,50 +1058,135 @@ void handle_write_memory(long id, const std::string& line) {
 	snprintf(buf, sizeof(buf), "{\"written\":%ld}", n);
 	reply_ok(id, buf);
 }
-void handle_get_state(long id) {
-	// SH-4 주요 레지스터를 cpu.* 키로(리틀엔디언 u32). fr/fpscr는 후속.
-	std::string s = "{\"state\":{";
-	// Four decimal u32 register fields plus JSON syntax can exceed 64 bytes. Truncating this buffer
-	// silently dropped cpu.dbr while still leaving parseable JSON after the next append.
-	char t[256];
-	for (int i = 0; i < 16; i++) {
-		snprintf(t, sizeof(t), "%s\"cpu.r%d\":%u", (i ? "," : ""), i, Sh4cntx.r[i]);
-		s += t;
+std::string live_registers(const char* prefix) {
+	std::string out = "{";
+	const auto add = [&](const std::string& name, uint32_t value) {
+		if (out.size() > 1) out += ',';
+		out += '"' + std::string(prefix) + name + "\":" + std::to_string(value);
+	};
+	for (size_t i = 0; i < 16; ++i) {
+		const auto index = std::to_string(i);
+		uint32_t fr, xf;
+		std::memcpy(&fr, &Sh4cntx.fr[i], sizeof(fr));
+		std::memcpy(&xf, &Sh4cntx.xf[i], sizeof(xf));
+		add("r" + index, Sh4cntx.r[i]);
+		add("fr" + index, fr);
+		add("xf" + index, xf);
+		if (i < 8) add("r_bank" + index, Sh4cntx.r_bank[i]);
 	}
-	snprintf(t, sizeof(t), ",\"cpu.pc\":%u,\"cpu.pr\":%u", Sh4cntx.pc, Sh4cntx.pr); s += t;
-	snprintf(t, sizeof(t), ",\"cpu.sr\":%u,\"cpu.gbr\":%u,\"cpu.vbr\":%u", Sh4cntx.sr.getFull(), Sh4cntx.gbr, Sh4cntx.vbr); s += t;
-	snprintf(t, sizeof(t), ",\"cpu.ssr\":%u,\"cpu.spc\":%u,\"cpu.sgr\":%u,\"cpu.dbr\":%u", Sh4cntx.ssr, Sh4cntx.spc, Sh4cntx.sgr, Sh4cntx.dbr); s += t;
-	snprintf(t, sizeof(t), ",\"cpu.mach\":%u,\"cpu.macl\":%u,\"cpu.fpul\":%u", Sh4cntx.mac.h, Sh4cntx.mac.l, Sh4cntx.fpul); s += t;
-	s += "}}";
-	reply_ok(id, s);
+	add("pc", Sh4cntx.pc);
+	add("pr", Sh4cntx.pr);
+	add("sr", Sh4cntx.sr.getFull());
+	add("gbr", Sh4cntx.gbr);
+	add("vbr", Sh4cntx.vbr);
+	add("ssr", Sh4cntx.ssr);
+	add("spc", Sh4cntx.spc);
+	add("sgr", Sh4cntx.sgr);
+	add("dbr", Sh4cntx.dbr);
+	add("mach", Sh4cntx.mac.h);
+	add("macl", Sh4cntx.mac.l);
+	add("fpul", Sh4cntx.fpul);
+	add("fpscr", Sh4cntx.fpscr.full);
+	return out + "}";
+}
+
+Json restored_field_json() {
+	const auto& field = g_restored_field;
+	Json result = {{"sha256", field.digest}, {"bytes", field.bytes}, {"epoch", field.epoch},
+		{"receiver_frame", field.start_frame}, {"opening_tick", field.start_tick},
+		{"clock_domain", "flycast.sh4_interpreter"}, {"first_dispatch", nullptr}, {"closing", nullptr}};
+	if (field.has_first) {
+		const auto& row = field.first;
+		result["first_dispatch"] = {{"ordinal", row.ordinal}, {"tick", row.tick}, {"pc", row.pc},
+			{"opcode", row.opcode}, {"slot_kind", row.slot_kind}, {"fetch_sr", row.fetch_sr},
+			{"registers", Json::parse(row.registers_json())}};
+	}
+	if (field.closed)
+		result["closing"] = {{"receiver_frame", field.start_frame + 1}, {"next_ordinal", field.end_ordinal},
+			{"tick", field.end_tick}};
+	return result;
+}
+
+void handle_get_state(long id) {
+	std::string s = "{\"state\":" + live_registers("cpu.");
+	if (g_pre_dispatch_park && Sh4Interpreter::Instance) {
+		s += ",\"processor_observation\":{\"cpu_target\":\"main\",\"boundary\":\"pre_outer_dispatch\",\"pc\":"
+			+ std::to_string(Sh4cntx.pc) + ",\"next_dispatch_ordinal\":" + std::to_string(g_emucap_dispatch_ordinal)
+			+ ",\"runtime_generation\":\"" + json_escape(runtime_generation())
+			+ "\",\"clock\":" + instruction_clock(Sh4Interpreter::Instance->instructionClock(), g_clock_epoch) + "}";
+	}
+	if (!g_restored_field.digest.empty())
+		s += ",\"verified_restore_field\":" + restored_field_json().dump();
+	reply_ok(id, s + "}");
 }
 
 // save/load_state: emucap 프로토콜은 path 기반(probe/regression). Flycast dc_savestate는 인덱스 기반이라
 // raw Serializer/Deserializer로 내 path에 직접 쓴다(zip/헤더 우회, emucap 자족). vblank/frozen에서 호출되어
 // scheduler callback 반환 후 SH-4가 멈춘 위치에서 renderer writer까지 배출한다.
+std::vector<u8> snapshot_bytes(bool exact = false) {
+	u32 timing_unit, timing_memory;
+	Sh4Interpreter::Instance->saveTiming(timing_unit, timing_memory);
+	Serializer sizer;            // 1패스: 크기 산출
+	dc_serialize(sizer);
+	size_t sz = sizer.size();
+	if (!emucap_state_payload_size_valid(sz)) {
+		throw std::runtime_error("state exceeds the 512 MiB managed artifact limit");
+	}
+	std::vector<u8> buf(sz + EMUCAP_FLYCAST_STATE_HEADER);
+	emucap_state_header(buf, timing_unit, timing_memory);
+	Serializer ser(buf.data() + EMUCAP_FLYCAST_STATE_HEADER, sz);
+	dc_serialize(ser);           // 2패스: 실제 직렬화
+	if (exact) {
+		// The PVR TA list reserves its maximum capacity in the dry run.
+		// Mark only the bytes actually produced by the second pass.
+		buf.resize(EMUCAP_FLYCAST_STATE_HEADER + ser.size());
+		emucap_state_header(buf, timing_unit, timing_memory);
+	}
+	return buf;
+}
 void handle_save_state(long id, const std::string& line) {
 	if (!exclude_renderer_writes(id)) return;
 	std::string path = json_str(line, "path");
 	if (path.empty()) { reply_err(id, "bad_params", "path is required"); return; }
 	if (!Sh4Interpreter::Instance) { reply_err(id, "unsupported", "state capture requires the interpreter continuation"); return; }
 	try {
-		u32 timing_unit, timing_memory;
-		Sh4Interpreter::Instance->saveTiming(timing_unit, timing_memory);
-		Serializer sizer;            // 1패스: 크기 산출
-		dc_serialize(sizer);
-		size_t sz = sizer.size();
-		if (!emucap_state_payload_size_valid(sz)) {
-			reply_err(id, "io_error", "state exceeds the 512 MiB managed artifact limit"); return;
-		}
-		std::vector<u8> buf(sz + EMUCAP_FLYCAST_STATE_HEADER);
-		emucap_state_header(buf, timing_unit, timing_memory);
-		Serializer ser(buf.data() + EMUCAP_FLYCAST_STATE_HEADER, sz);
-		dc_serialize(ser);           // 2패스: 실제 직렬화
+		auto buf = snapshot_bytes();
 		EmucapAtomicFile::write(path, buf.data(), buf.size());
 	} catch (std::exception& e) { reply_err(id, "io_error", e.what()); return; }
 	reply_ok(id, "{\"status\":\"completed\"}");
 }
-void handle_load_state(long id, const std::string& line) {
+void restore_bytes(const std::vector<u8>& buf, bool strict, bool& replacing) {
+	u32 timing_unit, timing_memory;
+	if (!emucap_state_parse(buf, timing_unit, timing_memory) || !Sh4Interpreter::Instance) {
+		throw std::invalid_argument("state lacks a valid interpreter timing continuation");
+	}
+	Deserializer deser(buf.data() + EMUCAP_FLYCAST_STATE_HEADER,
+	                   buf.size() - EMUCAP_FLYCAST_STATE_HEADER);
+	if (!exclude_renderer_writes(-1)) throw std::runtime_error("renderer is not quiescent");
+	replacing = true;
+    if (emucap_fixed_aica_profile()) g_aica_fixed_state_replaced = true;
+	emucap_clock_new_epoch();
+	emu.loadstate(deser);
+	rend_emucap_replace_generation();
+	Sh4Interpreter::Instance->restoreTiming(timing_unit, timing_memory);
+	// A state saved inside the vblank callback by an earlier build has no pending scanline
+	// event; schedule the next one from the restored SPG state so the machine keeps running.
+	if (!sh4_sched_is_scheduled(vblank_schid)) {
+		if (strict) throw std::runtime_error("marked VBlank has no scheduled scanline");
+		rescheduleSPG();
+	}
+	if (strict && deser.size() != buf.size() - EMUCAP_FLYCAST_STATE_HEADER)
+		throw std::runtime_error("native deserializer did not consume the complete marked state");
+	if (!exclude_renderer_writes(-1)) throw std::runtime_error("renderer is not quiescent");
+}
+
+void handle_load_state(long id, const std::string& line, bool verified) {
+	std::string digest;
+	size_t bytes = 0;
+	if (verified && (!Sh4Interpreter::Instance || emu.getSh4Executor() != Sh4Interpreter::Instance || !g_frozen || g_step_remaining || g_pre_dispatch_park || !g_recording_at_vblank)) {
+		reply_err(id, "unsafe_halt", "verified state restore requires a frozen interpreter VBlank");
+		return;
+	}
 	std::string path = json_str(line, "path");
 	if (path.empty()) { reply_err(id, "bad_params", "path is required"); return; }
 	bool replacing = false;
@@ -1007,22 +1194,16 @@ void handle_load_state(long id, const std::string& line) {
 		std::vector<u8> buf;
 		try { buf = emucap_state_read(path.c_str()); }
 		catch (const std::invalid_argument& e) { reply_err(id, "bad_params", e.what()); return; }
-		u32 timing_unit, timing_memory;
-		if (!emucap_state_parse(buf, timing_unit, timing_memory) || !Sh4Interpreter::Instance) {
-			reply_err(id, "bad_params", "state lacks a valid interpreter timing continuation; create a checkpoint with this producer");
-			return;
+		if (verified) {
+			const auto expected = Json::parse(line).at("params").at("expected_sha256").get<std::string>();
+			digest = flycast_recording::sha256(buf.data(), buf.size());
+			if (expected != digest) {
+				reply_err(id, "bad_params", "state SHA-256 differs from expected_sha256");
+				return;
+			}
+			bytes = buf.size();
 		}
-		Deserializer deser(buf.data() + EMUCAP_FLYCAST_STATE_HEADER,
-		                   buf.size() - EMUCAP_FLYCAST_STATE_HEADER);
-		if (!exclude_renderer_writes(id)) return;
-		replacing = true;
-		emu.loadstate(deser);
-		rend_emucap_replace_generation();
-		Sh4Interpreter::Instance->restoreTiming(timing_unit, timing_memory);
-		// A state saved inside the vblank callback by an earlier build has no pending scanline
-		// event; schedule the next one from the restored SPG state so the machine keeps running.
-		if (!sh4_sched_is_scheduled(vblank_schid)) rescheduleSPG();
-		if (!exclude_renderer_writes(id)) return;
+		restore_bytes(buf, false, replacing);
 	} catch (std::exception& e) {
 		if (replacing) {
 			g_renderer_unverified = true;
@@ -1035,7 +1216,16 @@ void handle_load_state(long id, const std::string& line) {
 		std::lock_guard<std::mutex> lk(g_fb_mtx);
 		g_fb_fresh = false;
 	}
-	reply_ok(id, "{\"status\":\"completed\"}");
+	if (verified) {
+		g_restored_field.digest = digest;
+		g_restored_field.bytes = bytes;
+		g_restored_field.start_frame = g_frame;
+		g_restored_field.start_tick = Sh4Interpreter::Instance->instructionClock();
+		g_restored_field.epoch = g_clock_epoch;
+		g_emucap_dispatch_enabled = true;
+		reply_ok(id, Json({{"status","completed"},{"bytes",bytes},{"sha256",digest}}).dump());
+	} else
+		reply_ok(id, "{\"status\":\"completed\"}");
 }
 
 // ── breakpoint(exec) ─────────────────────────────────────────
@@ -1113,7 +1303,8 @@ void handle_poll_events(long id) {
 			arr += "\"breakpoint_id\":" + std::to_string(g_bp_hits[i].breakpoint_id) + ",";
 		arr += "\"registers\":";
 		arr += g_bp_hits[i].registers;  // {name:value} JSON(히트 순간 CPU 레지스터)
-		arr += "}";
+		arr += ",\"next_dispatch_ordinal\":" + std::to_string(g_bp_hits[i].ordinal);
+		arr += ",\"clock\":" + instruction_clock(g_bp_hits[i].clock, g_bp_hits[i].epoch) + "}";
 	}
 	arr += "]";
 	g_bp_hits.clear();
@@ -1204,9 +1395,9 @@ void handle_get_rom_info(long id) {
 }
 
 // ── 크래시경로 관측 헬퍼(trace/watch/callstack 공용) ──────────────────────────
-// trace/watch armed 플래그를 flag에서 재계산한다(set_trace/watch_register 후 + watch 1회성 히트 시 호출).
+// An armed watch may stop at the outer pre-fetch boundary.
 // 셋 다 off면 armed=false → 인터프리터 핫루프 훅 비용 0.
-void rebuild_trace_armed() { g_emucap_trace_armed = g_trace_enabled || g_watch_enabled; }
+void rebuild_trace_armed() { g_emucap_trace_armed = g_watch_enabled; }
 
 // SH-4 레지스터를 이름으로 읽는다(watch_register용). get_state가 노출하는 "cpu.r0".."cpu.r15"/"cpu.pc" 등을
 // 대소문자 무시·"cpu." 접두 무시로 매칭한다("r15"/"cpu.r15"/"pc"/"sp"(=r15) 모두 수용). Sh4cntx 직접 매핑
@@ -1239,8 +1430,7 @@ bool emucap_read_reg(const std::string& want, uint32_t& out) {
 // PC의 SH-4 명령을 call/return/other로 분류한다(shadow stack call_stack용). SH-4는 SH-2와 동일 인코딩:
 // BSR (op&0xF000)==0xB000, BSRF Rn (op&0xF0FF)==0x0003, JSR @Rn (op&0xF0FF)==0x400B → CALL; RTS 0x000B → RETURN.
 enum CallKind { CK_OTHER = 0, CK_CALL, CK_RETURN };
-CallKind emucap_classify(uint32_t pc) {
-	u16 op = addrspace::read16(pc);
+CallKind emucap_classify(uint16_t op) {
 	if ((op & 0xF000) == 0xB000) return CK_CALL;   // BSR label
 	if ((op & 0xF0FF) == 0x0003) return CK_CALL;   // BSRF Rn
 	if ((op & 0xF0FF) == 0x400B) return CK_CALL;   // JSR @Rn
@@ -1249,9 +1439,8 @@ CallKind emucap_classify(uint32_t pc) {
 }
 
 // pc 1명령을 디스어셈블 텍스트로(get_trace/call_stack용, disassemble와 동일 OpDesc 경로). JSON 이스케이프는 호출부.
-std::string emucap_disasm_text(uint32_t a) {
+std::string emucap_disasm_text(uint32_t a, uint16_t op) {
 	char buf[128]; buf[0] = 0;
-	u16 op = addrspace::read16(a);
 	if (OpDesc[op]) OpDesc[op]->Disassemble(buf, a, op);
 	return std::string(buf);
 }
@@ -1261,13 +1450,16 @@ std::string emucap_disasm_text(uint32_t a) {
 void handle_set_trace(long id, const std::string& line) {
 	bool enabled = false;
 	json_bool(line, "enabled", enabled);
-	g_trace_enabled = enabled;
 	if (enabled) {
-		g_trace_ring.assign(TRACE_CAP, 0);  // 링버퍼 확보·초기화
+		g_trace_ring.resize(TRACE_CAP);  // 링버퍼 확보·초기화
 		g_trace_head = 0;
 		g_trace_count = 0;
-		g_callstack.clear();                // shadow stack도 새로 시작(추적 시작 이후의 call/return만 반영)
+		g_trace_overwritten = 0;
+		g_callstack.reserve(CALLSTACK_CAP);
+		g_callstack.clear();
 	}
+	g_trace_enabled = enabled;
+	g_emucap_dispatch_enabled = enabled || g_restored_field.needs_first();
 	rebuild_trace_armed();  // armed 재계산(trace 활성→훅 무장, 비활성→watch도 없으면 비용 0)
 	reply_ok(id, std::string("{\"enabled\":") + (enabled ? "true" : "false") + "}");
 }
@@ -1291,14 +1483,26 @@ void handle_get_trace(long id, const std::string& line) {
 	for (size_t i = 0; i < want; i++) {
 		// 최근 want개: 링에서 (head-want)..(head-1) 순서. head는 다음 쓸 위치.
 		size_t idx = (head + capacity - want + i) % capacity;
-		uint32_t pc = crash_ring ? g_emucap_crash_pc_ring[idx] : g_trace_ring[idx];
+		uint32_t pc = crash_ring ? g_emucap_crash_pc_ring[idx] : g_trace_ring[idx].pc;
 		char pcbuf[40];
 		snprintf(pcbuf, sizeof(pcbuf), "%s{\"pc\":%u,\"text\":\"", i ? "," : "", (unsigned)pc);
 		out += pcbuf;
-		out += json_escape(emucap_disasm_text(pc));
-		out += "\"}";
+		const auto opcode = crash_ring ? addrspace::read16(pc) : g_trace_ring[idx].opcode;
+		out += json_escape(emucap_disasm_text(pc, opcode));
+		out += '"';
+		if (!crash_ring) {
+			const auto& row = g_trace_ring[idx];
+			out += ",\"ordinal\":" + std::to_string(row.ordinal) + ",\"frame\":" + std::to_string(row.frame)
+				+ ",\"opcode\":" + std::to_string(row.opcode) + ",\"slot_kind\":" + std::to_string(row.slot_kind)
+				+ ",\"fetch_sr\":" + std::to_string(row.fetch_sr) + ",\"clock\":" + instruction_clock(row.tick, row.epoch)
+				+ ",\"registers\":" + row.registers_json();
+		}
+		out += '}';
 	}
-	out += "]}";
+	out += "]";
+	if (!crash_ring)
+		out += ",\"ring_capacity\":" + std::to_string(TRACE_CAP) + ",\"overwritten\":" + std::to_string(g_trace_overwritten);
+	out += "}";
 	reply_ok(id, out);
 }
 
@@ -1340,11 +1544,128 @@ void handle_call_stack(long id) {
 		char pcbuf[40];
 		snprintf(pcbuf, sizeof(pcbuf), "%s{\"pc\":%u,\"text\":\"", i ? "," : "", (unsigned)pc);
 		out += pcbuf;
-		out += json_escape(emucap_disasm_text(pc));
+		out += json_escape(emucap_disasm_text(pc, g_callstack[i].opcode));
 		out += "\"}";
 	}
 	out += "]}";
 	reply_ok(id, out);
+}
+
+#include "emucap_saved_state.h"
+
+// A staged optical image can take longer than the control read timeout to rehash.
+void recording_progress(flycast_recording::Window& rec, uint64_t now, bool force = false) {
+    if (!force && now - rec.last_progress < rec.progress_ms) return;
+    if (!g_tx.empty() && flush_tx_once() != TX_COMPLETE) return;
+    rec.last_progress = now;
+    reply_ok(rec.id, Json({{"status", "working"}, {"capture_id", rec.capture}, {"sequence", rec.sequence++},
+        {"frame", rec.frame}, {"frames", rec.frame - rec.start}, {"events", rec.events}, {"bytes", rec.bytes}}).dump());
+}
+
+void handle_record_window(long id, const std::string& line) {
+    if (!recording_available() || (!g_elf_entry_park && (!g_recording_at_vblank || g_pre_dispatch_park)) || !g_bps.empty()
+            || g_watch_enabled || g_step_id >= 0 || g_input_override.engaged()) {
+        reply_err(id, "unsafe_halt", "recording requires the managed interpreter VBlank with its original media and no conflicting hooks");
+        return;
+    }
+    try {
+        const auto request = Json::parse(line).at("params");
+        const auto& launch = launch_recording();
+        const char* generation = getenv("EMUCAP_LAUNCH_ID");
+        auto content = request.at("content_identity");
+        content.erase("path_hint");
+        if (!generation || request.at("launch_id") != generation || launch.at("content") != content)
+            throw std::runtime_error("recording media or launch identity changed");
+
+        const bool elf_entry = request.at("origin") == "launch_first_instruction";
+        if (elf_entry != g_elf_entry_park || (elf_entry && (g_frame || g_emucap_dispatch_ordinal || Sh4cntx.pc != 0x8c010000)))
+            throw std::runtime_error("SH-4 launch origin requires the untouched HLE ELF entry");
+        const bool saved = request.at("origin") == "external_save_alignment";
+        auto opening_frame = g_frame;
+        auto opening_clock = emucap_aica_interpreter_selected() ? emucap_aica_work_cycles : Sh4Interpreter::Instance->instructionClock();
+        auto opening_ordinal = emucap_aica_interpreter_selected() ? aica_trace.ordinal : g_emucap_dispatch_ordinal;
+        const auto started = monotonic_ms();
+        if (saved) {
+            sh4_save::require_park();
+            const auto& alignment = request.at("save_start").at("alignment");
+            opening_frame = alignment.at("saved_frame").get<uint64_t>();
+            opening_clock = alignment.at("opening_tick").get<uint64_t>();
+            opening_ordinal = 0;
+        }
+        auto pending = std::make_unique<flycast_recording::Window>(id, request, launch.at("capability"),
+            opening_frame, opening_ordinal, g_clock_epoch, opening_clock, started);
+        if (elf_entry) pending->elf_opcode = launch.at("entry_opcode").get<uint16_t>();
+        recording_progress(*pending, monotonic_ms(), true);
+        bool matches = flycast_recording::file_matches(settings.content.path, content, [&] {
+            const auto now = monotonic_ms();
+            if (g_fd < 0 || now-pending->started >= pending->max_ms)
+                throw std::runtime_error("recording admission disconnected or timed out");
+            recording_progress(*pending, now);
+        });
+        if (!matches) throw std::runtime_error("recording media bytes changed");
+        if (saved) {
+            const auto& spec = request.at("save_start");
+            const auto path = spec.at("path").get<std::string>();
+            const auto bytes = emucap_state_read(path.c_str(), sh4_save::Final);
+            pending->save_digest = flycast_recording::sha256(bytes.data(),bytes.size());
+            if (spec.at("bytes") != bytes.size() || spec.at("sha256") != pending->save_digest)
+                throw std::runtime_error("marked save member digest or size mismatch");
+            Json marker;
+            const auto state = sh4_save::parse(bytes,true,marker);
+            if (marker != spec.at("alignment") || monotonic_ms()-started >= pending->max_ms)
+                throw std::runtime_error("declared marked saved boundary differs or deadline expired");
+            if (pending->maple && (!marker.contains("maple_queue_count") || marker.at("maple_queue_count") != 0))
+                throw std::runtime_error("joint Maple saved origin requires a verified empty source queue");
+            pending->first_tick = marker.at("first_tick");
+            pending->first_cells = marker.at("first_cells_le");
+            sh4_save::restore(state,marker);
+            pending->epoch = g_clock_epoch;
+        }
+        if (pending->maple && (!g_fixed_boot_rtc_observed || !emucap_maple_standard_pad() ||
+            !emucap_maple_identified_queue() || (saved && (!mapleDmaOut.empty() || emucap_maple_count != 0))))
+            throw std::runtime_error("joint Maple origin requires standard port A and known pending requests");
+        pending->arm(request, monotonic_ms());
+        g_recording = std::move(pending);
+        g_emucap_dispatch_enabled = g_recording->trace || g_trace_enabled;
+        g_frozen = false;
+    } catch (const std::exception& e) {
+        reply_err(id, "bad_params", e.what());
+    }
+}
+
+void handle_aica_trace(long id, const Json& p) {
+    if (!emucap_aica_interpreter_selected() || !g_frozen)
+        throw std::invalid_argument("AICA interpreter and frozen guest required");
+    const std::string action = p.at("action");
+    auto& t = aica_trace;
+    Json out = {{"domain","flycast.aica_arm7_interpreter"},{"unit","modeled_arm7_work_cycle"},
+        {"epoch",t.epoch},{"ordinal",t.ordinal},{"tick",emucap_aica_work_cycles},
+        {"arm_resets",t.resets},{"arm_enabled",aica::arm::Arm7Enabled},{"frame",g_frame}};
+    if (action == "start") t.start(p.at("capacity").get<size_t>());
+    else if (action == "finish") {
+        if (!t.active) throw std::invalid_argument("no active ARM7 interval in this epoch");
+        t.active = false;
+        t.sealed = (t.ordinal-t.begin == t.rows.size());
+        out["complete"] = t.sealed;
+        out["first_ordinal"] = t.begin;
+        out["first_tick"] = t.begin_tick;
+        out["retained"] = t.rows.size();
+        out["dropped"] = t.ordinal-t.begin-t.rows.size();
+    } else if (action == "read") {
+        const auto i = p.at("offset").get<size_t>(), n = p.at("count").get<size_t>();
+        if (!t.sealed || p.at("epoch").get<uint64_t>() != t.epoch
+            || p.at("first_ordinal").get<uint64_t>() != t.begin || !n || n>128 || i>t.rows.size() || n>t.rows.size()-i)
+            throw std::invalid_argument("unsealed, stale or out-of-range ARM7 trace page");
+        Json rows = Json::array();
+        for (size_t j=i; j<i+n; ++j) {
+            const auto& r = t.rows[j];
+            rows.push_back({{"ordinal",r.ordinal},{"tick",r.tick},{"arm_reset",r.reset},
+                {"pc",r.pc},{"opcode",r.opcode},{"condition_passed",r.condition},
+                {"cpsr",r.cpsr},{"spsr",r.spsr},{"spsr_valid",(r.cpsr&31)!=16 && (r.cpsr&31)!=31},{"r",r.r}});
+        }
+        out["rows"] = std::move(rows);
+    } else if (action != "position") throw std::invalid_argument("unknown ARM7 trace action");
+    reply_ok(id,out.dump());
 }
 
 void handle(const std::string& line) {
@@ -1370,8 +1691,35 @@ void handle(const std::string& line) {
 		&& method != "hello" && method != "pause"
 		&& !exclude_renderer_writes(id)) return;
 	if (!observation_method(method)) g_boundary_seq++;
+	if (method == "write_memory" || method == "set_input") {
+        g_save_park_valid = false;
+        g_elf_entry_park = false;
+    }
+	if (g_restored_field.observing() && (method == "write_memory" || method == "set_input")) {
+		g_restored_field = {};
+		g_emucap_dispatch_enabled = g_trace_enabled || (g_recording && g_recording->trace);
+	}
 	try {
-		if (method == "hello") {
+		if (g_recording && method=="abort_recording") {
+            if (json_str(line,"capture_id")==g_recording->capture) g_recording->failure="recording_aborted";
+            reply_ok(id,"{}");return;
+        }
+        if (g_recording && method!="hello" && method!="status") { reply_err(id,"busy","recording owns guest progress");return; }
+        if (method == "save_state_marked" || method == "calibrate_saved_dispatch") {
+			try {
+				const auto params=Json::parse(line).at("params");
+				if (method == "save_state_marked") sh4_save::mark(id,params);
+				else sh4_save::calibrate(id,params);
+			} catch (const std::exception& e) { reply_err(id,"bad_params",e.what()); }
+			return;
+		}
+        if (method=="aica_trace") {
+            try {handle_aica_trace(id,Json::parse(line).at("params"));}
+            catch (const std::exception& e) {reply_err(id,"bad_params",e.what());}
+            return;
+        }
+        if (method=="record_window") { handle_record_window(id,line);return; }
+        if (method == "hello") {
 			std::string r = "{\"protocol_version\":1,\"system\":\"dreamcast\",\"adapter\":\"flycast-native\",\"build\":\"" EMUCAP_BUILD_HASH "\",\"name\":\"";
 			const char* nm = getenv("EMUCAP_NAME");
 			r += json_escape((nm && nm[0]) ? std::string(nm) : std::string(PROTOCOL_NAME));
@@ -1382,13 +1730,18 @@ void handle(const std::string& line) {
 			     "\"find_pattern\",\"disassemble\",\"get_rom_info\","
 			     "\"set_trace\",\"get_trace\",\"watch_register\",\"call_stack\",\"dismiss_failure\","
 			     "\"read_memory_batch\",\"execution_speed\"";
+			if (Sh4Interpreter::Instance && emu.getSh4Executor() == Sh4Interpreter::Instance)
+				r += ",\"load_state_verified\"";
+			if (emucap_aica_interpreter_selected() && settings.platform.isConsole()) r += ",\"aica_trace\"";
+			if (recording_available()) r += ",\"record_window\"";
+			if (sh4_save::available()) r += ",\"save_state_marked\",\"calibrate_saved_dispatch\"";
 			if (env_enabled("EMUCAP_ENABLE_TEST_FATAL")) r += ",\"test_fatal\"";
 			if (env_enabled("EMUCAP_ENABLE_TEST_ADAPTER_EXCEPTION"))
 				r += ",\"test_adapter_exception\"";
 			r += "],"
 			     // Advertise the memory types accepted by read_memory, write_memory, and find_pattern.
 			     "\"memory_types\":[\"ram\",\"vram\",\"aica\"],"
-			     "\"host_features\":[\"native_renderer_fence\"],"
+			     "\"host_features\":[\"native_renderer_fence\"" + std::string(launch_recording().is_object() && launch_recording().value("elf_entry", false) ? ",\"controlled_start\"]," : "],") +
 			     "\"state_groups\":[\"cpu\"],"
 			     "\"cpu_targets\":[{\"id\":\"main\",\"aliases\":[\"sh4\"],\"default\":true,"
 			     "\"disassembly_modes\":[\"auto\",\"sh4\"]}],"
@@ -1396,7 +1749,8 @@ void handle(const std::string& line) {
 			     "\"range_mode\":\"exact\",\"memory_type_used\":false,\"snapshot\":false}],"
 			     "\"execution_limits\":{\"max_sync_advance_count\":";
 			r += std::to_string(MAX_SYNC_ADVANCE);
-			r += "},\"execution_speed_capability\":" + emucap_pacing_capability_json(host_audio_enabled());
+			r += "}" + processor_clock_capability_field();
+			r += ",\"execution_speed_capability\":" + emucap_pacing_capability_json(host_audio_enabled());
 			r += ",\"memory_batch_capability\":{\"max_ranges\":64,\"max_range_bytes\":65536,"
 			     "\"max_total_bytes\":65536,\"consistency\":\"frozen_boundary\","
 			     "\"halt_kinds\":[\"vblank_park\",\"exec_breakpoint_park\"],\"windows\":[";
@@ -1409,7 +1763,14 @@ void handle(const std::string& line) {
 			r += ",\"contracts\":{\"catalog\":\"emucap-feature-contracts/v3\","
 			     "\"active_exceptions\":[\"flycast.execution.instruction-step-absent\","
 			     "\"flycast.call-stack.best-effort\",\"flycast.input-hold.port-zero-only\"]}}";
-			const char* content = getenv("EMUCAP_CONTENT");
+			if (recording_available()) {
+                r.pop_back();
+                r+=",\"recording\":"+launch_recording().at("capability").dump()+",\"host_build\":"+recording_host().dump()+"}";
+            }
+            if (!recording_available() && emucap_aica_interpreter_selected() && launch_recording().is_object() && !g_firmware.is_null()) {
+                r.pop_back(); r += ",\"host_build\":" + recording_host().dump() + "}";
+            }
+            const char* content = getenv("EMUCAP_CONTENT");
 			if (content && content[0] && !r.empty() && r.back() == '}') {
 				std::string s(content);
 				if (s.size() > 512) s.resize(512);
@@ -1428,6 +1789,7 @@ void handle(const std::string& line) {
 			std::string state = g_failure_captured.load() ? "crashed" : (g_renderer_unverified ? "unknown" : (g_frozen && g_step_remaining == 0 ? "frozen" : "running"));
 			std::string result = "{\"connected\":true,\"frame\":" + std::to_string(g_frame)
 				+ ",\"state\":\"" + state + "\",\"adapter\":\"flycast\""
+				+ processor_clock_capability_field()
 				+ ",\"input_override\":{\"observable\":true,\"engaged\":"
 				+ (g_input_override.engaged() ? std::string("true") : std::string("false"))
 				+ ",\"mode\":\"" + (g_input_override.engaged() ? std::string("persistent") : std::string("native"))
@@ -1451,7 +1813,16 @@ void handle(const std::string& line) {
 				result += ",\"adapter_failure_active\":true,\"adapter_failure_operation\":\""
 					+ json_escape(g_internal_failure_operation) + "\"";
 			}
-			result += std::string(",\"frame_capture_available\":")
+			if (recording_available()) {
+				Json recording={{"last",g_recording_last},{"active",g_recording!=nullptr}};
+				if (g_elf_entry_park) {
+                    recording["park_origin"]="launch_first_instruction";
+                    result += ",\"launch_start\":{\"controlled\":true,\"boundary\":\"pre_first_instruction\",\"scope\":\"reios_elf_title_entry\"}";
+                }
+				if (g_fixed_boot_rtc_observed) recording["execution_profile"]=launch_recording().at("execution_profile");
+				result+=",\"recording\":"+recording.dump();
+			}
+            result += std::string(",\"frame_capture_available\":")
 				+ (g_capture_disabled.load() ? "false" : "true");
 			result += ",\"execution_speed\":" + pacing_policy_json();
 			result += "}";
@@ -1490,8 +1861,8 @@ void handle(const std::string& line) {
 			handle_get_state(id);
 		} else if (method == "save_state") {
 			handle_save_state(id, line);
-		} else if (method == "load_state") {
-			handle_load_state(id, line);
+		} else if (method == "load_state" || method == "load_state_verified") {
+			handle_load_state(id, line, method == "load_state_verified");
 		} else if (method == "run_frames") {
 			// N프레임 진행 후 완료 응답(지연 — emucap_service가 카운트다운). run_frames의
 			// terminal state는 항상 running; frozen으로 끝내는 exact advance는 step이 소유한다.
@@ -1501,6 +1872,10 @@ void handle(const std::string& line) {
 			g_frozen = false;
 			start_advance(id, n);
 		} else if (method == "set_input") {
+            if (emucap_fixed_aica_profile()) {
+                reply_err(id,"unsupported_input","fixed AICA profile supplies neutral input");
+                return;
+            }
 			long port = 0;
 			if (json_num(line, "port", port) && port != 0) {
 				reply_err(id, "bad_params", "Flycast input supports only controller port 0");
@@ -1540,6 +1915,8 @@ void handle(const std::string& line) {
 		} else if (method == "step_instructions") {
 			reply_err(id, "unsupported", "instruction stepping is unavailable with the vblank frame-freeze model; use frame step or run_frames");
 		} else if (method == "reset") {
+			// Stop() clears the current slice budget before the native reset runs.
+			g_pre_dispatch_park = false;
 			emu.requestReset();
 			reply_ok(id, "{\"reset\":true}");
 		} else if (method == "screenshot") {
@@ -1874,8 +2251,8 @@ void emucap_service() {
 		g_pacing_released = false;
 		if (g_fd < 0 && !g_frozen) { emucap_connect(); return; }   // running이면 매 프레임 재연결 시도
 		// step(frames)/run_frames: 카운트다운 — 이 프레임은 진행시킨다(return → vblank 반환 → 1프레임 진행).
-		if (g_step_remaining > 0) {
-			if (!g_tx.empty()) flush_tx_once();
+        if (g_step_remaining > 0) {
+            if (!g_tx.empty()) flush_tx_once();
 			// 긴 진행은 1초마다 keepalive를 보내 서버 읽기 타임아웃(5s)을 막는다(인터프리터나 느린
 			// pacing에서 수백 프레임이 5s를 넘는다). 서버는 status:"working"을 건너뛰므로 같은 호출이 유지된다.
 			if (g_step_id >= 0 && g_tx.empty() && monotonic_ms() - g_step_progress_ms >= PROGRESS_INTERVAL_MS) {
@@ -1901,7 +2278,13 @@ void emucap_service() {
 				g_step_id = -1;
 			}
 			// A step parks at the vblank it reports; run_frames stays running.
-			if (g_step_remaining > 0) return;
+			if (g_step_remaining > 0) {
+				if (g_restored_field.observing()) {
+					g_restore_field_sample_only = true;
+					g_emucap_park_pending = true;
+				}
+				return;
+			}
 		}
 
 		// Dispatch requests and terminal replies after the scheduler callback returns.
@@ -1915,9 +2298,50 @@ void emucap_service() {
 
 // Spin serving only the socket, so no guest instruction runs until a resume or step. A lost
 // connection is re-established in place, like emucap_bp_spin, so the frozen scene is kept.
-void emucap_park() {
+static bool publish_park_observations(bool post_opcode) {
+	g_recording_at_vblank = !g_pre_dispatch_park;
+	g_save_park_valid = g_recording_at_vblank;
+	g_park_kind = g_pre_dispatch_park ? nullptr : post_opcode ? "post_opcode" : "post_scheduler";
+	if (g_recording_at_vblank && g_restored_field.observing()) {
+		auto& field = g_restored_field;
+		if (g_frame == field.start_frame + 1 && field.epoch == g_clock_epoch &&
+				(field.has_first || g_emucap_dispatch_ordinal == 0)) {
+			field.closed = true;
+			field.end_tick = Sh4Interpreter::Instance->instructionClock();
+			field.end_ordinal = g_emucap_dispatch_ordinal;
+		} else {
+			field = {};
+		}
+		g_emucap_dispatch_enabled = g_trace_enabled || (g_recording && g_recording->trace);
+	}
+	if (g_calibration && !g_pre_dispatch_park) sh4_save::complete_calibration();
+	if (g_restore_field_sample_only) {
+		g_restore_field_sample_only = false;
+		g_recording_at_vblank = false;
+		return true;
+	}
+	if (g_recording) {
+            auto& rec=*g_recording;
+            const auto ord = rec.arm7 ? aica_trace.ordinal : g_emucap_dispatch_ordinal;
+            const auto tick = rec.arm7 ? emucap_aica_work_cycles : Sh4Interpreter::Instance->instructionClock();
+            if (rec.boundary(g_frame,ord,g_clock_epoch,tick,monotonic_ms())) {
+                g_boundary_reply_id=rec.id;
+                const auto t=rec.terminal(g_frame,ord,g_clock_epoch,monotonic_ms());
+                g_recording_last={{"capture_id",rec.capture},{"operation_outcome",t.at("operation_outcome")},
+                    {"execution_outcome",t.at("execution_outcome")},{"integrity",t.at("integrity")},
+                    {"reason",t.at("reason")},{"cleanup",t.at("cleanup")},{"final_execution_state","frozen"},{"final_frame",g_frame},
+                    {"counters",{{"frames",t.at("frames")},{"events",rec.events},{"bytes",rec.bytes},{"dropped",t.at("dropped")}}}};
+                g_boundary_reply=t.dump();
+                g_recording.reset(); g_emucap_dispatch_enabled=g_trace_enabled; g_frozen=true;
+            }
+        }
+	return false;
+}
+
+void emucap_park(bool post_opcode) {
 	g_emucap_park_pending = false;
 	try {
+		if (publish_park_observations(post_opcode)) return;
 		const bool stopping = g_frozen && g_step_remaining == 0;
 		if (stopping) exclude_renderer_writes(-1);
 		if (g_boundary_reply_id >= 0) {
@@ -1945,6 +2369,7 @@ void emucap_park() {
 			pacing_parked = true;
 			usleep(2000);
 		} while (true);
+		g_recording_at_vblank = false;
 		if (pacing_parked) g_pacer.reanchor();
 	} catch (const std::exception& error) {
 		contain_service_exception("park", error.what());
@@ -1966,27 +2391,17 @@ bool emucap_exec_bp_check(uint32_t pc) { return g_bp_addrs.find(sh4_fold_pc(pc))
 // 히트 순간 CPU 레지스터를 {name:value} JSON으로 — exec BP 히트에 pc뿐 아니라 D0등 문맥을 싣는다(MD와 동형).
 // Flycast BP는 exec 전용이라 firehose 걱정이 없어 모든 히트에 캡처한다(예: 렌더진입 collect BP+step으로
 // registers.rN=문자코드를 쌓아 화면텍스트와 대조 → 인코딩테이블 추출, MD 어댑터 워크플로와 동일).
-std::string emucap_capture_regs() {
-	char t[64];
-	std::string s = "{";
-	for (int i = 0; i < 16; i++) {
-		snprintf(t, sizeof(t), "%s\"r%d\":%u", (i ? "," : ""), i, Sh4cntx.r[i]);
-		s += t;
-	}
-	snprintf(t, sizeof(t), ",\"pc\":%u,\"pr\":%u,\"sr\":%u}", Sh4cntx.pc, Sh4cntx.pr,
-	         Sh4cntx.sr.getFull());
-	s += t;
-	return s;
-}
+
 
 // BP 히트 시(명령 실행 직전) 그 자리에서 정지 — 히트 PC를 기록하고 frozen 스핀하며 소켓을 서비스한다.
 // resume(g_frozen=false) 또는 step/run_frames(g_step_remaining>0) 시 반환 → 호출부가 BP 명령을 실행하고
 // 진행을 잇는다. 명령-정밀(BP 주소에서 정확히 멈춤). emu 스레드라 락 불필요.
 static void record_breakpoint_hit(uint32_t pc, bool execution_breakpoint) {
-	const auto registers = emucap_capture_regs();
+	const auto registers = live_registers("");
+	const auto clock = Sh4Interpreter::Instance->instructionClock();
 	const auto append = [&](long breakpoint_id) {
 		if (g_bp_hits.size() < 4096)
-			g_bp_hits.push_back({breakpoint_id, pc, registers});
+			g_bp_hits.push_back({breakpoint_id, pc, registers, clock, g_clock_epoch, g_emucap_dispatch_ordinal});
 		else
 			++g_bp_hits_dropped;
 	};
@@ -2001,6 +2416,68 @@ static void record_breakpoint_hit(uint32_t pc, bool execution_breakpoint) {
 	}
 }
 
+void emucap_sh4_dispatch(uint64_t ordinal, Sh4Context& ctx, uint16_t op, uint8_t slot,
+                         uint32_t fetch_sr, uint64_t tick) {
+	if (g_restored_field.needs_first()) {
+		auto& field = g_restored_field;
+		if (ordinal == 0 && field.epoch == g_clock_epoch) {
+			field.first.capture(ctx, op, slot, fetch_sr, ordinal, g_clock_epoch, g_frame, tick);
+			field.has_first = true;
+		} else {
+			field = {};
+		}
+		g_emucap_dispatch_enabled = g_trace_enabled || (g_recording && g_recording->trace);
+	}
+	if (g_recording && g_recording->trace) {
+        auto& rec=*g_recording;
+        if(!rec.arm7 && rec.failure.empty()) {
+            EmucapSh4Dispatch r;
+            r.capture(ctx,op,slot,fetch_sr,ordinal,g_clock_epoch,rec.frame,tick);
+            rec.dispatch(r);
+        }
+        if ((ordinal & 1023)==0) {
+            auto now=monotonic_ms();
+            if(now-rec.started>=rec.max_ms && rec.failure.empty()) rec.failure="host_deadline_exceeded";
+            recording_progress(rec, now);
+        }
+    }
+    if (!g_trace_enabled) return;
+    g_trace_ring[g_trace_head].capture(ctx, op, slot, fetch_sr, ordinal, g_clock_epoch, g_frame, tick);
+	g_trace_head = (g_trace_head + 1) % TRACE_CAP;
+	if (g_trace_count < TRACE_CAP) ++g_trace_count;
+	else ++g_trace_overwritten;
+
+	const uint32_t sp = ctx.r[15];
+	if (!g_callstack.empty() && sp < g_callstack.back().sp)
+		g_callstack.back().established = true;
+	bool popped = false;
+	while (!g_callstack.empty() && g_callstack.back().established && sp >= g_callstack.back().sp) {
+		g_callstack.pop_back();
+		popped = true;
+	}
+	const auto kind = emucap_classify(op);
+	if (kind == CK_CALL && g_callstack.size() < CALLSTACK_CAP)
+		g_callstack.push_back({ctx.pc - 2, sp, op});
+	else if (kind == CK_RETURN && !popped && !g_callstack.empty() && !g_callstack.back().established)
+		g_callstack.pop_back();  // Return from a leaf with no allocated stack frame.
+}
+
+void emucap_clock_new_epoch() {
+	aica_trace.new_epoch();
+    flycast_recording::Window::upload_count=0;
+    EmucapWaveDma::reset();
+	g_elf_entry_park = false;
+	g_save_park_valid = false;
+	g_restored_field = {};
+	g_restore_field_sample_only = false;
+	g_emucap_dispatch_enabled = g_trace_enabled || (g_recording && g_recording->trace);
+	g_recording_at_vblank = false;
+	++g_clock_epoch;
+	emucap_maple_count = 0;
+	g_emucap_dispatch_ordinal = 0;
+	g_pre_dispatch_park = false;
+}
+
 static void emucap_debugger_spin(uint32_t pc, bool execution_breakpoint) {
 	try {
 		g_frozen = true;
@@ -2013,10 +2490,14 @@ static void emucap_debugger_spin(uint32_t pc, bool execution_breakpoint) {
 		g_step_remaining = 0;
 		if (exclude_renderer_writes(-1))
 			record_breakpoint_hit(pc, execution_breakpoint);
+		g_pre_dispatch_park = true;
 		emucap_park();
+		g_pre_dispatch_park = false;
 	} catch (const std::exception& error) {
+		g_pre_dispatch_park = false;
 		contain_service_exception("breakpoint_spin", error.what());
 	} catch (...) {
+		g_pre_dispatch_park = false;
 		contain_service_exception("breakpoint_spin", "unknown native adapter exception");
 	}
 }
@@ -2025,42 +2506,9 @@ void emucap_bp_spin(uint32_t pc) {
 	emucap_debugger_spin(pc, true);
 }
 
-// 실행추적/콜스택/레지스터워치 훅(주입) — 인터프리터 Run() 루프가 매 명령 실행 직전 호출한다. armed(전역 bool)가
-// true일 때만 불리므로(핫루프 보호) 셋 다 off면 이 함수는 아예 안 불린다(비용 0). emu 스레드 단독 접근이라 락 불필요.
-// (a) trace: PC를 원형버퍼에 push. (b) trace: SP(R15) 기반 pruning(현재 SP≥frame.sp면 pop) 후 CALL이면 push.
-// (c) watch: register가 [min,max] 밖이면 1회성 해제 후 pause면 그 명령에서 freeze한다.
+// An outer-dispatch register watch can park before the instruction fetch.
 void emucap_trace_hook(uint32_t pc) {
 	try {
-		if (g_trace_enabled) {
-			if (!g_trace_ring.empty()) {
-				g_trace_ring[g_trace_head] = pc;
-				g_trace_head = (g_trace_head + 1) % TRACE_CAP;
-				if (g_trace_count < TRACE_CAP) g_trace_count++;
-			}
-			// SP 기반 반환 감지: 현재 SP(R15)가 어느 프레임의 call-시점 SP 이상으로 오르면 그 프레임(들)은 반환됨 → pop.
-			// RTS뿐 아니라 JMP-return·JSR @Rn 간접·수동 스택조작 모든 반환을 잡아 루프 중복누적을 없앤다. SH-4 SP는
-			// 항상 Sh4cntx에서 읽히므로(디버거 불필요) opcode 기반 RETURN 폴백이 불필요하다.
-			uint32_t sp = Sh4cntx.r[15];
-			// SH-4 register-linkage: 콜(BSR/JSR)이 반환주소를 PR에 둬 SP를 안 바꿔 push 직후 sp==frame.sp →
-			// 순진한 `sp>=frame.sp`는 프레임을 즉시 pop한다(call_stack=[] 버그). 콜리가 확립(sp가 call-시점
-			// 아래로 — prologue mov.l Rn,@-r15)한 뒤에만 "sp 복귀=반환"으로 pop한다.
-			bool popped_by_sp = false;  // (B) SP-prune가 이 명령서 pop했나 — 그랬으면 아래 leaf-pop 스킵(이중-pop 방지)
-			if (!g_callstack.empty() && sp < g_callstack.back().sp) g_callstack.back().established = true;
-			while (!g_callstack.empty() && g_callstack.back().established && sp >= g_callstack.back().sp) {
-				g_callstack.pop_back();
-				popped_by_sp = true;
-			}
-			CallKind ck = emucap_classify(pc);
-			if (ck == CK_CALL) {
-				if (g_callstack.size() < CALLSTACK_CAP) g_callstack.push_back({pc, sp});
-			} else if (ck == CK_RETURN && !popped_by_sp && !g_callstack.empty() && !g_callstack.back().established) {
-				// 미확립 프레임 = LEAF 함수(스택프레임 없어 sp가 call-시점 아래로 안 내려가 established 안 됨 →
-				// sp-pruning이 못 pop, 안 하면 영구 누적). 단 (B) SP-prune가 이 훅서 반환 프레임을 이미 pop했으면
-				// (popped_by_sp) 스킵 — established 콜리 반환에서 (B)가 pop한 뒤 (D)가 새 top(미확립 non-leaf)을 잘못
-				// pop하는 이중-pop 방지.
-				g_callstack.pop_back();
-			}
-		}
 		// 레지스터 워치: register가 [min,max] 밖이면 이 명령에서 정지(derail 포착). 1회성(히트 후 해제 — resume
 		// 재freeze 방지; 재무장은 watch_register 재호출). pause면 공통 정지 경로에서 히트 PC를
 		// g_bp_hits에 싣고 freeze), pause=false면 히트만 기록. 해제 후 rebuild로 armed 재계산(trace만 남으면 유지).
@@ -2075,11 +2523,13 @@ void emucap_trace_hook(uint32_t pc) {
 		}
 	} catch (const std::exception& error) {
 		g_trace_enabled = false;
+		g_emucap_dispatch_enabled = false;
 		g_watch_enabled = false;
 		rebuild_trace_armed();
 		(void)publish_native_failure("trace", error.what(), false, "running");
 	} catch (...) {
 		g_trace_enabled = false;
+		g_emucap_dispatch_enabled = false;
 		g_watch_enabled = false;
 		rebuild_trace_armed();
 		(void)publish_native_failure(
@@ -2103,4 +2553,128 @@ void emucap_capture_latest() {
 		(void)publish_native_failure(
 			"frame_capture", "unknown native adapter exception", false, "running");
 	}
+}
+
+bool emucap_fixed_aica_profile() {
+    static const bool selected=[] {
+        const auto& launch=launch_recording();
+        if (!emucap_aica_interpreter_selected() || !launch.is_object() || !launch.contains("execution_profile")) return false;
+        const auto& profile=launch.at("execution_profile");
+        return profile.is_object() && profile.value("id",std::string())=="flycast_aica_repeatable"
+            && profile.value("conditions_sha256",std::string())=="7c3729759953f5d06f0669333ff91875ebc2d47fa0df773bfcf7465dedebef48";
+    }();
+    return selected;
+}
+
+bool emucap_fixed_boot_rtc(uint32_t& rtc) {
+    const auto& launch = launch_recording();
+    if (!launch.is_object() || !launch.contains("execution_profile")) return false;
+    const auto& profile = launch.at("execution_profile");
+    if (!emucap_fixed_aica_profile() && (!profile.is_object() || profile.value("id",std::string()) != "flycast_sh4_instruction_recording"
+        || profile.value("conditions_sha256",std::string()) != "3d9d1a7fbe5a9a390e4c56997bc18fedc6f3a93c22a2cdecdd6578f3910c0fce")) return false;
+    rtc = 0x77000000;
+    g_fixed_boot_rtc_observed = true;
+    return true;
+}
+
+void emucap_firmware_loaded(bool hle) {
+    if (!launch_recording().is_object() || !settings.platform.isConsole()) return;
+    g_firmware={{"boot",hle?"reios_hle":"external_bios"},
+        {"rom_sha256",flycast_recording::sha256(nvmem::getBiosData(),settings.platform.bios_size)},
+        {"rom_bytes",settings.platform.bios_size},
+        {"initial_flash_sha256",flycast_recording::sha256(nvmem::getFlashData(),settings.platform.flash_size)},
+        {"flash_bytes",settings.platform.flash_size}};
+    if (g_fixed_boot_rtc_observed) g_firmware["boot_rtc"] = 0x77000000;
+}
+void emucap_record_disc_change(bool loaded) { ++g_record_media_changes; g_record_disc=loaded; }
+
+
+uint64_t emucap_maple_count = 0;
+void emucap_maple_commit(const EmucapMapleReply& reply, uint32_t* ram) {
+    // Only the actual successful scheduler-side 16-byte write enters the count.
+    const auto index = emucap_maple_count++;
+    if (g_recording && g_recording->maple) {
+        g_recording->publish_maple(reply, ram, index, g_emucap_dispatch_ordinal);
+    } else {
+        std::memcpy(ram, reply.second.data(), 16);
+    }
+}
+
+// Reios has loaded the standalone ELF. The current HLE opcode still has to retire.
+bool g_emucap_elf_entry_pending = false;
+void emucap_elf_loaded() {
+    static bool initial_load = true;
+    const auto& contract = launch_recording();
+    g_emucap_elf_entry_pending = initial_load && contract.is_object() && contract.value("elf_entry", false);
+    initial_load = false;
+}
+void emucap_elf_entry_before_fetch(uint32_t pc) {
+    g_emucap_elf_entry_pending = false;
+    if (pc != 0x8c010000 || g_frame != 0 || !recording_available() || !g_fixed_boot_rtc_observed)
+        return;
+    emucap_clock_new_epoch();
+    g_pre_dispatch_park = true;
+    g_elf_entry_park = true;
+    g_frozen = true;
+    emucap_park();
+    g_pre_dispatch_park = false;
+    g_elf_entry_park = false;
+}
+
+// This callback is issued only by successful scalar MOV.L Rm,@Rn stores to the direct P2 wave RAM aperture.
+void emucap_sh4_arm_upload(uint32_t pc, uint16_t op, uint32_t address, uint32_t data) {
+    if (!emucap_aica_interpreter_selected() || !settings.platform.isConsole()) return;
+    const auto index = flycast_recording::Window::upload_count++;
+    if (!g_recording || !g_recording->uploads) return;
+    const auto offset = address & 0x1fffff;
+    uint32_t stored;
+    std::memcpy(&stored,&aica::aica_ram[offset],sizeof(stored));
+    auto& rec = *g_recording;
+    rec.event(rec.UPLOAD, rec.ARM_CLOCK, rec.frame, emucap_aica_work_cycles, Json({
+        {"epoch",rec.epoch},{"index",index},{"next_arm_ordinal",aica_trace.ordinal},
+        {"sh4_ordinal",g_emucap_dispatch_ordinal-1},{"sh4_tick",Sh4Interpreter::Instance->instructionClock()},
+        {"sh4_pc",pc},{"sh4_opcode",op},{"address",address},{"offset",offset},{"data",data},{"stored",stored}
+    }).dump());
+}
+
+bool emucap_wave_dma_range(uint32_t src,uint32_t dst,uint32_t size) {
+    return emucap_aica_interpreter_selected() && settings.platform.isConsole()
+        && src>=0x0c000000 && src<0x0d000000 && dst>=0x00800000 && dst<0x00a00000
+        && size && ((src|dst|size)&31)==0 && size<=0x0d000000-src && size<=0x00a00000-dst;
+}
+
+static void emit_wave_dma(uint32_t part, uint64_t scheduler, const uint8_t* bytes, uint32_t size,
+                          uint32_t interrupts=0, uint32_t status=0, uint32_t suspend=0) {
+    const auto sequence=EmucapWaveDma::rows++;
+    if (!g_recording || !g_recording->wave_dma) return;
+    static constexpr char digits[]="0123456789abcdef";
+    std::string data;
+    data.reserve(2*size);
+    for (uint32_t i=0;i<size;++i) {data+=digits[bytes[i]>>4];data+=digits[bytes[i]&15];}
+    auto& r=*g_recording;
+    r.event(EmucapWaveDma::EVENT,r.ARM_CLOCK,r.frame,emucap_aica_work_cycles,Json({
+        {"epoch",r.epoch},{"sequence",sequence},{"transfer",EmucapWaveDma::count-1},
+        {"next_arm_ordinal",aica_trace.ordinal},{"scheduler_tick",scheduler},{"source",EmucapWaveDma::src},
+        {"destination",EmucapWaveDma::dst},{"length",EmucapWaveDma::length},{"part_offset",part},
+        {"completed",size==0},{"data_le",data},{"istnrm",interrupts},{"adst",status},{"adsusp",suspend}
+    }).dump());
+}
+
+void emucap_wave_dma_copied(uint32_t src,uint32_t dst,uint32_t size,uint64_t scheduler,
+                            const uint8_t* source,const uint8_t* stored) {
+    EmucapWaveDma::active=true; ++EmucapWaveDma::count;
+    EmucapWaveDma::src=src;EmucapWaveDma::dst=dst;EmucapWaveDma::length=size;
+    if (!g_recording || !g_recording->wave_dma) {
+        EmucapWaveDma::rows+=(size+255)/256;
+        return;
+    }
+    if (std::memcmp(source,stored,size)) g_recording->failure="wave_dma_backing_differs_from_source";
+    for (uint32_t offset=0;offset<size;offset+=256)
+        emit_wave_dma(offset,scheduler,stored+offset,std::min(256u,size-offset));
+}
+
+void emucap_wave_dma_completed(uint64_t scheduler,uint32_t interrupts,uint32_t status,uint32_t suspend) {
+    if (!EmucapWaveDma::active) return;
+    emit_wave_dma(EmucapWaveDma::length,scheduler,nullptr,0,interrupts,status,suspend);
+    EmucapWaveDma::active=false;
 }

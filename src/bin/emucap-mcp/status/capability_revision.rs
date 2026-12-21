@@ -21,6 +21,8 @@ pub(super) const CAPABILITY_FIELDS: &[&str] = &[
     "recording_capability",
     "snapshot_capability",
     "memory_batch_capability",
+    "processor_clock_capability",
+    "execution_mapping_capability",
     "execution_speed_capability",
 ];
 

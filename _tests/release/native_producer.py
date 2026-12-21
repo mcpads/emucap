@@ -133,9 +133,10 @@ def native_inputs(source, pipeline, adapter, platform):
     if platform != 'windows' or adapter not in MSVC:
         paths.append('adapters/_common')
         paths.append('_tests/adapters/build-lock-test.sh')
-    if platform != 'windows' and adapter == 'np2kai':
-        paths.append('_tests/native/np2kai-load-api.py')
+    if adapter == 'np2kai':
         paths.append('src/np2kai_adapter/ffi.rs')
+        if platform != 'windows':
+            paths.append('_tests/native/np2kai-load-api.py')
     names = [name for name in tracked(source, *paths) if not name.endswith('.md')]
     owner = 'mame-pc98' if adapter == 'mame-neogeo' else adapter
     if f'adapters/{owner}/upstream.lock' not in names:

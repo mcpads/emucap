@@ -15,6 +15,7 @@ pub enum Command {
         attachment: Option<Attachment>,
         request: Request,
         cancellation: RequestCancellation,
+        progress: crate::live::reconnect::owned::RecordingProgress,
         reply: SyncSender<RequestReply>,
     },
     Lifecycle {
@@ -24,6 +25,7 @@ pub enum Command {
 }
 pub struct Control {
     sender: Sender<Command>,
+    progress: crate::live::reconnect::owned::RecordingProgress,
     parent: Option<OperationKey>,
     retired: bool,
 }
@@ -63,6 +65,7 @@ impl Control {
     pub fn new(sender: Sender<Command>) -> Self {
         Self {
             sender,
+            progress: Default::default(),
             parent: None,
             retired: false,
         }
@@ -86,6 +89,7 @@ impl Control {
                     attachment,
                     request,
                     cancellation,
+                    progress: self.progress.clone(),
                     reply,
                 })
                 .is_ok()
@@ -113,6 +117,13 @@ impl Control {
     }
 }
 impl OwnedHandler for Control {
+    fn recording_progress(&mut self) -> Option<crate::live::reconnect::owned::RecordingProgress> {
+        *self
+            .progress
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = None;
+        Some(self.progress.clone())
+    }
     fn active_parent_key(&self) -> Option<OperationKey> {
         self.parent.clone()
     }
@@ -153,8 +164,10 @@ impl Np2kaiHost {
                 attachment,
                 request,
                 cancellation,
+                progress,
                 reply,
             } => {
+                self.recording_progress = progress;
                 let response = if let Some(attachment) = attachment {
                     self.owned_request(&attachment, request, cancellation)
                 } else {

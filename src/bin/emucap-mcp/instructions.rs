@@ -3,23 +3,27 @@ pub(crate) const SERVER_INSTRUCTIONS: &str = r#"Debug through the connected emul
 
 ## Start and select
 
-Start with `bootstrap()` and follow `primary_action`. Full `status` supplies names, limits and capabilities; refresh after reconnect or generation change. Compose operations when `contracts.state=validated`.
+Follow `bootstrap().entry.primary_action`. Get names, limits and capabilities from full `status`. Refresh on reconnect or generation change. Compose operations when `contracts.state=validated`.
 
-Use `tap` for timed controller input, including supported stick axes, long holds and simultaneous buttons: `press_frames` sets the hold duration and `after_frames` the advance after release. For advertised poll timing use `timing:{unit:"input_polls",press:N,after:M}` in their place. Describe `pointer` for mouse controls or `debug` for specialized controls, then execute with the returned schema and `known_capability_revision`. Describe `analysis` for optional analysis.
+Use `tap` for button presses, long holds, simultaneous buttons and supported stick axes. Set `press_frames` for the hold and `after_frames` for the advance after release. For advertised poll timing use `timing:{unit:"input_polls",press:N,after:M}` in their place. Describe `pointer` for mouse controls or `debug` for specialized controls, then execute with the returned schema and `known_capability_revision`. Describe `analysis` for optional analysis.
 
 ## Manage the runtime
 
-Use `launch_plan` and managed `launch`. Review indirect media members and submit the returned `review_input`. Verify identity and binding after launch; use the bound `listener.port`.
+Use `launch_plan`. When `next_action.kind=review_input`, verify each media member, then repeat `launch_plan` with `next_action.then_call.arguments`. Use managed `launch` and verify identity and binding. Use the bound `listener.port`.
 
 For launch-entry evidence, check `start_frozen_contract`, request `start_frozen:true`, and verify `state=frozen`. Check repeatability separately.
 
-Select an existing generation through `bootstrap(include=["runtimes"])` and `reattach` its exact entry. End a generation with `stop(status.runtime_instance.launch_id)`, including while adapter transport is unavailable.
+Select an existing generation through `bootstrap(include=["runtimes"])` and `reattach` its exact entry. End a generation with `stop(launch_id=status.runtime_instance.launch_id)`, even when disconnected.
 
 On timeout or disconnect, inspect `status` continuity and `get_failure_context()` before choosing recovery. Distinguish guest execution, transport, process, lease and binding state; establish exit from process evidence.
 
 ## Control and observe
 
 Wait for each dependent call's terminal response and verify its execution state and successful cleanup. Split advances at live bounds. A running guest advances between calls.
+
+Use inline JSON, screenshots and `write_memory.hex` for direct exchange. For files, check `host_file_authority`. Choose a fresh path under an existing parent in `EMUCAP_EXPORT_ROOT`, or an existing directory there for `output_root`. Use `EMUCAP_MEMORY_IMPORT_ROOT` for the listed imports.
+The emulator's native loader receives a state file as is, so load only states from a source the
+user trusts.
 
 For collection speed or human handoff, describe `debug`, query `execution_speed`, set an advertised rate, and check the returned policy and state.
 
@@ -31,6 +35,6 @@ Use advertised `probe` for atomic restore/advance/read. Read screenshot raster p
 
 ## Record evidence
 
-Use `debug(operation="record_window")` for bounded guest-time captures; `debug(operation="describe")` supplies setup and interpretation rules.
+Use `debug(operation="record_window")` for bounded event captures and advertised `record_audio` for guest audio files; `debug(operation="describe")` supplies setup and interpretation rules.
 
 Use Tracking MCP for experiment records. Pass `get_rom_info.rom_sha1` unchanged to `run_start`; resolve composite identity through `launch_plan`. Record relevant mutations as interventions and observations as gates or metrics."#;

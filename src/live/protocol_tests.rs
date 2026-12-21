@@ -129,3 +129,49 @@ fn admission_limit_preserves_exact_boundary_and_post_auth_read_ahead() {
         limit + 2
     );
 }
+
+#[test]
+fn tcp_chunk_poll_preserves_prefix_and_consumes_buffered_bytes_before_waiting() {
+    use std::io::{BufRead, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Duration;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (socket, _) = listener.accept().unwrap();
+    let timeout = Duration::from_millis(25);
+    socket.set_read_timeout(Some(timeout)).unwrap();
+    let mut reader = BufReader::new(socket);
+    let mut pending = Vec::new();
+
+    peer.write_all(b"1").unwrap();
+    assert_eq!(reader.fill_buf().unwrap(), b"1");
+    assert_eq!(
+        read_ndjson_chunk(&mut reader, &mut pending)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    for _ in 0..3 {
+        let error = read_ndjson_chunk(&mut reader, &mut pending).unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ));
+        #[cfg(windows)]
+        assert_eq!(error.to_string(), "NDJSON socket poll timed out");
+        assert_eq!(pending, b"1");
+    }
+
+    // The peer remains open and idle after the newline has entered BufReader.
+    peer.write_all(b"\n").unwrap();
+    assert_eq!(reader.fill_buf().unwrap(), b"\n");
+    let frame = read_ndjson_chunk(&mut reader, &mut pending).unwrap();
+    assert_eq!(frame.as_deref(), Some("1\n"));
+    assert!(pending.is_empty());
+    assert_eq!(reader.get_ref().read_timeout().unwrap(), Some(timeout));
+    drop(peer);
+    assert!(read_ndjson_chunk(&mut reader, &mut pending)
+        .unwrap()
+        .is_none());
+}

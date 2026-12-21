@@ -18,9 +18,19 @@ pub use termination::{
 const SCHEMA_VERSION: u32 = 1;
 pub const MAX_CAPSULE_FILE_BYTES: u64 = 128 * 1024;
 
+pub(super) enum LinkEdit<T> {
+    Publish(T),
+    /// Return a local view without replacing the record on disk.
+    Retain(T),
+}
+
 #[derive(Debug, Clone)]
 pub struct RuntimeStore {
     root: PathBuf,
+    #[cfg(test)]
+    pub(crate) link_writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    pub(crate) capture_writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[derive(Debug, Clone)]
@@ -50,6 +60,9 @@ pub struct CurrentManifest {
     /// Exact launch input identity when the entry file refers to other media files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_identity: Option<crate::content_identity::ContentIdentity>,
+    /// Source bytes verified against a writable private mount before starting its emulator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_file_identity: Option<crate::bundle::recording_manifest::ContentIdentity>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
     pub emulator: ProcessIdentity,
@@ -59,18 +72,19 @@ pub struct CurrentManifest {
     pub backend_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_profile: Option<ExecutionProfileIdentity>,
+    /// Cartridge battery file the launcher placed before the first load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_input: Option<BatteryIdentity>,
+    /// Private controller and broker generation bindings. Omitted from public projections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker_binding: Option<super::broker_link::BrokerBinding>,
     /// Committed only after the live adapter proves a frozen launch-entry boundary.
     #[serde(default)]
     pub start_frozen: bool,
     pub created_at_unix_ms: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct ExecutionProfileIdentity {
-    pub id: String,
-    pub conditions_sha256: String,
-}
+pub use crate::bundle::recording_manifest::{BatteryIdentity, ExecutionProfileIdentity};
 
 #[derive(Debug, Clone)]
 pub struct ManifestSpec {
@@ -138,7 +152,13 @@ impl RuntimeStore {
     }
 
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            #[cfg(test)]
+            link_writes: Default::default(),
+            #[cfg(test)]
+            capture_writes: Default::default(),
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -381,20 +401,72 @@ impl RuntimeStore {
         T: Serialize + DeserializeOwned,
         F: FnOnce(Option<T>) -> io::Result<T>,
     {
+        self.edit_link_json(port, launch_id, |record| {
+            update(record).map(LinkEdit::Publish)
+        })
+    }
+
+    fn edit_link_json<T, F>(&self, port: u16, launch_id: &str, update: F) -> io::Result<T>
+    where
+        T: Serialize + DeserializeOwned,
+        F: FnOnce(Option<T>) -> io::Result<LinkEdit<T>>,
+    {
         validate_launch_id(launch_id)?;
         let generation = self.generation_dir(port, launch_id);
         self.create_managed_dir(&generation)?;
-        let lock_path = generation.join(".link.lock");
-        let lock = open_private_lock(&lock_path)?;
-        lock_with_deadline(&lock, std::time::Duration::from_millis(250))?;
-        let result = (|| {
+        self.with_link_lock(port, launch_id, || {
             let current = read_json_if_exists(&self.link_path(port, launch_id))?;
-            let next = update(current)?;
+            let next = match update(current)? {
+                LinkEdit::Retain(value) => return Ok(value),
+                LinkEdit::Publish(value) => value,
+            };
             write_atomic_json(&self.link_path(port, launch_id), &next)?;
+            #[cfg(test)]
+            self.link_writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(next)
-        })();
+        })
+    }
+
+    fn with_link_lock<T>(
+        &self,
+        port: u16,
+        launch_id: &str,
+        operation: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        let lock = open_private_lock(&self.generation_dir(port, launch_id).join(".link.lock"))?;
+        lock_with_deadline(&lock, std::time::Duration::from_millis(250))?;
+        let result = operation();
         let _ = fs2::FileExt::unlock(&lock);
         result
+    }
+
+    /// A child of an admitted operation checks the same generation and link locks as a
+    /// lease transition. An unchanged owner needs no publication before each wire request.
+    pub(super) fn read_current_link_json<T: DeserializeOwned>(
+        &self,
+        port: u16,
+        launch_id: &str,
+    ) -> io::Result<Option<T>> {
+        self.with_current_generation(port, launch_id, || {
+            self.with_link_lock(port, launch_id, || self.read_link_json(port, launch_id))
+        })
+    }
+
+    /// Decide whether to publish while both the current and link locks are held.
+    pub(super) fn edit_current_link_json<T, F>(
+        &self,
+        port: u16,
+        launch_id: &str,
+        update: F,
+    ) -> io::Result<T>
+    where
+        T: Serialize + DeserializeOwned,
+        F: FnOnce(Option<T>) -> io::Result<LinkEdit<T>>,
+    {
+        self.with_current_generation(port, launch_id, || {
+            self.edit_link_json(port, launch_id, update)
+        })
     }
 
     /// Update the exact current generation's link record while holding the port's current writer
@@ -410,6 +482,17 @@ impl RuntimeStore {
         T: Serialize + DeserializeOwned,
         F: FnOnce(Option<T>) -> io::Result<T>,
     {
+        self.with_current_generation(port, expected_launch_id, || {
+            self.update_link_json(port, expected_launch_id, update)
+        })
+    }
+
+    fn with_current_generation<T>(
+        &self,
+        port: u16,
+        expected_launch_id: &str,
+        operation: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
         validate_launch_id(expected_launch_id)?;
         let current_lock = self.session_dir(port).join(".current.lock");
         let lock = open_private_lock(&current_lock)?;
@@ -427,7 +510,7 @@ impl RuntimeStore {
                     "runtime current generation changed before lease acquisition",
                 ));
             }
-            self.update_link_json(port, expected_launch_id, update)
+            operation()
         })();
         let _ = fs2::FileExt::unlock(&lock);
         result
@@ -457,6 +540,9 @@ impl RuntimeStore {
             let current = read_json_if_exists(&self.capture_path(port, launch_id))?;
             let next = update(current)?;
             write_atomic_json(&self.capture_path(port, launch_id), &next)?;
+            #[cfg(test)]
+            self.capture_writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(next)
         })();
         let _ = fs2::FileExt::unlock(&lock);
@@ -479,7 +565,7 @@ impl RuntimeStore {
         let Some(current) = self.read_current(port)? else {
             return Ok(None);
         };
-        if current.process_state() != ProcessState::Alive {
+        if current.broker_binding.is_some() || current.process_state() != ProcessState::Alive {
             return Ok(None);
         }
         let Some(token) = self.read_auth(port, &current.launch_id)? else {
@@ -583,11 +669,14 @@ impl PreparedGeneration {
             system: spec.system,
             content: spec.content,
             content_identity: None,
+            initial_file_identity: None,
             build: spec.build,
             emulator: capture_process(spec.emulator_pid),
             bridge: spec.bridge_pid.map(capture_process),
             backend_endpoint: spec.backend_endpoint,
             execution_profile: None,
+            battery_input: None,
+            broker_binding: None,
             start_frozen: false,
             created_at_unix_ms: now_unix_ms(),
         }
@@ -682,6 +771,7 @@ impl CurrentManifest {
             "bridge_process_state": bridge_state,
             "backend_endpoint": self.backend_endpoint,
             "execution_profile": self.execution_profile,
+            "battery_input": self.battery_input,
             "start_frozen": self.start_frozen,
             "lease": lease,
             "next_safe_action": next_safe_action(emulator_state, bridge_state, lease.state),
@@ -774,7 +864,7 @@ fn process_start_identity(pid: u32) -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_process_start_identity(pid: u32) -> io::Result<Option<String>> {
+fn macos_process_info(pid: u32) -> io::Result<Option<libc::proc_bsdinfo>> {
     let pid = libc::pid_t::try_from(pid)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pid outside platform range"))?;
     let size = std::mem::size_of::<libc::proc_bsdinfo>();
@@ -810,10 +900,24 @@ fn macos_process_start_identity(pid: u32) -> io::Result<Option<String>> {
             "invalid process start identity",
         ));
     }
-    Ok(Some(format!(
-        "macos-bsdinfo:{}:{:06}",
-        info.pbi_start_tvsec, info.pbi_start_tvusec
-    )))
+    Ok(Some(info))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_process_start_identity(pid: u32) -> io::Result<Option<String>> {
+    Ok(macos_process_info(pid)?.map(|info| {
+        format!(
+            "macos-bsdinfo:{}:{:06}",
+            info.pbi_start_tvsec, info.pbi_start_tvusec
+        )
+    }))
+}
+
+/// The flag permits more observation time. The process may still own resources.
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_exit_in_progress(pid: u32) -> bool {
+    const PROC_FLAG_INEXIT: u32 = 4; // sys/proc_info.h
+    matches!(macos_process_info(pid), Ok(Some(info)) if info.pbi_flags & PROC_FLAG_INEXIT != 0)
 }
 
 #[cfg(target_os = "macos")]

@@ -149,9 +149,39 @@ fn instruction_receipt_needs_no_recording_and_survives_loss_of_live_host() {
         value(snapshot::verify_in_store(&store, "anchor", Some(path), None).unwrap())["status"],
         "verified"
     );
+    let admitted_bytes = std::fs::read(&dest).unwrap();
+    assert_eq!(
+        value(
+            snapshot::verify_bytes_in_store(&store, "anchor", Some(&admitted_bytes), None,)
+                .unwrap()
+        )["status"],
+        "verified"
+    );
+    assert!(
+        snapshot::verify_bytes_in_store(&store, "anchor", Some(b"substitution"), None).is_err()
+    );
     assert!(snapshot::verify_in_store(&store, "anchor", None, Some("another-launch")).is_err());
     std::fs::write(&dest, b"substitution").unwrap();
     assert!(snapshot::verify_in_store(&store, "anchor", Some(path), None).is_err());
+}
+
+#[test]
+fn direct_snapshot_api_keeps_its_existing_destination_replacement_contract() {
+    let (d, store, mut host) = fixture();
+    let destination = d.path().join("state.mss");
+    std::fs::write(&destination, b"previous").unwrap();
+
+    let saved = value(
+        snapshot::save_in_store(
+            &mut host,
+            destination.to_str().unwrap(),
+            "direct-replace",
+            &store,
+        )
+        .unwrap(),
+    );
+    assert_eq!(saved["status"], "completed");
+    assert_eq!(std::fs::read(destination).unwrap(), b"native-state");
 }
 
 #[test]
@@ -170,6 +200,45 @@ fn existing_snapshot_key_can_be_observed_after_its_optional_export_parent_is_rem
     assert_eq!(observed["status"], "verified");
     assert_eq!(host.captures, 1);
 }
+
+#[test]
+fn mcp_export_root_preserves_existing_key_observation_without_reopening_the_destination() {
+    let (d, store, mut host) = fixture();
+    let export_parent = d.path().join("mcp-export");
+    std::fs::create_dir(&export_parent).unwrap();
+    let destination = export_parent.join("state.mss");
+    let path = destination.to_str().unwrap();
+    let export_root = crate::mcp_files::McpExportRoot::open(d.path()).unwrap();
+
+    let saved = value(
+        snapshot::save_with_cancellation_in_export_root(
+            &mut host,
+            path,
+            "mcp-retained",
+            &store,
+            super::link::RequestCancellation::default(),
+            &export_root,
+        )
+        .unwrap(),
+    );
+    assert_eq!(saved["status"], "completed");
+    std::fs::remove_file(&destination).unwrap();
+    std::fs::remove_dir(&export_parent).unwrap();
+
+    let observed = value(
+        snapshot::save_with_cancellation_in_export_root(
+            &mut host,
+            path,
+            "mcp-retained",
+            &store,
+            super::link::RequestCancellation::default(),
+            &export_root,
+        )
+        .unwrap(),
+    );
+    assert_eq!(observed["status"], "verified");
+    assert_eq!(host.captures, 1);
+}
 #[test]
 fn unsafe_halt_and_uncertain_capture_do_not_replace_or_retry() {
     let (d, store, mut host) = fixture();
@@ -179,11 +248,27 @@ fn unsafe_halt_and_uncertain_capture_do_not_replace_or_retry() {
     host.unsafe_halt = true;
     let result = value(snapshot::save_in_store(&mut host, path, "unsafe", &store).unwrap());
     assert_eq!(result["status"], "failed");
+    assert_eq!(result["error_code"], "unsafe_halt");
+    assert_eq!(result["receipt_issued"], false);
+    assert!(result["next_action"]
+        .as_str()
+        .unwrap()
+        .contains("new snapshot_key"));
     assert_eq!(host.captures, 0);
     assert_eq!(std::fs::read(&dest).unwrap(), b"old");
     host.unsafe_halt = false;
+    assert_eq!(
+        value(snapshot::save_in_store(&mut host, path, "unsafe", &store).unwrap()),
+        result
+    );
+    assert_eq!(host.captures, 0);
     host.timeout = true;
-    snapshot::save_in_store(&mut host, path, "lost", &store).unwrap();
+    let lost = value(snapshot::save_in_store(&mut host, path, "lost", &store).unwrap());
+    assert_eq!(lost["error_code"], "request_timeout");
+    assert!(lost["next_action"]
+        .as_str()
+        .unwrap()
+        .contains("snapshot_receipt"));
     host.timeout = false;
     snapshot::save_in_store(&mut host, path, "lost", &store).unwrap();
     assert_eq!(host.captures, 1);

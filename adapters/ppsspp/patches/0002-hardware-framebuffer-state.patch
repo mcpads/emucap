@@ -1,0 +1,2255 @@
+diff --git a/Common/GPU/D3D11/FramebufferTransfer.h b/Common/GPU/D3D11/FramebufferTransfer.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac18d64a866f88991146cd14540d7843cdae22ee
+--- /dev/null
++++ b/Common/GPU/D3D11/FramebufferTransfer.h
+@@ -0,0 +1,141 @@
++#pragma once
++
++#include <cstring>
++#include <utility>
++#include <d3d11.h>
++#include <wrl/client.h>
++#include "Common/GPU/FramebufferImage.h"
++
++namespace Draw {
++
++// Transfer exact RGBA8 or typeless R24G8 bits, including stencil. The
++// diagnostic readback converts depth to guest formats and loses information.
++inline bool TransferAttachment(ID3D11Device *device, ID3D11DeviceContext *context,
++		ID3D11Texture2D *texture, DXGI_FORMAT format, UINT w, UINT h,
++		uint32_t *read, const uint32_t *write) {
++	if (!texture || (!read && !write) || (read && write))
++		return false;
++	D3D11_TEXTURE2D_DESC desc{};
++	texture->GetDesc(&desc);
++	if (desc.Width != w || desc.Height != h || desc.Format != format || desc.ArraySize != 1 ||
++		desc.MipLevels != 1 || desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality != 0)
++		return false;
++
++	desc.Usage = D3D11_USAGE_STAGING;
++	desc.CPUAccessFlags = read ? D3D11_CPU_ACCESS_READ : D3D11_CPU_ACCESS_WRITE;
++	desc.BindFlags = 0;
++	desc.MiscFlags = 0;
++	Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
++	if (FAILED(device->CreateTexture2D(&desc, nullptr, &staging)))
++		return false;
++	if (read)
++		context->CopyResource(staging.Get(), texture);
++	D3D11_MAPPED_SUBRESOURCE mapped{};
++	if (FAILED(context->Map(staging.Get(), 0, read ? D3D11_MAP_READ : D3D11_MAP_WRITE, 0, &mapped)))
++		return false;
++	const size_t stride = w * sizeof(uint32_t);
++	const bool ok = mapped.pData && mapped.RowPitch >= stride;
++	if (ok) {
++		for (size_t y = 0; y < h; ++y) {
++			auto *row = static_cast<uint8_t *>(mapped.pData) + y * mapped.RowPitch;
++			if (read)
++				memcpy(read + y * w, row, stride);
++			else
++				memcpy(row, write + y * w, stride);
++		}
++	}
++	context->Unmap(staging.Get(), 0);
++	if (ok && write)
++		context->CopyResource(texture, staging.Get());
++	return ok && SUCCEEDED(device->GetDeviceRemovedReason());
++}
++
++// Some translation layers expose a packed GL order even on a typeless
++// D3D11 staging texture. Establish both read and write order on scratch
++// storage once per device. A clear of stencil alone proves that the
++// previous write reached a real depth attachment in the expected order.
++enum class D3DDepthPacking { Unknown, Native, Reversed };
++
++inline bool QualifyD3DDepth(ID3D11Device *device, ID3D11DeviceContext *context, D3DDepthPacking &packing) {
++	if (packing != D3DDepthPacking::Unknown)
++		return true;
++	D3D11_TEXTURE2D_DESC desc{};
++	desc.Width = 2;
++	desc.Height = desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
++	desc.Format = DXGI_FORMAT_R24G8_TYPELESS;
++	desc.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
++	D3D11_DEPTH_STENCIL_VIEW_DESC view{};
++	view.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
++	view.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
++	Microsoft::WRL::ComPtr<ID3D11Texture2D> temp;
++	Microsoft::WRL::ComPtr<ID3D11DepthStencilView> dsv;
++	if (FAILED(device->CreateTexture2D(&desc, nullptr, &temp)) ||
++		FAILED(device->CreateDepthStencilView(temp.Get(), &view, &dsv)))
++		return false;
++	uint32_t data[2]{};
++	auto read = [&] {
++		return TransferAttachment(device, context, temp.Get(), desc.Format, 2, 1, data, nullptr);
++	};
++	context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1, 0x35);
++	if (!read() || data[0] != data[1] || (data[0] != 0x35ffffff && data[0] != 0xffffff35))
++		return false;
++	const bool reversed = data[0] == 0xffffff35;
++	data[0] = reversed ? 0x12345678 : 0x78123456;
++	data[1] = reversed ? 0xabcdef90 : 0x90abcdef;
++	if (!TransferAttachment(device, context, temp.Get(), desc.Format, 2, 1, nullptr, data))
++		return false;
++	context->ClearDepthStencilView(dsv.Get(), D3D11_CLEAR_STENCIL, 0, 0x54);
++	if (!read() || data[0] != (reversed ? 0x12345654 : 0x54123456) ||
++		data[1] != (reversed ? 0xabcdef54 : 0x54abcdef))
++		return false;
++	packing = reversed ? D3DDepthPacking::Reversed : D3DDepthPacking::Native;
++	return true;
++}
++
++inline bool CaptureD3D11(ID3D11Device *device, ID3D11DeviceContext *context, ID3D11Texture2D *color,
++		ID3D11Texture2D *depth, UINT width, UINT height, D3DDepthPacking &packing, FramebufferImage &image) {
++	if (depth && !QualifyD3DDepth(device, context, packing))
++		return false;
++	FramebufferImage data;
++	data.width = width;
++	data.height = height;
++	data.format = depth ? FramebufferDepth::D24S8 : FramebufferDepth::ColorOnly;
++	if (!data.Allocate() || !TransferAttachment(device, context, color,
++		DXGI_FORMAT_R8G8B8A8_UNORM, data.width, data.height, data.color.data(), nullptr))
++		return false;
++	if (depth && !TransferAttachment(device, context, depth,
++		DXGI_FORMAT_R24G8_TYPELESS, data.width, data.height, data.depth.data(), nullptr))
++		return false;
++	if (depth && packing == D3DDepthPacking::Reversed) {
++		for (auto &word : data.depth)
++			word = (word >> 8) | (word << 24);
++	}
++	image = std::move(data);
++	return true;
++}
++
++inline bool UploadD3D11(ID3D11Device *device, ID3D11DeviceContext *context, ID3D11Texture2D *color,
++		ID3D11Texture2D *depth, UINT width, UINT height, D3DDepthPacking &packing, const FramebufferImage &image) {
++	if (!image.Valid() || image.width != width || image.height != height ||
++		image.format != (depth ? FramebufferDepth::D24S8 : FramebufferDepth::ColorOnly))
++		return false;
++	if (depth && !QualifyD3DDepth(device, context, packing))
++		return false;
++	if (!TransferAttachment(device, context, color,
++		DXGI_FORMAT_R8G8B8A8_UNORM, image.width, image.height, nullptr, image.color.data()))
++		return false;
++	if (!depth)
++		return true;
++	const auto *source = image.depth.data();
++	std::vector<uint32_t> words;
++	if (packing == D3DDepthPacking::Reversed) {
++		words = image.depth;
++		for (auto &word : words)
++			word = (word << 8) | (word >> 24);
++		source = words.data();
++	}
++	return TransferAttachment(device, context, depth, DXGI_FORMAT_R24G8_TYPELESS,
++		image.width, image.height, nullptr, source);
++}
++
++}  // namespace Draw
+diff --git a/Common/GPU/D3D11/thin3d_d3d11.cpp b/Common/GPU/D3D11/thin3d_d3d11.cpp
+index 75aa43b9d947d52b94e8065e9ae60a1ce7e1b58a..e8dc54a00918e2e84cd49ce814c300ec9f1c7dd2 100644
+--- a/Common/GPU/D3D11/thin3d_d3d11.cpp
++++ b/Common/GPU/D3D11/thin3d_d3d11.cpp
+@@ -26,6 +26,7 @@
+ #include <d3d11_1.h>
+ #include <D3Dcompiler.h>
+ #include <wrl/client.h>
++#include "Common/GPU/D3D11/FramebufferTransfer.h"
+ 
+ using namespace Microsoft::WRL;
+ 
+@@ -110,6 +111,8 @@ public:
+ 	Texture *CreateTexture(const TextureDesc &desc) override;
+ 	ShaderModule *CreateShaderModule(ShaderStage stage, ShaderLanguage language, const uint8_t *data, size_t dataSize, const char *tag) override;
+ 	Framebuffer *CreateFramebuffer(const FramebufferDesc &desc) override;
++	bool CaptureFramebuffer(Framebuffer *fb, FramebufferImage &image) override;
++	bool UploadFramebuffer(Framebuffer *fb, const FramebufferImage &image) override;
+ 
+ 	void UpdateBuffer(Buffer *buffer, const uint8_t *data, size_t offset, size_t size, UpdateBufferFlags flags) override;
+ 	void UpdateTextureLevels(Texture *texture, const uint8_t **data, TextureCallback initDataCallback, int numLevels) override;
+@@ -216,6 +219,7 @@ private:
+ 	HRESULT GetCachedDepthStencilState(const D3D11DepthStencilState *state, uint8_t stencilWriteMask, uint8_t stencilCompareMask, ID3D11DepthStencilState **);
+ 
+ 	HWND hWnd_;
++	D3DDepthPacking depthPacking_ = D3DDepthPacking::Unknown;
+ 	ComPtr<ID3D11Device> device_;
+ 	ComPtr<ID3D11Device1> device1_;
+ 	ComPtr<ID3D11DeviceContext> context_;
+@@ -1487,6 +1491,18 @@ uint32_t D3D11DrawContext::GetDataFormatSupport(DataFormat fmt) const {
+ 	return support;
+ }
+ 
++bool D3D11DrawContext::CaptureFramebuffer(Framebuffer *target, FramebufferImage &image) {
++	auto *fb = static_cast<D3D11Framebuffer *>(target);
++	return fb && CaptureD3D11(device_.Get(), context_.Get(), fb->colorTex.Get(),
++		fb->depthStencilTex.Get(), fb->Width(), fb->Height(), depthPacking_, image);
++}
++
++bool D3D11DrawContext::UploadFramebuffer(Framebuffer *target, const FramebufferImage &image) {
++	auto *fb = static_cast<D3D11Framebuffer *>(target);
++	return fb && UploadD3D11(device_.Get(), context_.Get(), fb->colorTex.Get(),
++		fb->depthStencilTex.Get(), fb->Width(), fb->Height(), depthPacking_, image);
++}
++
+ Framebuffer *D3D11DrawContext::CreateFramebuffer(const FramebufferDesc &desc) {
+ 	HRESULT hr;
+ 	D3D11Framebuffer *fb = new D3D11Framebuffer(desc.width, desc.height, desc.z_stencil);
+diff --git a/Common/GPU/FramebufferImage.h b/Common/GPU/FramebufferImage.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..268ae17579d59f61e74106584007fdd7ce01681f
+--- /dev/null
++++ b/Common/GPU/FramebufferImage.h
+@@ -0,0 +1,87 @@
++#pragma once
++
++#include <cstdint>
++#include <cstddef>
++#include <vector>
++
++namespace Draw {
++
++// Linear RGBA8 in native row order plus lossless depth/stencil words.
++// A float word is the actual depth bits. The high 24 bits of the following
++// stencil word are zero. D24S8 stores depth in bits 0..23 and stencil above it.
++// The packed GL transfer uses the inverse order with stencil in bits 0..7.
++enum class FramebufferDepth : uint32_t {
++	ColorOnly = 0,
++	D24S8 = 1,
++	D32FS8 = 2,
++	GL24FloatS8 = 3,
++	GL24PackedS8 = 4,
++};
++
++struct FramebufferImage {
++	static constexpr uint32_t MAX_SIDE = 8192;
++	static constexpr size_t MAX_BYTES = 128u << 20;
++	uint32_t width = 0;
++	uint32_t height = 0;
++	FramebufferDepth format = FramebufferDepth::ColorOnly;
++	uint32_t layers = 1;
++	uint32_t samples = 1;
++	std::vector<uint32_t> color;
++	std::vector<uint32_t> depth;
++
++	static size_t Size(uint32_t w, uint32_t h, FramebufferDepth layout, uint32_t layers, uint32_t samples) {
++		if (w == 0 || w > MAX_SIDE || h == 0 || h > MAX_SIDE || layers != 1 || samples != 1)
++			return 0;
++		size_t stride;
++		switch (layout) {
++		case FramebufferDepth::ColorOnly:
++			stride = 4;
++			break;
++		case FramebufferDepth::D24S8:
++		case FramebufferDepth::GL24PackedS8:
++			stride = 8;
++			break;
++		case FramebufferDepth::D32FS8:
++		case FramebufferDepth::GL24FloatS8:
++			stride = 12;
++			break;
++		default:
++			return 0;
++		}
++		const size_t pixels = (size_t)w * h;
++		return pixels > MAX_BYTES / stride ? 0 : pixels * stride;
++	}
++
++	size_t Size() const { return Size(width, height, format, layers, samples); }
++
++	bool Allocate() {
++		const size_t bytes = Size();
++		if (!bytes)
++			return false;
++		const size_t pixels = (size_t)width * height;
++		color.resize(pixels);
++		depth.resize(bytes / sizeof(uint32_t) - pixels);
++		return true;
++	}
++
++	bool Valid() const {
++		const size_t bytes = Size();
++		if (!bytes || color.size() != (size_t)width * height ||
++			depth.size() != bytes / sizeof(uint32_t) - color.size())
++			return false;
++		if (format == FramebufferDepth::D32FS8 || format == FramebufferDepth::GL24FloatS8) {
++			for (size_t i = 0; i < depth.size(); i += 2) {
++				if (depth[i] > 0x3f800000U || depth[i + 1] > 255)
++					return false;
++			}
++		}
++		return true;
++	}
++
++	bool operator==(const FramebufferImage &other) const {
++		return width == other.width && height == other.height && layers == other.layers &&
++			samples == other.samples && format == other.format && color == other.color && depth == other.depth;
++	}
++};
++
++}  // namespace Draw
+diff --git a/Common/GPU/OpenGL/GLRenderManager.cpp b/Common/GPU/OpenGL/GLRenderManager.cpp
+index 100d1aeb91f3995cb7e902107d21f717476fa6e5..019b7db2fde99ca1cdec050a39934e74985598e3 100644
+--- a/Common/GPU/OpenGL/GLRenderManager.cpp
++++ b/Common/GPU/OpenGL/GLRenderManager.cpp
+@@ -1,7 +1,9 @@
+ #include "ppsspp_config.h"
+ #include "GLRenderManager.h"
++#include "Common/VR/PPSSPPVR.h"
+ #include "Common/GPU/OpenGL/GLFeatures.h"
+ #include "Common/GPU/thin3d.h"
++#include "Common/GPU/FramebufferImage.h"
+ #include "Common/Thread/ThreadUtil.h"
+ 
+ #include "Common/Log.h"
+@@ -533,6 +535,8 @@ bool GLRenderManager::Run(GLRRenderThreadTask &task) {
+ 		break;
+ 
+ 	case GLRRunType::SYNC:
++		if (task.onSync)
++			task.onSync();
+ 		frameData.hasBegun = false;
+ 
+ 		// glFinish is not actually necessary here, and won't be unless we start using
+@@ -551,11 +555,12 @@ bool GLRenderManager::Run(GLRRenderThreadTask &task) {
+ 	return false;
+ }
+ 
+-void GLRenderManager::FlushSync() {
++void GLRenderManager::FlushSync(std::function<void()> onSync) {
+ 	{
+ 		VLOG("PUSH: Frame[%d].readyForRun = true (sync)", curFrame_);
+ 
+ 		GLRRenderThreadTask *task = new GLRRenderThreadTask(GLRRunType::SYNC);
++		task->onSync = std::move(onSync);
+ 		task->frame = curFrame_;
+ 
+ 		std::unique_lock<std::mutex> lock(pushMutex_);
+@@ -580,3 +585,111 @@ void GLRenderManager::FlushSync() {
+ 		syncDone_ = false;
+ 	}
+ }
++
++// A transfer is executed after all preceding init/draw commands, before the
++// SYNC notification. No GL call or queued pointer outlives the caller.
++bool GLRenderManager::TransferFramebuffer(GLRFramebuffer *fb, Draw::FramebufferImage *output, const Draw::FramebufferImage *input) {
++#if defined(USING_GLES2)
++	return false;
++#else
++	if (!insideFrame_ || !fb || ((input == nullptr) == (output == nullptr)) || gl_extensions.IsGLES ||
++		!gl_extensions.VersionGEThan(3, 0) || IsVREnabled())
++		return false;
++	using Draw::FramebufferDepth;
++#if PPSSPP_PLATFORM(MAC)
++	// On Apple GL, reading / uploading 24_8 can silently change depth bits.
++	constexpr auto format = FramebufferDepth::GL24FloatS8;
++	constexpr GLenum transfer = GL_FLOAT_32_UNSIGNED_INT_24_8_REV;
++#else
++	constexpr auto format = FramebufferDepth::GL24PackedS8;
++	constexpr GLenum transfer = GL_UNSIGNED_INT_24_8;
++#endif
++	Draw::FramebufferImage scratch;
++	scratch.width = fb->width;
++	scratch.height = fb->height;
++	scratch.format = fb->z_stencil_ ? format : FramebufferDepth::ColorOnly;
++	if (input) {
++		if (input->width != scratch.width || input->height != scratch.height ||
++			input->format != scratch.format || !input->Valid())
++			return false;
++	} else if (!scratch.Allocate()) {
++		return false;
++	}
++
++	bool success = false;
++	curRenderStep_ = nullptr;
++	FlushSync([&]() {
++		if (!fb->handle || !fb->color_texture.texture || fb->z_stencil_buffer || fb->z_buffer ||
++			fb->stencil_buffer || (fb->z_stencil_ && !fb->z_stencil_texture.texture) || glGetError() != GL_NO_ERROR)
++			return;
++
++		GLint previousTexture = 0, previousFramebuffer = 0, previousBuffer = 0;
++		const GLenum pbo = input ? GL_PIXEL_UNPACK_BUFFER : GL_PIXEL_PACK_BUFFER;
++		glGetIntegerv(GL_TEXTURE_BINDING_2D, &previousTexture);
++		glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &previousFramebuffer);
++		glGetIntegerv(input ? GL_PIXEL_UNPACK_BUFFER_BINDING : GL_PIXEL_PACK_BUFFER_BINDING, &previousBuffer);
++		const GLenum fields[] = {
++			GLenum(input ? GL_UNPACK_ALIGNMENT : GL_PACK_ALIGNMENT),
++			GLenum(input ? GL_UNPACK_ROW_LENGTH : GL_PACK_ROW_LENGTH),
++			GLenum(input ? GL_UNPACK_SKIP_ROWS : GL_PACK_SKIP_ROWS),
++			GLenum(input ? GL_UNPACK_SKIP_PIXELS : GL_PACK_SKIP_PIXELS),
++			GLenum(input ? GL_UNPACK_SWAP_BYTES : GL_PACK_SWAP_BYTES),
++		};
++		GLint old[5]{};
++		for (int i = 0; i < 5; ++i)
++			glGetIntegerv(fields[i], &old[i]);
++		if (glGetError() != GL_NO_ERROR)
++			return;
++
++		glBindBuffer(pbo, 0);
++		for (int i = 0; i < 5; ++i)
++			glPixelStorei(fields[i], i == 0 ? 4 : 0);
++		glBindFramebuffer(GL_READ_FRAMEBUFFER, fb->handle);
++		auto sizeOf = [](GLenum attachment, GLenum field) {
++			GLint result = 0;
++			glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, attachment, field, &result);
++			return result;
++		};
++		const bool ready = sizeOf(GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE) == 8 &&
++			sizeOf(GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_GREEN_SIZE) == 8 &&
++			sizeOf(GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_BLUE_SIZE) == 8 &&
++			sizeOf(GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_ALPHA_SIZE) == 8 &&
++			(!fb->z_stencil_ || (sizeOf(GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_DEPTH_SIZE) == 24 &&
++				sizeOf(GL_STENCIL_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE) == 8)) &&
++			 glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
++		if (ready && glGetError() == GL_NO_ERROR) {
++			if (input) {
++				glBindTexture(GL_TEXTURE_2D, fb->color_texture.texture);
++				glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, fb->width, fb->height, GL_RGBA, GL_UNSIGNED_BYTE, input->color.data());
++				if (fb->z_stencil_) {
++					glBindTexture(GL_TEXTURE_2D, fb->z_stencil_texture.texture);
++					glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, fb->width, fb->height, GL_DEPTH_STENCIL, transfer, input->depth.data());
++				}
++				glFinish();
++			} else {
++				glReadPixels(0, 0, fb->width, fb->height, GL_RGBA, GL_UNSIGNED_BYTE, scratch.color.data());
++				if (fb->z_stencil_) {
++					glReadPixels(0, 0, fb->width, fb->height, GL_DEPTH_STENCIL, transfer, scratch.depth.data());
++					if (format == FramebufferDepth::GL24FloatS8) {
++						for (size_t i = 1; i < scratch.depth.size(); i += 2)
++							scratch.depth[i] &= 0xff;
++					}
++				}
++			}
++			success = glGetError() == GL_NO_ERROR;
++		}
++		glBindFramebuffer(GL_READ_FRAMEBUFFER, previousFramebuffer);
++		glBindTexture(GL_TEXTURE_2D, previousTexture);
++		for (int i = 0; i < 5; ++i)
++			glPixelStorei(fields[i], old[i]);
++		glBindBuffer(pbo, previousBuffer);
++		success &= glGetError() == GL_NO_ERROR;
++	});
++	if (output && success) {
++		if (!scratch.Valid())
++			return false;
++		*output = std::move(scratch);
++	}
++	return success;
++#endif
++}
+diff --git a/Common/GPU/OpenGL/GLRenderManager.h b/Common/GPU/OpenGL/GLRenderManager.h
+index 2e11c70b518891e47dabfce5c393a32baa760374..7cda96c07d76e8996732c726c0e9aee562500395 100644
+--- a/Common/GPU/OpenGL/GLRenderManager.h
++++ b/Common/GPU/OpenGL/GLRenderManager.h
+@@ -24,6 +24,7 @@ class GLRInputLayout;
+ class GLPushBuffer;
+ 
+ namespace Draw {
++struct FramebufferImage;
+ class DrawContext;
+ }
+ 
+@@ -235,6 +236,7 @@ struct GLRRenderThreadTask {
+ 
+ 	int frame = -1;
+ 	GLRRunType runType;
++	std::function<void()> onSync;
+ 
+ 	// Avoid copying these by accident.
+ 	GLRRenderThreadTask(GLRRenderThreadTask &) = delete;
+@@ -433,6 +435,7 @@ public:
+ 	// Binds a framebuffer as a texture, for the following draws.
+ 	void BindFramebufferAsTexture(GLRFramebuffer *fb, int binding, int aspectBit);
+ 
++	bool TransferFramebuffer(GLRFramebuffer *fb, Draw::FramebufferImage *output, const Draw::FramebufferImage *input);
+ 	bool CopyFramebufferToMemory(GLRFramebuffer *src, int aspectBits, int x, int y, int w, int h, Draw::DataFormat destFormat, uint8_t *pixels, int pixelStride, Draw::ReadbackMode mode, const char *tag);
+ 	void CopyImageToMemorySync(GLRTexture *texture, int mipLevel, int x, int y, int w, int h, Draw::DataFormat destFormat, uint8_t *pixels, int pixelStride, const char *tag);
+ 
+@@ -917,7 +920,7 @@ private:
+ 	bool Run(GLRRenderThreadTask &task);
+ 
+ 	// Bad for performance but sometimes necessary for synchronous CPU readbacks (screenshots and whatnot).
+-	void FlushSync();
++	void FlushSync(std::function<void()> onSync = {});
+ 
+ 	// When using legacy functionality for push buffers (glBufferData), we need to flush them
+ 	// before actually making the glDraw* calls. It's best if the render manager handles that.
+diff --git a/Common/GPU/OpenGL/thin3d_gl.cpp b/Common/GPU/OpenGL/thin3d_gl.cpp
+index c744b052d06a00b9a1cf3a8247b783f4d5e7880b..5604aa5926efb1f198272dda0ed084159dc613f6 100644
+--- a/Common/GPU/OpenGL/thin3d_gl.cpp
++++ b/Common/GPU/OpenGL/thin3d_gl.cpp
+@@ -364,6 +364,8 @@ public:
+ 	Texture *CreateTexture(const TextureDesc &desc) override;
+ 	Buffer *CreateBuffer(size_t size, uint32_t usageFlags) override;
+ 	Framebuffer *CreateFramebuffer(const FramebufferDesc &desc) override;
++	bool CaptureFramebuffer(Framebuffer *fb, FramebufferImage &image) override;
++	bool UploadFramebuffer(Framebuffer *fb, const FramebufferImage &image) override;
+ 
+ 	void BeginFrame(DebugFlags debugFlags) override;
+ 	void EndFrame() override;
+@@ -1623,6 +1625,14 @@ Framebuffer *OpenGLContext::CreateFramebuffer(const FramebufferDesc &desc) {
+ 	return fbo;
+ }
+ 
++bool OpenGLContext::CaptureFramebuffer(Framebuffer *fb, FramebufferImage &image) {
++	return fb && renderManager_.TransferFramebuffer(static_cast<OpenGLFramebuffer *>(fb)->framebuffer_, &image, nullptr);
++}
++
++bool OpenGLContext::UploadFramebuffer(Framebuffer *fb, const FramebufferImage &image) {
++	return fb && renderManager_.TransferFramebuffer(static_cast<OpenGLFramebuffer *>(fb)->framebuffer_, nullptr, &image);
++}
++
+ void OpenGLContext::BindFramebufferAsRenderTarget(Framebuffer *fbo, const RenderPassInfo &rp, const char *tag) {
+ 	fbo = PrimaryToNull(fbo);
+ 	OpenGLFramebuffer *fb = (OpenGLFramebuffer *)fbo;
+diff --git a/Common/GPU/Vulkan/VulkanFrameData.cpp b/Common/GPU/Vulkan/VulkanFrameData.cpp
+index 2fe1755fba414bbbc328093da1585b78ec9b8f0d..613833123f4d4093e30240743878e2c4e78cf623 100644
+--- a/Common/GPU/Vulkan/VulkanFrameData.cpp
++++ b/Common/GPU/Vulkan/VulkanFrameData.cpp
+@@ -340,9 +340,9 @@ void FrameData::Submit(VulkanContext *vulkan, FrameSubmitType type, FrameDataSha
+ 
+ 	if (type == FrameSubmitType::Sync) {
+ 		// Hard stall of the GPU, not ideal, but necessary so the CPU has the contents of the readback.
+-		vkWaitForFences(vulkan->GetDevice(), 1, &sharedData.readbackFence, true, UINT64_MAX);
+-		vkResetFences(vulkan->GetDevice(), 1, &sharedData.readbackFence);
+-		syncDone = true;
++		syncSucceeded = res == VK_SUCCESS &&
++			vkWaitForFences(vulkan->GetDevice(), 1, &sharedData.readbackFence, true, UINT64_MAX) == VK_SUCCESS &&
++			vkResetFences(vulkan->GetDevice(), 1, &sharedData.readbackFence) == VK_SUCCESS;
+ 	}
+ }
+ 
+diff --git a/Common/GPU/Vulkan/VulkanFrameData.h b/Common/GPU/Vulkan/VulkanFrameData.h
+index 62387860ea62c9c5df2ba5654d3d183ed9a3cf26..0a7300ffefb4650e19d634061dd2b4db19f4281f 100644
+--- a/Common/GPU/Vulkan/VulkanFrameData.h
++++ b/Common/GPU/Vulkan/VulkanFrameData.h
+@@ -146,6 +146,7 @@ struct FrameData {
+ 	bool hasAcquired = false;
+ 
+ 	bool syncDone = false;
++	bool syncSucceeded = false;
+ 
+ 	// Swapchain.
+ 	uint32_t curSwapchainImage = -1;
+diff --git a/Common/GPU/Vulkan/VulkanQueueRunner.h b/Common/GPU/Vulkan/VulkanQueueRunner.h
+index 2bdb52cc8a6ce36093217af6dac7d9697458758b..ba3cb9420dbd020d45b100f6383ebc4d3a386f91 100644
+--- a/Common/GPU/Vulkan/VulkanQueueRunner.h
++++ b/Common/GPU/Vulkan/VulkanQueueRunner.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include <cstdint>
++#include <functional>
+ #include <mutex>
+ #include <condition_variable>
+ 
+@@ -214,6 +215,7 @@ struct VKRRenderThreadTask {
+ 	std::vector<VKRStep *> steps;
+ 	int frame = -1;
+ 	VKRRunType runType;
++	std::function<void(VkCommandBuffer)> onSync;
+ 
+ 	// Avoid copying these by accident.
+ 	VKRRenderThreadTask(VKRRenderThreadTask &) = delete;
+diff --git a/Common/GPU/Vulkan/VulkanRenderManager.cpp b/Common/GPU/Vulkan/VulkanRenderManager.cpp
+index c85e3d1bd0394ea707835fef132cbd509dc63ef3..c8342f85c19c781571e25ada32ff98b0f5dd534c 100644
+--- a/Common/GPU/Vulkan/VulkanRenderManager.cpp
++++ b/Common/GPU/Vulkan/VulkanRenderManager.cpp
+@@ -10,6 +10,7 @@
+ #include "Common/TimeUtil.h"
+ 
+ #include "Common/GPU/Vulkan/VulkanAlloc.h"
++#include "Common/GPU/FramebufferImage.h"
+ #include "Common/GPU/Vulkan/VulkanContext.h"
+ #include "Common/GPU/Vulkan/VulkanRenderManager.h"
+ 
+@@ -2051,11 +2052,14 @@ void VulkanRenderManager::Run(VKRRenderThreadTask &task) {
+ 		break;
+ 
+ 	case VKRRunType::SYNC:
++		if (task.onSync)
++			task.onSync(frameData.mainCmd);
+ 		// The submit will trigger the readbackFence, and also do the wait for it.
+ 		frameData.Submit(vulkan_, FrameSubmitType::Sync, frameDataShared_);
+ 
+ 		if (useRenderThread_) {
+ 			std::unique_lock<std::mutex> lock(syncMutex_);
++			frameData.syncDone = true;
+ 			syncCondVar_.notify_one();
+ 		}
+ 
+@@ -2073,7 +2077,7 @@ void VulkanRenderManager::Run(VKRRenderThreadTask &task) {
+ }
+ 
+ // Called from main thread.
+-void VulkanRenderManager::FlushSync() {
++void VulkanRenderManager::FlushSync(std::function<void(VkCommandBuffer)> onSync) {
+ 	_dbg_assert_(!curRenderStep_);
+ 
+ 	if (invalidationCallback_) {
+@@ -2092,6 +2096,7 @@ void VulkanRenderManager::FlushSync() {
+ 		{
+ 			VLOG("PUSH: Frame[%d]", curFrame);
+ 			VKRRenderThreadTask *task = new VKRRenderThreadTask(VKRRunType::SYNC);
++			task->onSync = std::move(onSync);
+ 			task->frame = curFrame;
+ 			{
+ 				std::unique_lock<std::mutex> lock(pushMutex_);
+@@ -2115,6 +2120,7 @@ void VulkanRenderManager::FlushSync() {
+ 		}
+ 	} else {
+ 		VKRRenderThreadTask task(VKRRunType::SYNC);
++		task.onSync = std::move(onSync);
+ 		task.frame = curFrame;
+ 		task.steps = std::move(steps_);
+ 		Run(task);
+@@ -2404,3 +2410,142 @@ void VulkanRenderManager::SanityCheckPassesOnAdd(VKRFramebuffer *fb, VKRSwapchai
+ 	}
+ #endif
+ }
++
++// The queue runner exclusively owns VKRImage::layout. Enqueue both transitions
++// and all aspect copies together, then use the existing synchronous submit fence.
++bool VulkanRenderManager::TransferFramebuffer(VKRFramebuffer *fb, Draw::FramebufferImage *output, const Draw::FramebufferImage *input) {
++	if (!insideFrame_ || !fb || ((input == nullptr) == (output == nullptr)) ||
++		fb->numLayers != 1 || fb->sampleCount != VK_SAMPLE_COUNT_1_BIT ||
++		fb->color.format != VK_FORMAT_R8G8B8A8_UNORM || !fb->color.image)
++		return false;
++	using Draw::FramebufferDepth;
++	Draw::FramebufferImage scratch;
++	scratch.width = fb->width;
++	scratch.height = fb->height;
++	if (fb->HasDepth()) {
++		switch (fb->depth.format) {
++		case VK_FORMAT_D24_UNORM_S8_UINT:
++			scratch.format = FramebufferDepth::D24S8;
++			break;
++		case VK_FORMAT_D32_SFLOAT_S8_UINT:
++			scratch.format = FramebufferDepth::D32FS8;
++			break;
++		default:
++			return false;
++		}
++	}
++	if (input) {
++		if (!input->Valid() || input->width != scratch.width || input->height != scratch.height ||
++			input->format != scratch.format)
++			return false;
++	} else if (!scratch.Allocate()) {
++		return false;
++	}
++
++	const size_t count = (size_t)fb->width * fb->height;
++	const size_t plane = count * sizeof(uint32_t);
++	const bool packed = scratch.format == FramebufferDepth::D24S8;
++	VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
++	info.size = fb->HasDepth() ? 2 * plane + count : plane;
++	info.usage = input ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++	VmaAllocationCreateInfo alloc{};
++	alloc.usage = input ? VMA_MEMORY_USAGE_CPU_TO_GPU : VMA_MEMORY_USAGE_GPU_TO_CPU;
++	VmaAllocator allocator = vulkan_->Allocator();
++	VkBuffer buffer = VK_NULL_HANDLE;
++	VmaAllocation memory = VK_NULL_HANDLE;
++	if (vmaCreateBuffer(allocator, &info, &alloc, &buffer, &memory, nullptr) != VK_SUCCESS)
++		return false;
++	void *mapped = nullptr;
++	if (vmaMapMemory(allocator, memory, &mapped) != VK_SUCCESS) {
++		vmaDestroyBuffer(allocator, buffer, memory);
++		return false;
++	}
++	auto *words = static_cast<uint32_t *>(mapped);
++	bool success = true;
++	if (input) {
++		memcpy(words, input->color.data(), plane);
++		if (fb->HasDepth()) {
++			auto *stencil = reinterpret_cast<uint8_t *>(words + 2 * count);
++			for (size_t i = 0; i < count; ++i) {
++				words[count + i] = packed ? input->depth[i] & 0xffffff : input->depth[i * 2];
++				stencil[i] = packed ? input->depth[i] >> 24 : input->depth[i * 2 + 1];
++			}
++		}
++		success = vmaFlushAllocation(allocator, memory, 0, info.size) == VK_SUCCESS;
++	}
++
++	if (success) {
++		for (auto it = steps_.rbegin(); it != steps_.rend(); ++it) {
++			if ((*it)->stepType == VKRStepType::RENDER && (*it)->render.framebuffer == fb) {
++				(*it)->render.numReads++;
++				break;
++			}
++		}
++		EndCurRenderStep();
++		success = false;
++		FlushSync([&](VkCommandBuffer cmd) {
++			if (fb->color.layout == VK_IMAGE_LAYOUT_UNDEFINED ||
++				(fb->HasDepth() && fb->depth.layout == VK_IMAGE_LAYOUT_UNDEFINED))
++				return;
++			auto copy = [&](const VKRImage &image, VkImageAspectFlags aspects, VkDeviceSize offset) {
++				VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
++				barrier.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
++				barrier.dstAccessMask = input ? VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_TRANSFER_READ_BIT;
++				barrier.oldLayout = image.layout;
++				barrier.newLayout = input ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++				barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++				barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
++				barrier.image = image.image;
++				barrier.subresourceRange = {aspects, 0, 1, 0, 1};
++				vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++					0, 0, nullptr, 0, nullptr, 1, &barrier);
++				for (auto aspect : {VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_STENCIL_BIT}) {
++					if (!(aspect & aspects))
++						continue;
++					VkBufferImageCopy range{};
++					range.bufferOffset = offset;
++					range.imageSubresource = {VkImageAspectFlags(aspect), 0, 0, 1};
++					range.imageExtent = {scratch.width, scratch.height, 1};
++					if (input)
++						vkCmdCopyBufferToImage(cmd, buffer, image.image, barrier.newLayout, 1, &range);
++					else
++						vkCmdCopyImageToBuffer(cmd, image.image, barrier.newLayout, buffer, 1, &range);
++					offset += plane;
++				}
++				std::swap(barrier.srcAccessMask, barrier.dstAccessMask);
++				std::swap(barrier.oldLayout, barrier.newLayout);
++				vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++					0, 0, nullptr, 0, nullptr, 1, &barrier);
++			};
++			copy(fb->color, VK_IMAGE_ASPECT_COLOR_BIT, 0);
++			if (fb->HasDepth())
++				copy(fb->depth, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, plane);
++			success = true;
++		});
++		success &= frameData_[vulkan_->GetCurFrame()].syncSucceeded;
++	}
++
++	if (success && output) {
++		success = vmaInvalidateAllocation(allocator, memory, 0, info.size) == VK_SUCCESS;
++		if (success) {
++			memcpy(scratch.color.data(), words, plane);
++			if (fb->HasDepth()) {
++				const auto *stencil = reinterpret_cast<const uint8_t *>(words + 2 * count);
++				for (size_t i = 0; i < count; ++i) {
++					if (packed) {
++						scratch.depth[i] = (words[count + i] & 0xffffff) | (uint32_t(stencil[i]) << 24);
++					} else {
++						scratch.depth[2 * i] = words[count + i];
++						scratch.depth[2 * i + 1] = stencil[i];
++					}
++				}
++			}
++			success = scratch.Valid();
++			if (success)
++				*output = std::move(scratch);
++		}
++	}
++	vmaUnmapMemory(allocator, memory);
++	vmaDestroyBuffer(allocator, buffer, memory);
++	return success;
++}
+diff --git a/Common/GPU/Vulkan/VulkanRenderManager.h b/Common/GPU/Vulkan/VulkanRenderManager.h
+index 9f19e7ad19ed593d48378acb387ccc88fbfc3fcc..d83cea359d1d0311aaee7547f2e45f37f55fc7d0 100644
+--- a/Common/GPU/Vulkan/VulkanRenderManager.h
++++ b/Common/GPU/Vulkan/VulkanRenderManager.h
+@@ -274,6 +274,7 @@ public:
+ 	// With samples, binds the multisampled color image (for texelFetch of single samples) instead of the resolved one.
+ 	VkImageView BindFramebufferAsTexture(VKRFramebuffer *fb, int binding, VkImageAspectFlags aspectBits, int layer, bool samples = false);
+ 
++	bool TransferFramebuffer(VKRFramebuffer *fb, Draw::FramebufferImage *output, const Draw::FramebufferImage *input);
+ 	bool CopyFramebufferToMemory(VKRFramebuffer *src, VkImageAspectFlags aspectBits, int x, int y, int w, int h, Draw::DataFormat destFormat, uint8_t *pixels, int pixelStride, Draw::ReadbackMode mode, const char *tag);
+ 	void CopyImageToMemorySync(VkImage image, int mipLevel, int x, int y, int w, int h, Draw::DataFormat destFormat, uint8_t *pixels, int pixelStride, const char *tag);
+ 
+@@ -582,7 +583,7 @@ private:
+ 	void Run(VKRRenderThreadTask &task);
+ 
+ 	// Bad for performance but sometimes necessary for synchronous CPU readbacks (screenshots and whatnot).
+-	void FlushSync();
++	void FlushSync(std::function<void(VkCommandBuffer)> onSync = {});
+ 
+ 	void PresentWaitThreadFunc();
+ 	void PollPresentTiming();
+diff --git a/Common/GPU/Vulkan/thin3d_vulkan.cpp b/Common/GPU/Vulkan/thin3d_vulkan.cpp
+index 0370732f5e9e7228f0d5dc544856e3ef97befb27..a82a5bd361e32fd426e668baa7a507abb6889567 100644
+--- a/Common/GPU/Vulkan/thin3d_vulkan.cpp
++++ b/Common/GPU/Vulkan/thin3d_vulkan.cpp
+@@ -457,6 +457,8 @@ public:
+ 	Texture *CreateTexture(const TextureDesc &desc) override;
+ 	Buffer *CreateBuffer(size_t size, uint32_t usageFlags) override;
+ 	Framebuffer *CreateFramebuffer(const FramebufferDesc &desc) override;
++	bool CaptureFramebuffer(Framebuffer *fb, FramebufferImage &image) override;
++	bool UploadFramebuffer(Framebuffer *fb, const FramebufferImage &image) override;
+ 
+ 	void UpdateBuffer(Buffer *buffer, const uint8_t *data, size_t offset, size_t size, UpdateBufferFlags flags) override;
+ 	void UpdateTextureLevels(Texture *texture, const uint8_t **data, TextureCallback initDataCallback, int numLevels) override;
+@@ -2039,6 +2041,14 @@ Framebuffer *VKContext::CreateFramebuffer(const FramebufferDesc &desc) {
+ 	return new VKFramebuffer(vkrfb, desc.multiSampleLevel);
+ }
+ 
++bool VKContext::CaptureFramebuffer(Framebuffer *fb, FramebufferImage &image) {
++	return fb && renderManager_.TransferFramebuffer(static_cast<VKFramebuffer *>(fb)->GetFB(), &image, nullptr);
++}
++
++bool VKContext::UploadFramebuffer(Framebuffer *fb, const FramebufferImage &image) {
++	return fb && renderManager_.TransferFramebuffer(static_cast<VKFramebuffer *>(fb)->GetFB(), nullptr, &image);
++}
++
+ void VKContext::CopyFramebufferImage(Framebuffer *srcfb, int level, int x, int y, int z, Framebuffer *dstfb, int dstLevel, int dstX, int dstY, int dstZ, int width, int height, int depth, Aspect aspects, const char *tag) {
+ 	VKFramebuffer *src = (VKFramebuffer *)srcfb;
+ 	VKFramebuffer *dst = (VKFramebuffer *)dstfb;
+diff --git a/Common/GPU/thin3d.h b/Common/GPU/thin3d.h
+index 6b3e46ce4d9e38f95f9a47bfe757f95ee6faf0f0..18e6156bc919202382d802fd4faaf22535e726c7 100644
+--- a/Common/GPU/thin3d.h
++++ b/Common/GPU/thin3d.h
+@@ -26,6 +26,8 @@ class Matrix4x4;
+ 
+ namespace Draw {
+ 
++struct FramebufferImage;
++
+ // Useful in UBOs
+ typedef int bool32;
+ 
+@@ -843,6 +845,10 @@ public:
+ 	virtual Texture *CreateTexture(const TextureDesc &desc) = 0;
+ 	// On some hardware, you might get a 24-bit depth buffer even though you only wanted a 16-bit one.
+ 	virtual Framebuffer *CreateFramebuffer(const FramebufferDesc &desc) = 0;
++	// Exact native snapshot operations. Upload only to a fresh, unpublished
++	// framebuffer. Capture drains the render queue and does no guest writeback.
++	virtual bool CaptureFramebuffer(Framebuffer *fb, FramebufferImage &image) { return false; }
++	virtual bool UploadFramebuffer(Framebuffer *fb, const FramebufferImage &image) { return false; }
+ 
+ 	// Copies data from the CPU over into the buffer, at a specific offset. This does not change the size of the buffer and cannot write outside it.
+ 	virtual void UpdateBuffer(Buffer *buffer, const uint8_t *data, size_t offset, size_t size, UpdateBufferFlags flags) = 0;
+diff --git a/Common/Serialize/Serializer.cpp b/Common/Serialize/Serializer.cpp
+index e17a3742af384d4ff031856330b37d962b73e425..df9893a894821b26370be112b9da8c0e80b55101 100644
+--- a/Common/Serialize/Serializer.cpp
++++ b/Common/Serialize/Serializer.cpp
+@@ -373,6 +373,11 @@ CChunkFileReader::Error CChunkFileReader::LoadFileHeader(File::IOFile &pFile, SC
+ 		title->clear();
+ 	}
+ 
++	// Apply the existing decompressed-state ceiling before narrowing the
++	// file length or allocating either input buffer.
++	if (fileSize <= headerSize || fileSize - headerSize > 0x40000000ULL ||
++		(header.Compress && (!header.UncompressedSize || header.UncompressedSize > 0x40000000u)))
++		return ERROR_BAD_FILE;
+ 	u32 sz = (u32)(fileSize - headerSize);
+ 	if (header.ExpectedSize != sz) {
+ 		ERROR_LOG(Log::SaveState, "ChunkReader: Bad file size, got %u expected %u", sz, header.ExpectedSize);
+diff --git a/Common/Serialize/Serializer.h b/Common/Serialize/Serializer.h
+index c132c620287728ee582d5af7dbb8cf3ae065a534..ef0d6d19f083afb0162112171deab53cbd1a6062 100644
+--- a/Common/Serialize/Serializer.h
++++ b/Common/Serialize/Serializer.h
+@@ -224,7 +224,7 @@ public:
+ 		u8 *ptr = nullptr;
+ 		PointerWrap p(&ptr, PointerWrap::MODE_MEASURE);
+ 		_class.DoState(p);
+-		return (size_t)ptr;
++		return p.Failed() ? 0 : (size_t)ptr;
+ 	}
+ 
+ 	// If *saved is null, will allocate storage using malloc.
+@@ -236,7 +236,8 @@ public:
+ 		u8 *ptr = nullptr;
+ 		PointerWrap p(&ptr, PointerWrap::MODE_MEASURE);
+ 		_class.DoState(p);
+-		_assert_(p.error == PointerWrap::ERROR_NONE);
++		if (p.error != PointerWrap::ERROR_NONE)
++			return ERROR_BROKEN_STATE;
+ 
+ 		size_t measuredSize = p.Offset();
+ 		u8 *data;
+@@ -253,7 +254,7 @@ public:
+ 		p.RewindForWrite(data);
+ 		_class.DoState(p);
+ 
+-		if (p.CheckAfterWrite()) {
++		if (!p.Failed() && p.CheckAfterWrite()) {
+ 			*saved = data;
+ 			*savedSize = measuredSize;
+ 			return ERROR_NONE;
+@@ -273,14 +274,15 @@ public:
+ 		u8 *ptr = nullptr;
+ 		PointerWrap p(&ptr, PointerWrap::MODE_MEASURE);
+ 		_class.DoState(p);
+-		_assert_(p.error == PointerWrap::ERROR_NONE);
++		if (p.error != PointerWrap::ERROR_NONE)
++			return ERROR_BROKEN_STATE;
+ 
+ 		size_t measuredSize = p.Offset();
+ 		saved->resize(measuredSize);
+ 		u8 *data = saved->data();
+ 		p.RewindForWrite(data);
+ 		_class.DoState(p);
+-		if (p.CheckAfterWrite()) {
++		if (!p.Failed() && p.CheckAfterWrite()) {
+ 			return ERROR_NONE;
+ 		} else {
+ 			saved->clear();
+@@ -333,6 +335,8 @@ public:
+ 		// Step 1: Measure the space required.
+ 		PointerWrap p(&ptr, PointerWrap::MODE_MEASURE);
+ 		_class.DoState(p);
++		if (p.Failed())
++			return ERROR_BROKEN_STATE;
+ 		size_t const sz = (size_t)ptr;
+ 		std::vector<u8> buffer(sz);
+ 
+@@ -343,6 +347,9 @@ public:
+ 			return ERROR_BROKEN_STATE;
+ 		}
+ 
++		if (p.Failed())
++			return ERROR_BROKEN_STATE;
++
+ 		// Step 3: Verify the state.
+ 		ptr = buffer.data();
+ 		p.SetMode(PointerWrap::MODE_VERIFY);
+diff --git a/Core/Debugger/WebSocket/SaveStateSubscriber.cpp b/Core/Debugger/WebSocket/SaveStateSubscriber.cpp
+index ed4945c37f43378917fef200442e5146f2054c4f..17270d113493ca20a68a368c6e7528fc911f740c 100644
+--- a/Core/Debugger/WebSocket/SaveStateSubscriber.cpp
++++ b/Core/Debugger/WebSocket/SaveStateSubscriber.cpp
+@@ -125,12 +125,16 @@ void RunSaveStateOperation(DebuggerRequest &req, bool isSave, BreakReason breakR
+ 
+ 	if (!completed)
+ 		return req.Fail(isSave ? "Timed out saving state" : "Timed out loading state");
+-	if (wait->status == SaveState::Status::FAILURE)
+-		return req.Fail(wait->message.empty() ? (isSave ? "Failed to save state" : "Failed to load state") : wait->message);
+-
++	// Rejected files leave the guest usable. Do not report rejection
++	// until a following read can safely observe the previous halt.
++	if (wait->message == "emucap renderer apply unverified")
++		return req.Fail(wait->message);
+ 	if ((!isSave || !resumeAfter) && !WaitForLoadedMemoryPark(std::chrono::steady_clock::now() + std::chrono::seconds(2)))
+ 		return req.Fail("emucap memory park unverified after state operation");
+ 
++	if (wait->status == SaveState::Status::FAILURE)
++		return req.Fail(wait->message.empty() ? (isSave ? "Failed to save state" : "Failed to load state") : wait->message);
++
+ 	JsonWriter &json = req.Respond();
+ 	json.writeString("path", path);
+ 	if (!isSave)
+diff --git a/Core/HLE/sceDisplay.cpp b/Core/HLE/sceDisplay.cpp
+index 906c748c65d901a8aab5048436d5740bd1d9a777..5d72f3d3b238183f30c5f5c5f0fb4f9fdeda1145 100644
+--- a/Core/HLE/sceDisplay.cpp
++++ b/Core/HLE/sceDisplay.cpp
+@@ -185,6 +185,14 @@ static double frameTimePerFrame;
+ static double fastForwardNextTime;
+ // 2000%.
+ constexpr double FAST_FORWARD_SKIP_FLIP_MAX_SPEED = 20.0;
++void __DisplayRestoreNumVBlanksSinceFlip(int value) { numVBlanksSinceFlip = value; }
++int __DisplayGetNumVBlanksSinceFlip() { return numVBlanksSinceFlip; }
++
++// Host timestamp of the last flip we let through, for the fast-forward flip limiter in
++// __DisplayFlip. Up here with the rest of them so a boot resets it - as a static inside the
++// function it kept a timestamp from whatever ran before, and the first flip of a new game was
++// compared against it.
++static double lastFlipHostTime;
+ 
+ const int PSP_DISPLAY_MODE_LCD = 0;
+ 
+diff --git a/Core/HLE/sceDisplay.h b/Core/HLE/sceDisplay.h
+index 1136a55fd84c298c53be5c06d92681b0ab651be7..fa0749b3fe28ebb13037368019dcb2fce9c6365b 100644
+--- a/Core/HLE/sceDisplay.h
++++ b/Core/HLE/sceDisplay.h
+@@ -70,6 +70,8 @@ void __DisplayPublishEmucapAdhocState(int &nativeState, int next, bool connected
+ void __DisplayPublishEmucapAdhocInit(bool &nativeFlag, bool value, bool control);
+ void __DisplayRestoreEmucapAdhoc(int &state, bool &initialized, bool &controlInitialized,
+     int next, bool connected, bool init, bool controlInit);
++void __DisplayRestoreNumVBlanksSinceFlip(int value);
++int __DisplayGetNumVBlanksSinceFlip();
+ int __DisplayGetEmucapSpeed();
+ // Changes whenever the agent speed changes, so a wait computed for the old target can end.
+ uint32_t __DisplayEmucapPacingGeneration();
+diff --git a/Core/HW/Display.cpp b/Core/HW/Display.cpp
+index f3195646b981fa210c7148c48f7d0d29c00042bd..3e80723bd10cc29959133d4a30baa0c279fe9ca7 100644
+--- a/Core/HW/Display.cpp
++++ b/Core/HW/Display.cpp
+@@ -176,6 +176,8 @@ void __DisplayGetAveragedFPS(float *out_vps, float *out_fps) {
+ 	*out_vps = *out_fps = (float)avg;
+ }
+ 
++void __DisplayRestoreActualFlips(int value) { actualFlips = value; }
++
+ int __DisplayGetFlipCount() {
+ 	return actualFlips;
+ }
+diff --git a/Core/HW/Display.h b/Core/HW/Display.h
+index c710205d1a64f6be9285e29bbaf7c71240b3c761..728036d64a53cc16ea3972c2c68588f71cd43a51 100644
+--- a/Core/HW/Display.h
++++ b/Core/HW/Display.h
+@@ -27,6 +27,7 @@ typedef void (*FlipCallback)(void *userdata);
+ void __DisplayListenFlip(FlipCallback callback, void *userdata);
+ void __DisplayForgetFlip(FlipCallback callback, void *userdata);
+ 
++void __DisplayRestoreActualFlips(int value);
+ int __DisplayGetFlipCount();
+ void __DisplaySetRecordingFrame(int frame);
+ int __DisplayGetNumVblanks();
+diff --git a/Core/SaveState.cpp b/Core/SaveState.cpp
+index 4b49ef8d2ecacc2971d872c22d5d561a5b8ac40f..fb79318184cfce4818254285777388429af8a490 100644
+--- a/Core/SaveState.cpp
++++ b/Core/SaveState.cpp
+@@ -63,6 +63,7 @@
+ #include "Core/MIPS/EmucapDispatch.h"
+ #include "GPU/GPU.h"
+ #include "GPU/GPUCommon.h"
++#include "GPU/Common/FramebufferSnapshot.h"
+ #include "Core/MIPS/JitCommon/JitBlockCache.h"
+ #include "Core/MIPS/JitCommon/JitCommon.h"
+ #include "Core/RetroAchievements.h"
+@@ -199,7 +200,11 @@ int g_screenshotFailures;
+ 
+ 	CChunkFileReader::Error LoadFromRam(std::vector<u8> &data, std::string *errorString) {
+ 		SaveStart state;
+-		return CChunkFileReader::LoadPtr(&data[0], data.size(), state, errorString);
++		if (data.empty())
++			return CChunkFileReader::ERROR_BAD_FILE;
++		auto result = CChunkFileReader::LoadPtr(data.data(), data.size(), state, errorString);
++		return result == CChunkFileReader::ERROR_BROKEN_STATE && !state.guestStarted ?
++			CChunkFileReader::ERROR_BAD_FILE : result;
+ 	}
+ 
+ 	// TODO: Should this be configurable?
+@@ -228,6 +233,26 @@ int g_screenshotFailures;
+ 	}
+ 
+ 	void SaveStart::DoState(PointerWrap &p) {
++		const auto mode = p.mode;
++		const bool hardware = FramebufferSnapshot::Managed();
++		Contents(p, hardware);
++
++		// The outer SaveStart marker is checked by the section destructor.
++		// Never publish new framebuffer references before it has run.
++		if (!hardware || p.Failed())
++			return;
++		if (mode == p.MODE_READ) {
++			if (!guestStarted || p.error != p.ERROR_NONE || p.Remaining() != 0) {
++				p.SetError(p.ERROR_FAILURE);
++				return;
++			}
++			renderer.Install();
++		} else if (mode == p.MODE_WRITE) {
++			renderer.FinishWrite(*p.GetPPtr());
++		}
++	}
++
++	void SaveStart::Contents(PointerWrap &p, bool hardware) {
+ 		// Nothing may still be writing PSP memory while it's saved, or be left to write into what's loaded.
+ 		__UtilityWaitForIO();
+ 		__SasWaitForMix();
+@@ -240,9 +265,7 @@ int g_screenshotFailures;
+ 		const bool identified = media && std::string_view(media).size() == 64;
+ 		EmucapAllegrex::Row savedRow{};
+ 		const bool mark = !reading && RtcFixedGuestProfile() && identified && EmucapAllegrex::parkedRow(savedRow);
+-		// Upstream formats through 6 have no managed clock profile. Earlier
+-		// managed streams lack the new MMIO, Media Engine and boot records.
+-		auto s = p.Section("SaveStart", 7, (reading || mark) ? 8 : 7);
++		auto s = p.Section("SaveStart", 7, (reading || hardware) ? 9 : mark ? 8 : 7);
+ 		if (!s)
+ 			return;
+ 
+@@ -270,6 +293,13 @@ int g_screenshotFailures;
+ 		}
+ 
+ 
++		// A legacy/software stream cannot satisfy an exact managed hardware
++		// restore. The marked software recording layout uses revision 8.
++		if ((s == 9) != hardware || (hardware && mark)) {
++			p.SetError(p.ERROR_FAILURE);
++			return;
++		}
++
+ 		// Check the mode before deserializing any guest memory or devices.
+ 		bool savedFixed = false;
+ 		if (s >= 7) {
+@@ -281,7 +311,7 @@ int g_screenshotFailures;
+ 			return;
+ 		}
+ 		uint32_t savedFrame = 0;
+-		if (s >= 8) {
++		if (s == 8) {
+ 			char savedMedia[64]{};
+ 			if (!reading && identified) std::copy_n(media, 64, savedMedia);
+ 			savedFrame = __DisplayGetNumVblanks();
+@@ -293,6 +323,11 @@ int g_screenshotFailures;
+ 				return;
+ 			}
+ 		}
++		if (p.Failed() || (hardware && !renderer.Transfer(gpu ? gpu->GetFramebufferManagerCommon() : nullptr, p))) {
++			p.SetError(p.ERROR_FAILURE);
++			return;
++		}
++		guestStarted = reading;
+ 		if (s >= 2) {
+ 			// This only increments on save, of course (once, not also in the measuring pass.)
+ 			if (p.mode == p.MODE_WRITE && countsAsSave) {
+@@ -363,7 +398,7 @@ int g_screenshotFailures;
+ 			currentMIPS->KeepJitBlocksOnNextLoad({});
+ 			currentMIPS->ClearJitCacheDeferred();
+ 		}
+-		if (reading && s >= 8 && p.error == p.ERROR_NONE) {
++		if (reading && s == 8 && p.error == p.ERROR_NONE) {
+ 			EmucapAllegrex::Row restored{};
+ 			auto &trace = EmucapAllegrex::trace;
+ 			trace.restoredEntry = EmucapAllegrex::parkedRow(restored) && restored == savedRow;
+@@ -1478,6 +1513,7 @@ int g_screenshotFailures;
+ 		}
+ 
+ 		// Use the state's latest version as a guess for saveStateInitialGitVersion.
++		const std::string priorVersion = saveStateInitialGitVersion;
+ 		saveStateInitialGitVersion = read.gitVersion;
+ 		SaveStart state;
+ 		std::string errorString;
+@@ -1487,7 +1523,8 @@ int g_screenshotFailures;
+ 			FrozenLoadScope frozenScope;
+ 			result = CChunkFileReader::LoadPtr(read.buffer.get(), read.size, state, &errorString);
+ 			read.buffer.reset();
+-			if (result != CChunkFileReader::ERROR_NONE && snapshot) {
++			if (result != CChunkFileReader::ERROR_NONE && state.guestStarted &&
++				!FramebufferSnapshot::Managed() && snapshot) {
+ 				SaveStart current;
+ 				std::string restoreError;
+ 				restored = CChunkFileReader::LoadPtr(snapshot, snapshotSize, current, &restoreError) == CChunkFileReader::ERROR_NONE;
+@@ -1499,6 +1536,18 @@ int g_screenshotFailures;
+ 
+ 		// After a failed load we're back where we were (unless that failed too, and the game resets), so
+ 		// the undo already on disk is still the useful one.
++		// A refused stream never mutated the guest. A managed hardware apply
++		// that failed after mutation cannot be certified by loading an undo state.
++		if (result != CChunkFileReader::ERROR_NONE && (!state.guestStarted || FramebufferSnapshot::Managed())) {
++			free(snapshot);
++			if (!state.guestStarted)
++				saveStateInitialGitVersion = priorVersion;
++			if (op.callback)
++				op.callback(Status::FAILURE, state.guestStarted ?
++					"emucap renderer apply unverified" : "emucap state preflight rejected", "");
++			return true;
++		}
++
+ 		if (snapshot && keepUndo && !restored) {
+ 			SaveLoadUndo(op.slotGamePrefix, snapshot, snapshotSize);
+ 		} else {
+diff --git a/Core/SaveState.h b/Core/SaveState.h
+index 9636057e4df0dfbbdfda3182ade82ef99dfae9f0..02ddcbd709996159716e69bd754c5e6f831e6813 100644
+--- a/Core/SaveState.h
++++ b/Core/SaveState.h
+@@ -17,6 +17,8 @@
+ 
+ #pragma once
+ 
++#include "GPU/Common/FramebufferSnapshot.h"
++
+ #include <functional>
+ #include <string>
+ #include <string_view>
+@@ -41,6 +43,10 @@ namespace SaveState {
+ 		void DoState(PointerWrap &p);
+ 		// Rewind snapshots and verification don't count towards IsStale().
+ 		bool countsAsSave = true;
++		bool guestStarted = false;
++	private:
++		void Contents(PointerWrap &p, bool hardware);
++		FramebufferSnapshot renderer;
+ 	};
+ 
+ 	static const char * const SCREENSHOT_EXTENSION = "jpg";
+diff --git a/GPU/CMakeLists.txt b/GPU/CMakeLists.txt
+index 7a23a6dc9a9f7548b96bf23a9e480fe516af40bc..b19c69ce890b434461f7d7b0d1ec01e72f4dd91f 100644
+--- a/GPU/CMakeLists.txt
++++ b/GPU/CMakeLists.txt
+@@ -107,6 +107,8 @@ set(GPU_SOURCES
+ 	Common/VertexShaderGenerator.cpp
+ 	Common/VertexShaderGenerator.h
+ 	Common/FramebufferManagerCommon.cpp
++	Common/FramebufferSnapshotData.cpp
++	Common/FramebufferSnapshot.cpp
+ 	Common/FramebufferManagerCommon.h
+ 	Common/GPUDebugInterface.cpp
+ 	Common/GPUDebugInterface.h
+diff --git a/GPU/Common/FramebufferManagerCommon.cpp b/GPU/Common/FramebufferManagerCommon.cpp
+index 155e8dee02770a1e700a5e57ad3460d92a3c4b8f..993725a263fc946456f3e6424a44f82a0899eb04 100644
+--- a/GPU/Common/FramebufferManagerCommon.cpp
++++ b/GPU/Common/FramebufferManagerCommon.cpp
+@@ -36,6 +36,7 @@
+ #include "GPU/Common/DrawEngineCommon.h"
+ #include "GPU/Common/FramebufferManagerCommon.h"
+ #include "GPU/Common/PresentationCommon.h"
++#include "GPU/Common/FramebufferSnapshot.h"
+ #include "GPU/Common/TextureCacheCommon.h"
+ #include "GPU/Common/ReinterpretFramebuffer.h"
+ #include "GPU/GPUCommon.h"
+@@ -117,10 +118,17 @@ void FramebufferManagerCommon::CheckPostShaders(const DisplayLayoutConfig &confi
+ }
+ 
+ void FramebufferManagerCommon::BeginFrame(const DisplayLayoutConfig &config) {
+-	DecimateFBOs();
++	// The debugger can begin another host frame without running the PSP.
++	// A cached self-texture must survive that redraw until guest invalidation.
++	if (!currentFramebufferCopy_ || !FramebufferSnapshot::Managed() || !Core_IsStepping())
++		DecimateFBOs();
++	else
++		RebindFramebuffer("Restore target after paused presentation");
+ 	presentation_->BeginFrame(config);
+-	currentRenderVfb_ = nullptr;
+-	DiscardFramebufferCopy();
++	if (!FramebufferSnapshot::Managed() || !Core_IsStepping()) {
++		currentRenderVfb_ = nullptr;
++		DiscardFramebufferCopy();
++	}
+ 
+ 	// Hack.
+ 	displayLayoutConfigCopy_ = config;
+@@ -1916,8 +1924,10 @@ bool FramebufferManagerCommon::DrawFramebufferToOutput(const DisplayLayoutConfig
+ 	// PresentationCommon sets all kinds of state, we can't rely on anything.
+ 	gstate_c.Dirty(DIRTY_ALL);
+ 
+-	DiscardFramebufferCopy();
+-	currentRenderVfb_ = nullptr;
++	if (!currentFramebufferCopy_ || !FramebufferSnapshot::Managed() || !Core_IsStepping()) {
++		DiscardFramebufferCopy();
++		currentRenderVfb_ = nullptr;
++	}
+ 	return true;
+ }
+ 
+@@ -1929,8 +1939,10 @@ void FramebufferManagerCommon::SetViewport2D(int x, int y, int w, int h) {
+ void FramebufferManagerCommon::CopyDisplayToOutput(const DisplayLayoutConfig &config) {
+ 	// PresentationCommon sets all kinds of state, we can't rely on anything.
+ 	gstate_c.Dirty(DIRTY_ALL);
+-	DiscardFramebufferCopy();
+-	currentRenderVfb_ = nullptr;
++	if (!currentFramebufferCopy_ || !FramebufferSnapshot::Managed() || !Core_IsStepping()) {
++		DiscardFramebufferCopy();
++		currentRenderVfb_ = nullptr;
++	}
+ 	if (useBufferedRendering_) {
+ 		presentation_->CopyToOutput(config);
+ 	} else {
+diff --git a/GPU/Common/FramebufferManagerCommon.h b/GPU/Common/FramebufferManagerCommon.h
+index 821759ad3131e226f36aff84db4e2d725b4d6263..328d296964fd66d2fab3dbc631f80ba5effb46c8 100644
+--- a/GPU/Common/FramebufferManagerCommon.h
++++ b/GPU/Common/FramebufferManagerCommon.h
+@@ -324,6 +324,7 @@ class TextureCacheCommon;
+ struct DisplayLayoutConfig;
+ 
+ class FramebufferManagerCommon {
++	friend class FramebufferSnapshot;
+ public:
+ 	FramebufferManagerCommon(const FramebufferManagerCommon &) = delete;
+ 	FramebufferManagerCommon &operator=(const FramebufferManagerCommon &) = delete;
+diff --git a/GPU/Common/FramebufferSnapshot.cpp b/GPU/Common/FramebufferSnapshot.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7fb23a38414fdadcc2ee729569ad18c7aee7865
+--- /dev/null
++++ b/GPU/Common/FramebufferSnapshot.cpp
+@@ -0,0 +1,454 @@
++#include "GPU/Common/FramebufferSnapshot.h"
++
++#include <algorithm>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <set>
++#include <string>
++#include <utility>
++
++#include "Common/Serialize/Serializer.h"
++#include "Core/Core.h"
++#include "Core/CoreParameter.h"
++#include "Core/HLE/sceDisplay.h"
++#include "Core/HW/Display.h"
++#include "Core/MemMap.h"
++#include "GPU/Common/PostShader.h"
++#include "GPU/Common/FramebufferSnapshotData.h"
++#include "GPU/Common/TextureCacheCommon.h"
++#include "GPU/GPUState.h"
++#include "ext/xxhash.h"
++
++using FramebufferState::Buffer;
++using FramebufferState::Graph;
++using Draw::Framebuffer;
++using Draw::FramebufferDepth;
++using Draw::FramebufferImage;
++
++namespace {
++using FramebufferState::Resource;
++
++bool Addresses(const Graph &g) {
++	auto valid = [](uint32_t address, uint32_t size) {
++		return size && address <= UINT32_MAX - size && Memory::IsValidRange(address, size);
++	};
++	for (const auto *list : {&g.primary, &g.downloads}) {
++		for (const auto &b : *list) {
++			const auto &v = b.v;
++			if (v.fb_stride && !valid(v.fb_address, v.FbStrideInBytes() * v.height))
++				return false;
++			if (v.z_stride && !valid(v.z_address, v.ZStrideInBytes() * v.height))
++				return false;
++		}
++	}
++	for (uint32_t addr : {g.displayPtr, g.prevPtr, g.depthShiftedFor, g.lastRenderAddress})
++		if (addr && !valid(addr, 1))
++			return false;
++	return true;
++}
++
++uint32_t Slot(const std::vector<VirtualFramebuffer *> &list, VirtualFramebuffer *ptr) {
++	if (!ptr)
++		return 0;
++	auto it = std::find(list.begin(), list.end(), ptr);
++	return it == list.end() ? UINT32_MAX : (uint32_t)(it - list.begin()) + 1;
++}
++
++template <typename T>
++T *Resolve(const std::vector<T *> &list, uint32_t id) {
++	return id ? list[id - 1] : nullptr;
++}
++
++struct Readback {
++	Draw::DrawContext *draw;
++	Graph &g;
++	std::map<Framebuffer *, uint32_t> ids{};
++	size_t available = FramebufferSnapshot::MAX_BYTES;
++
++	uint32_t Find(Framebuffer *resource) const {
++		if (!resource)
++			return 0;
++		auto it = ids.find(resource);
++		return it == ids.end() ? UINT32_MAX : it->second;
++	}
++
++	bool Add(Framebuffer *resource, uint32_t &id, bool depth) {
++		if (!resource)
++			return false;
++		id = Find(resource);
++		if (id != UINT32_MAX)
++			return true;
++		if (ids.size() == Graph::MAX_IMAGES || resource->Layers() != 1 || resource->MultiSampleLevel() != 0)
++			return false;
++		const size_t minimum = FramebufferImage::Size(resource->Width(), resource->Height(),
++			depth ? FramebufferDepth::D24S8 : FramebufferDepth::ColorOnly, 1, 1);
++		if (!minimum || minimum > available)
++			return false;
++		FramebufferImage image;
++		if (!draw->CaptureFramebuffer(resource, image) || !image.Valid() || image.Size() > available ||
++			image.width != (uint32_t)resource->Width() || image.height != (uint32_t)resource->Height() ||
++			(image.format != FramebufferDepth::ColorOnly) != depth)
++			return false;
++		available -= image.Size();
++		g.images.push_back(std::move(image));
++		id = (uint32_t)g.images.size();
++		ids.emplace(resource, id);
++		return true;
++	}
++};
++
++bool CheckPasses(const std::vector<Framebuffer *> &passes, const std::vector<uint32_t> &ids, const Graph &g) {
++	if (passes.size() != ids.size())
++		return false;
++	for (size_t i = 0; i < passes.size(); ++i) {
++		auto f = passes[i];
++		const auto &image = g.images[ids[i] - 1];
++		if (!f || (uint32_t)f->Width() != image.width || (uint32_t)f->Height() != image.height)
++			return false;
++		for (size_t j = 0; j < i; ++j) {
++			if ((f == passes[j]) != (ids[i] == ids[j]))
++				return false;
++		}
++	}
++	return true;
++}
++}  // namespace
++
++struct FramebufferSnapshot::Prepared {
++	FramebufferManagerCommon *owner = nullptr;
++	Graph g;
++	std::vector<Resource> resources;
++	std::vector<std::unique_ptr<VirtualFramebuffer>> views;
++	std::vector<VirtualFramebuffer *> primary, downloads;
++	decltype(FramebufferManagerCommon::tempFBOs_) temps;
++	std::vector<Framebuffer *> post, history;
++	std::vector<PresentationCommon::PrevFBO> usage;
++
++	Framebuffer *Get(uint32_t id) const {
++		return id ? resources[id - 1].get() : nullptr;
++	}
++
++	bool Build() {
++		if (!FramebufferState::PrepareImages(*owner->draw_, g.images, resources))
++			return false;
++		auto stage = [&](const std::vector<Buffer> &from, std::vector<VirtualFramebuffer *> &to) {
++			for (const auto &b : from) {
++				auto v = std::make_unique<VirtualFramebuffer>(b.v);
++				v->fbo = Get(b.image);
++				v->readbackShadowValid = false;
++				to.push_back(v.get());
++				views.push_back(std::move(v));
++			}
++		};
++		stage(g.primary, primary);
++		stage(g.downloads, downloads);
++		for (const auto &t : g.temporary) {
++			auto f = Get(t.image);
++			uint64_t key = ((uint64_t)t.reason << 48) | ((uint32_t)f->Width() << 16) | f->Height();
++			temps.emplace(key, FramebufferManagerCommon::TempFBOInfo{ f, t.lastUsed });
++		}
++		std::set<uint32_t> seen;
++		for (uint32_t id : g.post) {
++			auto f = Get(id);
++			post.push_back(f);
++			if (seen.insert(id).second)
++				usage.push_back({f, f->Width(), f->Height()});
++		}
++		for (uint32_t id : g.history)
++			history.push_back(Get(id));
++		return true;
++	}
++};
++
++thread_local FramebufferManagerCommon *FramebufferSnapshot::applying_ = nullptr;
++
++FramebufferSnapshot::FramebufferSnapshot() = default;
++FramebufferSnapshot::~FramebufferSnapshot() {
++	if (pending_)
++		applying_ = nullptr;
++}
++
++bool FramebufferSnapshot::Transfer(FramebufferManagerCommon *owner, PointerWrap &p) {
++	writeDigest_ = nullptr;
++	if (p.mode == p.MODE_MEASURE && !Capture(owner, captured_))
++		return false;
++	uint32_t bytes = (uint32_t)captured_.size();
++	p.DoVoid(&bytes, sizeof(bytes));
++	if (p.Failed() || !bytes || bytes > FramebufferSnapshot::MAX_BYTES)
++		return false;
++	if (p.mode == p.MODE_READ) {
++		// Verify the entire remaining guest payload before allocating
++		// replacement resources or entering any mutable guest section.
++		if (p.Remaining() == SIZE_MAX || !p.CheckRead((size_t)bytes + sizeof(uint64_t) + 4))
++			return false;
++		const u8 *table = *p.GetPPtr();
++		p.SkipBytes(bytes);
++		uint64_t digest;
++		p.DoVoid(&digest, sizeof(digest));
++		if (p.Failed() || digest != XXH3_64bits(*p.GetPPtr(), p.Remaining()))
++			return false;
++		return Prepare(owner, table, bytes);
++	}
++	p.DoVoid(captured_.data(), bytes);
++	if (p.mode == p.MODE_WRITE)
++		writeDigest_ = *p.GetPPtr();
++	p.SkipBytes(sizeof(uint64_t));
++	return !p.Failed();
++}
++
++void FramebufferSnapshot::FinishWrite(const uint8_t *end) {
++	if (writeDigest_) {
++		const uint8_t *body = writeDigest_ + sizeof(uint64_t);
++		const uint64_t hash = XXH3_64bits(body, end - body);
++		memcpy(writeDigest_, &hash, sizeof(hash));
++		writeDigest_ = nullptr;
++	}
++}
++
++bool FramebufferSnapshot::Managed() {
++	static const bool enabled = [] {
++		const char *token = std::getenv("EMUCAP_NATIVE_DEBUG_TOKEN");
++		return token && *token;
++	}();
++	return enabled && PSP_CoreParameter().gpuCore != GPUCORE_SOFTWARE;
++}
++
++bool FramebufferSnapshot::Applying(const FramebufferManagerCommon *owner) {
++	return owner && applying_ == owner;
++}
++
++bool FramebufferSnapshot::Supported(FramebufferManagerCommon *m) {
++	return m && !applying_ && m->draw_ && m->textureCache_ && m->useBufferedRendering_ &&
++		m->GetFramebufferLayers() == 1 && m->msaaLevel_ == 0 &&
++		m->presentation_ && !m->presentation_->srcTexture_ && !m->presentation_->stereoPipeline_ &&
++		m->vfbs_.size() <= Graph::MAX_IMAGES && m->bvfbs_.size() <= Graph::MAX_IMAGES &&
++		m->tempFBOs_.size() <= Graph::MAX_IMAGES &&
++		m->presentation_->postShaderFramebuffers_.size() <= Graph::MAX_SHADERS &&
++		m->presentation_->previousFramebuffers_.size() <= Graph::MAX_SHADERS;
++}
++
++std::vector<uint8_t> FramebufferSnapshot::Profile(FramebufferManagerCommon *m) {
++	auto &p = *m->presentation_;
++	std::vector<uint8_t> profile;
++	auto word = [&](uint32_t n) {
++		for (int i = 0; i < 4; ++i)
++			profile.push_back((uint8_t)(n >> (8 * i)));
++	};
++	auto text = [&](const std::string &s) {
++		word((uint32_t)s.size());
++		profile.insert(profile.end(), s.begin(), s.end());
++	};
++	word((uint32_t)PSP_CoreParameter().gpuCore);
++	word((uint32_t)m->renderWidth_);
++	word((uint32_t)m->renderHeight_);
++	word(m->renderScaleFactor_);
++	word(m->bloomHack_);
++	word(m->needBackBufferYSwap_);
++	word(m->postShaderIsUpscalingFilter_);
++	word(m->postShaderIsSupersampling_);
++	word(m->updatePostShaders_);
++	word(p.pixelWidth_);
++	word(p.pixelHeight_);
++	word(p.renderWidth_);
++	word(p.renderHeight_);
++	word(p.usePostShader_);
++	word(p.restorePostShader_);
++	word((uint32_t)p.postShaderInfo_.size());
++	for (const auto &pass : p.postShaderInfo_)
++		text(pass.section);
++	word((uint32_t)g_Config.mPostShaderSetting.size());
++	for (const auto &item : g_Config.mPostShaderSetting) {
++		text(item.first);
++		uint32_t bits;
++		memcpy(&bits, &item.second, sizeof(bits));
++		word(bits);
++	}
++	return profile;
++}
++
++void FramebufferSnapshot::Resume(FramebufferManagerCommon *m) {
++	m->textureCache_->ForgetLastTexture();
++	m->RebindFramebuffer("Restore after framebuffer state transfer");
++	gstate_c.Dirty(DIRTY_ALL_RENDER_STATE | DIRTY_TEXTURE_IMAGE | DIRTY_TEXTURE_PARAMS);
++}
++
++bool FramebufferSnapshot::Capture(FramebufferManagerCommon *m, std::vector<uint8_t> &record) {
++	if (!Supported(m))
++		return false;
++	Graph g;
++	g.profile = Profile(m);
++	g.current = Slot(m->vfbs_, m->currentRenderVfb_);
++	g.display = Slot(m->vfbs_, m->displayFramebuf_);
++	g.prev = Slot(m->vfbs_, m->prevDisplayFramebuf_);
++	g.prevPrev = Slot(m->vfbs_, m->prevPrevDisplayFramebuf_);
++	g.displayPtr = m->displayFramebufPtr_;
++	g.stride = m->displayStride_;
++	g.prevPtr = m->prevDisplayFramebufPtr_;
++	g.format = m->displayFormat_;
++	g.bindSeq = m->fbBindSeqCount_;
++	g.lastUsed = m->frameLastFramebufUsed_;
++	g.rangeEnd = m->framebufColorRangeEnd_;
++	g.depthShiftedFor = m->depthShiftedFor_;
++	g.lastRenderAddress = m->lastRenderAddress_;
++	g.flips = gpuStats.totals.numFlips;
++	g.actualFlips = __DisplayGetFlipCount();
++	g.vblanks = __DisplayGetNumVblanks();
++	g.sinceFlip = __DisplayGetNumVBlanksSinceFlip();
++	g.usingDepth = gstate_c.usingDepth;
++	g.skip = gstate_c.skipDrawReason;
++	g.offsetX = gstate_c.curRTOffsetX;
++	g.offsetY = gstate_c.curRTOffsetY;
++	g.rtWidth = gstate_c.curRTWidth;
++	g.rtHeight = gstate_c.curRTHeight;
++	g.renderWidth = gstate_c.curRTRenderWidth;
++	g.renderHeight = gstate_c.curRTRenderHeight;
++	g.rtFormat = gstate_c.framebufFormat;
++	auto &p = *m->presentation_;
++	g.previousIndex = p.previousIndex_;
++	g.previousVblank = p.previousVblank_;
++	g.srcWidth = p.srcWidth_;
++	g.srcHeight = p.srcHeight_;
++	g.hasVideo = p.hasVideo_;
++	g.presented = p.presentedThisFrame_;
++	g.uniforms = p.previousUniforms_;
++	g.rect = p.rc_;
++	g.flags = p.outputFlags_;
++
++	Readback reader{m->draw_, g};
++	auto capture = [&] {
++		for (const auto *list : {&m->vfbs_, &m->bvfbs_}) {
++			const bool primary = list == &m->vfbs_;
++			for (auto *v : *list) {
++				Buffer b{*v};
++				b.v.fbo = nullptr;
++				if (!reader.Add(v->fbo, b.image, primary))
++					return false;
++				(primary ? g.primary : g.downloads).push_back(b);
++			}
++		}
++		std::map<u64, FramebufferManagerCommon::TempFBOInfo> sorted(m->tempFBOs_.begin(), m->tempFBOs_.end());
++		for (const auto &entry : sorted) {
++			const auto reason = (TempFBO)(entry.first >> 48);
++			auto *f = entry.second.fbo;
++			uint32_t id;
++			if (!reader.Add(f, id, reason == TempFBO::STENCIL || reason == TempFBO::DEPTH_SHIFT) ||
++				(entry.first & 0xffffffffffffULL) != (((uint32_t)f->Width() << 16) | f->Height()))
++				return false;
++			g.temporary.push_back({reason, id, entry.second.last_frame_used});
++		}
++		g.copy = reader.Find(m->currentFramebufferCopy_);
++		for (const auto *list : {&p.postShaderFramebuffers_, &p.previousFramebuffers_}) {
++			for (auto *f : *list) {
++				uint32_t id;
++				if (!reader.Add(f, id, false))
++					return false;
++				(list == &p.postShaderFramebuffers_ ? g.post : g.history).push_back(id);
++			}
++		}
++		g.source = reader.Find(p.srcFramebuffer_);
++		g.output = reader.Find(p.postShaderOutput_);
++		return true;
++	};
++	const bool ok = capture();
++	Resume(m);
++	return ok && g.Valid() && Addresses(g) && g.Encode(record);
++}
++
++bool FramebufferSnapshot::Prepare(FramebufferManagerCommon *m, const uint8_t *record, size_t size) {
++	if (!Supported(m))
++		return false;
++	auto next = std::make_unique<Prepared>();
++	next->owner = m;
++	auto &g = next->g;
++	if (!g.Decode(record, size) || g.profile != Profile(m) || !Addresses(g) ||
++		!CheckPasses(m->presentation_->postShaderFramebuffers_, g.post, g) ||
++		!CheckPasses(m->presentation_->previousFramebuffers_, g.history, g))
++		return false;
++	const bool built = next->Build();
++	Resume(m);
++	if (!built)
++		return false;
++	pending_ = std::move(next);
++	applying_ = m;
++	return true;
++}
++
++void FramebufferSnapshot::Install() {
++	auto &next = *pending_;
++	auto *m = next.owner;
++	auto &p = *m->presentation_;
++	const auto &g = next.g;
++
++	// The staging pool holds one reference per allocation. Transfer one more
++	// per owning slot (including repeated shader passes), none for aliases.
++	for (auto &v : next.views)
++		v.release()->fbo->AddRef();
++	for (auto &t : next.temps)
++		t.second.fbo->AddRef();
++	for (auto *f : next.post)
++		f->AddRef();
++	for (auto *f : next.history)
++		f->AddRef();
++	if (g.source)
++		next.Get(g.source)->AddRef();
++
++	m->DestroyAllFBOs();
++	m->readbackShadows_.clear();
++	for (auto *f : p.postShaderFramebuffers_)
++		f->Release();
++	for (auto *f : p.previousFramebuffers_)
++		f->Release();
++	if (p.srcFramebuffer_)
++		p.srcFramebuffer_->Release();
++	m->vfbs_.swap(next.primary);
++	m->bvfbs_.swap(next.downloads);
++	m->tempFBOs_.swap(next.temps);
++	m->currentRenderVfb_ = Resolve(m->vfbs_, g.current);
++	m->displayFramebuf_ = Resolve(m->vfbs_, g.display);
++	m->prevDisplayFramebuf_ = Resolve(m->vfbs_, g.prev);
++	m->prevPrevDisplayFramebuf_ = Resolve(m->vfbs_, g.prevPrev);
++	m->currentFramebufferCopy_ = next.Get(g.copy);
++	m->displayFramebufPtr_ = g.displayPtr;
++	m->displayStride_ = g.stride;
++	m->prevDisplayFramebufPtr_ = g.prevPtr;
++	m->displayFormat_ = g.format;
++	m->fbBindSeqCount_ = g.bindSeq;
++	m->frameLastFramebufUsed_ = g.lastUsed;
++	m->framebufColorRangeEnd_ = g.rangeEnd;
++	m->depthShiftedFor_ = g.depthShiftedFor;
++	m->lastRenderAddress_ = g.lastRenderAddress;
++	gpuStats.totals.numFlips = g.flips;
++	__DisplayRestoreActualFlips(g.actualFlips);
++	__DisplaySetRecordingFrame(g.vblanks);
++	__DisplayRestoreNumVBlanksSinceFlip(g.sinceFlip);
++	gstate_c.usingDepth = g.usingDepth;
++	gstate_c.skipDrawReason = g.skip;
++	gstate_c.curRTOffsetX = g.offsetX;
++	gstate_c.curRTOffsetY = g.offsetY;
++	gstate_c.curRTWidth = g.rtWidth;
++	gstate_c.curRTHeight = g.rtHeight;
++	gstate_c.curRTRenderWidth = g.renderWidth;
++	gstate_c.curRTRenderHeight = g.renderHeight;
++	gstate_c.framebufFormat = g.rtFormat;
++	p.postShaderFramebuffers_.swap(next.post);
++	p.previousFramebuffers_.swap(next.history);
++	p.postShaderFBOUsage_.swap(next.usage);
++	p.srcFramebuffer_ = next.Get(g.source);
++	p.postShaderOutput_ = next.Get(g.output);
++	p.previousIndex_ = g.previousIndex;
++	p.previousVblank_ = g.previousVblank;
++	p.srcWidth_ = g.srcWidth;
++	p.srcHeight_ = g.srcHeight;
++	p.hasVideo_ = g.hasVideo;
++	p.presentedThisFrame_ = g.presented;
++	p.previousUniforms_ = g.uniforms;
++	p.rc_ = g.rect;
++	p.outputFlags_ = g.flags;
++
++	for (auto *v : m->vfbs_)
++		m->textureCache_->NotifyFramebuffer(v, NOTIFY_FB_CREATED);
++	Resume(m);
++	applying_ = nullptr;
++	pending_.reset();
++}
+diff --git a/GPU/Common/FramebufferSnapshot.h b/GPU/Common/FramebufferSnapshot.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a849dfb36c1b54b8df356136a0e66ae35b699b29
+--- /dev/null
++++ b/GPU/Common/FramebufferSnapshot.h
+@@ -0,0 +1,40 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <vector>
++
++class FramebufferManagerCommon;
++class PointerWrap;
++
++// One save or load, shared by measurement and writing. The prepared graph
++// owns every reference until the guest has been applied successfully.
++class FramebufferSnapshot {
++public:
++	static constexpr size_t MAX_BYTES = 192u << 20;
++	FramebufferSnapshot();
++	~FramebufferSnapshot();
++	FramebufferSnapshot(const FramebufferSnapshot &) = delete;
++	FramebufferSnapshot &operator=(const FramebufferSnapshot &) = delete;
++
++	static bool Managed();
++	// Transfer the immutable renderer record before any guest section.
++	// FinishWrite covers the whole guest stream including its closing marker.
++	bool Transfer(FramebufferManagerCommon *owner, PointerWrap &p);
++	void FinishWrite(const uint8_t *end);
++	bool Capture(FramebufferManagerCommon *owner, std::vector<uint8_t> &record);
++	bool Prepare(FramebufferManagerCommon *owner, const uint8_t *record, size_t size);
++	void Install();
++	static bool Applying(const FramebufferManagerCommon *owner);
++
++private:
++	std::vector<uint8_t> captured_;
++	uint8_t *writeDigest_ = nullptr;
++	struct Prepared;
++	std::unique_ptr<Prepared> pending_;
++	static thread_local FramebufferManagerCommon *applying_;
++	static bool Supported(FramebufferManagerCommon *owner);
++	static std::vector<uint8_t> Profile(FramebufferManagerCommon *owner);
++	static void Resume(FramebufferManagerCommon *owner);
++};
+diff --git a/GPU/Common/FramebufferSnapshotData.cpp b/GPU/Common/FramebufferSnapshotData.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..27f2c93ea015bd3a06b3030ff94b55d402103d3e
+--- /dev/null
++++ b/GPU/Common/FramebufferSnapshotData.cpp
+@@ -0,0 +1,259 @@
++#include "GPU/Common/FramebufferSnapshotData.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstring>
++#include <set>
++#include <type_traits>
++#include <utility>
++
++#include "Common/Swap.h"
++#include "GPU/Common/FramebufferSnapshot.h"
++#include "ext/xxhash.h"
++
++namespace FramebufferState {
++namespace {
++constexpr uint32_t VERSION = 2;
++constexpr size_t MAX_PROFILE = 64 * 1024;
++constexpr size_t MAX_BYTES = FramebufferSnapshot::MAX_BYTES - sizeof(uint64_t);
++constexpr int MAX_COUNTER = 0x3fffffff;
++constexpr int SIDE = Draw::FramebufferImage::MAX_SIDE;
++
++struct Cursor {
++	const uint8_t *src;
++	uint8_t *dst;
++	size_t left;
++	bool ok = true;
++
++	void Bytes(void *data, size_t n) {
++		if (!ok || !n)
++			return;
++		if (n > left) {
++			ok = false;
++			return;
++		}
++		if (src) {
++			memcpy(data, src, n);
++			src += n;
++		} else if (dst) {
++			memcpy(dst, data, n);
++			dst += n;
++		}
++		left -= n;
++	}
++	template <typename T>
++	void Word(T &value) {
++		static_assert(sizeof(T) <= 4);
++		uint32_t word = (uint32_t)value;
++		Bytes(&word, 4);
++		if (src) {
++			value = (T)word;
++			ok &= (uint32_t)value == word;
++		}
++	}
++	void Word(float &value) {
++		Bytes(&value, 4);
++		ok &= std::isfinite(value) && std::abs(value) <= 4294967296.0f;
++	}
++	template <typename... Args>
++	void Fields(Args &...args) {
++		(Word(args), ...);
++	}
++	template <typename T>
++	bool Count(std::vector<T> &v, size_t limit) {
++		uint32_t count = (uint32_t)v.size();
++		Word(count);
++		if (!ok || count > limit)
++			return false;
++		if (src)
++			v.resize(count);
++		return v.size() == count;
++	}
++
++	bool Buffers(std::vector<Buffer> &buffers) {
++		if (!Count(buffers, Graph::MAX_IMAGES))
++			return false;
++		for (auto &b : buffers) {
++			auto &v = b.v;
++			Fields(b.image, v.fb_address, v.z_address, v.fb_stride, v.z_stride, v.fb_format,
++				v.width, v.height, v.bufferWidth, v.bufferHeight, v.renderWidth, v.renderHeight,
++				v.drawnWidth, v.drawnHeight, v.safeWidth, v.safeHeight, v.renderScaleFactor,
++				v.usageFlags, v.newWidth, v.newHeight, v.lastFrameNewSize, v.clutUpdatedBytes,
++				v.memoryUpdated, v.dirtyAfterDisplay, v.reallyDirtyAfterDisplay, v.colorBindSeq,
++				v.depthBindSeq, v.last_frame_used, v.last_frame_attached, v.last_frame_render,
++				v.last_frame_displayed, v.last_frame_clut, v.last_frame_failed,
++				v.last_frame_depth_updated, v.last_frame_depth_render);
++		}
++		return ok;
++	}
++
++	bool Transfer(Graph &g) {
++		// PPSSPP's native container on all three maintained hosts is little-endian.
++		if (!COMMON_LITTLE_ENDIAN)
++			return false;
++		uint32_t version = VERSION;
++		Word(version);
++		if (version != VERSION || !Count(g.profile, MAX_PROFILE))
++			return false;
++		Bytes(g.profile.data(), g.profile.size());
++		Fields(g.current, g.display, g.prev, g.prevPrev, g.copy, g.displayPtr, g.stride, g.prevPtr,
++			g.format, g.bindSeq, g.lastUsed, g.rangeEnd, g.depthShiftedFor,
++			g.lastRenderAddress, g.flips, g.actualFlips, g.vblanks,
++			g.sinceFlip, g.usingDepth, g.skip, g.offsetX, g.offsetY, g.rtWidth, g.rtHeight,
++			g.renderWidth, g.renderHeight, g.rtFormat);
++		if (!Buffers(g.primary) || !Buffers(g.downloads) || !Count(g.temporary, Graph::MAX_IMAGES))
++			return false;
++		for (auto &t : g.temporary)
++			Fields(t.reason, t.image, t.lastUsed);
++
++		Fields(g.source, g.output, g.previousIndex, g.srcWidth, g.srcHeight, g.hasVideo, g.presented,
++			g.rect.x, g.rect.y, g.rect.w, g.rect.h, g.flags, g.previousVblank);
++		auto &u = g.uniforms;
++		Fields(u.video, u.vr);
++		for (int i = 0; i < 2; ++i)
++			Fields(u.texelDelta[i], u.pixelDelta[i], u.gl_HalfPixel[i]);
++		for (int i = 0; i < 4; ++i)
++			Fields(u.time[i], u.timeDelta[i], u.setting[i]);
++		if (!Count(g.post, Graph::MAX_SHADERS) || !Count(g.history, Graph::MAX_SHADERS))
++			return false;
++		for (auto &id : g.post) Word(id);
++		for (auto &id : g.history) Word(id);
++
++		if (!Count(g.images, Graph::MAX_IMAGES))
++			return false;
++		uint32_t next = 1;
++		for (auto &image : g.images) {
++			uint32_t id = next;
++			Fields(id, image.width, image.height, image.format, image.layers, image.samples);
++			if (!ok || id != next++ || image.Size() > left || !image.Size())
++				return false;
++			if (src && !image.Allocate())
++				return false;
++			Bytes(image.color.data(), image.color.size() * 4);
++			Bytes(image.depth.data(), image.depth.size() * 4);
++		}
++		return ok;
++	}
++};
++
++bool Shape(const VirtualFramebuffer &v, const Draw::FramebufferImage &image, bool primary, int seq, int flips) {
++	if (v.fbo || v.fb_format > GE_FORMAT_8888 || v.usageFlags > 2047 ||
++		!v.width || !v.height || v.width > v.bufferWidth || v.height > v.bufferHeight ||
++		v.renderScaleFactor < 1 || v.renderScaleFactor > 16 ||
++		v.renderWidth != image.width || v.renderHeight != image.height ||
++		v.renderWidth != v.bufferWidth * v.renderScaleFactor ||
++		v.renderHeight != v.bufferHeight * v.renderScaleFactor ||
++		v.safeWidth > v.bufferWidth || v.safeHeight > v.bufferHeight ||
++		v.drawnWidth > v.bufferWidth || v.drawnHeight > v.bufferHeight ||
++		v.newWidth > SIDE || v.newHeight > SIDE || v.fb_stride > SIDE || v.z_stride > SIDE ||
++		v.colorBindSeq < -1 || v.colorBindSeq > seq || v.depthBindSeq < -1 || v.depthBindSeq > seq)
++		return false;
++	if ((!v.fb_stride && !v.z_stride) || (v.fb_stride == 0) != (v.fb_address == (primary ? 0xffffffffu : 0u)))
++		return false;
++	for (int age : {v.lastFrameNewSize, v.last_frame_used, v.last_frame_attached, v.last_frame_render,
++		v.last_frame_displayed, v.last_frame_clut, v.last_frame_failed, v.last_frame_depth_updated,
++		v.last_frame_depth_render}) {
++		if (age < -1 || age > flips)
++			return false;
++	}
++	return true;
++}
++}  // namespace
++
++bool Graph::Valid() const {
++	if (profile.empty() || profile.size() > MAX_PROFILE || images.size() > MAX_IMAGES ||
++		primary.size() + downloads.size() + temporary.size() > images.size() ||
++		current > primary.size() || display > primary.size() || prev > primary.size() ||
++		prevPrev > primary.size() || format > GE_FORMAT_8888 || stride > SIDE ||
++		(flags != OutputFlags::DEFAULT && ((uint32_t)flags & ~0x37u)) ||
++		post.size() > MAX_SHADERS || history.size() > MAX_SHADERS ||
++		previousVblank < -1 || previousVblank > vblanks || (history.empty() && previousVblank != -1) ||
++		previousIndex < 0 || (history.empty() ? previousIndex != 0 : (size_t)previousIndex >= history.size()) ||
++		srcWidth < 0 || srcWidth > SIDE || srcHeight < 0 || srcHeight > SIDE ||
++		skip < 0 || skip > 15 || rtWidth > SIDE || rtHeight > SIDE ||
++		renderWidth > SIDE || renderHeight > SIDE || rtFormat > GE_FORMAT_8888 ||
++		offsetX < -SIDE || offsetX > SIDE || offsetY < -SIDE || offsetY > SIDE)
++		return false;
++	for (int count : {flips, actualFlips, vblanks, sinceFlip, bindSeq, lastUsed}) {
++		if (count < 0 || count > MAX_COUNTER)
++			return false;
++	}
++	if (lastUsed > flips)
++		return false;
++	size_t left = MAX_BYTES;
++	for (const auto &image : images) {
++		if (!image.Valid() || image.Size() > left)
++			return false;
++		left -= image.Size();
++	}
++	std::set<uint32_t> owners, shaders;
++	auto claim = [&](uint32_t id, bool depth) {
++		return id && id <= images.size() && owners.insert(id).second &&
++			(images[id - 1].format != Draw::FramebufferDepth::ColorOnly) == depth;
++	};
++	for (const auto &b : primary)
++		if (!claim(b.image, true) || !Shape(b.v, images[b.image - 1], true, bindSeq, flips))
++			return false;
++	for (const auto &b : downloads)
++		if (!claim(b.image, false) || !Shape(b.v, images[b.image - 1], false, bindSeq, flips))
++			return false;
++
++	std::set<uint64_t> keys;
++	bool foundCopy = !copy;
++	for (const auto &t : temporary) {
++		if ((uint32_t)t.reason > (uint32_t)TempFBO::SAMPLE0 || t.lastUsed < 0 || t.lastUsed > flips ||
++			!claim(t.image, t.reason == TempFBO::STENCIL || t.reason == TempFBO::DEPTH_SHIFT))
++			return false;
++		const auto &image = images[t.image - 1];
++		if (!keys.insert(((uint64_t)t.reason << 48) | (image.width << 16) | image.height).second)
++			return false;
++		if (t.image == copy && t.reason == TempFBO::COPY)
++			foundCopy = true;
++	}
++	if (!foundCopy)
++		return false;
++	for (auto id : post) {
++		if (shaders.insert(id).second && !claim(id, false))
++			return false;
++	}
++	for (auto id : history) {
++		if (!claim(id, false))
++			return false;
++		shaders.insert(id);
++	}
++	if ((output && !shaders.count(output)) || (source && (!owners.count(source) || !srcWidth || !srcHeight)))
++		return false;
++	return owners.size() == images.size();
++}
++
++bool Graph::Encode(std::vector<uint8_t> &record) {
++	Cursor measure{nullptr, nullptr, MAX_BYTES};
++	if (!Valid() || !measure.Transfer(*this))
++		return false;
++	const size_t n = MAX_BYTES - measure.left;
++	std::vector<uint8_t> bytes(n + sizeof(uint64_t));
++	Cursor write{nullptr, bytes.data(), n};
++	if (!write.Transfer(*this) || write.left)
++		return false;
++	const uint64_t digest = XXH3_64bits(bytes.data(), n);
++	memcpy(bytes.data() + n, &digest, sizeof(digest));
++	record.swap(bytes);
++	return true;
++}
++
++bool Graph::Decode(const uint8_t *data, size_t size) {
++	if (!data || size <= sizeof(uint64_t) || size > FramebufferSnapshot::MAX_BYTES)
++		return false;
++	const size_t n = size - sizeof(uint64_t);
++	uint64_t digest;
++	memcpy(&digest, data + n, sizeof(digest));
++	if (digest != XXH3_64bits(data, n))
++		return false;
++	Graph decoded;
++	Cursor read{data, nullptr, n};
++	if (!read.Transfer(decoded) || read.left || !decoded.Valid())
++		return false;
++	*this = std::move(decoded);
++	return true;
++}
++}  // namespace FramebufferState
+diff --git a/GPU/Common/FramebufferSnapshotData.h b/GPU/Common/FramebufferSnapshotData.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..c2ff5f1cc3e3f0e2b300963e70b097f0797c76a2
+--- /dev/null
++++ b/GPU/Common/FramebufferSnapshotData.h
+@@ -0,0 +1,82 @@
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <vector>
++
++#include "Common/GPU/FramebufferImage.h"
++#include "GPU/Common/FramebufferManagerCommon.h"
++#include "GPU/Common/PresentationCommon.h"
++
++// Native pointers, container internals, alignment and padding never go on disk.
++// Image and main-buffer IDs are one-based; zero is a null non-owning link.
++namespace FramebufferState {
++struct Release {
++	void operator()(Draw::Framebuffer *f) const { f->Release(); }
++};
++using Resource = std::unique_ptr<Draw::Framebuffer, Release>;
++
++// Ownership stays local until all uploads have been verified, including
++// the last plane of the last resource.
++template <typename Device>
++bool PrepareImages(Device &draw, const std::vector<Draw::FramebufferImage> &images,
++		std::vector<Resource> &out) {
++	std::vector<Resource> staged;
++	for (const auto &image : images) {
++		Resource f(draw.CreateFramebuffer({ (int)image.width, (int)image.height, 1, 1, 0,
++			image.format != Draw::FramebufferDepth::ColorOnly, "state-attachment" }));
++		Draw::FramebufferImage verified;
++		if (!f || !draw.UploadFramebuffer(f.get(), image) ||
++			!draw.CaptureFramebuffer(f.get(), verified) || !(verified == image))
++			return false;
++		staged.push_back(std::move(f));
++	}
++	out.swap(staged);
++	return true;
++}
++
++struct Buffer {
++	VirtualFramebuffer v{};
++	uint32_t image = 0;
++};
++
++struct Temporary {
++	TempFBO reason{};
++	uint32_t image = 0;
++	int lastUsed = 0;
++};
++
++struct Graph {
++	static constexpr size_t MAX_IMAGES = 256;
++	static constexpr size_t MAX_SHADERS = 32;
++
++	std::vector<uint8_t> profile;
++	std::vector<Draw::FramebufferImage> images;
++	std::vector<Buffer> primary, downloads;
++	std::vector<Temporary> temporary;
++	uint32_t current = 0, display = 0, prev = 0, prevPrev = 0, copy = 0;
++	uint32_t displayPtr = 0, stride = 0, prevPtr = 0;
++	GEBufferFormat format{};
++	int bindSeq = 0, lastUsed = 0;
++	uint32_t rangeEnd = 0, depthShiftedFor = 0, lastRenderAddress = 0;
++	int flips = 0, actualFlips = 0, vblanks = 0, sinceFlip = 0;
++	bool usingDepth = false;
++	int skip = 0, offsetX = 0, offsetY = 0;
++	uint32_t rtWidth = 0, rtHeight = 0, renderWidth = 0, renderHeight = 0;
++	GEBufferFormat rtFormat{};
++
++	std::vector<uint32_t> post, history;
++	uint32_t source = 0, output = 0;
++	int previousIndex = 0, srcWidth = 0, srcHeight = 0;
++	int previousVblank = -1;
++	bool hasVideo = false, presented = false;
++	PostShaderUniforms uniforms{};
++	FRect rect{};
++	OutputFlags flags{};
++
++	bool Valid() const;
++	bool Encode(std::vector<uint8_t> &record);
++	bool Decode(const uint8_t *data, size_t size);
++};
++}  // namespace FramebufferState
+diff --git a/GPU/Common/PresentationCommon.cpp b/GPU/Common/PresentationCommon.cpp
+index f3f25b8bb4b0cc3126ed15a5b02091483d8d326b..7cc5c46cf1f938b90681c5a5d7563ca192f6855f 100644
+--- a/GPU/Common/PresentationCommon.cpp
++++ b/GPU/Common/PresentationCommon.cpp
+@@ -43,6 +43,7 @@
+ #include "Core/HW/Display.h"
+ #include "GPU/Common/Overlay.h"
+ #include "GPU/Common/PostShader.h"
++#include "GPU/Common/FramebufferSnapshot.h"
+ #include "GPU/Common/PresentationCommon.h"
+ #include "GPU/GPUState.h"
+ #include "Common/GPU/ShaderTranslation.h"
+@@ -287,7 +288,8 @@ void PresentationCommon::CalculatePostShaderUniforms(int bufferWidth, int buffer
+ 	float v_pixel_delta = 1.0f / targetHeight;
+ 	int flipCount = __DisplayGetFlipCount();
+ 	int vCount = __DisplayGetVCount();
+-	float time[4] = { (float)time_now_d(), (vCount % 60) * 1.0f / 60.0f, (float)vCount, (float)(flipCount % 60) };
++	const float seconds = FramebufferSnapshot::Managed() ? (float)vCount / 60.0f : (float)time_now_d();
++	float time[4] = { seconds, (vCount % 60) * 1.0f / 60.0f, (float)vCount, (float)(flipCount % 60) };
+ 
+ 	uniforms->texelDelta[0] = u_delta;
+ 	uniforms->texelDelta[1] = v_delta;
+@@ -387,6 +389,12 @@ bool PresentationCommon::UpdatePostShader(const DisplayLayoutConfig &config) {
+ 				DestroyPostShader();
+ 				return false;
+ 			}
++			if (FramebufferSnapshot::Managed()) {
++				draw_->BindFramebufferAsRenderTarget(previousFramebuffers_[i],
++					{Draw::RPAction::CLEAR, Draw::RPAction::DONT_CARE, Draw::RPAction::DONT_CARE, 0xff000000},
++					"Initialize temporal history");
++				draw_->Clear(Draw::Aspect::COLOR_BIT, 0xff000000, 0.0f, 0);
++			}
+ 		}
+ 	}
+ 
+@@ -672,6 +680,10 @@ void PresentationCommon::DestroyDeviceObjects() {
+ 
+ void PresentationCommon::DestroyPostShader() {
+ 	usePostShader_ = false;
++	previousIndex_ = 0;
++	previousVblank_ = -1;
++	postShaderOutput_ = nullptr;
++	previousUniforms_ = {};
+ 
+ 	DoReleaseVector(postShaderPipelines_);
+ 	DoReleaseVector(postShaderFramebuffers_);
+@@ -911,8 +923,18 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config,
+ 		}
+ 	}
+ 
+-	// Grab the previous framebuffer early so we can change previousIndex_ when we want.
+-	Draw::Framebuffer *previousFramebuffer = previousFramebuffers_.empty() ? nullptr : previousFramebuffers_[previousIndex_];
++	// Repainting a parked guest cannot consume another temporal input.
++	// Overwrite this VBlank's slot using the same predecessor, including
++	// after a load or an instruction step that changes the source image.
++	Draw::Framebuffer *previousFramebuffer = nullptr;
++	const int vblank = __DisplayGetNumVblanks();
++	int next = 0;
++	if (!previousFramebuffers_.empty()) {
++		const int count = (int)previousFramebuffers_.size();
++		const bool repaint = FramebufferSnapshot::Managed() && previousVblank_ == vblank;
++		next = repaint ? previousIndex_ : (previousIndex_ + 1) % count;
++		previousFramebuffer = previousFramebuffers_[(next + count - 1) % count];
++	}
+ 
+ 	const auto performShaderPass = [&](const ShaderInfo *shaderInfo, Draw::Framebuffer *postShaderFramebuffer, Draw::Pipeline *postShaderPipeline, int vertsOffset) {
+ 		if (postShaderOutput_) {
+@@ -930,7 +952,7 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config,
+ 		draw_->SetViewport(viewport);
+ 		draw_->SetScissorRect(0, 0, nextWidth, nextHeight);
+ 
+-		PostShaderUniforms uniforms;
++		PostShaderUniforms uniforms{};
+ 		CalculatePostShaderUniforms(lastWidth, lastHeight, nextWidth, nextHeight, shaderInfo, &uniforms);
+ 
+ 		draw_->BindPipeline(postShaderPipeline);
+@@ -974,9 +996,8 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config,
+ 			if (!isFinalAtOutputResolution && i == postShaderFramebuffers_.size() - 1 && !previousFramebuffers_.empty()) {
+ 				// This is the last pass and we're going direct to the backbuffer after this.
+ 				// Redirect output to a separate framebuffer to keep the previous frame.
+-				previousIndex_++;
+-				if (previousIndex_ >= (int)previousFramebuffers_.size())
+-					previousIndex_ = 0;
++				previousIndex_ = next;
++				previousVblank_ = vblank;
+ 				postShaderFramebuffer = previousFramebuffers_[previousIndex_];
+ 			}
+ 
+@@ -1003,9 +1024,8 @@ void PresentationCommon::RunPostshaderPasses(const DisplayLayoutConfig &config,
+ 		const ShaderInfo *shaderInfo = &postShaderInfo_.back();
+ 
+ 		// Pick the next to render to.
+-		previousIndex_++;
+-		if (previousIndex_ >= (int)previousFramebuffers_.size())
+-			previousIndex_ = 0;
++		previousIndex_ = next;
++		previousVblank_ = vblank;
+ 		Draw::Framebuffer *postShaderFramebuffer = previousFramebuffers_[previousIndex_];
+ 
+ 		draw_->BindFramebufferAsRenderTarget(postShaderFramebuffer, {Draw::RPAction::CLEAR, Draw::RPAction::DONT_CARE, Draw::RPAction::DONT_CARE}, "InterFrameBlit");
+@@ -1232,7 +1252,7 @@ void PresentationCommon::CopyToOutput(const DisplayLayoutConfig &config) {
+ 	}
+ 	BindSource(1, false);
+ 
+-	PostShaderUniforms uniforms;
++	PostShaderUniforms uniforms{};
+ 	if (isFinalAtOutputResolution && previousFramebuffers_.empty()) {
+ 		CalculatePostShaderUniforms(lastWidth, lastHeight, (int)rc_.w, (int)rc_.h, &postShaderInfo_.back(), &uniforms);
+ 		draw_->UpdateDynamicUniformBuffer(&uniforms, sizeof(uniforms));
+diff --git a/GPU/Common/PresentationCommon.h b/GPU/Common/PresentationCommon.h
+index 489817570c82c7a53c5f0cdd28b911b6d157eb87..52f623cd878280a5ab073691e32111e221a61657 100644
+--- a/GPU/Common/PresentationCommon.h
++++ b/GPU/Common/PresentationCommon.h
+@@ -105,6 +105,7 @@ enum class OutputFlags {
+ ENUM_CLASS_BITOPS(OutputFlags);
+ 
+ class PresentationCommon {
++	friend class FramebufferSnapshot;
+ public:
+ 	PresentationCommon(const PresentationCommon &) = delete;
+ 	PresentationCommon &operator=(const PresentationCommon &) = delete;
+@@ -236,6 +237,7 @@ protected:
+ 	ShaderInfo *stereoShaderInfo_ = nullptr;
+ 
+ 	int previousIndex_ = 0;
++	int previousVblank_ = -1;
+ 	PostShaderUniforms previousUniforms_{};
+ 
+ 	Draw::Texture *srcTexture_ = nullptr;
+@@ -265,6 +267,6 @@ protected:
+ 
+ 	// Carry over info between RunPostShaderPasses and CopyToOutput.
+ 	Draw::Framebuffer *postShaderOutput_ = nullptr;
+-	FRect rc_;
++	FRect rc_{};
+ 	OutputFlags outputFlags_ = OutputFlags::DEFAULT;
+ };
+diff --git a/GPU/GPUCommonHW.cpp b/GPU/GPUCommonHW.cpp
+index f1eb36b66cd1c6cbedfa2dbc6394a31efd92fa1b..f663ce2dd43742b4e140a8d55c8fc29e3729037a 100644
+--- a/GPU/GPUCommonHW.cpp
++++ b/GPU/GPUCommonHW.cpp
+@@ -14,6 +14,7 @@
+ #include "GPU/Common/DrawEngineCommon.h"
+ #include "GPU/Common/TextureCacheCommon.h"
+ #include "GPU/Common/FramebufferManagerCommon.h"
++#include "GPU/Common/FramebufferSnapshot.h"
+ 
+ struct CommonCommandTableEntry {
+ 	uint8_t cmd;
+@@ -537,7 +538,8 @@ void GPUCommonHW::DoState(PointerWrap &p) {
+ 		textureCache_->RecheckAllAfterLoad();
+ 
+ 		gstate_c.Dirty(DIRTY_TEXTURE_IMAGE);
+-		framebufferManager_->DestroyAllFBOs();
++		if (!FramebufferSnapshot::Applying(framebufferManager_))
++			framebufferManager_->DestroyAllFBOs();
+ 	}
+ }
+ 

@@ -1,5 +1,5 @@
 # Build the pinned PPSSPP Headless adapter with Visual Studio 2022 and CMake.
-param([ValidateRange(1, 64)][int]$Jobs = 2)
+param([ValidateRange(1, 64)][int]$Jobs = 2, [switch]$PrintPatchset)
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $work = if ($env:EMUCAP_PPSSPP_WORK) { $env:EMUCAP_PPSSPP_WORK } else { Join-Path $here "work" }
@@ -35,6 +35,32 @@ function Test-GitCommit([string]$Repository, [string]$Commit) {
   return ($null -ne $exitCode -and $exitCode -eq 0)
 }
 
+$lock = @{}
+Get-Content -LiteralPath (Join-Path $here "upstream.lock") | ForEach-Object {
+  if ($_ -match '^([^=]+)=(.*)$') { $lock[$matches[1]] = $matches[2] }
+}
+foreach ($key in @("PPSSPP_REPO", "PPSSPP_COMMIT", "PPSSPP_PATCHSET_SHA256")) {
+  if (-not $lock[$key]) { throw "upstream.lock is missing $key" }
+}
+[string[]]$patches = @(Get-ChildItem -LiteralPath (Join-Path $here "patches") -Filter "*.patch" -File |
+  ForEach-Object { $_.FullName })
+[Array]::Sort($patches, [StringComparer]::Ordinal)
+if ($patches.Count -eq 0 -or (Split-Path -Leaf $patches[0]) -cne "0000-baseline.patch" -or
+    (Get-Item -LiteralPath $patches[0]).Length -eq 0) {
+  throw "missing PPSSPP baseline patch"
+}
+$stream = [IO.MemoryStream]::new()
+$sha = [Security.Cryptography.SHA256]::Create()
+try {
+  foreach ($patch in $patches) {
+    $bytes = [IO.File]::ReadAllBytes($patch)
+    $stream.Write($bytes, 0, $bytes.Length)
+  }
+  $digest = [BitConverter]::ToString($sha.ComputeHash($stream.ToArray())).Replace('-', '').ToLowerInvariant()
+} finally { $stream.Dispose(); $sha.Dispose() }
+if ($PrintPatchset) { Write-Output $digest; exit 0 }
+if ($digest -ne $lock.PPSSPP_PATCHSET_SHA256) { throw "PPSSPP patch stack differs from upstream.lock" }
+
 New-Item -ItemType Directory -Force -Path $work | Out-Null
 $workItem = Get-Item -Force -LiteralPath $work
 if (($workItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
@@ -55,25 +81,6 @@ $held = $false
 try {
   try { $held = $mutex.WaitOne() } catch [Threading.AbandonedMutexException] { $held = $true }
   New-Item -ItemType File -Force -Path $marker | Out-Null
-  $lock = @{}
-  Get-Content -LiteralPath (Join-Path $here "upstream.lock") | ForEach-Object {
-    if ($_ -match '^([^=]+)=(.*)$') { $lock[$matches[1]] = $matches[2] }
-  }
-  foreach ($key in @("PPSSPP_REPO", "PPSSPP_COMMIT", "PPSSPP_PATCHSET_SHA256")) {
-    if (-not $lock[$key]) { throw "upstream.lock is missing $key" }
-  }
-  $patches = @(Get-ChildItem -LiteralPath (Join-Path $here "patches") -Filter "*.patch" | Sort-Object Name)
-  $stream = [IO.MemoryStream]::new()
-  $sha = [Security.Cryptography.SHA256]::Create()
-  try {
-    foreach ($patch in $patches) {
-      $bytes = [IO.File]::ReadAllBytes($patch.FullName)
-      $stream.Write($bytes, 0, $bytes.Length)
-    }
-    $digest = [BitConverter]::ToString($sha.ComputeHash($stream.ToArray())).Replace('-', '').ToLowerInvariant()
-  } finally { $stream.Dispose(); $sha.Dispose() }
-  if ($digest -ne $lock.PPSSPP_PATCHSET_SHA256) { throw "PPSSPP patch stack differs from upstream.lock" }
-
   $src = Join-Path $work "ppsspp"
   if ((Test-Path -LiteralPath $src) -and
       ((Get-Item -Force -LiteralPath $src).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
@@ -90,15 +97,12 @@ try {
   if (-not (Test-GitCommit $src $lock.PPSSPP_COMMIT)) {
     Invoke-Checked git @("-C", $src, "fetch", "--depth", "1", "--update-shallow", "origin", $lock.PPSSPP_COMMIT)
   }
-  if (Test-Path -LiteralPath (Join-Path $src ".git/index")) {
-    Invoke-Checked git @("-C", $src, "checkout", "--", ".")
-    Invoke-Checked git @("-C", $src, "clean", "-fdq", "--", "Core", "headless")
-  }
-  Invoke-Checked git @("-C", $src, "checkout", "--detach", $lock.PPSSPP_COMMIT)
+  Invoke-Checked git @("-C", $src, "checkout", "--detach", "--force", $lock.PPSSPP_COMMIT)
+  Invoke-Checked git @("-C", $src, "clean", "-fq", "--", "Core/Debugger/WebSocket/SaveStateSubscriber.cpp",
+    "Core/Debugger/WebSocket/SaveStateSubscriber.h", "Core/EmucapPacing.h", "Core/MIPS/EmucapDispatch.h")
   Invoke-Checked git @("-C", $src, "submodule", "update", "--init", "--recursive", "--depth", "1", "--jobs", "$Jobs")
   foreach ($patch in $patches) {
-    Invoke-Checked git @("-C", $src, "apply", "--check", $patch.FullName)
-    Invoke-Checked git @("-C", $src, "apply", $patch.FullName)
+    Invoke-Checked git @("-C", $src, "apply", "--index", $patch)
   }
 
   $cmake = Get-Command cmake -ErrorAction SilentlyContinue
@@ -115,18 +119,20 @@ try {
   # Bind upstream's CPU selection to the x64 target selected above, including bundled FFmpeg.
   # Recompute cached CPU options left by an earlier host-derived configure.
   Invoke-Checked $cmake @("-S", $src, "-B", $build, "-G", "Visual Studio 17 2022", "-A", "x64", "-DFORCED_CPU=x86_64", "-U", "X86", "-U", "X86_64", "-DHEADLESS=ON")
-  Invoke-Checked $cmake @("--build", $build, "--config", "Release", "--target", "PPSSPPHeadless", "--parallel", "$Jobs")
+  # Keep the compiler's __FILE__ strings relative to this checkout.
+  $previousCl = $env:CL
+  try {
+    $env:CL = ($previousCl + ' /FC /d1trimfile:"' + $src + '"').Trim()
+    Invoke-Checked $cmake @("--build", $build, "--config", "Release", "--target", "PPSSPPHeadless", "--parallel", "$Jobs")
+  } finally {
+    $env:CL = $previousCl
+  }
   $binDir = Join-Path $build "Release"
   $binary = Join-Path $binDir "PPSSPPHeadless.exe"
   if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw "PPSSPPHeadless.exe was not produced" }
   Copy-Item -LiteralPath (Join-Path $build "assets") -Destination $binDir -Recurse -Force
-  $metadata = [ordered]@{
-    upstream = $lock.PPSSPP_REPO
-    commit = $lock.PPSSPP_COMMIT
-    patchset_sha256 = $digest
-    binary_sha256 = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash.ToLowerInvariant()
-  } | ConvertTo-Json
-  [IO.File]::WriteAllText((Join-Path $binDir "emucap-ppsspp-build.json"), "$metadata`n", [Text.UTF8Encoding]::new($false))
+  Invoke-Checked $cmake @("-DBINARY=$binary", "-DUPSTREAM=$($lock.PPSSPP_REPO)",
+    "-DCOMMIT=$($lock.PPSSPP_COMMIT)", "-DPATCHSET=$digest", "-P", (Join-Path $here "build-identity.cmake"))
   Write-Output "[build] completed: $binary"
 } finally {
   if ($held) { $mutex.ReleaseMutex() }

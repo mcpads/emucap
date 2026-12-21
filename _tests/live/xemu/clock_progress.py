@@ -6,7 +6,6 @@ Ordinal reference: https://github.com/XboxDev/xbedump/blob/master/xboxkrnl.h
 Ratios are diagnostics, not a claim that every timer interrupt must be delivered.
 """
 import argparse
-import hashlib
 import subprocess
 import json
 import os
@@ -18,6 +17,7 @@ import time
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / '_tests/live'))
 from observation_speed import Witness, free_port, warmup
+from xemu_producer import identify
 
 
 def main():
@@ -36,16 +36,12 @@ def main():
     args = parser.parse_args()
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
+    revision, binaries = identify(ROOT, out)
+    (out / "producer.json").write_text(json.dumps({
+        "revision": revision, "binaries": binaries}, indent=2))
     w = Witness(out, dict(os.environ, EMUCAP_REPO_ROOT=str(ROOT),
                          EMUCAP_XEMU_QUALIFICATION_SHIFT=str(args.clock_shift),
                          EMUCAP_PORT=str(free_port()), EMUCAP_EMU_HOME=str(out / 'home')))
-    binaries = {}
-    for name in ("emucap", "emucap-mcp", "emucap-broker", "emucap-xemu-bridge"):
-        with (ROOT / "target/release" / name).open("rb") as stream:
-            binaries[name] = hashlib.file_digest(stream, "sha256").hexdigest()
-    (out / "producer.json").write_text(json.dumps({
-        "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
-        "binaries": binaries}, indent=2))
     launch = None
     try:
         w.process.initialize()

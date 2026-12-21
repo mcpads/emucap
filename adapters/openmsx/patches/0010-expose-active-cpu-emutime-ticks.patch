@@ -1,0 +1,30 @@
+diff --git a/src/cpu/MSXCPU.cc b/src/cpu/MSXCPU.cc
+index 226564adab6cf8bdbcad5268586248ef4e74843e..db10cd5042e206c0d5fdca371140ea1a06504b03 100644
+--- a/src/cpu/MSXCPU.cc
++++ b/src/cpu/MSXCPU.cc
+@@ -20,6 +20,7 @@
+ #include <algorithm>
+ #include <cassert>
+ #include <memory>
++#include <string>
+ 
+ namespace openmsx {
+ 
+@@ -375,10 +376,15 @@ MSXCPU::TimeInfoTopic::TimeInfoTopic(InfoCommand& machineInfoCommand)
+ }
+ 
+ void MSXCPU::TimeInfoTopic::execute(
+-	std::span<const TclObject> /*tokens*/, TclObject& result) const
++	std::span<const TclObject> tokens, TclObject& result) const
+ {
+ 	const auto& cpu = OUTER(MSXCPU, timeInfo);
+-	result = cpu.getCurrentTime().toDouble();
++	if (tokens.size() == 3 && tokens[2].getString() == "emucap_ticks") {
++		// Use decimal text to preserve every bit of the unsigned native time.
++		result = std::to_string(cpu.getCurrentTime().toUint64());
++	} else {
++		result = cpu.getCurrentTime().toDouble();
++	}
+ }
+ 
+ std::string MSXCPU::TimeInfoTopic::help(std::span<const TclObject> /*tokens*/) const

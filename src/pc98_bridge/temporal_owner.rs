@@ -167,6 +167,7 @@ impl<G: GdbTransport> Bridge<G> {
             ));
         }
         self.frozen = halt == "frozen";
+        self.initialize_recording()?;
         self.owned_control = true;
         Ok(())
     }
@@ -248,6 +249,14 @@ impl<G: GdbTransport> Bridge<G> {
 }
 
 impl<G: GdbTransport + Send> crate::live::reconnect::owned::OwnedHandler for Bridge<G> {
+    fn recording_progress(&mut self) -> Option<crate::live::reconnect::owned::RecordingProgress> {
+        self.recording.as_ref()?;
+        *self
+            .recording_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        Some(self.recording_progress.clone())
+    }
     fn active_parent_key(&self) -> Option<OperationKey> {
         self.producer_ownership
             .as_ref()

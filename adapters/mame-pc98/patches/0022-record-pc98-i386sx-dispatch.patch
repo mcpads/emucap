@@ -1,0 +1,792 @@
+diff --git a/src/devices/cpu/i386/i386.cpp b/src/devices/cpu/i386/i386.cpp
+index 20b50c8..0c7ae21 100644
+--- a/src/devices/cpu/i386/i386.cpp
++++ b/src/devices/cpu/i386/i386.cpp
+@@ -349,6 +349,7 @@ uint8_t i386_device::FETCH()
+ 		PF_THROW(error);
+ 
+ 	value = mem_pr8(address & m_a20_mask);
++		if (m_emucap_observe) m_emucap_trace.fetch(m_eip, value, 1);
+ #ifdef DEBUG_MISSING_OPCODE
+ 	m_opcode_bytes[m_opcode_bytes_length] = value;
+ 	m_opcode_bytes_length = (m_opcode_bytes_length + 1) & 15;
+@@ -371,6 +372,7 @@ uint16_t i386_device::FETCH16()
+ 			PF_THROW(error);
+ 		address &= m_a20_mask;
+ 		value = mem_pr16(address);
++		if (m_emucap_observe) m_emucap_trace.fetch(m_eip, value, 2);
+ 		m_eip += 2;
+ 		m_pc += 2;
+ 	}
+@@ -393,6 +395,7 @@ uint32_t i386_device::FETCH32()
+ 
+ 		address &= m_a20_mask;
+ 		value = mem_pr32(address);
++		if (m_emucap_observe) m_emucap_trace.fetch(m_eip, value, 4);
+ 		m_eip += 4;
+ 		m_pc += 4;
+ 	}
+@@ -2067,8 +2070,41 @@ void i386_device::i386_common_init()
+ 	m_notifier = m_program->add_change_notifier([this] (read_or_write mode) { dri_changed(); });
+ }
+ 
++void i386_device::emucap_trace_epoch()
++{
++	m_emucap_trace.abandon();
++	m_emucap_trace.new_epoch();
++}
++
++void i386_device::emucap_begin_decode()
++{
++	m_emucap_trace.begin(m_eip);
++	if (!m_emucap_trace.collecting()) return;
++	auto &f = m_emucap_trace.fields;
++	m_emucap_trace.tick = total_cycles();
++	f[0] = m_eip; f[1] = m_pc; f[2] = get_flags();
++	f[3] = m_cr[0]; f[4] = m_cr[2]; f[5] = m_cr[3]; f[6] = m_cr[4];
++	for (unsigned i = 0; i < 8; ++i) f[7+i] = m_reg.d[i];
++	const unsigned segments[] = {CS,SS,DS,ES,FS,GS};
++	for (unsigned i=0; i<6; ++i) {
++		f[15+i] = m_sreg[segments[i]].selector; f[21+i] = m_sreg[segments[i]].base;
++	}
++	f[27] = f[28] = m_sreg[CS].d ? 32 : 16; f[31] = m_CPL;
++}
++
++void i386_device::emucap_finish_decode(unsigned outcome, unsigned vector)
++{
++	m_emucap_trace.finish(m_operand_size ? 32 : 16, m_address_size ? 32 : 16, outcome, vector);
++}
++
+ void i386_device::device_start()
+ {
++	m_emucap_observe = type() == I386SX && std::string_view(tag()) == ":maincpu" &&
++		std::string_view(machine().system().name) == "pc9801rs";
++	if (m_emucap_observe) {
++		m_emucap_trace.bind(this);
++		machine().save().register_postload(save_prepost_delegate(FUNC(i386_device::emucap_trace_epoch), this));
++	}
+ 	i386_common_init();
+ 
+ 	build_opcode_table(OP_I386);
+@@ -2514,6 +2550,7 @@ void i386_device::zero_state()
+ 
+ void i386_device::device_reset()
+ {
++	if (m_emucap_observe) emucap_trace_epoch();
+ 	zero_state();
+ 
+ 	m_sreg[CS].selector = 0xf000;
+@@ -2873,7 +2910,9 @@ void i386_device::execute_run()
+ #endif
+ 		try
+ 		{
++			if (m_emucap_observe) emucap_begin_decode();
+ 			i386_decode_opcode();
++			if (m_emucap_observe) emucap_finish_decode();
+ 			if(m_TF && old_tf)
+ 			{
+ 				m_prev_eip = m_eip;
+@@ -2886,6 +2925,7 @@ void i386_device::execute_run()
+ 		}
+ 		catch(uint64_t e)
+ 		{
++			if (m_emucap_observe) emucap_finish_decode(2, uint32_t(e));
+ 			m_ext = 1;
+ 			i386_trap_with_error(e&0xffffffff,0,0,e>>32);
+ 		}
+diff --git a/src/devices/cpu/i386/i386.h b/src/devices/cpu/i386/i386.h
+index c925c2f..fc01642 100644
+--- a/src/devices/cpu/i386/i386.h
++++ b/src/devices/cpu/i386/i386.h
+@@ -19,6 +19,8 @@
+ 
+ #define X86_NUM_CPUS        4
+ 
++#include "emucap_i386_trace.h"
++
+ class i386_device : public cpu_device, public device_vtlb_interface, public i386_disassembler::config
+ {
+ public:
+@@ -38,6 +40,12 @@ public:
+ protected:
+ 	i386_device(const machine_config &mconfig, device_type type, const char *tag, device_t *owner, uint32_t clock, int program_data_width, int program_addr_width, int io_data_width);
+ 
++	emucap_i386_trace m_emucap_trace;
++	bool m_emucap_observe = false;
++	void emucap_begin_decode();
++	void emucap_finish_decode(unsigned outcome = 0, unsigned vector = UINT32_MAX);
++	void emucap_trace_epoch();
++
+ 	// device-level overrides
+ 	virtual void device_start() override ATTR_COLD;
+ 	virtual void device_reset() override ATTR_COLD;
+diff --git a/src/devices/cpu/i386/i386ops.hxx b/src/devices/cpu/i386/i386ops.hxx
+index c853e70..d616b40 100644
+--- a/src/devices/cpu/i386/i386ops.hxx
++++ b/src/devices/cpu/i386/i386ops.hxx
+@@ -1098,6 +1098,7 @@ void i386_device::i386_outsd()             // Opcode 0x6f
+ 
+ void i386_device::i386_repeat(int invert_flag)
+ {
++	if (m_emucap_observe && m_emucap_trace.collecting()) m_emucap_trace.fields[32] = invert_flag ? 0xf2 : 0xf3;
+ 	uint32_t repeated_eip = m_eip;
+ 	uint32_t repeated_pc = m_pc;
+ 	uint8_t opcode; // = FETCH();
+@@ -1278,6 +1279,7 @@ void i386_device::i386_repeat(int invert_flag)
+ 			count = --REG32(ECX);
+ 		else
+ 			count = --REG16(CX);
++		if (m_emucap_observe && m_emucap_trace.collecting()) ++m_emucap_trace.fields[37];
+ 		if (count && (m_cycles <= 0))
+ 			goto outofcycles;
+ 	}
+@@ -1292,6 +1294,7 @@ outofcycles:
+ 		return;
+ 	m_eip = m_prev_eip;
+ 	CHANGE_PC(m_eip);
++	if (m_emucap_observe && m_emucap_trace.collecting()) m_emucap_trace.fields[35] = 1;
+ 	CYCLES_NUM(-cycle_base);
+ }
+ 
+diff --git a/src/devices/cpu/i386/i386segs.hxx b/src/devices/cpu/i386/i386segs.hxx
+index e2445d5..ae0d2ba 100644
+--- a/src/devices/cpu/i386/i386segs.hxx
++++ b/src/devices/cpu/i386/i386segs.hxx
+@@ -374,6 +374,7 @@ void i386_device::i386_sreg_load(uint16_t selector, uint8_t reg, bool *fault)
+ 
+ void i386_device::i386_trap(int irq, int irq_gate)
+ {
++	if (m_emucap_observe) emucap_finish_decode(2, unsigned(irq));
+ 	/*  I386 Interrupts/Traps/Faults:
+ 	 *
+ 	 *  0x00    Divide by zero
+diff --git a/src/devices/imagedev/floppy.cpp b/src/devices/imagedev/floppy.cpp
+index 03721e7..0d4288f 100644
+--- a/src/devices/imagedev/floppy.cpp
++++ b/src/devices/imagedev/floppy.cpp
+@@ -7,6 +7,7 @@
+ *********************************************************************/
+ 
+ #include "emu.h"
++#include "emucap_media_generation.h"
+ #include "floppy.h"
+ 
+ #include "formats/d88_dsk.h"
+@@ -310,6 +311,7 @@ floppy_image_device::floppy_image_device(const machine_config &mconfig, device_t
+ 
+ floppy_image_device::~floppy_image_device()
+ {
++	emucap_media_generation::registry().erase(static_cast<device_t *>(this));
+ }
+ 
+ void floppy_image_device::setup_load_cb(load_cb cb)
+@@ -542,6 +544,7 @@ const software_list_loader &floppy_image_device::get_software_list_loader() cons
+ 
+ void floppy_image_device::device_start()
+ {
++	emucap_media_generation::registry()[static_cast<device_t *>(this)] = {};
+ 	// better would be an extra parameter in the MCFG macro
+ 	m_drive_index = atoi(owner()->basetag());
+ 
+@@ -709,6 +712,7 @@ std::pair<std::error_condition, std::string> floppy_image_device::call_load()
+ 
+ 	m_image_dirty = false;
+ 
++	emucap_media_generation::increment(emucap_media_generation::registry()[static_cast<device_t *>(this)].mount);
+ 	init_floppy_load(m_output_format != nullptr);
+ 
+ 	if (!m_cur_load_cb.isnull())
+@@ -719,6 +723,7 @@ std::pair<std::error_condition, std::string> floppy_image_device::call_load()
+ 
+ void floppy_image_device::call_unload()
+ {
++	emucap_media_generation::increment(emucap_media_generation::registry()[static_cast<device_t *>(this)].mount);
+ 	cache_clear();
+ 	m_dskchg = 0;
+ 
+@@ -793,6 +798,7 @@ void floppy_image_device::init_fs(const fs_info *fs, const fs::meta_data &meta)
+ 	}
+ 
+ 	// intializing a file system makes the floppy dirty
++	emucap_media_generation::increment(emucap_media_generation::registry()[static_cast<device_t *>(this)].mutation);
+ 	m_image_dirty = true;
+ }
+ 
+@@ -1214,6 +1220,7 @@ void floppy_image_device::write_flux(const attotime &start, const attotime &end,
+ 	if(writing_disabled())
+ 		return;
+ 
++	emucap_media_generation::increment(emucap_media_generation::registry()[static_cast<device_t *>(this)].mutation);
+ 	m_image_dirty = true;
+ 	m_track_dirty = true;
+ 	cache_clear();
+@@ -1365,7 +1372,8 @@ void floppy_image_device::wspan_write(const std::vector<wspan> &wspans, std::vec
+ void floppy_image_device::set_write_splice(const attotime &when)
+ {
+ 	if(m_image && !m_mon) {
+-		m_image_dirty = true;
++		emucap_media_generation::increment(emucap_media_generation::registry()[static_cast<device_t *>(this)].mutation);
++	m_image_dirty = true;
+ 		attotime base;
+ 		int splice_pos = find_position(base, when);
+ 		m_image->set_write_splice_position(m_cyl, m_ss, splice_pos, m_subcyl);
+diff --git a/src/devices/imagedev/harddriv.cpp b/src/devices/imagedev/harddriv.cpp
+index 078131f..e72a67a 100644
+--- a/src/devices/imagedev/harddriv.cpp
++++ b/src/devices/imagedev/harddriv.cpp
+@@ -14,6 +14,7 @@
+ *********************************************************************/
+ 
+ #include "emu.h"
++#include "emucap_media_generation.h"
+ #include "harddriv.h"
+ 
+ #include "emuopts.h"
+@@ -79,6 +80,7 @@ harddisk_image_device::harddisk_image_device(const machine_config &mconfig, devi
+ 
+ harddisk_image_device::~harddisk_image_device()
+ {
++	emucap_media_generation::registry().erase(static_cast<device_t *>(this));
+ }
+ 
+ //-------------------------------------------------
+@@ -103,6 +105,7 @@ const util::option_guide &harddisk_image_device::create_option_guide() const
+ 
+ void harddisk_image_device::device_start()
+ {
++	emucap_media_generation::registry()[static_cast<device_t *>(this)].hard_disk = true;
+ 	m_device_image_load.resolve();
+ 	m_device_image_unload.resolve();
+ 
+@@ -121,6 +124,8 @@ void harddisk_image_device::device_stop()
+ 
+ std::pair<std::error_condition, std::string> harddisk_image_device::call_load()
+ {
++	emucap_media_generation::increment(emucap_media_generation::registry()[static_cast<device_t *>(this)].mount);
++	emucap_media_generation::registry()[static_cast<device_t *>(this)].raw = false;
+ 	std::error_condition our_result = internal_load_hd();
+ 
+ 	// Check if there is an image_load callback defined
+@@ -135,6 +140,8 @@ std::pair<std::error_condition, std::string> harddisk_image_device::call_load()
+ 
+ std::pair<std::error_condition, std::string> harddisk_image_device::call_create(int create_format, util::option_resolution *create_args)
+ {
++	emucap_media_generation::increment(emucap_media_generation::registry()[static_cast<device_t *>(this)].mount);
++	emucap_media_generation::registry()[static_cast<device_t *>(this)].raw = false;
+ 	if (!create_args)
+ 		throw emu_fatalerror("harddisk_image_device::call_create: Expected create_args to not be nullptr");
+ 
+@@ -167,12 +174,16 @@ std::pair<std::error_condition, std::string> harddisk_image_device::call_create(
+ 
+ void harddisk_image_device::setup_current_preset_image()
+ {
++	emucap_media_generation::increment(emucap_media_generation::registry()[static_cast<device_t *>(this)].mount);
++	emucap_media_generation::registry()[static_cast<device_t *>(this)].raw = false;
+ 	chd_file *chd = current_preset_image_chd();
+ 	m_hard_disk_handle.reset(new hard_disk_file(chd));
+ }
+ 
+ void harddisk_image_device::call_unload()
+ {
++	emucap_media_generation::increment(emucap_media_generation::registry()[static_cast<device_t *>(this)].mount);
++	emucap_media_generation::registry()[static_cast<device_t *>(this)].raw = false;
+ 	// Check if there is an image_unload callback defined
+ 	if (!m_device_image_unload.isnull())
+ 		m_device_image_unload(*this);
+@@ -328,6 +339,7 @@ std::error_condition harddisk_image_device::internal_load_hd()
+ 		try
+ 		{
+ 			m_hard_disk_handle.reset(new hard_disk_file(image_core_file(), skip));
++			emucap_media_generation::registry()[static_cast<device_t *>(this)].raw = true;
+ 			if (m_hard_disk_handle)
+ 				return std::error_condition();
+ 		}
+@@ -360,6 +372,7 @@ bool harddisk_image_device::read(uint32_t lbasector, void *buffer)
+ 
+ bool harddisk_image_device::write(uint32_t lbasector, const void *buffer)
+ {
++	emucap_media_generation::increment(emucap_media_generation::registry()[static_cast<device_t *>(this)].mutation);
+ 	return m_hard_disk_handle->write(lbasector, buffer);
+ }
+ 
+diff --git a/src/emu/emucap_cpu_trace.h b/src/emu/emucap_cpu_trace.h
+new file mode 100644
+index 0000000..54d5ff3
+--- /dev/null
++++ b/src/emu/emucap_cpu_trace.h
+@@ -0,0 +1,132 @@
++// license:BSD-3-Clause
++#ifndef MAME_EMU_EMUCAP_CPU_TRACE_H
++#define MAME_EMU_EMUCAP_CPU_TRACE_H
++
++#include <array>
++#include <cstdint>
++#include <limits>
++#include <map>
++#include <string>
++#include <vector>
++
++template<unsigned RowBytes, unsigned MaxRows>
++class emucap_cpu_trace
++{
++public:
++	std::string rom_identity; // Bound once after all image devices finish loading.
++	static constexpr unsigned ROW_BYTES = RowBytes;
++	static constexpr unsigned MAX_ROWS = MaxRows;
++
++	void bind(const void *device)
++	{
++		m_device = device;
++		devices().emplace(device, this);
++	}
++	~emucap_cpu_trace()
++	{
++		if (m_device) devices().erase(m_device);
++	}
++	static emucap_cpu_trace *find(const void *device)
++	{
++		const auto it = devices().find(device);
++		return it == devices().end() ? nullptr : it->second;
++	}
++
++	bool collecting() const { return m_state == ARMED; }
++	void fail() { if (collecting()) m_state = FAILED; }
++	void allow_position(bool allowed) { m_position_allowed = allowed; }
++	void new_epoch()
++	{
++		clear();
++		allow_position(true);
++		m_last = {};
++		m_ordinal = 0;
++		if (m_epoch < max64()) ++m_epoch;
++	}
++
++	std::array<uint8_t, ROW_BYTES> *append(uint64_t &ordinal)
++	{
++		ordinal = m_ordinal;
++		if (m_ordinal < max64()) ++m_ordinal;
++		if (!collecting()) return nullptr;
++		if (ordinal == m_ordinal || m_rows.size() == m_bound) {
++			fail();
++			return nullptr;
++		}
++		return &m_rows.emplace_back();
++	}
++
++	std::string command(const std::string &cmd, uint64_t arg, uint64_t count, uint64_t tick)
++	{
++		if (cmd == "fence") {
++			if (m_last.valid && m_last.frame == arg && m_last.epoch == m_epoch)
++				return "OK"; // Paused video refreshes can notify for the same screen frame.
++			m_last = {arg, m_ordinal, tick, m_epoch, true};
++			if (m_state == ARMED) {
++				const bool valid = arg && m_start.frame == arg - 1 && m_start.epoch == m_epoch &&
++				                   tick >= m_start.tick && m_ordinal >= m_start.ordinal &&
++				                   m_ordinal - m_start.ordinal == m_rows.size();
++				m_state = valid ? SEALED : FAILED;
++				m_end = m_last;
++			}
++			return "OK";
++		}
++		if (cmd == "clear") { clear(); return "OK"; }
++		if (cmd == "position" || cmd == "start") {
++			if (!m_last.valid || m_epoch == max64() || m_ordinal == max64() ||
++			    m_ordinal != m_last.ordinal || tick != m_last.tick || !m_position_allowed)
++				return "OFF_FENCE";
++			if (cmd == "start") {
++				if (m_state != IDLE || !count || count > MAX_ROWS || arg != m_last.frame)
++					return "BAD_TRACE_REQUEST";
++				m_rows.reserve(size_t(count));
++				m_bound = unsigned(count);
++				m_start = m_last;
++				m_state = ARMED;
++			}
++			return m_last.text();
++		}
++		if (m_state != SEALED) return "TRACE_LOST";
++		if (cmd == "finish") return m_end.text() + " " + std::to_string(m_rows.size());
++		if (cmd == "part" && count && count <= 256 && arg <= m_rows.size() && count <= m_rows.size() - arg) {
++			constexpr char hex[] = "0123456789abcdef";
++			std::string result;
++			result.reserve(size_t(count) * ROW_BYTES * 2);
++			for (size_t i = size_t(arg); i < arg + count; ++i) {
++				for (auto b : m_rows[i]) {
++					result.push_back(hex[b >> 4]);
++					result.push_back(hex[b & 15]);
++				}
++			}
++			return result;
++		}
++		return "BAD_TRACE_REQUEST";
++	}
++
++private:
++	struct fence {
++		uint64_t frame = 0, ordinal = 0, tick = 0, epoch = 0;
++		bool valid = false;
++		std::string text() const
++		{
++			return std::to_string(frame) + " " + std::to_string(ordinal) + " " +
++			       std::to_string(tick) + " " + std::to_string(epoch);
++		}
++	};
++	static std::map<const void *, emucap_cpu_trace *> &devices()
++	{
++		static std::map<const void *, emucap_cpu_trace *> registry;
++		return registry;
++	}
++	static constexpr uint64_t max64() { return std::numeric_limits<uint64_t>::max(); }
++	void clear() { m_rows.clear(); m_state = IDLE; }
++	bool m_position_allowed = true;
++	const void *m_device = nullptr;
++	uint64_t m_ordinal = 0, m_epoch = 0;
++	fence m_last, m_start, m_end;
++	enum { IDLE, ARMED, SEALED, FAILED } m_state = IDLE;
++	unsigned m_bound = 0;
++	std::vector<std::array<uint8_t, ROW_BYTES>> m_rows;
++};
++
++#endif
+diff --git a/src/emu/emucap_i386_trace.h b/src/emu/emucap_i386_trace.h
+new file mode 100644
+index 0000000..ce7338c
+--- /dev/null
++++ b/src/emu/emucap_i386_trace.h
+@@ -0,0 +1,67 @@
++// license:BSD-3-Clause
++#pragma once
++#include "emucap_cpu_trace.h"
++#include <algorithm>
++
++class emucap_i386_trace : public emucap_cpu_trace<200,131072>
++{
++public:
++	std::array<uint32_t,40> fields{};
++	uint64_t tick = 0;
++
++	void begin(uint32_t eip)
++	{
++		m_active = true;
++		m_seen = false;
++		m_eip = eip;
++		if (collecting()) { fields = {}; m_bytes = {}; }
++	}
++	void abandon() { m_active = m_seen = false; }
++
++	void fetch(uint32_t eip, uint32_t value, unsigned width)
++	{
++		if (!m_active) return;
++		m_seen = true;
++		if (!collecting()) return;
++		const unsigned offset = eip-m_eip;
++		if (offset >= m_bytes.size() || width > m_bytes.size()-offset) { fail(); return; }
++		for (unsigned i = offset; i < offset+width; ++i, value >>= 8) {
++			const uint32_t bit = uint32_t(1) << i;
++			// REP re-enters its subdecoder. If SMC changed the bytes, one
++			// encoded instruction cannot describe this interval faithfully.
++			if ((fields[39] & bit) && m_bytes[i] != uint8_t(value)) { fail(); return; }
++			m_bytes[i] = uint8_t(value);
++			fields[39] |= bit;
++		}
++		fields[34] = std::max(fields[34],offset+width);
++	}
++	void finish(unsigned op_width, unsigned addr_width, unsigned outcome, unsigned vector)
++	{
++		if (!m_active) return;
++		m_active = false;
++		if (!m_seen) return; // The first decoder fetch did not deliver a byte.
++		uint64_t ordinal;
++		auto *row = append(ordinal);
++		if (!row) return;
++		fields[29] = op_width; fields[30] = addr_width;
++		if (outcome) fields[35] = outcome;
++		fields[36] = vector;
++		for (unsigned i = 0; i < fields[34] && (fields[39] & (uint32_t(1)<<i)); ++i) {
++			const auto b = m_bytes[i];
++			if (!(b==0x26 || b==0x2e || b==0x36 || b==0x3e || b==0x64 || b==0x65 ||
++			      b==0x66 || b==0x67 || b==0xf0 || b==0xf2 || b==0xf3)) break;
++			++fields[33];
++		}
++		unsigned at = 0;
++		auto put = [&](uint64_t v, unsigned n) {
++			while (n--) { (*row)[at++] = uint8_t(v); v >>= 8; }
++		};
++		put(ordinal,8); put(tick,8);
++		for (auto v : fields) put(v,4);
++		std::copy(m_bytes.begin(),m_bytes.end(),row->begin()+at);
++	}
++private:
++	uint32_t m_eip = 0;
++	bool m_active = false, m_seen = false;
++	std::array<uint8_t,24> m_bytes{};
++};
+diff --git a/src/emu/emucap_m68k_trace.h b/src/emu/emucap_m68k_trace.h
+index e9b62ae..9a8507e 100644
+--- a/src/emu/emucap_m68k_trace.h
++++ b/src/emu/emucap_m68k_trace.h
+@@ -1,42 +1,15 @@
+ // license:BSD-3-Clause
+-#ifndef MAME_EMU_EMUCAP_M68K_TRACE_H
+-#define MAME_EMU_EMUCAP_M68K_TRACE_H
+-
+-#include <array>
+-#include <cstdint>
+-#include <limits>
+-#include <map>
+-#include <string>
+-#include <vector>
+-
+-class emucap_m68k_trace
++#pragma once
++#include "emucap_cpu_trace.h"
++class emucap_m68k_trace : public emucap_cpu_trace<96,131072>
+ {
+ public:
+-	std::string rom_identity; // Bound once after all image devices finish loading.
+-	static constexpr unsigned ROW_BYTES = 96;
+-	static constexpr unsigned MAX_ROWS = 131072;
+-
+-	void bind(const void *device)
+-	{
+-		m_device = device;
+-		devices().emplace(device, this);
+-	}
+-	~emucap_m68k_trace()
+-	{
+-		if (m_device) devices().erase(m_device);
+-	}
+-	static emucap_m68k_trace *find(const void *device)
+-	{
+-		const auto it = devices().find(device);
+-		return it == devices().end() ? nullptr : it->second;
+-	}
+-
+-	void reset_stop_phase(bool ambiguous = false) { m_stop = ambiguous ? UNKNOWN : FRESH; }
++	void reset_stop_phase(bool ambiguous = false) { m_stop = ambiguous ? UNKNOWN : FRESH; allow_position(!ambiguous); }
+ 
+ 	bool guest_opcode(uint16_t opcode, bool supervisor)
+ 	{
+ 		if (opcode != 0x4e72 || !supervisor) {
+-			m_stop = FRESH;
++			reset_stop_phase();
+ 			return true;
+ 		}
+ 		// The STOP microprogram redispatches its retained word while polling interrupts.
+@@ -45,26 +18,15 @@ public:
+ 		return first;
+ 	}
+ 
+-	void new_epoch()
+-	{
+-		clear();
+-		reset_stop_phase();
+-		m_last = {};
+-		m_ordinal = 0;
+-		if (m_epoch < max64()) ++m_epoch;
+-	}
+-
++	void new_epoch() { emucap_cpu_trace::new_epoch(); reset_stop_phase(); }
+ 	void dispatch(uint64_t tick, uint32_t pc, uint16_t opcode, uint16_t sr,
+ 	              const uint32_t (&regs)[17], unsigned active_sp)
+ 	{
+-		const auto ordinal = m_ordinal;
+-		if (m_ordinal < max64()) ++m_ordinal;
+-		if (m_state != ARMED) return;
+-		if (ordinal == m_ordinal || m_rows.size() == m_bound || (active_sp != 15 && active_sp != 16)) {
+-			m_state = FAILED;
+-			return;
+-		}
+-		auto &row = m_rows.emplace_back();
++		uint64_t ordinal;
++		auto *storage = append(ordinal);
++		if (!storage) return;
++		if (active_sp != 15 && active_sp != 16) { fail(); return; }
++		auto &row = *storage;
+ 		unsigned cursor = 0;
+ 		auto put = [&](uint64_t value, unsigned bytes) {
+ 			for (unsigned i = 0; i < bytes; ++i) {
+@@ -77,77 +39,6 @@ public:
+ 		put(regs[active_sp], 4); put(regs[15], 4); put(regs[16], 4);
+ 	}
+ 
+-	std::string command(const std::string &cmd, uint64_t arg, uint64_t count, uint64_t tick)
+-	{
+-		if (cmd == "fence") {
+-			if (m_last.valid && m_last.frame == arg && m_last.epoch == m_epoch)
+-				return "OK"; // Paused video refreshes can notify for the same screen frame.
+-			m_last = {arg, m_ordinal, tick, m_epoch, true};
+-			if (m_state == ARMED) {
+-				const bool valid = arg && m_start.frame == arg - 1 && m_start.epoch == m_epoch &&
+-				                   tick >= m_start.tick && m_ordinal >= m_start.ordinal &&
+-				                   m_ordinal - m_start.ordinal == m_rows.size();
+-				m_state = valid ? SEALED : FAILED;
+-				m_end = m_last;
+-			}
+-			return "OK";
+-		}
+-		if (cmd == "clear") { clear(); return "OK"; }
+-		if (cmd == "position" || cmd == "start") {
+-			if (!m_last.valid || m_epoch == max64() || m_ordinal == max64() ||
+-			    m_ordinal != m_last.ordinal || tick != m_last.tick || m_stop == UNKNOWN)
+-				return "OFF_FENCE";
+-			if (cmd == "start") {
+-				if (m_state != IDLE || !count || count > MAX_ROWS || arg != m_last.frame)
+-					return "BAD_TRACE_REQUEST";
+-				m_rows.reserve(size_t(count));
+-				m_bound = unsigned(count);
+-				m_start = m_last;
+-				m_state = ARMED;
+-			}
+-			return m_last.text();
+-		}
+-		if (m_state != SEALED) return "TRACE_LOST";
+-		if (cmd == "finish") return m_end.text() + " " + std::to_string(m_rows.size());
+-		if (cmd == "part" && count && count <= 256 && arg <= m_rows.size() && count <= m_rows.size() - arg) {
+-			constexpr char hex[] = "0123456789abcdef";
+-			std::string result;
+-			result.reserve(size_t(count) * ROW_BYTES * 2);
+-			for (size_t i = size_t(arg); i < arg + count; ++i) {
+-				for (auto b : m_rows[i]) {
+-					result.push_back(hex[b >> 4]);
+-					result.push_back(hex[b & 15]);
+-				}
+-			}
+-			return result;
+-		}
+-		return "BAD_TRACE_REQUEST";
+-	}
+-
+ private:
+-	struct fence {
+-		uint64_t frame = 0, ordinal = 0, tick = 0, epoch = 0;
+-		bool valid = false;
+-		std::string text() const
+-		{
+-			return std::to_string(frame) + " " + std::to_string(ordinal) + " " +
+-			       std::to_string(tick) + " " + std::to_string(epoch);
+-		}
+-	};
+-	static std::map<const void *, emucap_m68k_trace *> &devices()
+-	{
+-		static std::map<const void *, emucap_m68k_trace *> registry;
+-		return registry;
+-	}
+-	static constexpr uint64_t max64() { return std::numeric_limits<uint64_t>::max(); }
+-	void clear() { m_rows.clear(); m_state = IDLE; }
+ 	enum { FRESH, WAITING, UNKNOWN } m_stop = FRESH;
+-	const void *m_device = nullptr;
+-	uint64_t m_ordinal = 0, m_epoch = 0;
+-	fence m_last, m_start, m_end;
+-	enum { IDLE, ARMED, SEALED, FAILED } m_state = IDLE;
+-	unsigned m_bound = 0;
+-	std::vector<std::array<uint8_t, ROW_BYTES>> m_rows;
+ };
+-
+-#endif
+diff --git a/src/emu/emucap_media_generation.h b/src/emu/emucap_media_generation.h
+new file mode 100644
+index 0000000..13e3f5f
+--- /dev/null
++++ b/src/emu/emucap_media_generation.h
+@@ -0,0 +1,20 @@
++// license:BSD-3-Clause
++#pragma once
++#include <cstdint>
++#include <limits>
++#include <map>
++
++struct emucap_media_generation
++{
++	uint64_t mount = 0, mutation = 0;
++	bool raw = false, hard_disk = false;
++	static auto &registry()
++	{
++		static std::map<const void *, emucap_media_generation> all;
++		return all;
++	}
++	static void increment(uint64_t &value)
++	{
++		if (value != std::numeric_limits<uint64_t>::max()) ++value;
++	}
++};
+diff --git a/src/emu/machine.cpp b/src/emu/machine.cpp
+index de6f86d..43a5e4d 100644
+--- a/src/emu/machine.cpp
++++ b/src/emu/machine.cpp
+@@ -18,6 +18,7 @@
+ #include "dirtc.h"
+ #include "emuopts.h"
+ #include "emucap_m68k_trace.h"
++#include "emucap_i386_trace.h"
+ #include "softlist.h"
+ #include "lzma/C/Sha256.h"
+ #include "fileio.h"
+@@ -287,9 +288,13 @@ void running_machine::start()
+ 	start_all_devices();
+ 	// All device ROM regions and software-list image regions now exist. No CPU has run yet.
+ 	const char *profile = std::getenv("EMUCAP_MAME_PROFILE");
+-	if (profile && (std::string_view(profile) == "neogeo_mvs" || std::string_view(profile) == "neogeo_aes" ||
+-	                std::string_view(profile) == "neogeo_cd")) {
+-		if (auto *trace = emucap_m68k_trace::find(root_device().subdevice(":maincpu"))) {
++	auto *maincpu = root_device().subdevice(":maincpu");
++	auto *m68k = emucap_m68k_trace::find(maincpu);
++	auto *i386 = emucap_i386_trace::find(maincpu);
++	const bool neo = profile && (std::string_view(profile) == "neogeo_mvs" ||
++		std::string_view(profile) == "neogeo_aes" || std::string_view(profile) == "neogeo_cd");
++	if ((neo && m68k) || ((!profile || std::string_view(profile) == "pc98") && i386)) {
++		{
+ 			rapidjson::StringBuffer buffer;
+ 			rapidjson::Writer<rapidjson::StringBuffer> out(buffer);
+ 			out.StartObject();
+@@ -330,7 +335,7 @@ void running_machine::start()
+ 				out.EndObject();
+ 			}
+ 			out.EndArray(); out.EndObject();
+-			trace->rom_identity = buffer.GetString();
++			(neo ? m68k->rom_identity : i386->rom_identity) = buffer.GetString();
+ 		}
+ 	}
+ 	m_sound->after_devices_init();
+diff --git a/src/frontend/mame/luaengine_debug.cpp b/src/frontend/mame/luaengine_debug.cpp
+index 30d565f..191c211 100644
+--- a/src/frontend/mame/luaengine_debug.cpp
++++ b/src/frontend/mame/luaengine_debug.cpp
+@@ -19,6 +19,9 @@
+ #include "debug/textbuf.h"
+ #include "debugger.h"
+ #include "emucap_m68k_trace.h"
++#include "emucap_i386_trace.h"
++#include "emucap_media_generation.h"
++#include "diimage.h"
+ 
+ #include <span>
+ 
+@@ -423,6 +426,28 @@ void lua_engine::initialize_debug(sol::table &emu)
+ 		if (cmd == "romidentity") return trace->rom_identity.empty() ? "UNAVAILABLE" : trace->rom_identity;
+ 		return trace->command(cmd, arg, count, debug.device().execute().total_cycles());
+ 	});
++	device_debug_type.set_function("emucap_i386_trace", [] (device_debug &debug, std::string cmd, u64 arg, u64 count) -> std::string {
++		auto *trace = emucap_i386_trace::find(&debug.device());
++		if (!trace) return "UNAVAILABLE";
++		if (cmd == "floppystatus" || cmd == "harddiskstatus") {
++			std::map<std::string, emucap_media_generation> generations;
++			for (auto &image : image_interface_enumerator(debug.device().machine().root_device())) {
++				const auto it = emucap_media_generation::registry().find(&image.device());
++				if (it != emucap_media_generation::registry().end() && it->second.hard_disk == (cmd == "harddiskstatus"))
++					generations.emplace(image.brief_instance_name(),it->second);
++			}
++			std::string result = cmd == "harddiskstatus" ? "HARDDISK:" : "FLOPPY:";
++			for (const auto &[name,generation] : generations) {
++				if (result.back() != ':') result += ';';
++				result += name + "," + std::to_string(generation.mount) + "," + std::to_string(generation.mutation);
++				if (generation.hard_disk) result += generation.raw ? ",raw" : ",other";
++			}
++			return result;
++		}
++		if (cmd == "available") return "OK";
++		if (cmd == "romidentity") return trace->rom_identity.empty() ? "UNAVAILABLE" : trace->rom_identity;
++		return trace->command(cmd, arg, count, debug.device().execute().total_cycles());
++	});
+ 	device_debug_type.set_function("emucap_clock_sample", &device_debug::emucap_clock_sample);
+ 	device_debug_type.set_function("emucap_invalidate_clock", &device_debug::emucap_invalidate_clock);
+ 	device_debug_type.set_function("go", &device_debug::go);

@@ -19,7 +19,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from observation_speed import ROOT, Witness, free_port, state_call, warmup  # noqa: E402
+from observation_speed import ROOT, Witness, free_port, state_call, state_error_code, warmup  # noqa: E402
 
 PREFERRED_BUTTONS = ('start', 'run', 'a', 'enter', 'return', 'space', 'button1', 'cross')
 PACES = [{'mode': 'limited', 'percent': 50}, {'mode': 'limited', 'percent': 400}, {'mode': 'unlimited'}]
@@ -102,6 +102,7 @@ class Session:
 
     def __init__(self, w, arguments):
         self.w, self.arguments, self.launch = w, arguments, None
+        self.origin_count = 0
 
     def start(self):
         self.launch = self.w.call('launch', self.arguments)
@@ -127,10 +128,15 @@ class Origin:
         self.w, self.status, self.warmup_frames, self.session = w, status, warmup_frames, session
         if w.call('status')['state'] != 'frozen':
             w.call('pause')
-        save = {'path': str(out / 'origin.state')}
+        session.origin_count += 1
+        save = {'path': str(out / f'origin-{session.origin_count}.state')}
         if 'instruction_snapshot_capture' in json.dumps(status):
-            save['snapshot_key'] = 'input-pacing-origin'
+            save['snapshot_key'] = f'input-pacing-origin-{session.origin_count}'
         saved, self.save_error = state_call(w, status, 'save_state', save)
+        if saved is None:
+            # Startup warmup cannot reproduce a later origin reached while seeking input.
+            assert session.origin_count == 1 and state_error_code(self.save_error) in (
+                'unsafe_halt', 'unsupported'), self.save_error
         self.path = save['path'] if saved is not None else None
 
     def kind(self):
@@ -190,7 +196,7 @@ def main():
     args = parser.parse_args()
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    profile = json.loads(args.profile.read_text())
+    profile = json.loads(args.profile.read_bytes())
     env = dict(os.environ, EMUCAP_REPO_ROOT=str(ROOT), EMUCAP_PORT=str(free_port()),
                EMUCAP_EMU_HOME=str(out / 'home'))
     env.update(profile.get('env', {}))

@@ -157,6 +157,66 @@ fn persists_only_valid_typed_transitions_and_monotonic_progress() {
 }
 
 #[test]
+fn restored_frame_and_recording_phase_commit_together_only_on_the_verified_basis() {
+    let _env = crate::test_env::lock_env();
+    let (_temp, store, port, launch_id, lease) = setup();
+    let output = tempfile::tempdir().unwrap();
+    let repository = CaptureCapsuleRepository::new(store.clone(), port, &launch_id);
+    let id = "capture-test";
+    repository
+        .create(preparation(output.path(), lease))
+        .unwrap();
+    let arming = repository
+        .transition(id, CaptureState::Prepared, CaptureState::Arming, None)
+        .unwrap();
+    let report = |sequence, frame| CaptureProgress {
+        sequence,
+        frame,
+        frames: Some(sequence),
+        events: sequence,
+        bytes: sequence * 20,
+        observed_at_unix_ms: 10 + sequence,
+    };
+    let armed = Some(CaptureState::Armed);
+    let recording = Some(CaptureState::Recording);
+    let update =
+        |message, base, phase| repository.update_progress_on_basis(id, message, base, phase);
+
+    assert!(repository.update_progress(id, report(0, 100)).is_err());
+    assert!(update(report(1, 100), None, recording).is_err());
+    assert_eq!(repository.read().unwrap(), Some(arming));
+    let before = update(report(0, 100), None, armed).unwrap();
+    assert_eq!(before.state, CaptureState::Armed);
+    assert!(update(report(1, 41), None, recording).is_err());
+    assert!(update(report(1, 41), Some(39), recording).is_err());
+    assert!(update(report(1, 41), Some(40), armed).is_err());
+    assert!(update(report(2, 102), None, recording).is_err());
+    assert_eq!(repository.read().unwrap(), Some(before));
+
+    let after = update(report(1, 41), Some(40), recording).unwrap();
+    assert_eq!(after.state, CaptureState::Recording);
+    assert_eq!(after.progress, Some(report(1, 41)));
+    assert!(update(report(2, 42), None, armed).is_err());
+    assert!(update(report(2, 30), Some(28), recording).is_err());
+    assert!(repository
+        .update_progress_on_basis("another", report(2, 42), None, recording)
+        .is_err());
+
+    store
+        .update_link_json(port, &launch_id, |record: Option<LinkRecord>| {
+            let mut record = record.unwrap();
+            record.lease = None;
+            Ok(record)
+        })
+        .unwrap();
+    assert!(matches!(
+        update(report(2, 42), None, recording),
+        Err(CaptureCapsuleError::LeaseMismatch)
+    ));
+    assert_eq!(repository.read().unwrap(), Some(after));
+}
+
+#[test]
 fn rejects_a_second_capture_until_the_exact_first_capsule_is_terminal() {
     let (_temp, store, port, launch_id, lease) = setup();
     let output = tempfile::tempdir().unwrap();

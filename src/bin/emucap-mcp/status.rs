@@ -66,6 +66,30 @@ pub(crate) fn enrich_status_value(
     if !connected {
         return;
     }
+    obj.remove("marked_external_save");
+    if methods.iter().any(|m| m == "save_state_marked") {
+        let mut marker = serde_json::json!({
+            "tool":"save_state", "argument":"mark_external_origin",
+            "boundary":"settled_screen_fence"
+        });
+        if methods.iter().any(|m| m == "calibrate_saved_dispatch") {
+            marker["calibration"] = serde_json::json!({
+                "tool":"debug", "operation":"calibrate_saved_dispatch", "requires_separate_launch":true
+            });
+        } else {
+            marker["restores_after_preview"] = true.into();
+        }
+        obj.insert("marked_external_save".into(), marker);
+    }
+    obj.remove("verified_state_load");
+    if methods.iter().any(|m| m == "load_state_verified") {
+        obj.insert(
+            "verified_state_load".into(),
+            serde_json::json!({
+                "tool":"load_state","argument":"expected_sha256","hash_input":"state_file_bytes"
+            }),
+        );
+    }
     if !obj.contains_key("input_buttons") {
         // 어댑터가 status 최상위 system을 안 실을 수 있으므로(예: Flycast) 어댑터가 advertise한
         // emulator_identity.system을 fallback으로 쓴다. 어느 쪽도 알려진 system이 아니면 생략한다.
@@ -200,6 +224,8 @@ fn public_method_names(methods: &[String]) -> Vec<String> {
     };
     for method in methods {
         match method.as_str() {
+            "save_state_marked" => push_unique(&mut normalized, "save_state"),
+            "load_state_verified" => push_unique(&mut normalized, "load_state"),
             "run_frames" => {}
             "press_buttons" => push_unique(&mut normalized, "pulse_while_running"),
             "touch" => {
@@ -207,7 +233,7 @@ fn public_method_names(methods: &[String]) -> Vec<String> {
                     push_unique(&mut normalized, public_name);
                 }
             }
-            "step" | "step_instructions" | "step_input_polls" => {
+            "step" | "step_instructions" | "step_input_polls" | "step_vertical_interrupts" => {
                 push_unique(&mut normalized, "step")
             }
             method => push_unique(&mut normalized, method),
@@ -255,7 +281,8 @@ pub(crate) fn enrich_contract_status(
     if methods.iter().any(|method| method == "write_memory") {
         contracts.constraints.insert(
             "memory.write.input_sources".into(),
-            serde_json::json!(["hex", "file"]),
+            // The server overlays `file` only when its startup import root was admitted.
+            serde_json::json!(["hex"]),
         );
         contracts.constraints.insert(
             "memory.write.max_bytes".into(),
@@ -390,24 +417,23 @@ fn has_repo_markers(dir: &Path) -> bool {
 }
 
 pub(crate) fn find_repo_root() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(path) = std::env::var("EMUCAP_REPO_ROOT") {
-        candidates.push(PathBuf::from(path));
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        for ancestor in exe.ancestors() {
-            candidates.push(ancestor.to_path_buf());
-        }
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        for ancestor in cwd.ancestors() {
-            candidates.push(ancestor.to_path_buf());
-        }
-    }
+    select_repo_root(
+        std::env::var_os("EMUCAP_REPO_ROOT").map(PathBuf::from),
+        std::env::current_exe().ok().as_deref(),
+    )
+}
 
-    candidates
-        .into_iter()
+// An explicitly configured root is authoritative. Otherwise only the installed
+// executable locates the launchers, independently of the project opened by the client.
+fn select_repo_root(explicit: Option<PathBuf>, executable: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = explicit.filter(|path| !path.as_os_str().is_empty()) {
+        return has_repo_markers(&path).then_some(path);
+    }
+    executable?
+        .parent()?
+        .ancestors()
         .find(|candidate| has_repo_markers(candidate))
+        .map(Path::to_path_buf)
 }
 
 fn repo_path(root: &Path, parts: &[&str]) -> PathBuf {
@@ -438,7 +464,7 @@ pub(crate) fn runtime_paths(port: Option<u16>) -> serde_json::Value {
             "repo_root": null,
             "repo_root_env": "EMUCAP_REPO_ROOT",
             "runtime_capsule": capsule_paths,
-            "error": "emucap repo root not found from EMUCAP_REPO_ROOT, current_exe, or cwd",
+            "error": "Adapter launchers were not found. Set EMUCAP_REPO_ROOT to the emucap installation directory and restart Control.",
         });
     };
     let token_file = port.map(|p| runtime_store.compatibility_token_path(p));
@@ -499,217 +525,9 @@ pub(crate) fn runtime_paths(port: Option<u16>) -> serde_json::Value {
     })
 }
 
-fn build_supported_systems_value() -> serde_json::Value {
-    serde_json::json!([
-        {
-            "system": "snes",
-            "adapter": "mesen2",
-            "content": ["sfc", "smc"],
-        },
-        {
-            "system": "gamegear",
-            "aliases": ["gg", "game-gear", "sms", "master-system"],
-            "adapter": "mesen2",
-            "content": ["gg", "sms"],
-        },
-        {
-            "system": "gb",
-            "aliases": ["gameboy", "game-boy", "dmg"],
-            "adapter": "mesen2",
-            "content": ["gb"],
-        },
-        {
-            "system": "gbc",
-            "aliases": ["gbcolor", "gameboycolor", "game-boy-color", "cgb"],
-            "adapter": "mesen2",
-            "content": ["gbc"],
-            "notes": "GB and GBC share the emucap-gb.lua entry (Mesen gameboy console / SM83 CPU)."
-        },
-        {
-            "system": "gba",
-            "aliases": ["gameboyadvance", "game-boy-advance", "agb"],
-            "adapter": "mesen2",
-            "content": ["gba"],
-            "notes": "ARM7TDMI: disassembly and a frozen native best-effort call stack are supported together with memory, state, breakpoints, save/load, input, screenshot, and exact main-CPU instruction stepping."
-        },
-        {
-            "system": "nes",
-            "aliases": ["famicom", "fc", "nintendo"],
-            "adapter": "mesen2",
-            "content": ["nes"],
-            "notes": "6502/2A03: disassemble/call_stack/break_on_reset supported; memory/state/BP/save/input/screenshot supported."
-        },
-        {
-            "system": "n64",
-            "aliases": ["nintendo64", "nintendo-64"],
-            "adapter": "mupen64plus",
-            "content": ["z64", "n64", "v64"],
-            "notes": "The pinned Mupen64Plus pure-interpreter adapter keeps the Rice renderer in both modes; display controls window visibility. Both modes expose rendered-frame, input-poll, and R4300 instruction stepping together with input, PNG capture, native save/load, pause/resume/reset, R4300 state and memory, breakpoints, events, disassembly, and a bounded frozen best-effort call stack. RSP state is not exposed."
-        },
-        {
-            "system": "msx",
-            "aliases": ["msx2+", "msx2plus", "openmsx"],
-            "adapter": "openmsx",
-            "content": ["rom", "mx1", "mx2", "ri", "sg"],
-            "notes": "Pinned openMSX 21.0 C-BIOS MSX2+ cartridge profile. It exposes Z80 exec/read/write breakpoints with atomic evidence and disassembly in addition to frame/instruction control, memory, state, input, and visible frozen screenshots. Generic .rom files require system=msx."
-        },
-        {
-            "system": "msx1",
-            "aliases": [],
-            "adapter": "openmsx",
-            "content": ["rom", "mx1", "mx2", "ri", "sg", "cas", "tsx", "wav"],
-            "notes": "Pinned Philips VG 8020 real-firmware profile. Set EMUCAP_OPENMSX_FIRMWARE to an absolute firmware directory. Cartridge and cassette media are admitted; disk is not."
-        },
-        {
-            "system": "msx2",
-            "aliases": [],
-            "adapter": "openmsx",
-            "content": ["rom", "mx1", "mx2", "ri", "sg", "dsk", "cas", "tsx", "wav"],
-            "notes": "Pinned Philips NMS 8250 real-firmware profile. Set EMUCAP_OPENMSX_FIRMWARE to an absolute firmware directory. Mutable media is mounted from an isolated working copy."
-        },
-        {
-            "system": "msx2p",
-            "aliases": [],
-            "adapter": "openmsx",
-            "content": ["rom", "mx1", "mx2", "ri", "sg", "dsk", "cas", "tsx", "wav"],
-            "notes": "Pinned Panasonic FS-A1WSX real-firmware profile. It is not the legacy msx2+ alias. Set EMUCAP_OPENMSX_FIRMWARE to an absolute firmware directory."
-        },
-        {
-            "system": "saturn",
-            "aliases": ["ss"],
-            "adapter": "mednafen",
-            "content": ["cue", "chd"],
-        },
-        {
-            "system": "psx",
-            "aliases": ["ps1", "playstation"],
-            "adapter": "mednafen",
-            "content": ["cue", "bin", "chd", "iso"],
-        },
-        {
-            "system": "pce",
-            "aliases": ["pcengine", "pc-engine", "pce-cd"],
-            "adapter": "mednafen",
-            "content": ["cue", "pce", "chd"],
-            "force_module": "pce"
-        },
-        {
-            "system": "pcfx",
-            "aliases": ["pc-fx"],
-            "adapter": "mednafen",
-            "content": ["cue", "ccd", "toc", "m3u"],
-            "force_module": "pcfx",
-            "required_firmware": ["pcfx.rom"],
-            "notes": "Disc formats are ambiguous; pass system=pcfx explicitly. V810 call_stack is a best-effort trace-derived shadow stack."
-        },
-        {
-            "system": "md",
-            "aliases": ["genesis", "megadrive", "mega-drive"],
-            "adapter": "mednafen",
-            "content": ["md", "gen", "smd", "bin"],
-            "force_module": "md",
-            "notes": ".bin is only inferred as MD when a Mega Drive/Genesis header is present; otherwise pass system=md explicitly"
-        },
-        {
-            "system": "wswan",
-            "aliases": ["ws", "wsc", "wonderswan", "wonderswan-color", "wonderswancolor", "wonderswan_color"],
-            "adapter": "mednafen",
-            "content": ["ws", "wsc", "wsr"],
-            "force_module": "wswan",
-            "notes": "WonderSwan and WonderSwan Color share the Mednafen wswan module."
-        },
-        {
-            "system": "ngp",
-            "aliases": ["ngpc", "neo-geo-pocket", "neo-geo-pocket-color", "neogeo-pocket", "neogeo-pocket-color"],
-            "adapter": "mednafen",
-            "content": ["ngp", "ngpc", "ngc", "npc"],
-            "force_module": "ngp",
-            "notes": "Neo Geo Pocket and Pocket Color share the patched Mednafen ngp module. Its TLCS-900/H profile exposes side-effect-free RAM/ROM/BIOS views, RAM writes, exact instruction step, safe disassembly, and exec-only breakpoints. Sound-Z80 state, read/write breakpoints, trace, and call-stack classification are not exposed."
-        },
-        {
-            "system": "pc98",
-            "aliases": ["pc-98", "mame-pc98"],
-            "adapter": "mame_pc98",
-            "selectable_backends": ["mame", "np2kai"],
-            "content": ["hdi", "hdm", "d88"],
-            "notes": "MAME remains the default backend. Both backends expose the common PC-98 Control/Debug method set. Select pc98_backend=np2kai explicitly for validated HDI compatibility; launch_plan recommends it for consistent 256-byte-sector HDI geometry but never switches automatically.",
-        },
-        {
-            "system": "neogeo_mvs",
-            "aliases": ["neo-geo-mvs", "neogeo-mvs", "mvs"],
-            "adapter": "mame_neogeo",
-            "content": ["zip"],
-            "required_firmware": ["neogeo.zip"],
-            "notes": ".zip is not auto-inferred; pass system=neogeo_mvs explicitly. AES, CD, Pocket/Color, and Hyper Neo Geo 64 are separate targets and are not accepted as aliases."
-        },
-        {
-            "system": "neogeo_aes",
-            "aliases": ["neo-geo-aes", "neogeo-aes", "aes"],
-            "adapter": "mame_neogeo",
-            "content": ["zip"],
-            "required_firmware": ["aes.zip"],
-            "notes": ".zip is not auto-inferred; pass system=neogeo_aes explicitly. The ZIP stem must name an AES-compatible entry in the pinned MAME Neo Geo software list."
-        },
-        {
-            "system": "neogeo_cd",
-            "aliases": ["neo-geo-cd", "neogeo-cd", "ngcd"],
-            "adapter": "mame_neogeo",
-            "content": ["cue"],
-            "required_firmware": ["neocdz.zip"],
-            "notes": "CUE is ambiguous; pass system=neogeo_cd explicitly. The content identity covers the CUE and every referenced file. Native save/load is not advertised."
-        },
-        {
-            "system": "dc",
-            "aliases": ["dreamcast", "flycast"],
-            "adapter": "flycast",
-            "content": ["gdi", "cdi", "chd", "cue"],
-        },
-        {
-            "system": "nds",
-            "aliases": ["ds", "nintendo-ds", "desmume"],
-            "adapter": "desmume_nds",
-            "content": ["nds"],
-            "notes": "The shared ARM9/ARM7 scheduler supports exact VBlank-start frame stepping as well as routed instruction stepping. Frozen best-effort call stacks use PC/LR and the APCS r11 chain for the selected CPU."
-        },
-        {
-            "system": "psp",
-            "aliases": ["ppsspp", "playstation-portable"],
-            "adapter": "ppsspp",
-            "content": ["iso", "cso", "pbp"],
-            "notes": ".iso is shared with Saturn/PSX/PCE/MD/Dreamcast — a PSP GAME ISO9660 header disambiguates automatically; otherwise pass system=psp explicitly. The pinned fork exposes exact emulated VBlank-start frame stepping and PPSSPP's frozen native best-effort MIPS stack walk."
-        },
-        {
-            "system": "ps2",
-            "aliases": ["pcsx2", "playstation2", "playstation-2"],
-            "adapter": "pcsx2",
-            "content": ["iso"],
-            "required_environment": ["EMUCAP_PCSX2_BIOS"],
-            "notes": "An ISO9660 SYSTEM.CNF BOOT2 entry is inferred automatically. The pinned PCSX2 fork and Rust bridge are required."
-        },
-        {
-            "system": "gamecube",
-            "aliases": ["gc", "ngc", "game-cube"],
-            "adapter": "dolphin",
-            "content": ["gcm", "iso", "rvz", "gcz"],
-            "notes": ".gcm and the GameCube disc magic are inferred automatically; shared container extensions require system=gamecube."
-        },
-        {
-            "system": "wii",
-            "aliases": ["nintendo-wii"],
-            "adapter": "dolphin",
-            "content": ["wbfs", "iso", "rvz", "wia", "gcz"],
-            "notes": ".wbfs and the Wii disc magic are inferred automatically; shared container extensions require system=wii."
-        },
-        {
-            "system": "xbox",
-            "aliases": ["original-xbox", "ogxbox"],
-            "adapter": "xemu",
-            "content": ["xiso", "iso"],
-            "required_firmware": ["mcpx_1.0.bin", "Complex_4627.bin", "xbox_hdd.qcow2"],
-            "notes": ".xiso is inferred automatically. Shared .iso content requires system=xbox. Managed launch uses the pinned xemu fork and generation-isolated machine storage. Frozen save/load binds VM/HDD, EEPROM, exact current disc, host build, and controller topology and remains valid only within that launch generation. Loose XBE and later Xbox platforms are not accepted."
-        }
-    ])
-}
+#[path = "system_catalog.rs"]
+mod system_catalog;
+use system_catalog::build_supported_systems_value;
 
 fn supported_systems_catalog() -> &'static serde_json::Value {
     static CATALOG: OnceLock<serde_json::Value> = OnceLock::new();
@@ -771,7 +589,10 @@ pub(crate) fn unknown_content_question() -> &'static str {
     "Which ROM, disc, or disk path should be used?"
 }
 
-pub(crate) fn enrich_connected_status(value: &mut serde_json::Value, link: &dyn EmulatorLink) {
+pub(crate) fn enrich_connected_status(
+    value: &mut serde_json::Value,
+    link: &dyn EmulatorLink,
+) -> Result<(), LinkError> {
     let base_port = link.base_port();
     let port = link.endpoint_port();
     let token = link.session_token().map(str::to_string);
@@ -781,17 +602,23 @@ pub(crate) fn enrich_connected_status(value: &mut serde_json::Value, link: &dyn 
     let memory_regions = link.capabilities().memory_regions.clone();
     let breakpoint_kinds = link.capabilities().breakpoint_kinds.clone();
     let contracts = link.capabilities().contracts.clone();
-    let recording = (port.is_some()
+    let recording = if port.is_some()
         && link.continuity().runtime_binding.state
-            == emucap::live::continuity::RuntimeBindingState::Bound)
-        .then(|| link.capabilities().recording.as_ref())
-        .flatten();
+            == emucap::live::continuity::RuntimeBindingState::Bound
+    {
+        link.capabilities().recording_at_status(value)?
+    } else {
+        None
+    };
+    if let Some(object) = value.as_object_mut() {
+        object.remove("effective_recording_capability");
+    }
     enrich_status_value(value, &methods, &memory_types, identity.system.as_deref());
     enrich_memory_regions(value, &memory_regions);
     enrich_breakpoint_kinds(value, &breakpoint_kinds);
     enrich_debug_selection(value, &identity);
     enrich_contract_status(value, &identity, &contracts);
-    enrich_recording_capability(value, recording);
+    enrich_recording_capability(value, recording.as_ref());
     enrich_feature_capabilities(value, &link.capabilities().features);
     enrich_link_status(value, port, token.as_deref(), Some(&identity));
     enrich_listener_ports(value, base_port, port);
@@ -802,6 +629,7 @@ pub(crate) fn enrich_connected_status(value: &mut serde_json::Value, link: &dyn 
             .or_insert_with(|| serde_json::json!(link.capabilities().protocol_version));
     }
     value["request_succeeded"] = serde_json::json!(true);
+    Ok(())
 }
 
 pub(crate) struct ControlObservation {
@@ -871,7 +699,7 @@ pub(crate) fn observe_control_state(
     let port = link.endpoint_port();
     let (mut status, listener, adapter_connected, observation_uncertain) = match status_result {
         Ok(ToolOutput::Json(mut v)) => {
-            enrich_connected_status(&mut v, link);
+            enrich_connected_status(&mut v, link)?;
             (v, ListenerState::Bound, true, false)
         }
         Ok(_) => {

@@ -7,6 +7,7 @@
 //! (제어 MCP는 분리 후 추적 도구가 없어 호출하지 않는다). active_run(Mutex)·rom_sha1 해소(get_rom_info
 //! 추론) 같은 *바이너리 상태*는 여기 없다 — 호출부가 들고 인자로 넘긴다.
 
+use std::fs::File;
 use std::path::Path;
 
 use serde_json::Value;
@@ -404,6 +405,25 @@ pub fn log_artifact(
     }
     let id = ops::log_artifact(root, rom_sha1, run_id, gen, kind, &resolved, meta)
         .map_err(TrackingToolError::from)?;
+    Ok(serde_json::json!({ "artifact_id": id }))
+}
+
+/// Register an artifact whose pathname was resolved and whose file handle was authorized by the
+/// MCP host-filesystem boundary. Unlike `log_artifact`, this never reopens or probes the path.
+#[allow(clippy::too_many_arguments)]
+pub fn log_artifact_from_file(
+    root: &Path,
+    rom_sha1: &str,
+    run_id: &str,
+    gen: &dyn IdGen,
+    kind: &str,
+    resolved_path: &Path,
+    file: File,
+    meta: Option<Value>,
+) -> TrackingResult<Value> {
+    let id =
+        ops::log_artifact_from_file(root, rom_sha1, run_id, gen, kind, resolved_path, file, meta)
+            .map_err(TrackingToolError::from)?;
     Ok(serde_json::json!({ "artifact_id": id }))
 }
 

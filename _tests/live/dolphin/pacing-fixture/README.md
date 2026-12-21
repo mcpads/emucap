@@ -7,14 +7,16 @@ cargo +1.98.0 run --locked --offline \
   --manifest-path _tests/live/dolphin/pacing-fixture/Cargo.toml -- \
   out/dolphin-pacing.dol
 python3 _tests/live/dolphin/pacing_counters.py \
-  --content out/dolphin-pacing.dol --cpu 4 --output out/dolphin-counter-check
+  --content out/dolphin-pacing.dol --output out/dolphin-counter-check
 ```
 
 The generator writes DOL bytes and a sibling JSON layout. The witness uses the
 existing managed Dolphin launcher and local `target/release/emucap-mcp`; the
-normal native-binary override remains available. CPU selections are 0
-(Interpreter64), 4 (JITARM64) and 5 (Cached Interpreter). The default uses ordinary dual-core execution; `--single-core` selects the
-native single-core path. Each witness verifies the actual threading mode and
+normal native-binary override remains available. The default CPU is JIT64
+on x86-64 and packaged Windows builds, and JITARM64 on ARM64 Unix systems.
+Use `--cpu` to select 0 (Interpreter64), 1 (JIT64), 4 (JITARM64) or 5
+(Cached Interpreter). The default uses dual-core execution. Pass
+`--single-core` for native single-core execution. Each witness verifies the actual threading mode and
 owns its HOME, launch generation and stop. The default HLE run needs no native firmware, game discs or SDK libraries.
 The fixture does not contain game-derived code or data.
 
@@ -24,6 +26,8 @@ explicit directory. The witness copies them into its owned user directory and
 binds their hashes. It verifies the actual CPU/DSP selection and initialized
 audio backend; this CPU/VI/SI fixture does not measure DSP program execution
 or audible sample delivery.
+
+Pass `--carry` after the output filename to generate the debugger variant. The poll loop clears XER.CA, loads `0xffffffff` and adds one. The native trace witness uses adjacent exec stops to compare XER.CA and the integer result across the add.
 
 ## Guest work and clocks
 

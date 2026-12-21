@@ -73,12 +73,7 @@ for tool in curl patch perl python3 make; do
 done
 
 ARCHIVE="$WORK/openmsx-$OPENMSX_VERSION.tar.gz"
-SDL_PATCH="$WORK/openmsx-sdl2-compat.patch"
 download_checked "$OPENMSX_URL" "$OPENMSX_SHA256" "$ARCHIVE"
-download_checked \
-  "$OPENMSX_SDL2_COMPAT_PATCH_URL" \
-  "$OPENMSX_SDL2_COMPAT_PATCH_SHA256" \
-  "$SDL_PATCH"
 EMUCAP_PATCH="$HERE/patches/0001-add-emucap-joystick-override.patch"
 FRAME_PROBE_PATCH="$HERE/patches/0002-add-emucap-vdp-frame-probe.patch"
 [ -f "$EMUCAP_PATCH" ] || {
@@ -107,12 +102,6 @@ fi
   exit 1
 }
 
-if patch -d "$SRC" -p1 --forward --dry-run <"$SDL_PATCH" >/dev/null 2>&1; then
-  patch -d "$SRC" -p1 --forward <"$SDL_PATCH"
-elif ! patch -d "$SRC" -p1 --reverse --dry-run <"$SDL_PATCH" >/dev/null 2>&1; then
-  echo "ERROR: SDL2 compatibility patch is neither applicable nor already applied" >&2
-  exit 1
-fi
 if patch -d "$SRC" -p1 --forward --dry-run <"$EMUCAP_PATCH" >/dev/null 2>&1; then
   patch -d "$SRC" -p1 --forward <"$EMUCAP_PATCH"
 elif ! patch -d "$SRC" -p1 --reverse --dry-run <"$EMUCAP_PATCH" >/dev/null 2>&1; then
@@ -138,6 +127,9 @@ elif ! patch -d "$SRC" -p1 --reverse --dry-run <"$RASTER_PATCH" >/dev/null 2>&1;
   exit 1
 fi
 
+SAVED_TRACE_PATCH="$HERE/patches/0015-arm-before-first-restored-z80-fetch.patch"
+PSG_TRACE_PATCH="$HERE/patches/0016-bind-z80-psg-reads-to-dispatch.patch"
+PROGRAM_PATCH="$HERE/patches/0017-observe-serviced-program-bytes.patch"
 DISK_STATE_PATCH="$HERE/patches/0004-relocate-managed-disk-state.patch"
 [ "$(sha256_path "$DISK_STATE_PATCH")" = "$OPENMSX_DISK_STATE_PATCH_SHA256" ] || {
   echo "ERROR: openMSX disk state patch digest does not match upstream.lock" >&2
@@ -145,7 +137,10 @@ DISK_STATE_PATCH="$HERE/patches/0004-relocate-managed-disk-state.patch"
 }
 if patch -d "$SRC" -p1 --forward --dry-run <"$DISK_STATE_PATCH" >/dev/null 2>&1; then
   patch -d "$SRC" -p1 --forward <"$DISK_STATE_PATCH"
-elif ! patch -d "$SRC" -p1 --reverse --dry-run <"$DISK_STATE_PATCH" >/dev/null 2>&1; then
+elif ! patch -d "$SRC" -p1 --reverse --dry-run <"$DISK_STATE_PATCH" >/dev/null 2>&1 &&
+     ! patch -d "$SRC" -p1 --reverse --dry-run <"$SAVED_TRACE_PATCH" >/dev/null 2>&1 &&
+     ! patch -d "$SRC" -p1 --reverse --dry-run <"$PSG_TRACE_PATCH" >/dev/null 2>&1 &&
+     ! patch -d "$SRC" -p1 --reverse --dry-run <"$PROGRAM_PATCH" >/dev/null 2>&1; then
   echo "ERROR: openMSX disk state patch is neither applicable nor already applied" >&2
   exit 1
 fi
@@ -210,7 +205,123 @@ elif ! patch -d "$SRC" -p1 --reverse --dry-run <"$CONSOLE_PATCH" >/dev/null 2>&1
   exit 1
 fi
 
-INSTALL_BASE="$SRC/install"
+CPU_CLOCK_PATCH="$HERE/patches/0010-expose-active-cpu-emutime-ticks.patch"
+[ "$(sha256_path "$CPU_CLOCK_PATCH")" = "$OPENMSX_CPU_CLOCK_PATCH_SHA256" ] || {
+  echo "ERROR: openMSX CPU clock patch digest does not match upstream.lock" >&2
+  exit 1
+}
+if patch -d "$SRC" -p1 --forward --dry-run <"$CPU_CLOCK_PATCH" >/dev/null 2>&1; then
+  patch -d "$SRC" -p1 --forward <"$CPU_CLOCK_PATCH"
+elif ! patch -d "$SRC" -p1 --reverse --dry-run <"$CPU_CLOCK_PATCH" >/dev/null 2>&1; then
+  echo "ERROR: openMSX CPU clock patch is neither applicable nor already applied" >&2
+  exit 1
+fi
+
+RESET_TRACE_PATCH="$HERE/patches/0014-arm-z80-warm-reset-before-first-fetch.patch"
+ROM_FETCH_PATCH="$HERE/patches/0013-observe-cartridge-fetch-backing.patch"
+DISPATCH_PATCH="$HERE/patches/0011-capture-z80-vdp-dispatch.patch"
+[ "$(sha256_path "$DISPATCH_PATCH")" = "$OPENMSX_DISPATCH_PATCH_SHA256" ] || {
+  echo "ERROR: openMSX Z80 dispatch patch digest does not match upstream.lock" >&2
+  exit 1
+}
+if patch -d "$SRC" -p1 --forward --dry-run <"$DISPATCH_PATCH" >/dev/null 2>&1; then
+  patch -d "$SRC" -p1 --forward <"$DISPATCH_PATCH"
+elif ! patch -d "$SRC" -p1 --reverse --dry-run <"$DISPATCH_PATCH" >/dev/null 2>&1 &&
+     ! patch -d "$SRC" -p1 --reverse --dry-run <"$HERE/patches/0012-sample-z80-fetch-slots.patch" >/dev/null 2>&1 &&
+     ! patch -d "$SRC" -p1 --reverse --dry-run <"$ROM_FETCH_PATCH" >/dev/null 2>&1 &&
+     ! patch -d "$SRC" -p1 --reverse --dry-run <"$RESET_TRACE_PATCH" >/dev/null 2>&1 &&
+     ! patch -d "$SRC" -p1 --reverse --dry-run <"$SAVED_TRACE_PATCH" >/dev/null 2>&1 &&
+     ! patch -d "$SRC" -p1 --reverse --dry-run <"$PSG_TRACE_PATCH" >/dev/null 2>&1 &&
+     ! patch -d "$SRC" -p1 --reverse --dry-run <"$PROGRAM_PATCH" >/dev/null 2>&1; then
+  echo "ERROR: openMSX Z80 dispatch patch is neither applicable nor already applied" >&2
+  exit 1
+fi
+
+FETCH_SLOTS_PATCH="$HERE/patches/0012-sample-z80-fetch-slots.patch"
+[ "$(sha256_path "$FETCH_SLOTS_PATCH")" = "$OPENMSX_FETCH_SLOTS_PATCH_SHA256" ] || {
+  echo "ERROR: openMSX Z80 fetch slots patch digest does not match upstream.lock" >&2
+  exit 1
+}
+if patch -d "$SRC" -p1 --forward --dry-run <"$FETCH_SLOTS_PATCH" >/dev/null 2>&1; then
+  patch -d "$SRC" -p1 --forward <"$FETCH_SLOTS_PATCH"
+elif ! patch -d "$SRC" -p1 --reverse --dry-run <"$FETCH_SLOTS_PATCH" >/dev/null 2>&1 &&
+     ! patch -d "$SRC" -p1 --reverse --dry-run <"$ROM_FETCH_PATCH" >/dev/null 2>&1 &&
+     ! patch -d "$SRC" -p1 --reverse --dry-run <"$RESET_TRACE_PATCH" >/dev/null 2>&1 &&
+     ! patch -d "$SRC" -p1 --reverse --dry-run <"$SAVED_TRACE_PATCH" >/dev/null 2>&1 &&
+     ! patch -d "$SRC" -p1 --reverse --dry-run <"$PSG_TRACE_PATCH" >/dev/null 2>&1 &&
+     ! patch -d "$SRC" -p1 --reverse --dry-run <"$PROGRAM_PATCH" >/dev/null 2>&1; then
+  echo "ERROR: openMSX Z80 fetch slots patch is neither applicable nor already applied" >&2
+  exit 1
+fi
+
+[ "$(sha256_path "$ROM_FETCH_PATCH")" = "$OPENMSX_ROM_FETCH_PATCH_SHA256" ] || {
+  echo "ERROR: openMSX cartridge fetch patch digest differs from lock" >&2
+  exit 1
+}
+if patch -d "$SRC" -p1 --forward --dry-run <"$ROM_FETCH_PATCH" >/dev/null 2>&1; then
+  patch -d "$SRC" -p1 --forward <"$ROM_FETCH_PATCH"
+elif ! patch -d "$SRC" -p1 --reverse --dry-run <"$ROM_FETCH_PATCH" >/dev/null 2>&1 &&
+     ! patch -d "$SRC" -p1 --reverse --dry-run <"$RESET_TRACE_PATCH" >/dev/null 2>&1 &&
+     ! patch -d "$SRC" -p1 --reverse --dry-run <"$SAVED_TRACE_PATCH" >/dev/null 2>&1 &&
+     ! patch -d "$SRC" -p1 --reverse --dry-run <"$PSG_TRACE_PATCH" >/dev/null 2>&1 &&
+     ! patch -d "$SRC" -p1 --reverse --dry-run <"$PROGRAM_PATCH" >/dev/null 2>&1; then
+  echo "ERROR: cartridge fetch patch is neither applicable nor already applied" >&2
+  exit 1
+fi
+
+[ "$(sha256_path "$RESET_TRACE_PATCH")" = "$OPENMSX_RESET_TRACE_PATCH_SHA256" ] || {
+  echo "ERROR: openMSX reset trace patch digest differs from lock" >&2
+  exit 1
+}
+if patch -d "$SRC" -p1 --forward --dry-run <"$RESET_TRACE_PATCH" >/dev/null 2>&1; then
+  patch -d "$SRC" -p1 --forward <"$RESET_TRACE_PATCH"
+elif ! patch -d "$SRC" -p1 --reverse --dry-run <"$RESET_TRACE_PATCH" >/dev/null 2>&1 &&
+     ! patch -d "$SRC" -p1 --reverse --dry-run <"$SAVED_TRACE_PATCH" >/dev/null 2>&1 &&
+     ! patch -d "$SRC" -p1 --reverse --dry-run <"$PSG_TRACE_PATCH" >/dev/null 2>&1 &&
+     ! patch -d "$SRC" -p1 --reverse --dry-run <"$PROGRAM_PATCH" >/dev/null 2>&1; then
+  echo "ERROR: reset trace patch is neither applicable nor already applied" >&2
+  exit 1
+fi
+
+[ "$(sha256_path "$SAVED_TRACE_PATCH")" = "$OPENMSX_SAVED_TRACE_PATCH_SHA256" ] || {
+  echo "ERROR: openMSX saved trace patch digest differs from lock" >&2
+  exit 1
+}
+if patch -d "$SRC" -p1 --forward --dry-run <"$SAVED_TRACE_PATCH" >/dev/null 2>&1; then
+  patch -d "$SRC" -p1 --forward <"$SAVED_TRACE_PATCH"
+elif ! patch -d "$SRC" -p1 --reverse --dry-run <"$SAVED_TRACE_PATCH" >/dev/null 2>&1 &&
+     ! patch -d "$SRC" -p1 --reverse --dry-run <"$PSG_TRACE_PATCH" >/dev/null 2>&1 &&
+     ! patch -d "$SRC" -p1 --reverse --dry-run <"$PROGRAM_PATCH" >/dev/null 2>&1; then
+  echo "ERROR: saved trace patch is neither applicable nor already applied" >&2
+  exit 1
+fi
+
+[ "$(sha256_path "$PSG_TRACE_PATCH")" = "$OPENMSX_PSG_TRACE_PATCH_SHA256" ] || {
+  echo "ERROR: PSG trace patch digest differs from lock" >&2
+  exit 1
+}
+if patch -d "$SRC" -p1 --forward --dry-run <"$PSG_TRACE_PATCH" >/dev/null 2>&1; then
+  patch -d "$SRC" -p1 --forward <"$PSG_TRACE_PATCH"
+elif ! patch -d "$SRC" -p1 --reverse --dry-run <"$PSG_TRACE_PATCH" >/dev/null 2>&1 &&
+     ! patch -d "$SRC" -p1 --reverse --dry-run <"$PROGRAM_PATCH" >/dev/null 2>&1; then
+  echo "ERROR: PSG trace patch is neither applicable nor already applied" >&2
+  exit 1
+fi
+
+[ "$(sha256_path "$PROGRAM_PATCH")" = "$OPENMSX_PROGRAM_PATCH_SHA256" ] || {
+  echo "ERROR: program read patch differs from lock" >&2
+  exit 1
+}
+if patch -d "$SRC" -p1 --forward --dry-run <"$PROGRAM_PATCH" >/dev/null 2>&1; then
+  patch -d "$SRC" -p1 --forward <"$PROGRAM_PATCH"
+elif ! patch -d "$SRC" -p1 --reverse --dry-run <"$PROGRAM_PATCH" >/dev/null 2>&1; then
+  echo "ERROR: program read patch cannot be applied" >&2
+  exit 1
+fi
+
+# make runs in SRC. The prefix is also compiled into the Unix executable
+# and shipped in custom.mk, so keep it independent of the builder's checkout.
+INSTALL_BASE=install
 perl -0pi -e "s{^INSTALL_BASE\\s*[:?+]?=.*\$}{INSTALL_BASE:=$INSTALL_BASE}m" \
   "$SRC/build/custom.mk"
 grep -qF "INSTALL_BASE:=$INSTALL_BASE" "$SRC/build/custom.mk" || {
@@ -255,7 +366,13 @@ JOBS="${EMUCAP_BUILD_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
       # The published Windows payload is x86_64. On Windows ARM, upstream's
       # host probe otherwise selects an aarch64 cross compiler even when this
       # recipe is running in the MINGW64 toolchain.
+      # The static dependencies compile the source and staging prefixes into
+      # openmsx.exe. Keep their actual install destinations in the work tree.
+      export EMUCAP_OPENMSX_SOURCE
+      EMUCAP_OPENMSX_SOURCE="$(cygpath -am "$SRC")"
+      package_makefiles="-f Makefile -f \"$HERE/portable-paths.mk\""
       if ! make -j "$JOBS" staticbindist OPENMSX_TARGET_CPU=x86_64 \
+        MAKEVAR_OVERRIDE_TCL="$package_makefiles" MAKEVAR_OVERRIDE_SDL2="$package_makefiles" \
         INSTALL_SHARE_DIR=share INSTALL_DOC_DIR=doc; then
         find derived -path '*/config/probe.log' -type f -exec cat {} \;
         exit 1
@@ -269,8 +386,7 @@ JOBS="${EMUCAP_BUILD_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)}"
   case "$(uname -s)" in
     Darwin|MINGW*|MSYS*) ;;
     *)
-    # Unix executables load machine definitions and scripts from INSTALL_BASE/share.
-    # The macOS bundle already includes these resources in its build output.
+    # The launcher resolves share/ next to the installed bin/ directory.
     make install DESTDIR= OPENMSX_INSTALL="$INSTALL_BASE" \
       INSTALL_BINARY_DIR="$INSTALL_BASE/bin" INSTALL_SHARE_DIR="$INSTALL_BASE/share" \
       INSTALL_DOC_DIR="$INSTALL_BASE/doc"
@@ -290,6 +406,10 @@ esac
 CHECK_HOME="$WORK/testconfig/home"
 CHECK_DATA="$WORK/testconfig/share"
 mkdir -p "$CHECK_HOME" "$CHECK_DATA"
+case "$(uname -s)" in
+  Darwin|MINGW*|MSYS*) ;;
+  *) export OPENMSX_SYSTEM_DATA="$SRC/$INSTALL_BASE/share" ;;
+esac
 env HOME="$CHECK_HOME" OPENMSX_HOME="$CHECK_HOME" OPENMSX_USER_DATA="$CHECK_DATA" \
   "$BINARY" -testconfig
 
@@ -301,7 +421,6 @@ SIDECAR="$BUILD_DIR/emucap-openmsx-build.json"
   printf '  "version": "%s",\n' "$OPENMSX_VERSION"
   printf '  "host_api": %s,\n' "$OPENMSX_HOST_API"
   printf '  "archive_sha256": "%s",\n' "$OPENMSX_SHA256"
-  printf '  "sdl2_compat_patch_sha256": "%s",\n' "$OPENMSX_SDL2_COMPAT_PATCH_SHA256"
   printf '  "emucap_patch_sha256": "%s",\n' "$OPENMSX_EMUCAP_PATCH_SHA256"
   printf '  "frame_probe_patch_sha256": "%s",\n' "$OPENMSX_FRAME_PROBE_PATCH_SHA256"
   printf '  "raster_patch_sha256": "%s",\n' "$OPENMSX_RASTER_PATCH_SHA256"
@@ -311,6 +430,15 @@ SIDECAR="$BUILD_DIR/emucap-openmsx-build.json"
   printf '  "realtime_patch_sha256": "%s",\n' "$OPENMSX_REALTIME_PATCH_SHA256"
   printf '  "console_patch_sha256": "%s",\n' "$OPENMSX_CONSOLE_PATCH_SHA256"
   printf '  "link_response_patch_sha256": "%s",\n' "$OPENMSX_LINK_RESPONSE_PATCH_SHA256"
+  printf '  "cpu_clock_patch_sha256": "%s",\n' "$OPENMSX_CPU_CLOCK_PATCH_SHA256"
+  printf '  "binary_sha256": "%s",\n' "$(sha256_path "$BINARY")"
+  printf '  "dispatch_patch_sha256": "%s",\n' "$OPENMSX_DISPATCH_PATCH_SHA256"
+  printf '  "fetch_slots_patch_sha256": "%s",\n' "$OPENMSX_FETCH_SLOTS_PATCH_SHA256"
+  printf '  "rom_fetch_patch_sha256": "%s",\n' "$OPENMSX_ROM_FETCH_PATCH_SHA256"
+  printf '  "saved_trace_patch_sha256": "%s",\n' "$OPENMSX_SAVED_TRACE_PATCH_SHA256"
+  printf '  "program_patch_sha256": "%s",\n' "$OPENMSX_PROGRAM_PATCH_SHA256"
+  printf '  "psg_trace_patch_sha256": "%s",\n' "$OPENMSX_PSG_TRACE_PATCH_SHA256"
+  printf '  "reset_trace_patch_sha256": "%s",\n' "$OPENMSX_RESET_TRACE_PATCH_SHA256"
   printf '  "native_patch": true\n'
   printf '}\n'
 } >"$SIDECAR"

@@ -1,0 +1,191 @@
+diff --git c/io/cpuio.c w/io/cpuio.c
+index 1963482..5c785e9 100755
+--- c/io/cpuio.c
++++ w/io/cpuio.c
+@@ -2,6 +2,9 @@
+ #include	<cpucore.h>
+ #include	<pccore.h>
+ #include	<io/iocore.h>
++#if defined(SUPPORT_EMUCAP_DEBUG)
++#include <emucap_debug.h>
++#endif
+ 
+ //#ifdef SUPPORT_IDEIO
+ //#include	<fdd/sxsi.h>
+@@ -19,6 +22,9 @@ static void IOOUTCALL cpuio_of0(UINT port, REG8 dat) {
+ #endif
+ 	epsonio.cpumode = (CPU_MSW & 1)?'P':'R';
+ 	CPU_A20EN(FALSE);
++#if defined(SUPPORT_EMUCAP_DEBUG)
++	emucap_record_reset_port(port, dat);
++#endif
+ 	CPU_RESETREQ = 1;
+ 	nevent_forceexit();
+ 	(void)port;
+diff --git c/pccore.c w/pccore.c
+index cc9134b..1bcc11d 100644
+--- c/pccore.c
++++ w/pccore.c
+@@ -1977,9 +1977,12 @@ void pccore_exec(BOOL draw) {
+       }
+ #endif
+ #if defined(SUPPORT_EMUCAP_DEBUG)
+-  emucap_debug_clock_new_epoch();
++      emucap_record_guest_reset_begin();
+ #endif
+       CPU_SHUT();
++#if defined(SUPPORT_EMUCAP_DEBUG)
++      emucap_record_guest_reset_end();
++#endif
+     }
+ #if defined(SUPPORT_IA32_HAXM)
+     if (np2hax.enable) {
+diff --git c/sdl/libretro/emucap_debug.c w/sdl/libretro/emucap_debug.c
+index 7f0c226..2af53e4 100644
+--- c/sdl/libretro/emucap_debug.c
++++ w/sdl/libretro/emucap_debug.c
+@@ -53,19 +53,59 @@ void emucap_debug_charge_cpu(int32_t cycles) {
+   else work_clock += (uint64_t)cycles;
+ }
+ 
+-void emucap_debug_clock_new_epoch(void) {
++static void clock_new_epoch(int scheduler_reset) {
+   emucap_record_end_decode(3, UINT32_MAX);
+   emucap_record_interrupt();
+   if (pad_active) pad_lost = 1;
+   pad_next = 0;
+   rc_at_fence = 0;
+   rc_launch_epoch = 0;
+-  if (rc_limit) rc_lost = 1;
++  if (rc_limit) {
++    if (scheduler_reset && rc_edge_requested && rc_edge_enabled && !rc_edge_pending && !rc_edge_complete &&
++        !rc_closed && !rc_lost && clock_valid && clock_epoch != UINT64_MAX) {
++      rc_edge_pending = 1;
++      rc_edge[0] = rc_frame;
++      rc_edge[1] = rc_next;
++      rc_edge[2] = clock_epoch;
++      rc_edge[3] = work_clock;
++    } else rc_lost = 1;
++  }
+   clock_valid = clock_epoch != UINT64_MAX;
+   if (clock_valid) ++clock_epoch;
+   work_clock = 0;
+ }
+ 
++void emucap_debug_clock_new_epoch(void) { clock_new_epoch(0); }
++void emucap_record_reset_port(unsigned port, unsigned value) {
++  if (!rc_edge_enabled) return;
++  if (rc_edge_requested || rc_edge_complete || !rc_decode || !rc_read || rc_closed || rc_lost) {
++    rc_lost = 1;
++    return;
++  }
++  rc_edge_requested = 1;
++  rc_edge[9] = rc_next;
++  rc_edge[10] = rc_now.fields[R_PC];
++  rc_edge[11] = work_clock;
++  rc_edge[12] = port;
++  rc_edge[13] = value;
++}
++void emucap_record_guest_reset_begin(void) { clock_new_epoch(1); }
++void emucap_record_guest_reset_end(void) {
++  if (!rc_edge_pending) return;
++  rc_edge_pending = 0;
++  if (!clock_valid || rc_edge[1] != rc_next || rc_edge[2] + 1 != clock_epoch ||
++      work_clock || rc_frame != rc_edge[0]) {
++    rc_lost = 1;
++    return;
++  }
++  rc_edge[4] = clock_epoch;
++  rc_edge[5] = work_clock;
++  rc_edge[6] = CPU_CS;
++  rc_edge[7] = CS_BASE;
++  rc_edge[8] = CPU_EIP;
++  rc_edge_complete = 1;
++}
++
+ static void capture_regs(struct emucap_np2_regs *out) {
+   memset(out, 0, sizeof(*out));
+   out->eax = CPU_EAX; out->ecx = CPU_ECX; out->edx = CPU_EDX; out->ebx = CPU_EBX;
+diff --git c/sdl/libretro/emucap_debug.h w/sdl/libretro/emucap_debug.h
+index e9e2226..15ac349 100644
+--- c/sdl/libretro/emucap_debug.h
++++ w/sdl/libretro/emucap_debug.h
+@@ -130,6 +130,11 @@ EMUCAP_NP2_API int emucap_np2_opna_position(uint64_t *, uint32_t);
+ EMUCAP_NP2_API int emucap_np2_opna_start(const uint8_t *, uint32_t, int);
+ EMUCAP_NP2_API int emucap_np2_opna_finish(uint64_t *, uint32_t);
+ EMUCAP_NP2_API int emucap_np2_opna_part(uint32_t, uint32_t, uint8_t *, uint32_t);
++void emucap_record_reset_port(unsigned port, unsigned value);
++void emucap_record_guest_reset_begin(void);
++void emucap_record_guest_reset_end(void);
++EMUCAP_NP2_API int emucap_np2_record_enable_reset_edge(void);
++EMUCAP_NP2_API int emucap_np2_record_reset_edge(uint64_t *p, uint32_t n);
+ void emucap_record_cold_reset_complete(void);
+ EMUCAP_NP2_API int emucap_np2_record_launch(uint32_t limit, uint64_t *p, uint32_t n);
+ void emucap_record_run_begin(void);
+diff --git c/sdl/libretro/emucap_record.inc w/sdl/libretro/emucap_record.inc
+index be43463..8413765 100644
+--- c/sdl/libretro/emucap_record.inc
++++ w/sdl/libretro/emucap_record.inc
+@@ -19,6 +19,9 @@ static uint8_t *rc_blocks[(RC_MAX+RC_BLOCK-1)/RC_BLOCK];
+ static uint64_t rc_frame, rc_next, rc_open[4], rc_fence[4];
+ static uint32_t rc_size, rc_limit;
+ static uint64_t rc_launch_epoch;
++static uint64_t rc_edge[14];
++static int rc_edge_requested;
++static int rc_edge_enabled, rc_edge_pending, rc_edge_complete;
+ static int rc_at_fence, rc_lost, rc_closed, rc_decode, rc_read, rc_was_halt, rc_wait, rc_string, rc_has_yield;
+ 
+ static void rc_invalidate(void) {
+@@ -91,7 +94,7 @@ void emucap_record_end_decode(unsigned outcome, unsigned vector) {
+   uint64_t ordinal = rc_next++;
+   if (!rc_limit || rc_closed || rc_lost) return;
+   uint32_t *v = rc_now.fields;
+-  if (!clock_valid || rc_open[1] != clock_epoch || rc_size >= rc_limit) { rc_lost = 1; return; }
++  if (!clock_valid || (rc_edge_complete ? rc_edge[4] : rc_open[1]) != clock_epoch || rc_size >= rc_limit) { rc_lost = 1; return; }
+   if (outcome == 2) {
+     v[R_OP] = CPU_INST_OP32 ? 32 : 16; v[R_AS] = CPU_INST_AS32 ? 32 : 16;
+     v[R_REP] = CPU_INST_REPUSE;
+@@ -136,7 +139,8 @@ void emucap_record_run_end(int emulated) {
+   rc_at_fence = 1;
+   if (rc_limit) {
+     rc_closed = 1;
+-    if (rc_fence[0] != rc_open[0]+1 || rc_fence[1] != rc_open[1] ||
++    if (rc_fence[0] != rc_open[0]+1 || rc_fence[1] != (rc_edge_complete ? rc_edge[4] : rc_open[1]) ||
++        rc_edge_pending || (rc_edge_requested && !rc_edge_complete) ||
+         rc_fence[2]-rc_open[2] != rc_size) rc_lost = 1;
+   }
+ }
+@@ -176,6 +180,25 @@ EMUCAP_NP2_API int emucap_np2_record_start(uint64_t frame, uint32_t limit, uint6
+   if (rc_limit || frame != p[0]) return 0;
+   memcpy(rc_open,p,sizeof(rc_open)); rc_limit = limit; return 1;
+ }
++/* Select within an armed frame, before any dispatch. Legacy capture keeps
++ * its single-epoch semantics unless the caller explicitly enables this. */
++EMUCAP_NP2_API int emucap_np2_record_enable_reset_edge(void) {
++  if (!rc_limit || rc_closed || rc_lost || rc_decode || rc_size ||
++      rc_next != rc_open[2] || clock_epoch != rc_open[1] || work_clock != rc_open[3])
++    return 0;
++  rc_edge_enabled = 1;
++  return 1;
++}
++
++EMUCAP_NP2_API int emucap_np2_record_reset_edge(uint64_t *p, uint32_t n) {
++  if (!p || n != 14) return -1;
++  if (!rc_edge_enabled || !rc_closed || rc_lost || !rc_at_fence || rc_edge_pending)
++    return -2;
++  if (!rc_edge_complete) return 0;
++  memcpy(p, rc_edge, sizeof(rc_edge));
++  return 1;
++}
++
+ EMUCAP_NP2_API int emucap_np2_record_finish(uint64_t *p, uint32_t n) {
+   if (!p || n != 5) return -1;
+   if (!rc_limit || rc_lost) return -2;
+@@ -195,6 +218,7 @@ EMUCAP_NP2_API int emucap_np2_record_part(uint32_t offset, uint32_t count, uint8
+ }
+ EMUCAP_NP2_API int emucap_np2_record_clear(void) {
+   for (unsigned i=0; i<(rc_size+RC_BLOCK-1)/RC_BLOCK; ++i) { free(rc_blocks[i]); rc_blocks[i] = NULL; }
++  rc_edge_requested = rc_edge_enabled = rc_edge_pending = rc_edge_complete = 0;
+   pad_active = 0;
+   rc_size = rc_limit = 0; rc_lost = rc_closed = rc_has_yield = 0; return 1;
+ }

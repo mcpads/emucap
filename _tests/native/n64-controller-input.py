@@ -6,7 +6,7 @@ p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('--source',type=Path,required=True)
 a=p.parse_args()
 source=(a.source/'backends/plugins_compat/input_plugin_compat.c').read_text()
-owner=source[source.index('static SDL_SpinLock emucap_input_lock;'):source.index('/* Registered before execution;')]
+owner=source[source.index('static SDL_SpinLock emucap_input_lock;'):source.index('static uint32_t (*emucap_select_poll)')]
 program='''#include <SDL.h>
 #include <stdint.h>
 #include <assert.h>

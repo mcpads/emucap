@@ -9,6 +9,9 @@ use serde::Deserialize;
 
 const MAX_CANDIDATES: usize = 16;
 const HANDSHAKE_BYTES: usize = 1024;
+// The admitted reader also receives the event stream. Match the producer's
+// batch size without changing the handshake limit. At most 16 readers wait.
+const STREAM_BUFFER_BYTES: usize = 64 * 1024;
 const CANDIDATE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Deserialize)]
@@ -18,12 +21,40 @@ struct Handshake {
     capture_id: String,
 }
 
+// Keep one buffer across the handshake and stream. A Winsock receive timeout
+// leaves the stream in an indeterminate state. Poll only authenticated readers
+// that have no bytes ready, so a quiet candidate never delays its peers.
+#[cfg(windows)]
+#[derive(Debug)]
+pub(super) struct Input {
+    socket: TcpStream,
+    poll: Option<Duration>,
+}
+
+#[cfg(windows)]
+impl io::Read for Input {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match (self.poll, self.socket.read(buf)) {
+            (Some(poll), Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                crate::windows_socket::wait_readable(&self.socket, poll, "recording")?;
+                self.socket.read(buf)
+            }
+            (_, result) => result,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(super) type Input = TcpStream;
+
 struct Candidate {
-    reader: BufReader<TcpStream>,
+    reader: BufReader<Input>,
     line: Vec<u8>,
     deadline: Instant,
 }
 
+/// A deliberate stop while waiting for a producer returns `Ok(None)`.
+/// Authentication deadlines and socket failures remain errors.
 pub(super) fn accept_authenticated(
     listener: &TcpListener,
     token: &str,
@@ -31,11 +62,11 @@ pub(super) fn accept_authenticated(
     deadline: Instant,
     stop: &AtomicBool,
     poll: Duration,
-) -> Result<BufReader<TcpStream>, String> {
+) -> Result<Option<BufReader<Input>>, String> {
     let mut candidates = VecDeque::<Candidate>::new();
     loop {
         if stop.load(Ordering::Acquire) {
-            return Err("recording sink stopped before authentication".into());
+            return Ok(None);
         }
         if Instant::now() >= deadline {
             return Err("recording sink authentication deadline exceeded".into());
@@ -48,8 +79,13 @@ pub(super) fn accept_authenticated(
                     if candidates.len() == MAX_CANDIDATES {
                         candidates.pop_front();
                     }
+                    #[cfg(windows)]
+                    let stream = Input {
+                        socket: stream,
+                        poll: None,
+                    };
                     candidates.push_back(Candidate {
-                        reader: BufReader::with_capacity(HANDSHAKE_BYTES, stream),
+                        reader: BufReader::with_capacity(STREAM_BUFFER_BYTES, stream),
                         line: Vec::new(),
                         deadline: deadline.min(Instant::now() + CANDIDATE_TIMEOUT),
                     });
@@ -76,6 +112,9 @@ pub(super) fn accept_authenticated(
             let (consumed, complete) = match candidate.reader.fill_buf() {
                 Ok([]) => continue,
                 Ok(buf) => {
+                    // Leave any coalesced event bytes in the reader.
+                    let remaining = HANDSHAKE_BYTES - candidate.line.len();
+                    let buf = &buf[..buf.len().min(remaining + 1)];
                     let end = buf.iter().position(|b| *b == b'\n');
                     let n = end.map_or(buf.len(), |index| index + 1);
                     if candidate.line.len() + n > HANDSHAKE_BYTES {
@@ -99,17 +138,19 @@ pub(super) fn accept_authenticated(
             if complete {
                 if let Ok(handshake) = serde_json::from_slice::<Handshake>(&candidate.line) {
                     if handshake.token == token && handshake.capture_id == capture {
-                        candidate
-                            .reader
-                            .get_ref()
-                            .set_nonblocking(false)
-                            .map_err(|e| e.to_string())?;
-                        candidate
-                            .reader
-                            .get_ref()
-                            .set_read_timeout(Some(poll))
-                            .map_err(|e| e.to_string())?;
-                        return Ok(candidate.reader);
+                        #[cfg(windows)]
+                        {
+                            candidate.reader.get_mut().poll = Some(poll);
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            let stream = candidate.reader.get_ref();
+                            stream.set_nonblocking(false).map_err(|e| e.to_string())?;
+                            stream
+                                .set_read_timeout(Some(poll))
+                                .map_err(|e| e.to_string())?;
+                        }
+                        return Ok(Some(candidate.reader));
                     }
                 }
                 // An unauthenticated peer owns no recording lifecycle or failure outcome.

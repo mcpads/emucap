@@ -1,0 +1,229 @@
+diff --git a/desmume/src/NDSSystem.cpp b/desmume/src/NDSSystem.cpp
+index 049d39e..3006b4d 100755
+--- a/desmume/src/NDSSystem.cpp
++++ b/desmume/src/NDSSystem.cpp
+@@ -2177,6 +2177,11 @@ void NDS_exec(s32 nb)
+ 
+ 			nds.cpuloopIterationCount++;
+ 			sequencer.execHardware();
++#ifdef GDB_STUB
++			// A VBlank frame-step can stall both CPUs inside execHardware().
++			// Park before interrupt service or the next guest CPU slice.
++			if (NDS_ARM9.stalled && NDS_ARM7.stalled) continue;
++#endif
+ 
+ 			//break out once per frame
+ 			if(sequencer.nds_vblankEnded) break;
+diff --git a/desmume/src/gdbstub/EmucapDispatch.h b/desmume/src/gdbstub/EmucapDispatch.h
+new file mode 100644
+index 0000000..2efc177
+--- /dev/null
++++ b/desmume/src/gdbstub/EmucapDispatch.h
+@@ -0,0 +1,155 @@
++// Called under the core's shared scheduler mutex. Decoder ordinals advance
++// independently of arming, buffering, the selected CPUs and socket transport.
++#include <array>
++#include <deque>
++#include <limits>
++
++extern u64 nds_arm9_timer, nds_arm7_timer;
++struct EmucapTracePosition {
++  u64 frame, epoch, global, ordinal[2], tick[2];
++};
++struct EmucapTraceRow {
++  std::array<u8, 220> bytes;
++  size_t size = 0;
++  void word(u32 value) {
++    for (unsigned byte = 0; byte < 4; ++byte) {
++      bytes[size++] = static_cast<u8>(value);
++      value >>= 8;
++    }
++  }
++  void wide(u64 value) {
++    word(static_cast<u32>(value));
++    word(static_cast<u32>(value >> 32));
++  }
++};
++static u64 emucap_cpu_ordinals[2], emucap_global_ordinal;
++static EmucapTracePosition emucap_fence, emucap_open;
++static bool emucap_fenced, emucap_trace_lost, emucap_trace_closed;
++static unsigned emucap_mask, emucap_trace_limit, emucap_trace_size;
++static std::deque<std::array<u8, 220>> emucap_trace_rows[2];
++
++static void emucap_trace_dispatch(unsigned cpu, const armcpu_t &core) {
++  emucap_fenced = false;
++  const u64 ordinal = emucap_cpu_ordinals[cpu]++;
++  const u64 global = emucap_global_ordinal++;
++  if (!(emucap_mask & (1U << cpu)) || emucap_trace_closed || emucap_trace_lost) return;
++  if (emucap_trace_size >= emucap_trace_limit || emucap_open.epoch != emucap_scheduler_epoch) {
++    emucap_trace_lost = true;
++    return;
++  }
++  EmucapTraceRow row;
++  row.wide(ordinal);
++  row.wide(global);
++  row.wide(emucap_dispatch_start_tick[cpu]);
++  row.word(core.instruct_adr);
++  row.word(core.instruction);
++  row.word(core.CPSR.bits.T ? 2 : 4);
++  for (unsigned reg = 0; reg < 16; ++reg) row.word(core.R[reg]);
++  const unsigned mode = core.CPSR.bits.mode;
++  const bool fiq = mode == FIQ;
++  const bool user = mode == USR || mode == SYS;
++  const bool valid = fiq || mode == SVC || mode == IRQ || mode == ABT || mode == UND;
++  row.word(core.CPSR.val);
++  row.word(valid ? core.SPSR.val : 0);
++  row.word(valid ? 1 : 0);
++  // switchMode swaps the inactive r8..r12 into R*_fiq in both directions.
++  const u32 saved[5] = {core.R8_fiq, core.R9_fiq, core.R10_fiq, core.R11_fiq, core.R12_fiq};
++  for (unsigned i = 0; i < 5; ++i) row.word(fiq ? saved[i] : core.R[8+i]);
++  row.word(user ? core.R[13] : core.R13_usr);
++  row.word(user ? core.R[14] : core.R14_usr);
++  for (unsigned i = 0; i < 5; ++i) row.word(fiq ? core.R[8+i] : saved[i]);
++  row.word(fiq ? core.R[13] : core.R13_fiq);
++  row.word(fiq ? core.R[14] : core.R14_fiq);
++  const unsigned modes[] = {SVC, IRQ, ABT, UND};
++  const u32 sp[] = {core.R13_svc, core.R13_irq, core.R13_abt, core.R13_und};
++  const u32 lr[] = {core.R14_svc, core.R14_irq, core.R14_abt, core.R14_und};
++  for (unsigned i = 0; i < 4; ++i) {
++    row.word(mode == modes[i] ? core.R[13] : sp[i]);
++    row.word(mode == modes[i] ? core.R[14] : lr[i]);
++  }
++  row.word(fiq ? core.SPSR.val : core.SPSR_fiq.val);
++  const u32 spsr[] = {core.SPSR_svc.val, core.SPSR_irq.val, core.SPSR_abt.val, core.SPSR_und.val};
++  for (unsigned i = 0; i < 4; ++i) row.word(mode == modes[i] ? core.SPSR.val : spsr[i]);
++  emucap_trace_rows[cpu].push_back(row.bytes);
++  ++emucap_trace_size;
++}
++
++static void emucap_trace_vblank(u64 frame) {
++  emucap_fence = {frame, emucap_scheduler_epoch, emucap_global_ordinal,
++                  {emucap_cpu_ordinals[0], emucap_cpu_ordinals[1]}, {nds_arm9_timer, nds_arm7_timer}};
++  emucap_fenced = true;
++  if (emucap_mask) {
++    if (emucap_open.frame + 1 != frame || emucap_open.epoch != emucap_fence.epoch) emucap_trace_lost = true;
++    emucap_trace_closed = true;
++  }
++}
++
++static std::string emucap_position_string() {
++  const EmucapTracePosition &p = emucap_fence;
++  return std::to_string(p.frame) + " " + std::to_string(p.epoch) + " " + std::to_string(p.global) +
++      " " + std::to_string(p.ordinal[0]) + " " + std::to_string(p.tick[0]) +
++      " " + std::to_string(p.ordinal[1]) + " " + std::to_string(p.tick[1]);
++}
++
++static bool emucap_read_decimal(const char *&args, u64 &out, char delimiter) {
++  if (*args < '0' || *args > '9') return false;
++  out = 0;
++  while (*args >= '0' && *args <= '9') {
++    unsigned digit = unsigned(*args++ - '0');
++    if (out > (std::numeric_limits<u64>::max() - digit) / 10) return false;
++    out = out * 10 + digit;
++  }
++  if (*args != delimiter) return false;
++  if (delimiter) ++args;
++  return true;
++}
++
++static std::string emucap_trace_command(const char *command, bool parked, bool interpreter) {
++  if (!strcmp(command, "Version")) return interpreter ? "NDT1" : "NONE";
++  if (!parked || !interpreter) return "OFF_FENCE";
++  if (!strcmp(command, "Clear")) {
++    for (auto &rows : emucap_trace_rows) rows.clear();
++    emucap_mask = emucap_trace_size = 0;
++    emucap_trace_lost = emucap_trace_closed = false;
++    return "OK";
++  }
++  if (!emucap_fenced || emucap_fence.epoch != emucap_scheduler_epoch ||
++      emucap_fence.tick[0] != nds_arm9_timer || emucap_fence.tick[1] != nds_arm7_timer) return "OFF_FENCE";
++  if (!strcmp(command, "Position")) return emucap_position_string();
++  if (!strncmp(command, "Start:", 6)) {
++    const char *args = command + 6;
++    u64 frame, mask, limit;
++    if (!emucap_read_decimal(args, frame, ',') || !emucap_read_decimal(args, mask, ',') ||
++        !emucap_read_decimal(args, limit, 0) || mask < 1 || mask > 3 || !limit || limit > 1200000) return "BAD_ARGS";
++    if (emucap_mask || frame != emucap_fence.frame) return "OFF_FENCE";
++    emucap_open = emucap_fence;
++    emucap_mask = unsigned(mask);
++    emucap_trace_limit = unsigned(limit);
++    return emucap_position_string();
++  }
++  if (!emucap_mask || !emucap_trace_closed || emucap_trace_lost) return "TRACE_LOST";
++  for (unsigned cpu = 0; cpu < 2; ++cpu) {
++    if ((emucap_mask & (1U << cpu)) &&
++        emucap_fence.ordinal[cpu] - emucap_open.ordinal[cpu] != emucap_trace_rows[cpu].size()) return "TRACE_LOST";
++  }
++  if (!strcmp(command, "Finish")) return emucap_position_string() + " " + std::to_string(emucap_trace_size);
++  if (!strncmp(command, "Part:", 5)) {
++    const char *args = command + 5;
++    u64 cpu, offset, count;
++    if (!emucap_read_decimal(args, cpu, ',') || !emucap_read_decimal(args, offset, ',') ||
++        !emucap_read_decimal(args, count, 0) || cpu > 1 || !(emucap_mask & (1U << cpu)) ||
++        count == 0 || count > 256 || offset > emucap_trace_rows[cpu].size() ||
++        count > emucap_trace_rows[cpu].size() - offset) return "BAD_ARGS";
++    static const char hex[] = "0123456789abcdef";
++    std::string text;
++    text.reserve(size_t(count) * 440);
++    for (u64 i = offset; i < offset + count; ++i) {
++      for (u8 byte : emucap_trace_rows[cpu][i]) {
++        text += hex[byte >> 4];
++        text += hex[byte & 15];
++      }
++    }
++    return text;
++  }
++  return "BAD_ARGS";
++}
+diff --git a/desmume/src/gdbstub/gdbstub.cpp b/desmume/src/gdbstub/gdbstub.cpp
+index 02cabdb..cb07def 100644
+--- a/desmume/src/gdbstub/gdbstub.cpp
++++ b/desmume/src/gdbstub/gdbstub.cpp
+@@ -74,6 +74,7 @@ slock *cpu_mutex = NULL;
+ // stops, or resets.
+ static struct gdb_stub_state *emucap_gdb_stubs[2] = { NULL, NULL };
+ extern u64 emucap_scheduler_epoch, emucap_dispatch_start_tick[2];
++#include "EmucapDispatch.h"
+ struct EmucapDecoderInput {
+   u64 tick, epoch;
+   u32 pc, opcode, width;
+@@ -90,8 +91,9 @@ static bool emucap_interpreter_active() {
+ }
+ 
+ void emucap_gdbstub_decoder_input(unsigned cpu) {
+-  if (!emucap_gdb_stubs[cpu] || !emucap_gdb_stubs[cpu]->active) return;
+   const armcpu_t &core = cpu == 0 ? NDS_ARM9 : NDS_ARM7;
++  emucap_trace_dispatch(cpu, core);
++  if (!emucap_gdb_stubs[cpu] || !emucap_gdb_stubs[cpu]->active) return;
+   emucap_decoder_input[cpu] = {emucap_dispatch_start_tick[cpu], emucap_scheduler_epoch, core.instruct_adr, core.instruction, core.CPSR.bits.T ? 2U : 4U};
+ }
+ 
+@@ -203,6 +205,7 @@ static bool emucap_shared_halt_verified() {
+ // Requests the stub answers while the guest runs: they read or set pacing and override counters
+ // only, so they neither touch guest state nor need a stopped CPU.
+ static bool emucap_running_safe_packet(const uint8_t *packet) {
++  if (strcmp((const char *)packet, "qEmucap,traceVersion") == 0) return true;
+   if (strcmp((const char *)packet, "qEmucap,decodeVersion") == 0) return true;
+   if (strcmp((const char *)packet, "qEmucap,clockVersion") == 0) return true;
+   if (strcmp((const char *)packet, "qEmucap,haltstate") == 0) return true;
+@@ -550,7 +553,7 @@ static void emucap_stop_sibling_gdb_stubs(struct gdb_stub_state *source) {
+ 
+ void emucap_gdbstub_vblank_start_complete() {
+   emucap_frame_step.clock++;
+-  emucap_vblank_clock.fetch_add(1, std::memory_order_relaxed);
++  emucap_trace_vblank(emucap_vblank_clock.fetch_add(1, std::memory_order_relaxed) + 1);
+   if (emucap_frame_step.terminal != EMUCAP_FRAME_STEP_RUNNING)
+     return;
+ 
+@@ -1433,6 +1436,11 @@ processPacket_gdb( SOCKET_TYPE sock, const uint8_t *packet,
+           emucap_shared_halt_verified() ? "parked" : "running",
+           (unsigned long long)emucap_vblank_clock.load());
+     }
++    else if (!strncmp((const char *)packet, "qEmucap,trace", 13)) {
++      emucap_big_reply = emucap_trace_command((const char *)packet + 13, emucap_shared_halt_verified(), emucap_interpreter_active());
++      emucap_have_big_reply = true;
++      send_reply = 0;
++    }
+     else if (strcmp((const char *)packet, "qEmucap,decodeVersion") == 0) {
+       memcpy(out_ptr, emucap_interpreter_active() ? "DEC1" : "NONE", 4);
+       send_size = 4;

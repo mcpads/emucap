@@ -1,0 +1,91 @@
+diff --git a/Core/GBA/GbaCpu.cpp b/Core/GBA/GbaCpu.cpp
+index 500d799e1c9fcc6be03ea2684a21b59a9937dba8..b81442ade3cdf20a5b26de66563c1e5251528851 100644
+--- a/Core/GBA/GbaCpu.cpp
++++ b/Core/GBA/GbaCpu.cpp
+@@ -120,17 +120,14 @@ void GbaCpu::ReloadPipeline()
+ }
+ 
+ #ifndef DUMMYCPU
+-void GbaCpu::SyncIrqEpoch()
++void GbaCpu::ResetIrqEpoch(uint64_t epoch)
+ {
+-	uint64_t epoch = _emu->GetProcessorClockEpoch();
+-	if(IrqEpoch != epoch) {
+-		IrqEpoch = epoch;
+-		_memoryManager->Ewram.Clear();
+-		_memoryManager->Ewram.Archive = {};
+-		NextIrq = NextDispatch = 0;
+-		IrqCaptureLimit = 0;
+-		IrqCaptureBytes.clear();
+-	}
++	IrqEpoch = epoch;
++	_memoryManager->Ewram.Clear();
++	_memoryManager->Ewram.Archive = {};
++	NextIrq = NextDispatch = 0;
++	IrqCaptureLimit = 0;
++	IrqCaptureBytes.clear();
+ }
+ 
+ void GbaCpu::ObserveIrq(bool returning, uint32_t before, uint32_t interrupted, uint64_t tick)
+diff --git a/Core/GBA/GbaCpu.h b/Core/GBA/GbaCpu.h
+index b50898391215d73a17e3a0975c04f82ecc924bde..27d77e831bdba0c035586bcb0e954b79a4fd8abd 100644
+--- a/Core/GBA/GbaCpu.h
++++ b/Core/GBA/GbaCpu.h
+@@ -188,7 +188,11 @@ public:
+ 	static constexpr uint32_t IrqHistoryCapacity = 64;
+ 	IrqTransition IrqHistory[IrqHistoryCapacity] = {};
+ 	uint64_t IrqEpoch = 0, NextIrq = 0, NextDispatch = 0;
+-	void SyncIrqEpoch();
++	void SyncIrqEpoch()
++	{
++		const uint64_t epoch = _emu->GetProcessorClockEpoch();
++		if(IrqEpoch != epoch) ResetIrqEpoch(epoch);
++	}
+ 	uint32_t IrqCaptureLimit = 0;
+ 	vector<uint8_t> IrqCaptureBytes;
+ 	uint64_t IrqClock() { return _memoryManager->GetMasterClock(); }
+@@ -196,6 +200,7 @@ private:
+ 	uint64_t _dispatchTick = 0;
+ 	uint32_t _dispatchPc = 0, _dispatchStatus = 0, _dispatchLr = 0;
+ 	bool _irqReturn = false;
++	void ResetIrqEpoch(uint64_t epoch);
+ 	void ObserveIrq(bool returning, uint32_t before, uint32_t interrupted, uint64_t tick);
+ public:
+ #endif
+diff --git a/Core/GBA/GbaEwramObserver.h b/Core/GBA/GbaEwramObserver.h
+index 7a41e8bf41ac420c318b255e3096a77bfeff14d2..8f3655353bc4e0614d7fbe4ea2e351609b755032 100644
+--- a/Core/GBA/GbaEwramObserver.h
++++ b/Core/GBA/GbaEwramObserver.h
+@@ -81,7 +81,11 @@ struct GbaEwramObserver
+         Limit=0; Count=0; FetchTag=DecodeTag=ExecuteTag=0; OwnerWidth=0; Rows.clear();
+     }
+     void Shift() {
+-        ExecuteTag=DecodeTag; DecodeTag=FetchTag;
++        // Live intervals always start with Clear(). Only the archive can
++        // inherit a fetch across a recording boundary.
++        if(Limit) {
++            ExecuteTag=DecodeTag; DecodeTag=FetchTag;
++        }
+         Archive.ExecuteTag = Archive.DecodeTag;
+         Archive.DecodeTag = Archive.FetchTag;
+     }
+@@ -91,6 +95,7 @@ struct GbaEwramObserver
+     }
+     void OnService(uint64_t tick,uint32_t pc,uint32_t opcode,uint8_t width) {
+         Archive.ReadCode(tick, pc, opcode, width);
++        if(!Limit) return;
+         FetchTag=0;
+         if(!Selected(pc)) return;
+         Put({0,tick,0,0,0,pc,opcode,0,0,0,Service,width,0,0});
+@@ -98,8 +103,10 @@ struct GbaEwramObserver
+     }
+     void Begin(uint64_t tick,uint64_t ordinal,uint32_t pc,uint32_t opcode,uint8_t width) {
+         Archive.Begin(tick, ordinal, pc, opcode, width);
+-        OwnerOrdinal=ordinal; OwnerPc=pc; OwnerOpcode=opcode; OwnerWidth=width;
++        // A frame may start mid-instruction. Keep the archive's write owner.
++        OwnerPc=pc; OwnerOpcode=opcode; OwnerWidth=width;
+         if(!Limit) return;
++        OwnerOrdinal=ordinal;
+         if(Selected(pc)) Put({0,tick,ordinal,ExecuteTag,0,pc,opcode,0,0,0,Execute,width,0,0});
+     }
+     void Write(uint64_t tick,uint32_t address,uint32_t value,uint8_t width,

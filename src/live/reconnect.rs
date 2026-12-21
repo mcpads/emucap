@@ -518,10 +518,18 @@ where
     })
 }
 
-fn write_response(writer: &mut TcpStream, response: &Response) -> io::Result<()> {
-    serde_json::to_writer(&mut *writer, response)?;
-    writer.write_all(b"\n")?;
-    writer.flush()
+fn write_response(writer: &mut impl Write, response: &Response) -> io::Result<()> {
+    // serde_json emits many short writes. Keep memory bounded for screenshots
+    // and flush every frame, including progress and cancellation replies.
+    let mut frame = io::BufWriter::with_capacity(8 * 1024, writer);
+    let result = (|| {
+        serde_json::to_writer(&mut frame, response)?;
+        frame.write_all(b"\n")?;
+        frame.flush()
+    })();
+    // On error, dropping a BufWriter could retry part of a poisoned exchange.
+    let _ = frame.into_parts();
+    result
 }
 
 #[cfg(test)]

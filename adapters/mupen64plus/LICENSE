@@ -16,3 +16,12 @@ This repository does not distribute Mupen64Plus source, binaries, game media,
 or the upstream test ROM. See ../../NOTICE.
 
 Full GPL-2.0 text: ../../licenses/GPL-2.0.txt (https://www.gnu.org/licenses/gpl-2.0.txt)
+
+The separately fetched optional rsp-cxd4 2.6.0 interpreter has its own
+COPYING (CC0-1.0) and CC0 notices in the scalar/vector interpreter. Its
+Mupen64Plus OS abstraction sources and Unix Makefile carry GPL-2.0-or-later
+notices. The optional sse2neon header carries the MIT notice. Preserve the
+individual upstream notices and applicable corresponding-source obligations
+when redistributing upstream code or combined binaries. The recipe builds a
+local plugin and the repository contains the observation patch and a generated
+test program.

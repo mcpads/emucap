@@ -152,6 +152,21 @@ class PackageBoundaries(unittest.TestCase):
             self.assertEqual(value['binary_sha256'], sha(executable))
             self.assertEqual(value['patchset_sha256'], '3' * 64)
 
+    def test_relocated_mupen_plugins_refresh_independently_from_core(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            core = root / 'libmupen64plus.so.2'
+            core.write_bytes(b'relocated core')
+            metadata = root / 'emucap-mupen64plus-build.json'
+            plugins = ['mupen64plus-video-rice', 'mupen64plus-input-sdl', 'mupen64plus-rsp-hle']
+            for name in plugins:
+                (root / (name + '.so')).write_bytes(name.encode())
+            metadata.write_text(json.dumps({'core_sha256': '0' * 64, 'plugin_sha256': dict.fromkeys(plugins, '1' * 64)}))
+            refresh_executable_metadata(root, core)
+            value = json.loads(metadata.read_text())
+            self.assertEqual(value['core_sha256'], sha(core))
+            self.assertEqual(value['plugin_sha256'], {name: sha(root / (name + '.so')) for name in plugins})
+
     @unittest.skipUnless(sys.platform == 'darwin', 'Mach-O loader fixture')
     def test_relocated_library_resolves_original_loader_relative_dependency(self):
         with tempfile.TemporaryDirectory() as d:
@@ -168,11 +183,113 @@ class PackageBoundaries(unittest.TestCase):
             subprocess.run(['cc', '-dynamiclib', str(original / 'parent.c'), str(leaf),
                             '-o', str(parent), '-Wl,-install_name,' + str(parent)], check=True)
             binary = stage / 'probe'
-            subprocess.run(['cc', str(root / 'main.c'), str(parent), '-o', str(binary)], check=True)
+            subprocess.run(['cc', str(root / 'main.c'), str(parent), '-Wl,-rpath,' + str(original),
+                            '-o', str(binary)], check=True)
             macho_dependencies(stage, binary)
+            self.assertNotIn(str(original), subprocess.check_output(['otool', '-l', binary], text=True))
+            identity = subprocess.check_output(['otool', '-D', stage / 'lib' / parent.name], text=True)
+            self.assertEqual(identity.splitlines()[1], '@rpath/' + parent.name)
             # Removing the build directory proves the original library is no longer needed.
             original.rename(root / 'unavailable')
             subprocess.run([str(binary)], check=True)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'Mach-O signature fixture')
+    def test_keep_verified_dylib_signature_only_when_unchanged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            stage = root / 'package'
+            stage.mkdir()
+            (root / 'leaf.c').write_text('int leaf(void) { return 42; }')
+            (root / 'main.c').write_text('int main(void) { return 0; }')
+            app = stage / 'app'
+            subprocess.run(['cc', str(root / 'main.c'), '-o', str(app)], check=True)
+            keep, change, unsigned = (stage / (n + '.dylib') for n in ('keep', 'change', 'unsigned'))
+            for lib in (keep, change, unsigned):
+                ident = str(lib) if lib == change else '@rpath/' + lib.name
+                subprocess.run(['cc', '-dynamiclib', str(root / 'leaf.c'), '-o', str(lib),
+                                '-Wl,-install_name,' + ident], check=True)
+                subprocess.run(['codesign', '--force', '--sign', '-', '--identifier', 'test.' + lib.stem,
+                                str(lib)], check=True)
+            subprocess.run(['codesign', '--remove-signature', str(unsigned)], check=True)
+            before = sha(keep)
+            with patch.object(subprocess, 'run', wraps=subprocess.run) as calls:
+                macho_dependencies(stage, app)
+            signed = {args.args[0][-1] for args in calls.call_args_list
+                      if args.args[0][0] == 'codesign' and '--sign' in args.args[0]}
+            self.assertNotIn(str(keep), signed)
+            self.assertEqual(sha(keep), before)
+            self.assertIn(str(change), signed)
+            self.assertIn(str(unsigned), signed)
+            for lib in (keep, change, unsigned):
+                subprocess.run(['codesign', '--verify', '--strict', str(lib)], check=True)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'Mach-O loader fixture')
+    def test_standalone_headless_relative_rpath_resolves_before_packaging(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            build = root / 'original' / 'build-headless'
+            libraries = build.parent / 'SDL' / 'macOS'
+            stage = root / 'package'
+            for path in (build, libraries, stage):
+                path.mkdir(parents=True)
+            (root / 'leaf.c').write_text('int leaf(void) { return 42; }')
+            (root / 'main.c').write_text('int leaf(void); int main(void) { return leaf() != 42; }')
+            leaf = libraries / 'libleaf.dylib'
+            binary = build / 'probe'
+            subprocess.run(['cc', '-dynamiclib', str(root / 'leaf.c'), '-o', str(leaf),
+                            '-Wl,-install_name,@rpath/libleaf.dylib'], check=True)
+            subprocess.run(['cc', str(root / 'main.c'), str(leaf), '-o', str(binary),
+                            '-Wl,-rpath,@executable_path/../SDL/macOS'], check=True)
+            copy = stage / binary.name
+            shutil.copy2(binary, copy)
+            macho_dependencies(stage, copy, build_executable=binary)
+            self.assertNotIn('SDL/macOS', subprocess.check_output(['otool', '-l', copy], text=True))
+            build.parent.rename(root / 'unavailable')
+            subprocess.run([str(copy)], check=True)
+
+    def test_source_omits_in_tree_build_products_and_keeps_their_inputs(self):
+        cases = {
+            'mednafen': (['src/mednafen', 'src/mednafen.emucap-build.json', 'config.log',
+                          'config.status', 'Makefile', 'src/Makefile', 'po/Makefile.in',
+                          'src/video/.dirstamp', 'include/config.h'],
+                         ['configure', 'src/Makefile.in', 'po/Makefile.in.in', 'src/emucap.cpp']),
+            'mesen2': (['UI/obj/project.assets.json', 'UI/bin/Release/Mesen', 'UI/Dependencies.zip'],
+                       ['UI/UI.csproj', 'UI/Dependencies/data.txt']),
+            'desmume-nds': (['desmume/src/frontend/posix/build-headless/cli/desmume-cli'],
+                            ['desmume/src/frontend/posix/Makefile']),
+        }
+        for adapter, (outputs, inputs) in cases.items():
+            with self.subTest(adapter=adapter), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                src = root / 'src'
+                subprocess.run(['git', 'init', '-q', str(root / 'repo')], check=True)
+                for path in inputs + outputs:
+                    (src / path).parent.mkdir(parents=True, exist_ok=True)
+                    (src / path).write_text('source' if path in inputs else str(root))
+                archive = source_archive(root / 'repo', src, adapter, root, 'example')
+                with tarfile.open(archive) as packed:
+                    self.assertEqual(
+                        {p.name for p in packed if p.isfile() and '/upstream/' in p.name},
+                        {'example-source/upstream/' + p for p in inputs},
+                    )
+
+    def test_source_omits_native_programs_regardless_of_filename(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            src = root / 'src'
+            src.mkdir()
+            subprocess.run(['git', 'init', '-q', str(root / 'repo')], check=True)
+            (src / 'tool').write_bytes(b'\x7fELF')
+            (src / 'tool.old').write_bytes(b'\xcf\xfa\xed\xfe')
+            (src / 'device.sys').write_bytes(b'MZ' + bytes(58) + b'\x40\0\0\0PE\0\0')
+            (src / 'module.DLL').write_bytes(b'library')
+            (src / 'configure').write_bytes(b'#!/bin/sh\n')
+            (src / 'configure').chmod(0o755)
+            (src / 'readme').write_bytes(b'MZ text')
+            archive = source_archive(root / 'repo', src, 'np2kai', root, 'example')
+            with tarfile.open(archive) as packed:
+                self.assertEqual({p.name for p in packed if p.isfile() and '/upstream/' in p.name},
+                                 {'example-source/upstream/configure', 'example-source/upstream/readme'})
 
     def test_external_source_reference_is_preserved_without_host_content(self):
         with tempfile.TemporaryDirectory() as d:
@@ -183,11 +300,15 @@ class PackageBoundaries(unittest.TestCase):
             (root / 'host-header').write_text('private host bytes')
             (src / 'system-headers').symlink_to('../host-header')
             (src / 'source.c').write_text('int main(void) { return 0; }')
+            (src / 'absolute').symlink_to((root / 'host-header').resolve())
+            (src / 'internal').symlink_to((src / 'source.c').resolve())
             archive = source_archive(repo, src, 'xemu', output, 'example')
             with tarfile.open(archive) as packed:
                 self.assertNotIn('example-source/upstream/system-headers', packed.getnames())
                 data = json.load(packed.extractfile('example-source/EXTERNAL-SYMLINKS.json'))
-                self.assertEqual(data, {'system-headers': '../host-header'})
+                self.assertEqual(data, {'system-headers': '../host-header', 'absolute': None})
+                self.assertEqual(packed.getmember('example-source/upstream/internal').linkname, 'source.c')
+                self.assertFalse(packed.getmember('example-source/upstream/source.c').uname)
                 packed.extractall(root / 'restored', filter='data')
             self.assertFalse((root / 'restored/example-source/upstream/system-headers').exists())
 

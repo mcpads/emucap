@@ -90,6 +90,9 @@ fn metadata() -> BuildMetadata {
         commit: "1".repeat(40),
         host_api: REQUIRED_HOST_API,
         patchset_sha256: "2".repeat(64),
+        binary_sha256: None,
+        executable_sha256: Default::default(),
+        sys_manifest_sha256: None,
     }
 }
 
@@ -391,4 +394,184 @@ fn runtime_refuses_symlinked_runtime_directory_without_touching_target() {
 
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
     assert_eq!(std::fs::read(marker).unwrap(), b"installed dolphin");
+}
+
+#[test]
+fn explicit_profile_seeds_each_private_user_tree_with_only_requested_native_config() {
+    let profile = private_tempdir().unwrap();
+    let first = private_tempdir().unwrap();
+    let second = private_tempdir().unwrap();
+    let config = "[Core]\nCPUCore = 0\n";
+    std::fs::write(profile.path().join("Dolphin.ini"), config).unwrap();
+    std::fs::write(profile.path().join("MemoryCardA.raw"), "foreign state").unwrap();
+    install_config_profile(profile.path(), first.path()).unwrap();
+    std::fs::write(profile.path().join("GFX.ini"), "[Settings]\n").unwrap();
+    install_config_profile(profile.path(), second.path()).unwrap();
+    std::fs::write(first.path().join("Config/Dolphin.ini"), "changed locally").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(second.path().join("Config/Dolphin.ini")).unwrap(),
+        config
+    );
+    assert_eq!(
+        std::fs::read_to_string(profile.path().join("Dolphin.ini")).unwrap(),
+        config
+    );
+    assert!(!first.path().join("Config/GFX.ini").exists());
+    assert!(second.path().join("Config/GFX.ini").is_file());
+    assert!(!second.path().join("Config/MemoryCardA.raw").exists());
+}
+
+#[test]
+fn recording_binds_the_private_program_media_and_sys_files() {
+    use crate::content_identity::hash_regular_file;
+    use sha2::{Digest, Sha256};
+    let dir = private_tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let runtime = home.join("runtime");
+    let user_dir = home.join("user");
+    std::fs::create_dir_all(runtime.join("Sys/GC")).unwrap();
+    std::fs::create_dir(&user_dir).unwrap();
+    let binary = runtime.join("dolphin-emu-nogui");
+    let sysfile = runtime.join("Sys/GC/font.bin");
+    let game = home.join("proof.dol");
+    std::fs::write(&binary, b"native-dolphin").unwrap();
+    std::fs::write(&sysfile, b"font").unwrap();
+    std::fs::write(&game, b"loader-proof").unwrap();
+    let mut host = metadata();
+    host.binary_sha256 = Some(hash_regular_file(&binary, u64::MAX).unwrap().1);
+    let listed = format!(
+        "{}  GC/font.bin\n",
+        hash_regular_file(&sysfile, u64::MAX).unwrap().1
+    );
+    host.sys_manifest_sha256 = Some(hex::encode(Sha256::digest(listed.as_bytes())));
+    let portable = PreparedRuntime {
+        binary: binary.clone(),
+        home: home.clone(),
+        user_dir,
+    };
+    let launch = Launch {
+        binary: &binary,
+        content: game.to_str().unwrap(),
+        system: "gamecube",
+        port: 5667,
+        name: None,
+        session_token: None,
+        log_path: &home,
+        display: false,
+        sound: false,
+        runtime: Some(super::super::RuntimeEnv {
+            launch_id: "launch",
+            adapter_failure_path: &home,
+        }),
+    };
+    std::fs::write(&sysfile, b"tamper").unwrap();
+    assert!(recording::Files::prepare(&launch, &portable, &host, false).is_err());
+    std::fs::write(&sysfile, b"font").unwrap();
+    let files = recording::Files::prepare(&launch, &portable, &host, false).unwrap();
+    assert_eq!(
+        std::fs::read(portable.user_dir.join("Config/GCPadNew.ini")).unwrap(),
+        b"[GCPad1]\nDevice =\nOptions/Always Connected = True\n"
+    );
+    assert_ne!(
+        recording_profile_for_host("gamecube", 11),
+        instruction_recording_profile()
+    );
+    assert_eq!(
+        recording_profile_for_host("gamecube", 10),
+        instruction_recording_profile()
+    );
+    assert_eq!(
+        recording_profile_for_host("wii", 11),
+        instruction_recording_profile()
+    );
+    std::fs::write(&game, b"changed outside the generation").unwrap();
+    assert_eq!(std::fs::read(&files.boot).unwrap(), b"loader-proof");
+    assert!(std::fs::metadata(&files.boot)
+        .unwrap()
+        .permissions()
+        .readonly());
+    let spec = recording::configure(super::super::LaunchSpec::default(), Some(&files));
+    let env = spec
+        .env
+        .into_iter()
+        .collect::<std::collections::HashMap<_, _>>();
+    let identity: serde_json::Value = serde_json::from_str(&env[recording::ID]).unwrap();
+    assert_eq!(identity["primary_content_bytes"], 12);
+    assert_eq!(
+        identity["primary_content_sha256"],
+        hash_regular_file(&files.boot, u64::MAX).unwrap().1
+    );
+    assert_eq!(
+        identity["runtime_components_sha256"],
+        host.sys_manifest_sha256.unwrap()
+    );
+    assert_eq!(
+        identity["firmware_manifest_sha256"],
+        identity["runtime_components_sha256"]
+    );
+    assert!(identity["capability"]["event_classes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["id"] == "dolphin_ppc_instruction_block"));
+    assert!(spec
+        .args
+        .iter()
+        .any(|v| v == "--config=Dolphin.Core.CPUThread=False"));
+    let ordinary = recording::configure(super::super::LaunchSpec::default(), None);
+    assert!(ordinary.env.iter().all(|(_, v)| v.is_empty()));
+}
+
+#[test]
+fn previous_dolphin_apis_require_their_own_revision_and_patchset() {
+    let root = private_tempdir().unwrap();
+    let lock_dir = root.path().join("adapters/dolphin");
+    std::fs::create_dir_all(&lock_dir).unwrap();
+    let lock = include_str!("../../adapters/dolphin/upstream.lock");
+    std::fs::write(lock_dir.join("upstream.lock"), lock).unwrap();
+    let binary = root.path().join("Dolphin");
+    std::fs::write(&binary, b"fixture").unwrap();
+    let sidecar = build_metadata_path(&binary);
+    for api in 9..REQUIRED_HOST_API {
+        let mut legacy = metadata();
+        legacy.host_api = api;
+        legacy.commit = lock_value(lock, &format!("DOLPHIN_API{api}_COMMIT")).unwrap();
+        legacy.patchset_sha256 =
+            lock_value(lock, &format!("DOLPHIN_API{api}_PATCHSET_SHA256")).unwrap();
+        std::fs::write(&sidecar, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(
+            require_compatible_build(root.path(), &binary).unwrap(),
+            legacy
+        );
+        let mut mixed = legacy.clone();
+        mixed.commit = lock_value(lock, "DOLPHIN_COMMIT").unwrap();
+        std::fs::write(&sidecar, serde_json::to_vec(&mixed).unwrap()).unwrap();
+        assert!(require_compatible_build(root.path(), &binary).is_err());
+        legacy.patchset_sha256 = lock_value(lock, "DOLPHIN_PATCHSET_SHA256").unwrap();
+        std::fs::write(&sidecar, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert!(require_compatible_build(root.path(), &binary).is_err());
+    }
+}
+
+#[test]
+fn native_state_save_never_predeletes_a_caller_derived_staging_entry() {
+    let source = include_str!("../../adapters/dolphin/EmuCap.cpp");
+    let start = source
+        .find("picojson::object SaveState")
+        .expect("native SaveState implementation");
+    let end = source[start..]
+        .find("picojson::object LoadState")
+        .map(|offset| start + offset)
+        .expect("native LoadState implementation");
+    let save = &source[start..end];
+
+    assert!(save.contains("std::filesystem::symlink_status(staging"));
+    assert!(save.contains("savestate staging path is not fresh"));
+    let first_save = save
+        .find("State::SaveAsSynchronous")
+        .expect("native serialization call");
+    assert!(
+        !save[..first_save].contains("std::remove(staging.c_str())"),
+        "a pre-existing caller-derived staging entry must never be deleted"
+    );
 }

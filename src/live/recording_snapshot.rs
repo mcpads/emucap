@@ -169,7 +169,7 @@ fn verify_terminal_snapshot_boundary(
     if link.capabilities().identity.launch_id.as_deref() != Some(readout.launch_id)
         || link
             .capabilities()
-            .recording
+            .recording_at_status(&status)?
             .as_ref()
             .is_none_or(|capability| capability.revision != readout.capability_revision)
         || link.continuity().runtime_binding.state != RuntimeBindingState::Bound

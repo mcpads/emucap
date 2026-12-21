@@ -284,6 +284,7 @@ pub fn launch(l: &Launch) -> std::io::Result<Launched> {
     let mame = mame_spec(l.binary, l.log_path, &opts)
         .env("MAME_GDB_PORT", gdb_port.to_string())
         .env("EMUCAP_NATIVE_DEBUG_TOKEN", native_debug_token);
+    let (mame, bridge_spec) = recording::bind(l, &mame_home, &rompath, cbus0, mame, bridge_spec)?;
     let mame_pid = spawn_detached(&mame)?;
     let bridge_spec = match bridge_spec.emulator_dependency(mame_pid) {
         Ok(spec) => spec,
@@ -310,6 +311,8 @@ pub fn launch(l: &Launch) -> std::io::Result<Launched> {
         bridge_kind,
     })
 }
+
+mod recording;
 
 #[cfg(test)]
 #[path = "mame_tests.rs"]

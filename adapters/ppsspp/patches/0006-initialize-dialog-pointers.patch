@@ -1,0 +1,24 @@
+diff --git a/Core/Dialog/PSPHtmlViewerDialog.h b/Core/Dialog/PSPHtmlViewerDialog.h
+index 5a5868a68bcb04ef99a6f67690512aaeda48e056..716bf58e24406374e84635be36fa753484418225 100644
+--- a/Core/Dialog/PSPHtmlViewerDialog.h
++++ b/Core/Dialog/PSPHtmlViewerDialog.h
+@@ -54,7 +54,7 @@ class PSPHtmlViewerDialog : public PSPDialog {
+ private:
+ 	void FreeWorkMemory();
+ 
+-	PSPPointer<pspUtilityDialogCommon> params_;
++	PSPPointer<pspUtilityDialogCommon> params_{};
+ 	std::string url_;
+ 	u32 workMemory_ = 0;
+ 	bool started_ = false;
+diff --git a/Core/Dialog/PSPPlaceholderDialog.h b/Core/Dialog/PSPPlaceholderDialog.h
+index 92e4d8649bbbde36d1d42c4b8591bdd398cc42ed..2fa6d551a97c1ab0498223179c224b141c6500f6 100644
+--- a/Core/Dialog/PSPPlaceholderDialog.h
++++ b/Core/Dialog/PSPPlaceholderDialog.h
+@@ -39,5 +39,5 @@ class PSPPlaceholderDialog : public PSPDialog {
+ 	}
+ 
+ private:
+-	PSPPointer<pspUtilityDialogCommon> params_;
++	PSPPointer<pspUtilityDialogCommon> params_{};
+ };

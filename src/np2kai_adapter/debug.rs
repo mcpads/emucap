@@ -115,7 +115,14 @@ impl Np2kaiHost {
 
     pub(super) fn get_state(&mut self) -> Np2kaiResult<Value> {
         self.ensure_initialized()?;
-        Ok(json!({"state": registers_value(self.registers()?)}))
+        let regs = self.registers()?;
+        let boundary = if self.frozen {
+            "frozen"
+        } else {
+            "between_host_calls"
+        };
+        Ok(json!({"state": registers_value(regs),
+                  "processor_observation": self.processor_observation(regs, boundary)}))
     }
 
     pub(super) fn probe(&mut self, params: &Value) -> Np2kaiResult<Value> {
@@ -330,6 +337,12 @@ impl Np2kaiHost {
                 "paused": native.paused != 0,
                 "regs": registers_value(native.registers),
             });
+            let boundary = match native.kind {
+                BP_EXEC | BP_REGISTER => "pre_instruction",
+                BP_RESET => "reset_notification",
+                _ => "memory_access",
+            };
+            event["processor_observation"] = self.processor_observation(native.registers, boundary);
             if let Some(value) = authoritative_event_value(native.kind, native.value) {
                 event["value"] = json!(value);
             }
@@ -591,6 +604,7 @@ impl Np2kaiHost {
             };
             return Err(self.media_change_failure(primary, &previous_c));
         }
+        self.recording_media_changed = true;
         self.content_path = staged;
         self.content_size = staged_size;
         self.content_sha1 = staged_sha1;
@@ -632,10 +646,15 @@ impl Np2kaiHost {
         (!mounted.is_null()).then(|| unsafe { CStr::from_ptr(mounted) }.to_bytes().to_vec())
     }
 
-    pub(super) fn media_change_failure(&self, primary: &str, previous: &CString) -> Np2kaiError {
+    pub(super) fn media_change_failure(
+        &mut self,
+        primary: &str,
+        previous: &CString,
+    ) -> Np2kaiError {
         let rollback_call = unsafe { (self.api.debug_change_hdd)(previous.as_ptr()) } != 0;
         let observed = self.current_hdd_bytes();
         let restored = rollback_call && observed.as_deref() == Some(previous.as_bytes());
+        self.recording_media_changed |= !restored;
         let rollback = if restored { "restored" } else { "failed" };
         let current = observed
             .as_deref()
@@ -646,7 +665,28 @@ impl Np2kaiHost {
         ))
     }
 
-    fn registers(&self) -> Np2kaiResult<NativeRegisters> {
+    pub(super) fn processor_clock_capability() -> Value {
+        json!({"cpu":"i386", "domain":"np2kai.ia32_work", "unit":"modeled_cpu_work_cycle",
+               "boundaries":["frozen","pre_instruction","memory_access"],
+               "authority":"native_cpu_workclock_debits"})
+    }
+
+    fn processor_observation(&self, regs: NativeRegisters, boundary: &str) -> Value {
+        json!({
+            "runtime_generation":self.launch_id.clone().unwrap_or_else(|| format!("unmanaged-pid:{}", std::process::id())),
+            "clock_epoch":regs.clock_epoch, "boundary":boundary, "cpu":"i386",
+            "pc":regs.cs_base.wrapping_add(regs.eip),
+            "clock": Self::cpu_clock(regs)
+        })
+    }
+
+    pub(super) fn cpu_clock(regs: NativeRegisters) -> Value {
+        json!({"domain":"np2kai.ia32_work", "unit":"modeled_cpu_work_cycle",
+               "value":(regs.clock_valid != 0).then_some(regs.work_clock),
+               "valid":regs.clock_valid != 0, "clock_epoch":regs.clock_epoch})
+    }
+
+    pub(super) fn registers(&self) -> Np2kaiResult<NativeRegisters> {
         let mut registers = NativeRegisters::default();
         if unsafe { (self.api.debug_get_registers)(&mut registers) } == 0 {
             return Err(Np2kaiError::Core("NP2kai register read failed".into()));
@@ -700,7 +740,8 @@ impl Np2kaiHost {
                 "sequence": native.sequence,
                 "pc": native.registers.cs_base.wrapping_add(native.registers.eip),
                 "text": text,
-                "regs": regs
+                "regs": regs,
+                "processor_observation": self.processor_observation(native.registers, "pre_instruction")
             }));
             if self.trace_rows.len() > TRACE_CAPACITY {
                 self.trace_rows.remove(0);

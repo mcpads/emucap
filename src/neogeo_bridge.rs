@@ -14,16 +14,20 @@ use sha2::{Digest as Sha2Digest, Sha256};
 use crate::gdb_rsp::{GdbBridgeEnv, GdbError, GdbTransport};
 use crate::live::protocol::{ProtocolError, Request, Response, PROTOCOL_VERSION};
 
-#[path = "neogeo_bridge/breakpoints.rs"]
 mod breakpoints;
 use breakpoints::{breakpoint_kinds, is_breakpoint_stop};
-#[path = "neogeo_bridge/file_io.rs"]
+mod blocks;
+mod consumed_recording;
+mod controller_recording;
 mod file_io;
-use file_io::{absolute_path, default_adapter_home, sha256_regular_file, state_partial_sibling};
-#[path = "neogeo_bridge/observation.rs"]
+mod joint_recording;
+mod recording;
+mod saved_recording;
+mod sound_recording;
+
+use file_io::{absolute_path, default_adapter_home, sha256_regular_file};
 mod observation;
 mod owned_frame;
-#[path = "neogeo_bridge/support.rs"]
 mod support;
 mod temporal_owner;
 use support::*;
@@ -198,6 +202,17 @@ pub struct NeoGeoBridge<G> {
     mame_features: Option<std::collections::BTreeSet<String>>,
     control_fatal: Option<String>,
     owned_control: bool,
+    recording: Option<recording::Recorder>,
+    recording_save_sha256: Option<String>,
+    cold_archive: bool,
+    packed: Option<(u64, u64)>,
+    packed_frame: Vec<u8>,
+    cold_vector: Option<(u32, u32)>,
+    controller_recording: Option<controller_recording::ControllerRecording>,
+    marked_screen_epoch: Option<u64>,
+    recording_deadline: Option<std::time::Instant>,
+    recording_progress: crate::live::reconnect::owned::RecordingProgress,
+    last_recording: Option<Value>,
     producer_ownership: Option<crate::live::temporal::owner::ProducerOwnership>,
     request_cancellation: Option<crate::live::link::RequestCancellation>,
     owned_stops: Vec<String>,
@@ -224,6 +239,17 @@ impl<G: GdbTransport> NeoGeoBridge<G> {
             mame_features: None,
             control_fatal: None,
             owned_control: false,
+            recording: None,
+            recording_save_sha256: None,
+            cold_archive: false,
+            packed: None,
+            packed_frame: Vec::new(),
+            cold_vector: None,
+            controller_recording: None,
+            marked_screen_epoch: None,
+            recording_deadline: None,
+            recording_progress: Default::default(),
+            last_recording: None,
             producer_ownership: None,
             request_cancellation: None,
             owned_stops: Vec::new(),
@@ -251,9 +277,13 @@ impl<G: GdbTransport> NeoGeoBridge<G> {
                 "hello" => self.hello(),
                 "status" => self.status(),
                 "get_rom_info" => self.get_rom_info(),
+                "record_window" if self.recording.is_some() => self.record_window(&req.params),
+                "abort_recording" if self.recording.is_some() => Ok(json!({"status":"not_active"})),
                 "get_state" => self.get_state(),
                 "save_state" => self.save_state(&req.params),
                 "load_state" => self.load_state(&req.params),
+                "load_state_verified" => self.load_verified_state(&req.params),
+                "save_state_marked" => self.save_marked_state(&req.params),
                 "read_memory" => self.read_memory(&req.params),
                 "read_memory_batch" if self.advertised_methods().contains(&"read_memory_batch") => {
                     self.read_memory_batch(&req.params)
@@ -353,6 +383,10 @@ impl<G: GdbTransport> NeoGeoBridge<G> {
             },
         });
         self.feature_capabilities(&methods, &mut value);
+        if let Some(rec) = &self.recording {
+            value["recording"] = json!(rec.capability);
+            value["host_build"] = rec.host.clone();
+        }
         let obj = value.as_object_mut().expect("hello object");
         if let Some(name) = &self.env.name {
             obj.insert("name".into(), json!(name));
@@ -367,6 +401,9 @@ impl<G: GdbTransport> NeoGeoBridge<G> {
             "build".into(),
             json!(self.env.build.as_deref().unwrap_or("unknown")),
         );
+        if self.mame_features().contains("cpu_hook_clock_v1") {
+            value["processor_clock_capability"] = crate::mame_observation::clock_capability();
+        }
         Ok(value)
     }
 
@@ -383,7 +420,7 @@ impl<G: GdbTransport> NeoGeoBridge<G> {
         let frame = self.current_frame()?;
         let fields = self.input_fields()?;
         let input_override = self.input_override()?;
-        Ok(json!({
+        let mut status = json!({
             "connected": true,
             "system": self.system,
             "adapter": "mame-neogeo-rust-gdb",
@@ -406,7 +443,16 @@ impl<G: GdbTransport> NeoGeoBridge<G> {
                     "estimated_ms_per_frame": FRAME_OPERATION_BUDGET_MS,
                 },
             },
-        }))
+        });
+        self.cold_launch_status(frame, &mut status);
+        if self.mame_features().contains("cpu_hook_clock_v1") {
+            status["processor_clock_capability"] = crate::mame_observation::clock_capability();
+        }
+        if let Some(rec) = &self.recording {
+            status["recording"] = json!({"capability_revision":rec.capability.revision,"active":false,"capture_id":null,
+                "frame":frame,"frame_domain":"mame.screen_frame_number","last":self.last_recording});
+        }
+        Ok(status)
     }
 
     fn get_rom_info(&self) -> BridgeResult<Value> {
@@ -419,7 +465,7 @@ impl<G: GdbTransport> NeoGeoBridge<G> {
                 content.display()
             )));
         }
-        match self.profile {
+        let mut result = match self.profile {
             NeoGeoProfile::Mvs | NeoGeoProfile::Aes => {
                 let mut file = File::open(content)?;
                 let mut hasher = Sha1::new();
@@ -435,7 +481,7 @@ impl<G: GdbTransport> NeoGeoBridge<G> {
                         .checked_add(read as u64)
                         .ok_or_else(|| BridgeError::BadParams("content size overflow".into()))?;
                 }
-                Ok(json!({
+                json!({
                     "system": self.system,
                     "adapter": "mame-neogeo-rust-gdb",
                     "name": content.file_name().and_then(|v| v.to_str()).unwrap_or(""),
@@ -443,7 +489,7 @@ impl<G: GdbTransport> NeoGeoBridge<G> {
                     "sha1": hex::encode(hasher.finalize()),
                     "size": size,
                     "media_type": content.extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase(),
-                }))
+                })
             }
             NeoGeoProfile::Cd => {
                 let identity = crate::cue::graph_identity(content)?;
@@ -459,7 +505,7 @@ impl<G: GdbTransport> NeoGeoBridge<G> {
                         })
                     })
                     .collect::<Vec<_>>();
-                Ok(json!({
+                json!({
                     "system": self.system,
                     "adapter": "mame-neogeo-rust-gdb",
                     "name": content.file_name().and_then(|v| v.to_str()).unwrap_or(""),
@@ -471,14 +517,28 @@ impl<G: GdbTransport> NeoGeoBridge<G> {
                         "kind": "cue_graph_v1",
                         "files": files,
                     },
-                }))
+                })
             }
+        };
+        if let Some(rec) = &self.recording {
+            result["loaded_rom_regions"] = rec.loaded_rom_regions.clone();
+            result["loaded_rom_regions_sha256"] = rec.host["loaded_rom_regions_sha256"].clone();
         }
+        Ok(result)
     }
 
     fn get_state(&mut self) -> BridgeResult<Value> {
         self.require_frozen("get_state")?;
-        let raw = self.gdb.send("g")?;
+        let has_clock = self.mame_features().contains("cpu_hook_clock_v1");
+        let raw = self
+            .gdb
+            .send(if has_clock { "qEmucap,clockregs" } else { "g" })?;
+        let (raw, sample) = if has_clock {
+            crate::mame_observation::parse_clock_registers(&raw, self.env.launch_id.as_deref())
+                .map_err(BridgeError::Emulator)?
+        } else {
+            (raw.as_str(), Value::Null)
+        };
         let bytes = hex::decode(raw.trim())
             .map_err(|_| BridgeError::Emulator("invalid MAME register packet".into()))?;
         if bytes.len() != REG_NAMES.len() * 4 {
@@ -493,7 +553,11 @@ impl<G: GdbTransport> NeoGeoBridge<G> {
             let value = u32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("4 bytes"));
             regs.insert((*name).into(), json!(value));
         }
-        Ok(json!({"M68K": regs, "frame": self.current_frame()?}))
+        let mut result = json!({"M68K": regs, "frame": self.current_frame()?});
+        if has_clock {
+            result["last_cpu_hook"] = sample;
+        }
+        Ok(result)
     }
 
     fn call_stack(&mut self, params: &Value) -> BridgeResult<Value> {
@@ -597,8 +661,15 @@ impl<G: GdbTransport> NeoGeoBridge<G> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let partial = state_partial_sibling(&path)?;
-        let _ = fs::remove_file(&partial);
+        let parent = path.parent().ok_or_else(|| {
+            BridgeError::BadParams("save destination requires a parent directory".into())
+        })?;
+        // Native MAME needs a pathname it can create. Put that pathname inside an exclusively
+        // created operation-owned directory instead of deriving and deleting a caller sibling.
+        let staging = tempfile::Builder::new()
+            .prefix(".emucap-neogeo-state-")
+            .tempdir_in(parent)?;
+        let partial = staging.path().join("state.partial");
         let result = (|| {
             self.state_lua_cmd("savesync", &partial)?;
             let metadata = fs::metadata(&partial)?;
@@ -611,7 +682,6 @@ impl<G: GdbTransport> NeoGeoBridge<G> {
             // crate's rollback-aware replacement path so replacing an existing state also works
             // on Windows without deleting the prior state before the new file is ready.
             crate::launch::copy_file_replace(&partial, &path)?;
-            let _ = fs::remove_file(&partial);
             let (bytes, sha256) = sha256_regular_file(&path)?;
             self.frozen = true;
             Ok(json!({
@@ -624,9 +694,6 @@ impl<G: GdbTransport> NeoGeoBridge<G> {
                 "frame": self.current_frame()?,
             }))
         })();
-        if result.is_err() {
-            let _ = fs::remove_file(&partial);
-        }
         result
     }
 
@@ -639,6 +706,9 @@ impl<G: GdbTransport> NeoGeoBridge<G> {
                 "Neo Geo save state not found or empty: {}",
                 path.display()
             )));
+        }
+        if self.is_marked_state(&path)? {
+            return self.load_marked_file(&path, None);
         }
         self.state_lua_cmd("loadsync", &path)?;
         self.frozen = true;

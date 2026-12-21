@@ -414,8 +414,16 @@ fn read_exact_until(
         if stopped(stop) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        stream.set_read_timeout(Some(io_budget(deadline, stop)?))?;
-        match stream.read(&mut bytes[read..]) {
+        let budget = io_budget(deadline, stop)?;
+        stream.set_read_timeout(Some(budget))?;
+        // On Windows a timed-out synchronous receive can leave the connection
+        // unusable. Poll readiness instead, then consume only the remaining bytes.
+        #[cfg(windows)]
+        let result = crate::windows_socket::wait_readable(stream, budget, "producer")
+            .and_then(|()| stream.read(&mut bytes[read..]));
+        #[cfg(not(windows))]
+        let result = stream.read(&mut bytes[read..]);
+        match result {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(count) => read += count,
             Err(error)

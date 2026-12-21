@@ -43,6 +43,41 @@ pub fn qualification_shift(value: Option<&str>) -> Result<u8, String> {
 }
 
 impl<Q: QmpTransport, G: GdbTransport> XemuBridge<Q, G> {
+    pub(super) fn instruction_count_capability(&self) -> Value {
+        json!({
+            "cpu_target":"main", "domain":"qemu.tcg_icount", "unit":"tcg_instruction_count",
+            "virtual_clock_domain":"qemu.virtual_ns",
+            "instruction_ns":self.state_environment.clock_profile.instruction_ns,
+            "boundaries":["frozen_register_sample","gdb_single_step","instruction_step_pc_match"],
+        })
+    }
+
+    pub(super) fn processor_observation(
+        &mut self,
+        state: &Value,
+        boundary: &str,
+    ) -> XemuResult<Value> {
+        // The GDB stop reply (or QMP stop) has already parked the only vCPU. No
+        // resume is issued between the register read and this native status read.
+        let status = self.extension_status()?;
+        Ok(json!({
+            "cpu_target":"main", "pc":state["cpu.eip"], "pc_space":"cs_offset", "cs":state["cpu.cs"],
+            "boundary":boundary,
+            "runtime_generation":self.env.launch_id.clone().unwrap_or_else(||format!("unmanaged-pid:{}",std::process::id())),
+            "clock_epoch":self.clock_epoch,
+            "clock":{"domain":"qemu.tcg_icount","unit":"tcg_instruction_count","value":status["instructions"]},
+            "virtual_clock":{"domain":"qemu.virtual_ns","unit":"ns","value":status["virtual-ns"]},
+        }))
+    }
+
+    pub(super) fn new_clock_epoch(&mut self) -> XemuResult<()> {
+        self.clock_epoch = self
+            .clock_epoch
+            .checked_add(1)
+            .ok_or_else(|| XemuBridgeError::Emulator("xemu clock epoch exhausted".into()))?;
+        Ok(())
+    }
+
     pub(super) fn verify_clock_profile(&mut self, reply: &Value) -> XemuResult<()> {
         let observed = reply
             .get("clock-profile")

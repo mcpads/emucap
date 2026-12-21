@@ -4,6 +4,30 @@ use std::io::{BufRead, Read};
 const TOKEN: &str = "test-admission-token";
 const PRODUCER_LAUNCH: &str = "launch-01arz3ndektsv4rrffq69g5fav";
 
+#[test]
+fn short_control_frames_do_not_wait_for_a_separate_delimiter() {
+    for role in [Role::Controller, Role::Producer] {
+        let (candidate, _peer) = pair(role);
+        assert!(candidate.reader.get_ref().nodelay().unwrap());
+    }
+    #[derive(Default)]
+    struct Writes(Vec<Vec<u8>>);
+    impl Write for Writes {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.push(bytes.to_vec());
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut frames = Writes::default();
+    for line in ["{}", "{}\n", ""] {
+        super::super::write_line(&mut frames, line.to_owned()).unwrap();
+    }
+    assert_eq!(frames.0, [b"{}\n".as_slice(), b"{}\n", b"\n"]);
+}
+
 fn pair(role: Role) -> (Candidate, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();

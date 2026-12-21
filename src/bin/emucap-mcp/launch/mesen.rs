@@ -3,6 +3,28 @@ use super::*;
 use crate::args::LaunchExecutionProfileArgs;
 use emucap::live::runtime::ExecutionProfileIdentity;
 
+fn mesen_display(requested: Option<bool>) -> bool {
+    requested.unwrap_or(true)
+}
+
+/// Refuse to publish a generation if native initialization differs from the request.
+pub(super) fn mesen_display_ready(
+    status: &serde_json::Value,
+    requested: Option<bool>,
+) -> Result<bool, String> {
+    let headless = !mesen_display(requested);
+    match status
+        .pointer("/launch_start/headless")
+        .and_then(|value| value.as_bool())
+    {
+        Some(actual) if actual == headless => Ok(true),
+        Some(_) => Err(format!(
+            "Mesen initialized in the wrong display mode (expected headless={headless})"
+        )),
+        None => Err("Mesen did not report its native display mode".into()),
+    }
+}
+
 /// Mesen leg of `make_launch`: resolve the binary and system adapter, then hand off to the
 /// cross-platform launcher.
 pub(super) fn launch_mesen(
@@ -11,6 +33,7 @@ pub(super) fn launch_mesen(
     runtime: RuntimeEnv<'_>,
     system: &str,
     args: &LaunchArgs,
+    battery: &super::battery::DeclaredBattery,
 ) -> serde_json::Value {
     let Some(root) = find_repo_root() else {
         return serde_json::json!({ "launched": false, "error": "emucap repository root was not found; set EMUCAP_REPO_ROOT" });
@@ -46,6 +69,12 @@ pub(super) fn launch_mesen(
         Err(error) => return serde_json::json!({"launched": false, "error": error.to_string()}),
     };
     let repeatable = args.execution_profile == Some(LaunchExecutionProfileArgs::Repeatable);
+    let execution_profile = emucap::launch::mesen::repeatable_profile(&lua)
+        .filter(|_| repeatable)
+        .map(|(profile, conditions)| ExecutionProfileIdentity {
+            id: profile.into(),
+            conditions_sha256: conditions.into(),
+        });
     let spec = emucap::launch::mesen::Launch {
         binary: &binary,
         content: &args.content_path,
@@ -59,22 +88,27 @@ pub(super) fn launch_mesen(
         start_frozen: args.start_frozen,
         repeatable,
         sound: args.sound.unwrap_or(false),
+        battery: battery.bytes.as_deref(),
     };
-    match emucap::launch::mesen::launch(&spec) {
+    let mut build_result = serde_json::json!(host_build);
+    if let Some(inventory) = &host_build.runtime_components {
+        build_result["runtime_components_sha256"] = inventory.fingerprint().into();
+    }
+    let display = mesen_display(args.display);
+    match emucap::launch::mesen::launch_with_display(&spec, display) {
         Ok(pid) => serde_json::json!({
             "launched": true,
             "adapter": "mesen2",
+            "display": display,
             "pid": pid,
             "port": port,
             "binary": binary.display().to_string(),
-            "host_build": host_build,
+            "host_build": build_result,
             "log": log.display().to_string(),
             "emucap_home": log.parent().map(|path| path.display().to_string()),
             "isolation": "Mesen runs from an emucap-owned portable copy; user settings.json is not edited.",
-            "execution_profile": repeatable.then(|| ExecutionProfileIdentity {
-                id: emucap::launch::mesen::REPEATABLE_PROFILE_ID.into(),
-                conditions_sha256: emucap::launch::mesen::REPEATABLE_CONDITIONS_SHA256.into(),
-            }),
+            "execution_profile": execution_profile,
+            "battery_input": battery.identity.clone(),
             "next_action": "launch returns after the adapter connects",
         }),
         Err(error) => serde_json::json!({ "launched": false, "error": error.to_string() }),

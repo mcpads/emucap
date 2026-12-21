@@ -4,7 +4,7 @@ mod state_archive;
 pub(super) use state_archive::{
     extract_presented_framebuffer, extract_save_items, open_pc98_state_archive,
     read_state_manifest, read_state_regions, state_format, state_registers,
-    validate_register_packet,
+    validate_register_packet, write_packed_save_items,
 };
 
 pub(super) fn error_kind(err: &BridgeError) -> &'static str {

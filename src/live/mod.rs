@@ -1,3 +1,4 @@
+pub mod audio;
 pub mod broker;
 pub mod broker_link;
 pub mod capture_capsule;
@@ -5,9 +6,12 @@ mod capture_filesystem;
 pub mod continuity;
 pub mod control_session;
 pub mod controller_input;
+pub(crate) mod dispatch_recording;
+mod effective_recording;
 mod evidence_identity;
 #[cfg(test)]
 mod evidence_identity_tests;
+pub(crate) mod ia32_dispatch;
 pub mod link;
 pub mod memory_batch;
 pub mod pacing;
@@ -18,6 +22,7 @@ pub mod recording;
 mod recording_admission;
 pub mod recording_capability;
 mod recording_input;
+mod recording_limits;
 mod recording_member_sink;
 mod recording_progress;
 mod recording_request;
@@ -28,6 +33,7 @@ mod recording_terminal;
 pub mod runtime;
 pub mod snapshot;
 mod snapshot_store;
+mod snes_obj;
 pub mod task_entry;
 pub mod tcp;
 pub mod temporal;
@@ -69,3 +75,6 @@ mod tools_tests;
 
 #[cfg(test)]
 mod snapshot_tests;
+
+#[cfg(test)]
+mod snes_obj_tests;

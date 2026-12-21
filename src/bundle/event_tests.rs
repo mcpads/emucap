@@ -594,3 +594,41 @@ fn binds_a_stop_occurrence_and_rejects_any_later_record() {
         Err(EventValidationError::EventAfterStop)
     ));
 }
+
+#[test]
+fn portable_event_byte_strings_use_lowercase_hex_and_byte_length_limits() {
+    const CLASS: &str = "pc98_np2kai_ia32_instruction";
+    let registry = EventContractRegistry::builtin().unwrap();
+    let contract = registry.get(CLASS).unwrap();
+    let spec = EventValidationSpec {
+        f_start: 10,
+        f_end: 11,
+        observation_start: 10,
+        class_intervals: Default::default(),
+        event_classes: registry.identities(["frame_boundary", CLASS]).unwrap(),
+        event_filters: vec![],
+        limits: limits(),
+        stop_on: None,
+    };
+    let mut op = event(1, 10);
+    op.class = CLASS.into();
+    op.contract_sha256 = contract.contract_sha256.clone();
+    op.clock.domain = contract.clock_domain.clone();
+    for field in &contract.payload_fields {
+        op.payload[&field.path] = json!(field.min.unwrap_or(0));
+    }
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    let mut check = |s: &str| {
+        op.payload["instruction_bytes"] = json!(s);
+        fs::write(temp.path(), bytes(&[event(0, 10), op.clone()])).unwrap();
+        validate_event_stream(temp.path(), &registry, &spec)
+    };
+    assert_eq!(check("af").unwrap().records, 2);
+    assert!(check(&"00".repeat(24)).is_ok());
+    for invalid in ["", "1", "zz", "AF", &"00".repeat(25)] {
+        assert!(matches!(
+            check(invalid),
+            Err(EventValidationError::Payload(_))
+        ));
+    }
+}

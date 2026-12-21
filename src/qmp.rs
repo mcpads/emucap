@@ -37,6 +37,29 @@ pub type QmpResult<T> = Result<T, QmpError>;
 pub trait QmpTransport {
     fn execute(&mut self, command: &str, arguments: Option<Value>) -> QmpResult<Value>;
 
+    fn execute_until(
+        &mut self,
+        command: &str,
+        arguments: Option<Value>,
+        deadline: Instant,
+    ) -> QmpResult<Value> {
+        if Instant::now() >= deadline {
+            return Err(QmpError::Io(std::io::ErrorKind::TimedOut.into()));
+        }
+        self.execute(command, arguments)
+    }
+
+    /// Submit or poll a snapshot using the one deadline set by the job owner.
+    /// The VM may block QMP while copying RAM or flushing a disk image.
+    fn execute_job_until(
+        &mut self,
+        command: &str,
+        arguments: Option<Value>,
+        deadline: Instant,
+    ) -> QmpResult<Value> {
+        self.execute_until(command, arguments, deadline)
+    }
+
     fn drain_events(&mut self) -> Vec<Value> {
         Vec::new()
     }
@@ -300,6 +323,29 @@ fn retryable_handshake_io(error: &std::io::Error) -> bool {
 impl QmpTransport for QmpClient {
     fn execute(&mut self, command: &str, arguments: Option<Value>) -> QmpResult<Value> {
         self.execute_inner(command, arguments, Instant::now() + self.timeout)
+    }
+
+    fn execute_until(
+        &mut self,
+        command: &str,
+        arguments: Option<Value>,
+        deadline: Instant,
+    ) -> QmpResult<Value> {
+        self.execute_inner(
+            command,
+            arguments,
+            deadline.min(Instant::now() + self.timeout),
+        )
+    }
+    fn execute_job_until(
+        &mut self,
+        command: &str,
+        arguments: Option<Value>,
+        deadline: Instant,
+    ) -> QmpResult<Value> {
+        // A snapshot can stall the VM's command loop past the short control
+        // timeout. Keep one absolute budget across writes, events and replies.
+        self.execute_inner(command, arguments, deadline)
     }
 
     fn drain_events(&mut self) -> Vec<Value> {

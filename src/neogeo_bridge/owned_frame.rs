@@ -85,6 +85,14 @@ impl<G: GdbTransport> NeoGeoBridge<G> {
         count: u64,
         cancellation: RequestCancellation,
     ) -> BridgeResult<Value> {
+        self.owned_frame_step_ready(count, cancellation, None)
+    }
+    pub(super) fn owned_frame_step_ready(
+        &mut self,
+        count: u64,
+        cancellation: RequestCancellation,
+        ready: Option<&std::fs::File>,
+    ) -> BridgeResult<Value> {
         if count == 0 || count > crate::live::temporal::MAX_SYNC_ADVANCE_COUNT {
             return Err(BridgeError::BadParams(
                 "owned frame count is outside the synchronous domain".into(),
@@ -111,7 +119,30 @@ impl<G: GdbTransport> NeoGeoBridge<G> {
                 return Err(BridgeError::Cancelled);
             }
             let id = crate::live::temporal::fresh_identity();
-            let mut value = crate::mame_owned_frames::run(self, &id, count, &cancellation)?;
+            let mut value = if let Some(deadline) = self.recording_deadline {
+                let budget = deadline.saturating_duration_since(Instant::now());
+                // The native frame owner admits budgets of at least 100 ms. Leave the
+                // verified pre-admission park intact when a prior page used that budget.
+                if budget < Duration::from_millis(100) {
+                    return Ok(json!({"status":"interrupted","reason":"host_deadline",
+                        "completed":0,"frame_before":before,"frame":before,"state":"frozen"}));
+                }
+                crate::mame_owned_frames::run_when_ready(
+                    self,
+                    &id,
+                    count,
+                    &cancellation,
+                    budget,
+                    || match ready {
+                        Some(file) => file.metadata().map(|m| m.len() > 0).map_err(|err| {
+                            BridgeError::Emulator(format!("native field readiness: {err}"))
+                        }),
+                        None => Ok(true),
+                    },
+                )?
+            } else {
+                crate::mame_owned_frames::run(self, &id, count, &cancellation)?
+            };
             let after = value["frame"].as_u64().expect("shared frame clock");
             let delta = after.checked_sub(before);
             if delta != value["completed"].as_u64() {

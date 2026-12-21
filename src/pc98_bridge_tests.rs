@@ -212,6 +212,11 @@ impl GdbTransport for StateSaveGdb {
         budget: Duration,
     ) -> crate::gdb_rsp::GdbResult<String> {
         assert!(!budget.is_zero());
+        if payload.starts_with("qEmucap,saveitems,") {
+            assert!(budget > Duration::from_secs(5) && budget <= Duration::from_secs(30));
+        } else {
+            assert!(budget <= Duration::from_secs(5));
+        }
         self.send(payload)
     }
 
@@ -319,6 +324,11 @@ impl GdbTransport for StateLoadGdb {
         budget: Duration,
     ) -> crate::gdb_rsp::GdbResult<String> {
         assert!(!budget.is_zero());
+        if payload.starts_with("qEmucap,loaditems,") {
+            assert!(budget > Duration::from_secs(5) && budget <= Duration::from_secs(30));
+        } else {
+            assert!(budget <= Duration::from_secs(5));
+        }
         self.send(payload)
     }
 
@@ -636,6 +646,12 @@ fn state_archive_preflight_does_not_fall_back_from_malformed_selected_extra_fiel
     let path = root.path().join("malformed-selected-extra.zip");
     write_format_only_state(&path, STATE_FORMAT);
     let mut bytes = fs::read(&path).unwrap();
+    // The earlier directory must describe a usable state on its own. Whether the ZIP
+    // library retries it after seeing a malformed extra field varies by version.
+    assert!(ZipArchive::new(Cursor::new(&bytes))
+        .unwrap()
+        .by_name("state.json")
+        .is_ok());
     let real_eocd = eocd_offset(&bytes);
 
     let mut fake_directory = vec![0u8; 46];
@@ -643,8 +659,7 @@ fn state_archive_preflight_does_not_fall_back_from_malformed_selected_extra_fiel
     fake_directory[4..6].copy_from_slice(&20u16.to_le_bytes());
     fake_directory[6..8].copy_from_slice(&20u16.to_le_bytes());
     fake_directory[30..32].copy_from_slice(&4u16.to_le_bytes());
-    // Zip64 extra header claiming 24 bytes but carrying none. zip-rs rejects this selected
-    // directory and, without our preflight, retries the earlier EOCD.
+    // A Zip64 extra header claiming 24 bytes but carrying none.
     fake_directory.extend_from_slice(&[0x01, 0x00, 0x18, 0x00]);
     let fake_directory_offset = bytes.len();
     let appended_len = fake_directory.len() + 22;
@@ -660,7 +675,10 @@ fn state_archive_preflight_does_not_fall_back_from_malformed_selected_extra_fiel
     bytes.extend_from_slice(&(fake_directory_offset as u32).to_le_bytes());
     bytes.extend_from_slice(&0u16.to_le_bytes());
 
-    assert!(ZipArchive::new(Cursor::new(bytes.clone())).is_ok());
+    assert_eq!(
+        eocd_offset(&bytes),
+        fake_directory_offset + fake_directory.len()
+    );
     fs::write(&path, bytes).unwrap();
     assert!(matches!(
         open_pc98_state_archive(&path),
@@ -731,7 +749,109 @@ fn extract_test_save_items(
         &mut archive,
         &json!({"save_items":{"dir":SAVE_ITEMS_DIR}}),
         output.path(),
+        false,
     )
+}
+
+#[test]
+fn packed_items_keep_manifest_order_and_original_state_members() {
+    let manifest = b"8|1|2|2|z.bin\n4|2|1|2|items.bin\n1|1|0|0|empty.bin\n";
+    // An item may itself be named like the private staging file.
+    let mut archive = save_items_archive(
+        manifest,
+        &[("empty.bin", b""), ("items.bin", b"cd"), ("z.bin", b"ab")],
+    );
+    let output = tempfile::tempdir().unwrap();
+    let root = extract_save_items(
+        &mut archive,
+        &json!({"save_items":{"dir":SAVE_ITEMS_DIR}}),
+        output.path(),
+        true,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(fs::read(root.join("items.bin")).unwrap(), b"abcd");
+    assert_eq!(fs::read(root.join("manifest.txt")).unwrap(), manifest);
+    let members = save_item_members(&root).unwrap();
+    assert_eq!(members.len(), 2);
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    write_packed_save_items(&mut zip, SimpleFileOptions::default(), &members, Some(3)).unwrap();
+    let mut restored = ZipArchive::new(zip.finish().unwrap()).unwrap();
+    assert_eq!(restored.len(), 4);
+    for name in archive
+        .file_names()
+        .map(|n| n.unwrap().into_owned())
+        .collect::<Vec<_>>()
+    {
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        archive
+            .by_name(&name)
+            .unwrap()
+            .read_to_end(&mut expected)
+            .unwrap();
+        restored
+            .by_name(&name)
+            .unwrap()
+            .read_to_end(&mut actual)
+            .unwrap();
+        assert_eq!(expected, actual, "{name}");
+    }
+}
+
+#[test]
+fn packed_items_reject_unbound_bytes_and_invalid_manifest() {
+    let manifest = "0|1|2|2|a.bin\n";
+    for (data, text, count) in [
+        ("a", manifest, 1),
+        ("abc", manifest, 1),
+        ("ab", manifest, 2),
+        ("ab", "0|1|2|2|../outside.bin\n", 1),
+        ("ab", "0|1|1|1|a.bin\n1|1|1|1|A.bin\n", 2),
+    ] {
+        // Elevated Windows runners may assign ordinary temp files to the
+        // Administrators group. Mirror the bridge's per-save ownership here.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join(SAVE_ITEMS_DIR);
+        crate::private_fs::create_private_dir(&root).unwrap();
+        write_emulator_owned_file(&root.join("items.bin"), data.as_bytes()).unwrap();
+        write_emulator_owned_file(&root.join("manifest.txt"), text.as_bytes()).unwrap();
+        let members = save_item_members(&root).unwrap();
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        assert!(write_packed_save_items(
+            &mut zip,
+            SimpleFileOptions::default(),
+            &members,
+            Some(count)
+        )
+        .is_err());
+        assert!(ZipArchive::new(zip.finish().unwrap()).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn packed_items_require_negotiation_and_ignore_stale_acknowledgements() {
+    let gdb = StaleStopReadGdb {
+        stale: Some("OK".into()),
+        hex: "OK|3|0".into(),
+        reads: Vec::new(),
+    };
+    let mut bridge = Bridge::new(gdb, GdbBridgeEnv::default());
+    let root = Path::new("/a");
+    assert!(!bridge.packed_state_items());
+    bridge
+        .state_items_command("saveitems", root, bridge.packed_state_items())
+        .unwrap();
+    bridge.mame_features = Some(BTreeSet::from(["packed_state_items_v1".to_string()]));
+    assert!(bridge.packed_state_items());
+    bridge.gdb.stale = Some("OK".into());
+    bridge
+        .state_items_command("loaditems", root, bridge.packed_state_items())
+        .unwrap();
+    assert_eq!(
+        bridge.gdb.reads,
+        ["qEmucap,saveitems,2f61", "qEmucap,loaditems,2f61,packed_v1"]
+    );
 }
 
 #[test]
@@ -1055,7 +1175,13 @@ fn change_media_rejects_running_and_invalid_requests_before_backend_mutation() {
         }),
     ));
     assert!(!mismatch.ok);
-    assert_eq!(mismatch.error.unwrap().kind, "bad_params");
+    let error = mismatch.error.unwrap();
+    assert_eq!(error.kind, "bad_params");
+    assert!(error.message.contains("media SHA-1 mismatch"));
+    assert!(!error.message.contains(&sha1_file(&requested).unwrap()));
+    assert!(!error
+        .message
+        .contains("0000000000000000000000000000000000000000"));
     assert_eq!(bridge.gdb.calls, ["?"]);
 }
 
@@ -2844,6 +2970,22 @@ fn send_cmd_data_drains_stale_ok_ahead_of_frame_read() {
 }
 
 #[test]
+fn state_item_exchange_respects_an_expired_recording_deadline() {
+    let gdb = StaleStopReadGdb {
+        stale: None,
+        hex: "OK|3|0".into(),
+        reads: Vec::new(),
+    };
+    let mut bridge = Bridge::new(gdb, GdbBridgeEnv::default());
+    bridge.recording_deadline = Some(std::time::Instant::now());
+    let err = bridge
+        .lua_data_cmd_reply("saveitems", Some("/tmp"))
+        .unwrap_err();
+    assert!(err.to_string().contains("deadline expired"), "{err}");
+    assert!(bridge.gdb.reads.is_empty());
+}
+
+#[test]
 fn send_cmd_data_keeps_ok_pipe_data_reply() {
     // 회귀 가드: saveitems/loaditems/regload은 성공 시 "OK|<data>"를 반환한다 — bare "OK"가 아니므로
     // send_cmd_data가 이를 stale로 오인해 드레인하면 안 된다(그러면 hang). "OK|..."는 그대로 반환.
@@ -3210,6 +3352,7 @@ fn extracted_and_native_save_items_remain_private() {
         &mut archive,
         &json!({"save_items":{"dir":SAVE_ITEMS_DIR}}),
         output.path(),
+        false,
     )
     .unwrap()
     .unwrap();

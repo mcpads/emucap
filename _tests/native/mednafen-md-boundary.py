@@ -13,6 +13,11 @@ body = source[source.index('static int system_frame('):source.index('static void
 code = r'''
 #include <cassert>
 #include <vector>
+#include <cstdint>
+using int32=int32_t; using uint32=uint32_t; using uint64=uint64_t;
+struct { uint64 exceptions=0, interrupts=0, reset_entries=0, idle_clocks=0; bool valid=true; } clock_observation;
+void clock_add(uint64& a,uint64 b) { a+=b; }
+struct M68K { enum { XPENDING_MASK_ERRORHALTED=0x400, XPENDING_MASK_DTACKHALTED=0x800, XPENDING_MASK_EXTHALTED=0x1000, XPENDING_MASK_RESET=0x10 }; };
 #define WANT_DEBUGGER 1
 #define MDFN_UNLIKELY(x) (x)
 static bool run_cpu, suspend68k, MD_DebugMode=true;
@@ -21,8 +26,10 @@ static unsigned replacement;
 static bool replace, replace_again;
 static std::vector<bool> readiness;
 struct CPU {
+ int timestamp=0;
  unsigned XPending=0;
  void Step() {
+  timestamp+=4;
   if(XPending==0x10) XPending=0; // Native reset/exception work, no opcode.
   else if(!XPending && !suspend68k) ++opcodes;
  }
@@ -37,6 +44,8 @@ bool emucap_native_restore_service(bool ready) {
  if(replace_again) { replace_again=false; Main68K.XPending=0; return true; }
  return false;
 }
+void MDFNMP_ApplyPeriodicCheats() {}
+void MDINPUT_Frame() {}
 void MD_UpdateSubStuff() { if(++rounds==2) run_cpu=false; }
 ''' + body + r'''
 void clear(unsigned pending=0) {

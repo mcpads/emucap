@@ -1,0 +1,77 @@
+diff --git i/pcsx2/PINE.cpp w/pcsx2/PINE.cpp
+index 6b3f30e60..313e8a60c 100644
+--- i/pcsx2/PINE.cpp
++++ w/pcsx2/PINE.cpp
+@@ -96,7 +96,7 @@
+ #endif
+ 
+ #define PINE_EMULATOR_NAME "pcsx2"
+-#define EMUCAP_HOST_API 22
++#define EMUCAP_HOST_API 23
+ #define EMUCAP_EE_RAM_SIZE 0x02000000
+ #define EMUCAP_MAX_MEMORY_TRANSFER 0x20000
+ #define EMUCAP_MAX_FRAME_ADVANCE 5000
+@@ -248,6 +248,7 @@ namespace PINEServer
+ 		MsgVU0Finish = 0xBA, MsgVU0Page = 0xBB, MsgVU0Clear = 0xBC,
+ 		MsgVU1Eligible = 0xBD, MsgVU1Position, MsgVU1Start, MsgVU1Finish, MsgVU1Page, MsgVU1Clear, MsgSif1Snapshot, MsgSifBusSnapshot,
+         MsgSifCursor, MsgSifArm, MsgSifFinish, MsgSifPage, MsgSifClear,
++        MsgSifJointArm, MsgSifJointFinish, MsgSifJointClear,
+ 		MsgUnimplemented = 0xFF /**< Unimplemented IPC message. */
+ 	};
+ 
+@@ -413,6 +414,9 @@ namespace PINEServer
+ 		}
+ 		Host::RunOnCPUThread([ticket]() {
+ 			ServiceEmuCapFrame(ticket);
++            EmuCapEERecordClear();
++            EmuCapIOPClear();
++            EmuCapSifClear();
+ 			for (const EmuCapBreakpoint& breakpoint : s_emucap_breakpoints)
+ 			{
+ 				if (breakpoint.kind == 0)
+@@ -1394,6 +1398,45 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
+                 }
+                 break;
+             }
++            case MsgSifJointArm:
++            case MsgSifJointFinish:
++            case MsgSifJointClear:
++            {
++                const auto op=static_cast<IPCCommand>(buf[buf_cnt-1]);
++                const bool arm=op==MsgSifJointArm, clear=op==MsgSifJointClear;
++                const u32 input=arm ? 28 : 0;
++                constexpr u32 words=EmuCapSifCursorWords+14;
++                if (!SafetyChecks(buf_cnt,input,ret_cnt,4+(clear ? 0 : words*8),buf_size)) goto error;
++                const u64 requested=arm ? FromSpan<u64>(buf,buf_cnt) : 0;
++                const u64 epoch=arm ? FromSpan<u64>(buf,buf_cnt+8) : 0;
++                const u64 first=arm ? FromSpan<u64>(buf,buf_cnt+16) : 0;
++                const u32 budget=arm ? FromSpan<u32>(buf,buf_cnt+24) : 0;
++                buf_cnt+=input;
++                std::array<u64,words> result{};
++                bool ok=false;
++                Host::RunOnCPUThread([&] {
++                    if (clear) {
++                        EmuCapEERecordClear(); EmuCapIOPClear(); EmuCapSifClear(); ok=true;
++                        return;
++                    }
++                    if (!VMManager::IsEmucapExecutionParkedOnCPUThread() || !EmuCapHasEEClock()) return;
++                    const u64 frame=VMManager::GetEmucapFrameBoundaryCount();
++                    u64* const ee=result.data()+EmuCapSifCursorWords;
++                    u64* const iop=ee+7;
++                    if (arm) {
++                        if (requested!=frame || !EmuCapSifArm(frame,epoch,first,budget,result.data())) return;
++                        if (!EmuCapEERecordStart(frame,16000000,ee,true)) { EmuCapSifClear(); return; }
++                        if (!EmuCapIOPStart(frame,4000000,iop)) { EmuCapEERecordClear(); EmuCapSifClear(); return; }
++                    } else {
++                        if (!EmuCapSifFinish(frame,result.data()) || !EmuCapEERecordFinish(frame,ee,true) || !EmuCapIOPFinish(frame,iop)) return;
++                        ee[6]=EmuCapEEBlockCount();
++                    }
++                    ok=true;
++                },true);
++                ToResultVector(ret_buffer,u32(ok),ret_cnt); ret_cnt+=4;
++                if (ok && !clear) { std::memcpy(ret_buffer.data()+ret_cnt,result.data(),words*8); ret_cnt+=words*8; }
++                break;
++            }
+             case MsgSifCursor:
+             case MsgSifArm:
+             case MsgSifFinish:

@@ -1,3 +1,5 @@
+diff --git a/src/RealTime.cc b/src/RealTime.cc
+index 0e9aaed0f7aee16cf88c13ca216419e29302adf2..63d0abbb9db6facb2c8f256bd4aa83da15e4af93 100644
 --- a/src/RealTime.cc
 +++ b/src/RealTime.cc
 @@ -13,6 +13,8 @@
@@ -9,7 +11,7 @@
  namespace openmsx {
  
  const double   SYNC_INTERVAL = 0.08;  // s
-@@ -97,9 +99,16 @@
+@@ -97,9 +99,16 @@ void RealTime::internalSync(EmuTime time, bool allowSleep)
  			sleep += narrow_cast<int64_t>(sleepAdjust);
  			int64_t delta = 0;
  			if (sleep > 0) {
@@ -28,26 +30,65 @@
  			}
  			const double ALPHA = 0.2;
  			sleepAdjust = sleepAdjust * (1 - ALPHA) + narrow_cast<double>(delta) * ALPHA;
+diff --git a/src/events/EventDistributor.cc b/src/events/EventDistributor.cc
+index bcb66a8070054aa858c35d0ae018567365d50424..205596df11665a7cd6b04c35907da7bb5c1c5cca 100644
 --- a/src/events/EventDistributor.cc
 +++ b/src/events/EventDistributor.cc
-@@ -115,8 +115,8 @@
- bool EventDistributor::sleep(unsigned us)
- {
- 	std::chrono::microseconds duration(us);
--	std::unique_lock lock(cvMutex);
--	return condition.wait_for(lock, duration) == std::cv_status::timeout;
-+	std::unique_lock lock(mutex);
-+	return !condition.wait_for(lock, duration, [&] { return !scheduledEvents.empty(); });
+@@ -12,6 +12,7 @@
+ 
+ #include <algorithm>
+ #include <cassert>
++#include <chrono>
+ 
+ namespace openmsx {
+ 
+@@ -57,6 +58,7 @@ void EventDistributor::distributeEvent(Event&& event)
+ 		//   thread 2: EventDistributor::distributeEvent()
+ 		//             Reactor::enterMainLoop()
+ 		lock.unlock();
++		condition.notify_one();
+ 		reactor.enterMainLoop();
+ 	}
+ }
+@@ -111,4 +113,11 @@ void EventDistributor::deliverEvents(std::optional<int> timeoutMs)
+ 	}
  }
  
++bool EventDistributor::sleep(unsigned us)
++{
++	std::chrono::microseconds duration(us);
++	std::unique_lock lock(mutex);
++	return !condition.wait_for(lock, duration, [&] { return !scheduledEvents.empty(); });
++}
++
  } // namespace openmsx
+diff --git a/src/events/EventDistributor.hh b/src/events/EventDistributor.hh
+index b78c169a0a7b2743e3871a0c4ac293b5c73a34cc..cf1c92b137587b5daa6cefb89066f1ef4521bea5 100644
 --- a/src/events/EventDistributor.hh
 +++ b/src/events/EventDistributor.hh
-@@ -85,7 +85,6 @@
+@@ -4,6 +4,7 @@
+ #include "Event.hh"
+ 
+ #include <array>
++#include <condition_variable>
+ #include <cstdint>
+ #include <mutex>
+ #include <optional>
+@@ -65,6 +66,9 @@ public:
+ 	  */
+ 	void deliverEvents(std::optional<int> timeoutMs = std::nullopt);
+ 
++	/** Wait up to us microseconds. Returns false for a queued event. */
++	[[nodiscard]] bool sleep(unsigned us);
++
+ 	[[nodiscard]] Reactor& getReactor() { return reactor; }
+ 
+ private:
+@@ -82,6 +86,7 @@ private:
  	using EventQueue = std::vector<Event>;
  	EventQueue scheduledEvents;
  	std::mutex mutex; // lock data structures
--	std::mutex cvMutex; // lock condition_variable
- 	std::condition_variable condition;
++	std::condition_variable condition;
  };
  
+ } // namespace openmsx

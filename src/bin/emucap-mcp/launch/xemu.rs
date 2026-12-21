@@ -1,4 +1,5 @@
 use super::*;
+use crate::LaunchExecutionProfileArgs;
 
 pub(super) fn precondition(root: &Path) -> serde_json::Value {
     let binary = xemu_launch::resolve_binary(root);
@@ -58,7 +59,9 @@ pub(super) fn launch_xemu(
             "reason": "original Xbox bridge binary not found; build emucap-xemu-bridge",
         });
     };
-    let firmware = match xemu_launch::resolve_firmware() {
+    let firmware = match xemu_launch::resolve_firmware_with_snapshot(
+        args.xbox_snapshot_hdd.as_deref().map(Path::new),
+    ) {
         Ok(firmware) => firmware,
         Err(error) => {
             return serde_json::json!({
@@ -84,8 +87,10 @@ pub(super) fn launch_xemu(
         sound,
         start_frozen: args.start_frozen,
     };
-    match xemu_launch::launch(&launch) {
-        Ok(launched) => serde_json::json!({
+    let recording =
+        args.execution_profile == Some(LaunchExecutionProfileArgs::InstructionRecording);
+    match xemu_launch::launch_with_instruction_recording(&launch, recording) {
+        Ok((launched, profile)) => serde_json::json!({
             "launched": true,
             "adapter": "xemu",
             "system": "xbox",
@@ -98,6 +103,7 @@ pub(super) fn launch_xemu(
             "display": display,
             "sound": sound,
             "start_frozen": args.start_frozen,
+            "execution_profile": profile,
             "binary": binary.display().to_string(),
             "bridge": bridge.display().to_string(),
             "host_build": host_build,

@@ -220,7 +220,7 @@ fn routed_speed_rejects_busy_before_status_or_capability_queries() {
     let shared: SharedLink = Arc::new(Mutex::new(ScriptedLink::new(features(), json!({}))));
     let server = crate::Emucap::new(shared.clone());
     let guard = shared.lock().unwrap();
-    let result = crate::debug_surface::execute_speed(
+    let result = crate::debug_surface::execute_locked(
         &server,
         crate::args::RoutedOperationArgs {
             operation: "execution_speed".into(),
@@ -243,7 +243,7 @@ fn routed_speed_rejects_stale_capability_before_native_mutation() {
         )));
         let shared: SharedLink = concrete.clone();
         let server = crate::Emucap::new(shared);
-        let result = crate::debug_surface::execute_speed(
+        let result = crate::debug_surface::execute_locked(
             &server,
             crate::args::RoutedOperationArgs {
                 operation: "execution_speed".into(),

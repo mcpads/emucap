@@ -1,0 +1,263 @@
+diff --git i/pcsx2/EmuCapIOPWindow.inl w/pcsx2/EmuCapIOPWindow.inl
+index 76c01b3c2..65ebed955 100644
+--- i/pcsx2/EmuCapIOPWindow.inl
++++ w/pcsx2/EmuCapIOPWindow.inl
+@@ -1,16 +1,20 @@
+ // Included only in R3000AInterpreter.cpp.
+ #include "EmuCapIOPWindow.h"
++#include "EmuCapSif1.h"
+ #include "EmuCapFieldBlocks.h"
+ 
+ static EmuCapFieldBlocks<133> s_iop;
+ bool EmuCapIOPEligible() { return psxCpu == &psxInt && s_iop.has_epoch(); }
+ void EmuCapIOPClear() { s_iop.clear(); }
+ void EmuCapIOPDisconnect() { s_iop.disconnect(); }
+-void EmuCapIOPEpoch() { s_iop.reset(); }
++void EmuCapIOPEpoch() { s_iop.reset(); EmuCapSif1Reset(); }
+ static void EmuCapIOPDispatch(bool native_delay)
+ {
+     u64 ordinal;
+-    if (!s_iop.begin(ordinal)) return;
++    const bool capturing = s_iop.begin(ordinal);
++    if (EmuCapSif1Enabled())
++        g_emucap_sif1_iop = {ordinal+1,psxRegs.pc,psxRegs.code,psxRegs.cycle};
++    if (!capturing) return;
+     std::array<u32, 133> cells{};
+     cells[0] = psxRegs.pc;
+     cells[1] = psxRegs.code;
+diff --git i/pcsx2/EmuCapSif1.h w/pcsx2/EmuCapSif1.h
+new file mode 100644
+index 000000000..9aa2e4b55
+--- /dev/null
++++ w/pcsx2/EmuCapSif1.h
+@@ -0,0 +1,21 @@
++// CPU-thread observations for the managed EE + IOP interpreter profile.
++#pragma once
++#include "common/Pcsx2Defs.h"
++#include <array>
++#include <cstdlib>
++#include <cstring>
++
++inline bool EmuCapSif1Enabled()
++{
++    static const bool enabled = [] {
++        const char* value = std::getenv("EMUCAP_PCSX2_SIF1_OBSERVE");
++        return value && std::strcmp(value, "1") == 0;
++    }();
++    return enabled;
++}
++using EmuCapSif1Cpu = std::array<u64, 4>; // next ordinal, actual PC, word, CPU-local pre-dispatch tick
++extern EmuCapSif1Cpu g_emucap_sif1_ee, g_emucap_sif1_iop;
++void EmuCapSif1Reset();
++void EmuCapSif1Words(u32 role, u32 address, int first, const u32* values, int count);
++u32 EmuCapSif1Snapshot(u64* dst);
++constexpr u32 EmuCapSif1MaxWords = 7 + 128 * 13;
+diff --git i/pcsx2/EmuCapSif1.inl w/pcsx2/EmuCapSif1.inl
+new file mode 100644
+index 000000000..d9dca02e9
+--- /dev/null
++++ w/pcsx2/EmuCapSif1.inl
+@@ -0,0 +1,51 @@
++// Included once by Sif1.cpp, with access to the actual SIF1 FIFO.
++#include "EmuCapSif1.h"
++EmuCapSif1Cpu g_emucap_sif1_ee{}, g_emucap_sif1_iop{};
++namespace
++{
++    using Sif1Row = std::array<u64,13>;
++    std::array<Sif1Row,128> s_edges{};
++    std::array<u64,128> s_source{};
++    u64 s_sif_epoch=0, s_written=0, s_read=0;
++}
++void EmuCapSif1Reset()
++{
++    ++s_sif_epoch;
++    s_written=s_read=0;
++    s_source.fill(0);
++    g_emucap_sif1_ee={}; g_emucap_sif1_iop={};
++}
++void EmuCapSif1Words(u32 role,u32 address,int first,const u32* values,int count)
++{
++    if (!EmuCapSif1Enabled()) return;
++    for (int i=0;i<count;++i)
++    {
++        const u32 slot=(first+i)&127;
++        const u64 sequence=s_written+s_read;
++        auto& row=s_edges[sequence%128];
++        if (role<=2) {s_source[slot]=sequence+1; ++s_written;} else {++s_read;}
++        row[0]=role; row[1]=role==4 ? UINT32_MAX : address+4*i; row[2]=slot;
++        u32 word;
++        if (role<=2) word=sif1.fifo.data[slot];
++        else std::memcpy(&word, reinterpret_cast<const u8*>(values)+4*i, sizeof(word));
++        row[3]=word; row[4]=s_source[slot];
++        std::copy(g_emucap_sif1_ee.begin(),g_emucap_sif1_ee.end(),row.begin()+5);
++        std::copy(g_emucap_sif1_iop.begin(),g_emucap_sif1_iop.end(),row.begin()+9);
++        if (role>2) s_source[slot]=0;
++    }
++}
++u32 EmuCapSif1Snapshot(u64* p)
++{
++    if (!EmuCapSif1Enabled() || !s_sif_epoch) return 0;
++    const u64 end=s_written+s_read, first=end>128 ? end-128 : 0;
++    p[0]=s_sif_epoch; p[1]=s_written; p[2]=s_read; p[3]=sif1.fifo.size;
++    p[4]=sif1.fifo.readPos; p[5]=sif1.fifo.writePos; p[6]=first;
++    u32 n=7;
++    for (u64 seq=first;seq<end;++seq)
++    {
++        const auto& row=s_edges[seq%128];
++        std::copy(row.begin(),row.end(),p+n);
++        n+=row.size();
++    }
++    return n;
++}
+diff --git i/pcsx2/Interpreter.cpp w/pcsx2/Interpreter.cpp
+index 43189b3c0..c78ad8f92 100644
+--- i/pcsx2/Interpreter.cpp
++++ w/pcsx2/Interpreter.cpp
+@@ -8,6 +8,7 @@
+ #include "R5900OpcodeTables.h"
+ #include "VMManager.h"
+ #include "EmuCapEEClock.h"
++#include "EmuCapSif1.h"
+ #include <atomic>
+ #include "EmuCapEEBlocks.h"
+ #include "Elfheader.h"
+@@ -154,6 +155,7 @@ void EmuCapEERecordInvalidateDelay()
+ 
+ static void EERecordEpoch()
+ {
++    EmuCapSif1Reset();
+     s_ee_boot_origin = false;
+     EmuCapEEInvalidateEntry();
+     Sio2Clear();
+@@ -183,6 +185,8 @@ static void EERecordDispatch(u32 pc, const OPCODE& opcode)
+ 	}
+ 	s_ee_fenced = false;
+ 	const u64 ordinal = s_ee_count++;
++    if (EmuCapSif1Enabled())
++        g_emucap_sif1_ee = s_ee_fetch_fault ? EmuCapSif1Cpu{} : EmuCapSif1Cpu{ordinal+1,pc,cpuRegs.code,EERecordTick()};
+ 	if (!s_ee_open || s_ee_lost) return;
+ 	if (s_ee_fetch_fault || s_ee_row_count >= s_ee_limit ||
+ 		cpuRegs.cycle > ((UINT64_MAX - cpuBlockCycles) >> 3))
+diff --git i/pcsx2/PINE.cpp w/pcsx2/PINE.cpp
+index d8ac48f89..85cad6c5a 100644
+--- i/pcsx2/PINE.cpp
++++ w/pcsx2/PINE.cpp
+@@ -4,6 +4,8 @@
+ #include "EmuCapIOPWindow.h"
+ #include "EmuCapVU0Window.h"
+ #include "EmuCapVU1Window.h"
++#include "EmuCapSif1.h"
++#include "EmuCapEEClock.h"
+ #include "BuildVersion.h"
+ #include "Common.h"
+ #include "DebugTools/Breakpoints.h"
+@@ -94,7 +96,7 @@
+ #endif
+ 
+ #define PINE_EMULATOR_NAME "pcsx2"
+-#define EMUCAP_HOST_API 19
++#define EMUCAP_HOST_API 20
+ #define EMUCAP_EE_RAM_SIZE 0x02000000
+ #define EMUCAP_MAX_MEMORY_TRANSFER 0x20000
+ #define EMUCAP_MAX_FRAME_ADVANCE 5000
+@@ -244,7 +246,7 @@ namespace PINEServer
+ 		MsgIOPFinish = 0xB4, MsgIOPPage = 0xB5, MsgIOPClear = 0xB6,
+ 		MsgVU0Eligible = 0xB7, MsgVU0Position = 0xB8, MsgVU0Start = 0xB9,
+ 		MsgVU0Finish = 0xBA, MsgVU0Page = 0xBB, MsgVU0Clear = 0xBC,
+-		MsgVU1Eligible = 0xBD, MsgVU1Position, MsgVU1Start, MsgVU1Finish, MsgVU1Page, MsgVU1Clear,
++		MsgVU1Eligible = 0xBD, MsgVU1Position, MsgVU1Start, MsgVU1Finish, MsgVU1Page, MsgVU1Clear, MsgSif1Snapshot,
+ 		MsgUnimplemented = 0xFF /**< Unimplemented IPC message. */
+ 	};
+ 
+@@ -1390,6 +1392,20 @@ PINEServer::IPCBuffer PINEServer::ParseCommand(std::span<u8> buf, std::vector<u8
+                 }
+                 break;
+             }
++            case MsgSif1Snapshot:
++            {
++                constexpr u32 maximum = EmuCapSif1MaxWords * sizeof(u64);
++                if (!SafetyChecks(buf_cnt, 0, ret_cnt, 4+maximum, buf_size)) goto error;
++                std::array<u64,EmuCapSif1MaxWords> snapshot;
++                u32 count=0;
++                Host::RunOnCPUThread([&]() {
++                    if (VMManager::IsEmucapExecutionParkedOnCPUThread() && EmuCapIOPEligible() && EmuCapHasEEClock())
++                        count=EmuCapSif1Snapshot(snapshot.data());
++                }, true);
++                ToResultVector(ret_buffer,count,ret_cnt); ret_cnt+=4;
++                if (count) { std::memcpy(ret_buffer.data()+ret_cnt,snapshot.data(),count*sizeof(u64)); ret_cnt+=count*sizeof(u64); }
++                break;
++            }
+             case MsgVU1Eligible:
+             case MsgVU0Eligible:
+             case MsgVU1Position:
+diff --git i/pcsx2/Sif.cpp w/pcsx2/Sif.cpp
+index 045a9f0c8..57238feeb 100644
+--- i/pcsx2/Sif.cpp
++++ w/pcsx2/Sif.cpp
+@@ -6,9 +6,11 @@
+ #include "R3000A.h"
+ #include "Common.h"
+ #include "Sif.h"
++#include "EmuCapSif1.h"
+ 
+ void sifReset()
+ {
++    EmuCapSif1Reset();
+ 	std::memset(&sif0, 0, sizeof(sif0));
+ 	std::memset(&sif1, 0, sizeof(sif1));
+ }
+diff --git i/pcsx2/Sif1.cpp w/pcsx2/Sif1.cpp
+index 7f7309a63..66cbd5811 100644
+--- i/pcsx2/Sif1.cpp
++++ w/pcsx2/Sif1.cpp
+@@ -6,6 +6,7 @@
+ #include "R3000A.h"
+ #include "Common.h"
+ #include "Sif.h"
++#include "EmuCapSif1.inl"
+ #include "IopHw.h"
+ 
+ _sif sif1;
+@@ -38,7 +39,9 @@ static __fi bool WriteEEtoFifo()
+ 		return false;
+ 	}
+ 
++	const auto first = sif1.fifo.writePos;
+ 	sif1.fifo.write((u32*)ptag, writeSize << 2);
++	EmuCapSif1Words(1,sif1ch.madr,first,nullptr,writeSize << 2);
+ 
+ 	sif1ch.madr += writeSize << 4;
+ 	hwDmacSrcTadrInc(sif1ch);
+@@ -58,7 +61,10 @@ static __fi bool WriteFifoToIOP()
+ 
+ 	SIF_LOG("Sif 1 IOP doing transfer %04X to %08X", readSize, HW_DMA10_MADR);
+ 
+-	sif1.fifo.read((u32*)iopPhysMem(hw_dma10.madr), readSize);
++	const auto first = sif1.fifo.readPos;
++	auto* destination = (u32*)iopPhysMem(hw_dma10.madr);
++	sif1.fifo.read(destination, readSize);
++	EmuCapSif1Words(3,hw_dma10.madr,first,destination,readSize);
+ 	psxCpu->Clear(hw_dma10.madr, readSize);
+ 	hw_dma10.madr += readSize << 2;
+ 	sif1.iop.cycles += readSize >> 2;		// fixme: should be >> 4
+@@ -85,7 +91,9 @@ static __fi bool ProcessEETag()
+ 	if (sif1ch.chcr.TTE)
+ 	{
+ 		Console.WriteLn("SIF1 TTE");
+-		sif1.fifo.write((u32*)ptag + 2, 2);
++		const auto first = sif1.fifo.writePos;
++	sif1.fifo.write((u32*)ptag + 2, 2);
++	EmuCapSif1Words(2,sif1ch.tadr + 8,first,nullptr,2);
+ 	}
+ 
+ 	SIF_LOG("%s", ptag->tag_to_str().c_str());
+@@ -106,7 +114,9 @@ static __fi bool ProcessEETag()
+ static __fi bool SIFIOPReadTag()
+ {
+ 	// Read a tag.
++	const auto first = sif1.fifo.readPos;
+ 	sif1.fifo.read((u32*)&sif1.iop.data, 4);
++	EmuCapSif1Words(4,0,first,(const u32*)&sif1.iop.data,4);
+ 	//sif1words = (sif1words + 3) & 0xfffffffc; // Round up to nearest 4.
+ 	SIF_LOG("SIF 1 IOP: dest chain tag madr:%08X wc:%04X id:%X irq:%d",
+ 		sif1data & 0xffffff, sif1words, sif1tag.ID, sif1tag.IRQ);

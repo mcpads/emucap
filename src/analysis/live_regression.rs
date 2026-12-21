@@ -284,6 +284,15 @@ fn call_before_deadline(
     link.call(method, params)
 }
 
+fn probe_failure(error: LinkError) -> String {
+    match error {
+        // Keep a stable code for an explicit refusal. Do not infer one from
+        // free-form text, retry the load, or advance the caller's CPU.
+        LinkError::Emulator { kind, .. } if kind == "unsafe_halt" => kind,
+        other => other.to_string(),
+    }
+}
+
 /// 한 번의 재생 + 관측. InputReplay는 frozen observe_hash, Savestate+Memory는 원자 probe.
 fn run_repro_observe(
     link: &mut dyn EmulatorLink,
@@ -331,7 +340,10 @@ fn run_repro_observe(
                     sha256: sha256_hex(&bytes),
                     byte_len: bytes.len(),
                 }),
-                Err(e) => Err(DetOutcome::MeasurementInvalid(format!("repro_error: {e}"))),
+                Err(e) => Err(DetOutcome::MeasurementInvalid(format!(
+                    "repro_error: {}",
+                    probe_failure(e)
+                ))),
             }
         }
         regression::Repro::InputReplay { start, anchor, .. } => {
@@ -509,28 +521,13 @@ pub fn verify_determinism_prepared_core(
         };
     }
     let case = &prepared.case;
-    // rom 대조(get_rom_info 가용 시). 불일치는 측정 무효.
-    if has_method(link, "get_rom_info") {
-        if let Ok(info) =
-            call_before_deadline(link, deadline, "get_rom_info", serde_json::json!({}))
-        {
-            // Mednafen은 content_md5를 우선하고(run_start에 그 값을 넘김), Mesen/PC-98은 sha1을 쓴다.
-            // 저장된 키와 같은 우선순위로 대조한다.
-            let h = info
-                .get("content_md5")
-                .and_then(|s| s.as_str())
-                .filter(|s| !s.is_empty())
-                .or_else(|| info.get("sha1").and_then(|s| s.as_str()))
-                .unwrap_or("");
-            if !h.is_empty() && h != "skipped:too_large" && !rom_hash_matches(h, &case.rom.sha1) {
-                return DetResult {
-                    outcome: DetOutcome::MeasurementInvalid("rom_mismatch".into()),
-                    observe_kind: String::new(),
-                    replays,
-                    hashes: vec![],
-                };
-            }
-        }
+    if rom_mismatch(link, &case.rom.sha1, deadline) {
+        return DetResult {
+            outcome: DetOutcome::MeasurementInvalid("rom_mismatch".into()),
+            observe_kind: String::new(),
+            replays,
+            hashes: vec![],
+        };
     }
     let mut hashes = Vec::new();
     let mut observe_kind = String::new();
@@ -564,8 +561,55 @@ pub fn verify_determinism_prepared_core(
     }
 }
 
-fn rom_hash_matches(observed: &str, expected: &str) -> bool {
-    observed.eq_ignore_ascii_case(expected)
+fn rom_mismatch(link: &mut dyn EmulatorLink, expected: &str, deadline: Instant) -> bool {
+    let composite = expected.starts_with("sha256-");
+    if !has_method(link, "get_rom_info") {
+        return composite;
+    }
+    let Ok(info) = call_before_deadline(link, deadline, "get_rom_info", serde_json::json!({}))
+    else {
+        return composite;
+    };
+    if !composite {
+        return !rom_hash_matches(&info, expected);
+    }
+    // An explicit composite pin must never fall back to the entry hash or a
+    // layout-only emulator ID. Require the same binding as managed get_rom_info.
+    let identity = crate::live::runtime::RuntimeStore::discover().and_then(|store| {
+        store.bound_content_identity(
+            link.endpoint_port(),
+            link.capabilities().identity.launch_id.as_deref(),
+            info.get("path").and_then(serde_json::Value::as_str),
+        )
+    });
+    !matches!(identity, Ok(Some(identity)) if identity.tracking_id() == expected)
+}
+
+fn rom_hash_matches(info: &serde_json::Value, expected: &str) -> bool {
+    let digest = |key: &str| {
+        info.get(key)
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.is_empty() && *value != "skipped:too_large")
+    };
+    // The CLI hashes the ROM file. Mednafen also supplies a different logical
+    // identifier used by older cases. A descriptor alone cannot identify its tracks.
+    let file_sha1 = digest("sha1");
+    const CARTRIDGE_TYPES: &[&str] = &[
+        "md", "gen", "smd", "ws", "wsc", "ngp", "ngpc", "ngc", "npc", "pce", "sgx",
+    ];
+    if info["adapter"] == "mednafen"
+        && expected.len() == 40
+        && expected.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        let cartridge = info["media_type"]
+            .as_str()
+            .is_some_and(|m| CARTRIDGE_TYPES.contains(&m))
+            || (info["system"] == "md" && info["media_type"] == "bin");
+        return cartridge && file_sha1.is_some_and(|hash| hash.eq_ignore_ascii_case(expected));
+    }
+    digest("content_md5")
+        .or(file_sha1)
+        .is_none_or(|hash| hash.eq_ignore_ascii_case(expected))
 }
 
 /// 한 케이스를 현재 link으로 재현·판정한다. savestate는 원자적 probe로, 읽기 검증은 evaluate가.
@@ -590,28 +634,8 @@ pub fn run_prepared_case(
     if let Err(e) = ensure_capabilities_loaded_before(link, deadline) {
         return regression::Verdict::ReproError(format!("{e}"));
     }
-    // rom 대조(get_rom_info를 advertise하는 어댑터만 — capability 체크로 분기). 불일치는 합산 제외.
-    if link
-        .capabilities()
-        .methods
-        .iter()
-        .any(|m| m == "get_rom_info")
-    {
-        if let Ok(info) =
-            call_before_deadline(link, deadline, "get_rom_info", serde_json::json!({}))
-        {
-            // Mednafen은 content_md5를 우선하고(run_start에 그 값을 넘김), Mesen/PC-98은 sha1을 쓴다.
-            // 저장된 키와 같은 우선순위로 대조한다.
-            let h = info
-                .get("content_md5")
-                .and_then(|s| s.as_str())
-                .filter(|s| !s.is_empty())
-                .or_else(|| info.get("sha1").and_then(|s| s.as_str()))
-                .unwrap_or("");
-            if !h.is_empty() && h != "skipped:too_large" && !rom_hash_matches(h, &case.rom.sha1) {
-                return regression::Verdict::RomMismatch;
-            }
-        }
+    if rom_mismatch(link, &case.rom.sha1, deadline) {
+        return regression::Verdict::RomMismatch;
     }
     match &case.repro {
         regression::Repro::Savestate { advance_frames, .. } => {
@@ -632,7 +656,7 @@ pub fn run_prepared_case(
                 &case.predicate,
             ) {
                 Ok(bytes) => regression::evaluate(&bytes, &case.predicate, case.expect),
-                Err(e) => regression::Verdict::ReproError(format!("{e}")),
+                Err(e) => regression::Verdict::ReproError(probe_failure(e)),
             }
         }
         regression::Repro::InputReplay { start, anchor, .. } => {

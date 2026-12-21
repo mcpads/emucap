@@ -10,8 +10,14 @@
 #include "Core/EmuCapTemporal.h"
 #include "Core/EmuCapWire.h"
 #include "Core/EmuCapPacing.h"
+#include "Core/EmuCapPPCFrame.h"
+#include "Core/EmuCapRecordWindow.h"
+#include "Core/Boot/Boot.h"
+#include <filesystem>
+#include <fmt/ranges.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -28,6 +34,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
 #include <vector>
@@ -50,8 +57,10 @@ using SOCKET = int;
 #include "AudioCommon/AudioCommon.h"
 #include "Common/Config/Config.h"
 #include "Common/Event.h"
+#include "Common/GekkoDisassembler.h"
 #include "Common/FileUtil.h"
 #include "Common/SocketContext.h"
+#include "Common/StringUtil.h"
 #include "Core/AchievementManager.h"
 #include "Core/Config/MainSettings.h"
 #include "Core/Config/WiimoteSettings.h"
@@ -74,14 +83,18 @@ using SOCKET = int;
 #include "Core/PowerPC/MMU.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/State.h"
+#include "Core/WiiUtils.h"
 #include "Core/System.h"
 #include "InputCommon/GCPadStatus.h"
+#include "InputCommon/InputConfig.h"
+#include "Core/HW/GCPad.h"
 #include "VideoCommon/Fifo.h"
 #include "VideoCommon/FrameDumper.h"
 #include "VideoCommon/VideoBackendBase.h"
 
 namespace EmuCap
 {
+std::atomic<bool> g_dispatch_observer{false};
 namespace
 {
 std::thread s_thread;
@@ -478,20 +491,6 @@ struct SafeAccess
   explicit SafeAccess(Core::System& sys) : system(sys), guard(sys) {}
 };
 
-picojson::object CpuState(const auto& ppc)
-{
-  picojson::object state;
-  state["cpu.pc"] = picojson::value(static_cast<double>(ppc.pc));
-  for (int i = 0; i < 32; ++i)
-    state["cpu.r" + std::to_string(i)] = picojson::value(static_cast<double>(ppc.gpr[i]));
-  state["cpu.lr"] = picojson::value(static_cast<double>(ppc.spr[SPR_LR]));
-  state["cpu.ctr"] = picojson::value(static_cast<double>(ppc.spr[SPR_CTR]));
-  state["cpu.xer"] = picojson::value(static_cast<double>(ppc.spr[SPR_XER]));
-  state["cpu.msr"] = picojson::value(static_cast<double>(ppc.msr.Hex));
-  state["cpu.cr"] = picojson::value(static_cast<double>(ppc.cr.Get()));
-  return state;
-}
-
 void AddExecutionLimits(picojson::object& result)
 {
   picojson::object limits;
@@ -519,7 +518,7 @@ bool ObservationMethod(const std::string& method)
   static const char* const names[] = {
       "hello",       "status",    "read_memory",      "read_memory_batch", "get_state",
       "disassemble", "call_stack", "list_breakpoints", "poll_events",       "save_state",
-      "screenshot",  "execution_speed"};
+      "screenshot",  "execution_speed", "get_trace"};
   return std::any_of(std::begin(names), std::end(names),
                      [&](const char* name) { return method == name; });
 }
@@ -828,6 +827,307 @@ picojson::object ReadMemoryBatch(Core::System& system, const picojson::object& p
   return r;
 }
 
+// Only the interpreter commits its partially executed block at a breakpoint.
+std::atomic<bool> s_instruction_stop{false};
+std::atomic<u64> s_clock_epoch{0};
+u32 s_instruction_pc = 0;
+u64 s_instruction_tick = 0;
+
+bool HasInstructionClock(Core::System& system)
+{
+  return Config::Get(Config::MAIN_CPU_CORE) == PowerPC::CPUCore::Interpreter &&
+         std::string_view(system.GetPowerPC().GetCPUName()) == "Interpreter64";
+}
+
+picojson::object ProcessorClockFields()
+{
+  picojson::object clock;
+  clock["domain"] = picojson::value(std::string("dolphin.ppc_core_timing"));
+  clock["unit"] = picojson::value(std::string("core_timing_tick"));
+  return clock;
+}
+
+void AddProcessorClockCapability(picojson::object& r)
+{
+  if (Config::Get(Config::MAIN_CPU_CORE) == PowerPC::CPUCore::Interpreter)
+  {
+    auto capability = ProcessorClockFields();
+    capability["engine"] = picojson::value(std::string("Interpreter64"));
+    capability["boundary"] = picojson::value(std::string("before_instruction"));
+    capability["bulk"] = picojson::value(std::string("none"));
+    r["processor_clock_capability"] = picojson::value(capability);
+  }
+}
+
+picojson::object InstructionObservation(u32 pc, u64 tick)
+{
+  auto clock = ProcessorClockFields();
+  const bool exact = tick <= ((u64{1} << 53) - 1);
+  clock["valid"] = picojson::value(exact);
+  clock["value"] = exact ? picojson::value(static_cast<double>(tick)) : picojson::value();
+  picojson::object sample;
+  sample["clock"] = picojson::value(clock);
+  sample["pc"] = picojson::value(static_cast<double>(pc));
+  sample["cpu"] = picojson::value(std::string("main"));
+  sample["boundary"] = picojson::value(std::string("before_instruction"));
+  sample["runtime_generation"] = picojson::value(RuntimeGeneration());
+  sample["clock_epoch"] = picojson::value(static_cast<double>(s_clock_epoch.load()));
+  return sample;
+}
+
+// The CPU thread owns these counters and the ring. RPC handlers access them only
+// while the scheduler holds the CPU at a native park.
+constexpr size_t DISPATCH_CAPACITY = 512;
+struct DispatchRow
+{
+  u64 ordinal, tick, frame;
+  u32 pc, physical_address, opcode, msr, cr, xer, lr, ctr, fpscr, srr0, srr1;
+  bool from_bat, ir;
+  std::array<u32, 32> gpr;
+  std::array<u32, 8> gqr;
+  std::array<u32, 16> sr;
+  std::array<u64, 64> paired;
+};
+
+std::array<DispatchRow, DISPATCH_CAPACITY> s_dispatch_ring;
+bool s_trace_enabled = false;
+// Set/cleared by the control worker under the CPU guard. Only the CPU writes
+// rows. A field marker remains valid only until that CPU executes again.
+PowerPCDispatch::Field* s_record_field = nullptr;
+// SI and PPC callbacks run on the emulation thread. Only the published topology
+// is read by live status without a CPU guard.
+std::atomic<u32> s_si_ports{0};
+std::atomic<u64> s_si_layout_generation{0};
+Recording::SICounts s_si_counts{};
+Recording::ACLCounts s_acl_counts{};
+u64& s_wii_next_source=s_acl_counts.generated;
+Recording::ACLField* s_acl_field=nullptr;
+Recording::Window* s_acl_window=nullptr;
+std::atomic<size_t> s_wii_unknown{0};
+std::atomic<bool> s_wii_emulated_source{false};
+std::atomic<u64> s_wii_source_generation{0};
+size_t s_wii_restored_pending=0;
+std::atomic<bool> s_wii_save_capture{false};
+Temporal::Json s_wii_save_queue, s_wii_restore_queue;
+bool s_wii_queue_restored = false;
+Recording::SIField* s_si_field=nullptr;
+Recording::Window* s_si_window=nullptr;
+std::atomic<bool> s_step_each_vi{false};
+struct FieldFence
+{
+  u64 frame, ordinal, epoch, tick;
+};
+std::optional<FieldFence> s_field_fence, s_save_field_fence;
+struct FirstFetch
+{
+  bool seen=false, invalid=false;
+  u64 tick=0;
+  PowerPCDispatch::Cells cells{};
+};
+FirstFetch* s_calibration=nullptr;
+// Read/write the coordinates under native CPU ownership. Publish availability to the socket thread.
+std::atomic<bool> s_entry_requested{false}, s_entry_checked{false}, s_entry_available{false};
+bool s_preboot_guest_seen = false;
+u32 s_entry_pc = 0;
+FieldFence s_entry_position{};
+
+u64 s_next_dispatch = 0, s_trace_records = 0;
+u64 s_fetch_faults = 0, s_zero_words = 0, s_hle_replaced = 0, s_hle_start = 0;
+
+picojson::value Number(u64 n)
+{
+  if (n > (u64{1} << 53) - 1)
+    return picojson::value(std::to_string(n));
+  return picojson::value(static_cast<double>(n));
+}
+
+// All bits, including guest NaN payloads, survive JSON number rounding.
+std::string Bits64(u64 n)
+{
+  char text[17];
+  std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(n));
+  return text;
+}
+
+void CopyRegisters(DispatchRow& row, const PowerPC::PowerPCState& ppc)
+{
+  row.pc = ppc.pc;
+  row.msr = ppc.msr.Hex;
+  row.ir = ppc.msr.IR;
+  row.cr = ppc.cr.Get();
+  row.xer = ppc.GetXER().Hex;
+  row.lr = LR(ppc);
+  row.ctr = CTR(ppc);
+  row.fpscr = ppc.fpscr.Hex;
+  row.srr0 = SRR0(ppc);
+  row.srr1 = SRR1(ppc);
+  std::copy_n(ppc.gpr, row.gpr.size(), row.gpr.begin());
+  std::copy_n(ppc.spr + SPR_GQR0, row.gqr.size(), row.gqr.begin());
+  row.sr = ppc.sr;
+  for (size_t i = 0; i < std::size(ppc.ps); ++i)
+  {
+    row.paired[i * 2] = ppc.ps[i].PS0AsU64();
+    row.paired[i * 2 + 1] = ppc.ps[i].PS1AsU64();
+  }
+}
+
+picojson::object Registers(const DispatchRow& row)
+{
+  picojson::object regs;
+  regs["cpu.pc"] = Number(row.pc);
+  regs["cpu.cr"] = Number(row.cr);
+  regs["cpu.xer"] = Number(row.xer);
+  regs["cpu.msr"] = Number(row.msr);
+  regs["cpu.lr"] = Number(row.lr);
+  regs["cpu.ctr"] = Number(row.ctr);
+  regs["cpu.fpscr"] = Number(row.fpscr);
+  regs["cpu.srr0"] = Number(row.srr0);
+  regs["cpu.srr1"] = Number(row.srr1);
+  for (size_t i = 0; i < row.gpr.size(); ++i)
+  {
+    regs["cpu.r" + std::to_string(i)] = Number(row.gpr[i]);
+    regs["cpu.ps0_" + std::to_string(i)] = picojson::value(Bits64(row.paired[i * 2]));
+    regs["cpu.ps1_" + std::to_string(i)] = picojson::value(Bits64(row.paired[i * 2 + 1]));
+  }
+  for (size_t i = 0; i < row.gqr.size(); ++i)
+    regs["cpu.gqr" + std::to_string(i)] = Number(row.gqr[i]);
+  for (size_t i = 0; i < row.sr.size(); ++i)
+    regs["cpu.sr" + std::to_string(i)] = Number(row.sr[i]);
+  return regs;
+}
+
+picojson::object CpuState(const PowerPC::PowerPCState& ppc)
+{
+  DispatchRow registers;
+  CopyRegisters(registers, ppc);
+  return Registers(registers);
+}
+
+picojson::object TraceRow(const DispatchRow& row)
+{
+  picojson::object r;
+  r["pc"] = Number(row.pc);
+  r["physical_address"] = Number(row.physical_address);
+  r["mapping"] = picojson::value(std::string(!row.ir ? "real" :
+                                            row.from_bat ? "bat" : "page_table"));
+  r["opcode"] = Number(row.opcode);
+  r["text"] = picojson::value(Common::GekkoDisassembler::Disassemble(row.opcode, row.pc));
+  r["ordinal"] = Number(row.ordinal);
+  r["frame"] = Number(row.frame);
+  r["clock"] = InstructionObservation(row.pc, row.tick).at("clock");
+  r["registers"] = picojson::value(Registers(row));
+  return r;
+}
+
+picojson::object SetTrace(Core::System& system, const picojson::object& params)
+{
+  const auto enabled = params.find("enabled");
+  if (enabled == params.end() || !enabled->second.is<bool>())
+    return Fail("bad_params", "enabled must be boolean");
+  if (!HasInstructionClock(system))
+    return Fail("unsupported", "PowerPC fetch tracing requires Interpreter64");
+  const bool armed = enabled->second.get<bool>();
+  if (!system.GetCPU().EmucapWithParkedCPU([&](u64) {
+        if (armed)
+          s_trace_records = 0;
+        s_trace_enabled = armed;
+        return true;
+      }))
+    return Fail("bad_state", "set_trace requires a parked CPU");
+  return {{"enabled", picojson::value(armed)}};
+}
+
+picojson::object GetTrace(Core::System& system, const picojson::object& params)
+{
+  u64 count = 0;
+  if (!GetU64(params, "count", count) || !count || count > DISPATCH_CAPACITY)
+    return Fail("bad_params", "count must be in 1..512");
+  if (!HasInstructionClock(system))
+    return Fail("unsupported", "PowerPC fetch tracing requires Interpreter64");
+  picojson::object result;
+  if (!system.GetCPU().EmucapWithParkedCPU([&](u64) {
+        picojson::array rows;
+        const u64 available = std::min<u64>(s_trace_records, DISPATCH_CAPACITY);
+        for (u64 i = s_trace_records - std::min(count, available); i < s_trace_records; ++i)
+          rows.emplace_back(TraceRow(s_dispatch_ring[i % DISPATCH_CAPACITY]));
+        result["trace"] = picojson::value(std::move(rows));
+        result["runtime_generation"] = picojson::value(RuntimeGeneration());
+        result["clock_epoch"] = Number(s_clock_epoch.load());
+        result["next_dispatch_ordinal"] = Number(s_next_dispatch);
+        result["ring_capacity"] = Number(DISPATCH_CAPACITY);
+        result["overwritten"] = Number(s_trace_records - available);
+        result["fetch_faults"] = Number(s_fetch_faults);
+        result["zero_words"] = Number(s_zero_words);
+        result["hle_replacements"] = Number(s_hle_replaced);
+        result["hle_start_hooks"] = Number(s_hle_start);
+        return true;
+      }))
+    return Fail("bad_state", "get_trace requires a parked CPU");
+  return result;
+}
+
+// Boot parameters are set by the emulation thread before starting the adapter.
+std::string s_record_boot_path;
+bool s_record_boot_disc = false;
+std::atomic<unsigned> s_record_mounts{0};
+std::mutex s_record_status_mutex;
+Temporal::Json s_record_last = nullptr;
+
+const Temporal::Json& DolphinRecordingIdentity()
+{
+  static const auto identity = Temporal::Json::parse(
+      EnvOr("EMUCAP_DOLPHIN_RECORDING_IDENTITY", ""), nullptr, false);
+  return identity;
+}
+
+Temporal::Json RecordingCapability(Core::System& system)
+{
+  const auto& id = DolphinRecordingIdentity();
+  if (!id.is_object() || !id.contains("capability") || !id["capability"].is_object() ||
+      !id.contains("primary_content_sha256") || !id.contains("primary_content_sha1") ||
+      !id.contains("primary_content_bytes") || !id.contains("host_binary_sha256") ||
+      !id.contains("host_patchset_sha256") || !id.contains("host_source_commit") ||
+      !id.contains("firmware_manifest_sha256") || !id.contains("runtime_components_sha256") ||
+      !id.contains("upstream") || !HasInstructionClock(system) || system.IsDualCoreMode() ||
+      !Config::Get(Config::MAIN_DSP_HLE) || !Config::Get(Config::MAIN_SKIP_IPL) ||
+      s_record_boot_path.empty() || s_record_boot_path != EnvOr("EMUCAP_DOLPHIN_RECORDING_BOOT_PATH", "") ||
+      s_record_mounts.load() != (s_record_boot_disc ? 1u : 0u) ||
+      system.IsWii() != IsWiiSystem(EnvOr("EMUCAP_SYSTEM", "")))
+    return {};
+  auto sys = StringToPath(File::GetSysDirectory()).lexically_normal();
+  if (sys.filename().empty()) sys = sys.parent_path();
+  if (!sys.is_absolute() || sys != StringToPath(EnvOr("EMUCAP_DOLPHIN_RECORDING_SYS_PATH", "")).lexically_normal())
+    return {};
+  if (!system.IsWii() && id.contains("gc_si_capability") && id["gc_si_capability"].is_object() &&
+      s_si_ports.load()==15 && Pad::HasUnmappedConnectedPadZero())
+  {
+    std::lock_guard lock(s_input_mutex);
+    if (std::none_of(std::begin(s_gamecube_input),std::end(s_gamecube_input),
+                     [](const auto& port){return port.engaged;}))
+      return id["gc_si_capability"];
+  }
+  if (system.IsWii() && id.contains("wii_acl_capability") && id["wii_acl_capability"].is_object() &&
+      WiiInputAvailable() && s_wii_emulated_source.load() && WiiUtils::GetBluetoothEmuDevice() &&
+      !s_wii_unknown.load() && !Wiimote::GetConfig()->ControllersNeedToBeCreated() &&
+      static_cast<WiimoteEmu::Wiimote*>(Wiimote::GetConfig()->GetController(0))->HasUnmappedControls() &&
+      Config::Get(Config::WIIMOTE_2_SOURCE)==WiimoteSource::None &&
+      Config::Get(Config::WIIMOTE_3_SOURCE)==WiimoteSource::None &&
+      Config::Get(Config::WIIMOTE_4_SOURCE)==WiimoteSource::None &&
+      Config::Get(Config::WIIMOTE_BB_SOURCE)==WiimoteSource::None)
+  {
+    std::lock_guard lock(s_input_mutex);
+    if (!s_wii_input.engaged) return id["wii_acl_capability"];
+  }
+  return id["capability"];
+}
+
+picojson::value RecordingValue(const Temporal::Json& j)
+{
+  picojson::value v;
+  picojson::parse(v, j.dump());
+  return v;
+}
+
 picojson::object Hello(Core::System& core_system, const picojson::object&)
 {
   const std::string system = EnvOr("EMUCAP_SYSTEM", "gamecube");
@@ -838,6 +1138,7 @@ picojson::object Hello(Core::System& core_system, const picojson::object&)
   r["name"] = picojson::value(EnvOr("EMUCAP_NAME", "dolphin"));
   r["system"] = picojson::value(system);
   r["adapter"] = picojson::value(std::string("dolphin-native"));
+  AddProcessorClockCapability(r);
   picojson::array methods;
   for (const char* m :
        {"read_memory", "write_memory", "get_state", "status", "pause", "resume",
@@ -847,8 +1148,34 @@ picojson::object Hello(Core::System& core_system, const picojson::object&)
   {
     methods.push_back(picojson::value(std::string(m)));
   }
+  if (Config::Get(Config::MAIN_CPU_CORE) == PowerPC::CPUCore::Interpreter)
+  {
+    methods.emplace_back(std::string("set_trace"));
+    methods.emplace_back(std::string("get_trace"));
+  }
   if (gamecube || wii_input)
     methods.push_back(picojson::value(std::string("set_input")));
+  const auto recording = RecordingCapability(core_system);
+  if (!recording.empty())
+  {
+    methods.emplace_back(std::string("record_window"));
+    methods.emplace_back(std::string("save_state_marked"));
+    methods.emplace_back(std::string("calibrate_saved_dispatch"));
+    r["recording"] = RecordingValue(recording);
+    Temporal::Json features = {"effective_recording_capability"};
+    if (core_system.IsWii() && DolphinRecordingIdentity().contains("wii_acl_capability"))
+      features.push_back("wii_acl_recording");
+    if (s_entry_requested.load() && s_entry_checked.load())
+      features.push_back("controlled_start");
+    r["host_features"] = RecordingValue(features);
+    const auto& id = DolphinRecordingIdentity();
+    r["build"] = picojson::value("dolphin-native@" + id.at("host_patchset_sha256").get<std::string>());
+    r["host_build"] = RecordingValue({
+        {"upstream", id["upstream"]}, {"commit", id["host_source_commit"]},
+        {"binary_sha256", id["host_binary_sha256"]}, {"patchset_sha256", id["host_patchset_sha256"]},
+        {"firmware_manifest_sha256", id["firmware_manifest_sha256"]},
+        {"runtime_components_sha256", id["runtime_components_sha256"]}});
+  }
   r["methods"] = picojson::value(methods);
   picojson::array state_groups;
   state_groups.push_back(picojson::value(std::string("cpu")));
@@ -948,7 +1275,21 @@ picojson::object Status(Core::System& system, const picojson::object&)
   r["system"] = picojson::value(active_system);
   r["state"] = picojson::value(std::string(st == Core::State::Paused ? "frozen" : "running"));
   r["adapter"] = picojson::value(std::string("dolphin-native"));
+  AddProcessorClockCapability(r);
   r["frame"] = picojson::value(static_cast<double>(CurrentFrame(system)));
+  if (s_entry_requested.load())
+    r["launch_start"] = RecordingValue({{"controlled",s_entry_available.load() && st==Core::State::Paused},
+          {"requested_frozen",true},{"boundary","pre_first_instruction"},{"boot","hle_direct_executable"},
+          {"entry_pc",s_entry_pc}});
+  const auto effective_recording = RecordingCapability(system);
+  r["effective_recording_capability"] = effective_recording.empty() ?
+      picojson::value() : RecordingValue(effective_recording);
+  if (!effective_recording.empty())
+  {
+    std::lock_guard lock(s_record_status_mutex);
+    r["recording"] = RecordingValue({{"frame", CurrentFrame(system)}, {"active", s_step_each_vi.load()},
+                                     {"last", s_record_last}});
+  }
   r["audio_output"] = picojson::value(AudioOutput());
   r["execution_speed"] = picojson::value(CurrentPacingPolicy());
   if (!s_handler_error.empty())
@@ -1050,6 +1391,7 @@ picojson::object WriteMemory(Core::System& system, const picojson::object& p)
     {
       return Fail("bad_params", "write_memory range is not mapped Dolphin memory");
     }
+    if (!data.empty() && s_entry_available.exchange(false)) InvalidateInstructionStop();
     system.GetMemory().CopyToEmu(static_cast<u32>(addr), data.data(), data.size());
   }
   picojson::object r;
@@ -1059,11 +1401,22 @@ picojson::object WriteMemory(Core::System& system, const picojson::object& p)
 
 picojson::object GetState(Core::System& system, const picojson::object&)
 {
-  picojson::object state;
+  const bool was_paused = Core::GetState(system) == Core::State::Paused;
+  picojson::object r;
   picojson::value components;
   {
     SafeAccess sa(system);
-    state = CpuState(system.GetPPCState());
+    r["state"] = picojson::value(CpuState(system.GetPPCState()));
+    // The same exclusive CPU access protects both registers and the published exec halt.
+    // A transient guard on a previously running core cannot manufacture an instruction stop.
+    if (was_paused && s_instruction_stop.load() && HasInstructionClock(system) &&
+        system.GetPPCState().pc == s_instruction_pc &&
+        system.GetCoreTiming().GetTicks() == s_instruction_tick)
+    {
+      r["processor_observation"] =
+          picojson::value(InstructionObservation(s_instruction_pc, s_instruction_tick));
+      r["next_dispatch_ordinal"] = Number(s_next_dispatch);
+    }
     const auto core_state = Core::GetState(system);
     if (core_state == Core::State::Paused || core_state == Core::State::Running)
     {
@@ -1082,8 +1435,6 @@ picojson::object GetState(Core::System& system, const picojson::object&)
       }
     }
   }
-  picojson::object r;
-  r["state"] = picojson::value(state);
   r["runtime_components"] = std::move(components);
   return r;
 }
@@ -1412,7 +1763,8 @@ picojson::object StepInstructions(Core::System& system, const picojson::object& 
   return AdvanceOutcome(completed_count, count, interrupted_reason);
 }
 
-picojson::object StepFrames(Core::System& system, const picojson::object& p)
+picojson::object StepFramesUntil(Core::System& system, const picojson::object& p,
+                                std::chrono::steady_clock::time_point operation_deadline)
 {
   uint64_t count = 1;
   if (p.count("frames"))
@@ -1438,7 +1790,6 @@ picojson::object StepFrames(Core::System& system, const picojson::object& p)
     std::atomic<bool> cancelled{false};
     std::atomic<bool> accepted{false};
   };
-  const auto operation_deadline = std::chrono::steady_clock::now() + FRAME_STEP_WORK_BUDGET;
   auto stop_deadline = Temporal::HostJob::Clock::time_point::max();
   const auto cancel_frame_step = [&stop_deadline, operation_deadline]
   {
@@ -1592,6 +1943,13 @@ picojson::object StepFrames(Core::System& system, const picojson::object& p)
   }
   return result;
 }
+
+picojson::object StepFrames(Core::System& system, const picojson::object& p)
+{
+  return StepFramesUntil(system, p, std::chrono::steady_clock::now() + FRAME_STEP_WORK_BUDGET);
+}
+
+#include "Core/EmuCapPPCWindow.inl"
 
 picojson::object SetBreakpoint(Core::System& system, const picojson::object& p)
 {
@@ -1848,7 +2206,17 @@ picojson::object SaveState(Core::System& system, const picojson::object& p)
     return Fail("io_error", "failed to create the savestate directory");
   const std::string staging =
       path + ".emucap-" + std::to_string(s_file_sequence.fetch_add(1)) + ".stage";
-  std::remove(staging.c_str());
+  // A staging name is derived from caller-selected state output, so an existing entry is never
+  // ours to remove.  MCP saves are serialized, and their final destination is already reserved by
+  // Control; this check also preserves caller data for direct adapter clients.  A same-user local
+  // process racing this pathname remains outside the adapter's isolation boundary.
+  std::error_code staging_error;
+  const auto staging_status = std::filesystem::symlink_status(staging, staging_error);
+  if (staging_status.type() != std::filesystem::file_type::not_found ||
+      (staging_error && staging_error != std::errc::no_such_file_or_directory))
+  {
+    return Fail("io_error", "savestate staging path is not fresh");
+  }
   if (!State::SaveAsSynchronous(system, staging))
   {
     std::remove(staging.c_str());
@@ -2077,6 +2445,8 @@ Handler Lookup(const std::string& m)
   if (m == "status") return Status;
   if (m == "read_memory") return ReadMemory;
   if (m == "write_memory") return WriteMemory;
+  if (m == "set_trace") return SetTrace;
+  if (m == "get_trace") return GetTrace;
   if (m == "get_state") return GetState;
   if (m == "disassemble") return Disassemble;
   if (m == "call_stack") return CallStack;
@@ -2090,6 +2460,8 @@ Handler Lookup(const std::string& m)
   if (m == "list_breakpoints") return ListBreakpoints;
   if (m == "clear_all_breakpoints") return ClearAllBreakpoints;
   if (m == "poll_events") return PollEvents;
+  if (m == "save_state_marked") return SaveMarked;
+  if (m == "calibrate_saved_dispatch") return CalibrateSaved;
   if (m == "save_state") return SaveState;
   if (m == "load_state") return LoadState;
   if (m == "screenshot") return Screenshot;
@@ -2272,6 +2644,13 @@ bool SendLine(SOCKET sock, const std::string& line)
   return true;
 }
 
+bool LoadRecordingRaw(Core::System& system,const std::string& path)
+{
+  auto result=std::make_shared<StateCall>()->Run(system,LoadState,{{"path",picojson::value(path)}});
+  auto it=result.find("presentation_history");
+  return s_handler_error.empty() && it!=result.end() &&
+         it->second.is<std::string>() && it->second.get<std::string>()=="restored";
+}
 #include "Core/EmuCapOwned.inl"
 
 void ServeSession(Core::System& system, SOCKET sock)
@@ -2307,7 +2686,7 @@ void ServeSession(Core::System& system, SOCKET sock)
       picojson::object resp;
       resp["id"] = picojson::value(id);
       Handler h = Lookup(method);
-      const bool state_operation = h == SaveState || h == LoadState;
+      const bool state_operation = h == SaveState || h == SaveMarked || h == LoadState;
       const auto state_call = state_operation ? std::make_shared<StateCall>() : nullptr;
       if (!h)
       {
@@ -2375,6 +2754,8 @@ void ServeSession(Core::System& system, SOCKET sock)
 
 void ThreadMain(Core::System& system, unsigned short port)
 {
+  while (s_entry_requested && !s_entry_checked && !s_stop)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
   Common::SocketContext socket_context;  // Windows WSAStartup RAII
   while (!s_stop.load() && !s_control_retired.load())
   {
@@ -2547,6 +2928,321 @@ void SignalBreakpointInterruption()
   s_reset_cv.notify_all();
 }
 
+void InvalidateInstructionStop()
+{
+  s_instruction_stop.store(false);
+}
+
+void ObserveGCPort(int port, bool qualified)
+{
+  if (port < 0 || port >= 4) return;
+  const u32 bit=1u<<port;
+  if (qualified) s_si_ports.fetch_or(bit);
+  else s_si_ports.fetch_and(~bit);
+  ++s_si_layout_generation;
+}
+
+bool ObserveGCPublication(Core::System& system, bool direct, u32* hi, u32 lo)
+{
+  if (system.IsWii()) return false;
+  const u64 index=s_si_counts.Total();
+  (direct ? s_si_counts.direct : s_si_counts.periodic)++;
+  if (!s_si_field || !s_si_window || !s_record_field || s_record_field->Error())
+    return false;
+  if (s_si_ports.load()!=15 || !Pad::HasUnmappedConnectedPadZero() ||
+      s_si_field->publications.size()>=8192 ||
+      s_request_cancelled.load() || s_stop.load())
+  {
+    s_record_field->Fail("SI recording lost topology, owner or publication capacity");
+    return false;
+  }
+  s_record_field->Seal();
+  u32 applied=*hi, supplied=0;
+  if (s_record_field->Error() || !s_si_window->ApplyPublication(direct,*hi,&applied,&supplied))
+  {
+    s_record_field->Fail("GC SI replay selector or plan length differs from native publication");
+    return false;
+  }
+  s_si_field->publications.push_back({index,s_next_dispatch,system.GetCoreTiming().GetTicks(),
+      static_cast<u32>(direct),*hi,lo,applied,supplied,s_si_window->Replaying()});
+  *hi=applied;
+  return s_si_window->Replaying();
+}
+
+WiiACL::Tag NewWiiReport(Core::System& system, u16 cid, u8 report)
+{
+  return {WiiACL::Role::Remote1, report, cid, s_wii_next_source++,
+          system.GetCoreTiming().GetTicks(), s_clock_epoch.load()};
+}
+
+void WiiACLState(size_t offset, std::span<const u8> raw, std::deque<WiiACL::Tag>& tags, bool read)
+{
+  if (read) s_wii_unknown.store(tags.size());
+  if ((!read && !s_wii_save_capture.load()) || (read && !s_wii_restore_queue.is_object()))
+    return;
+  if (!read) s_wii_save_queue = nullptr;
+  if (read) s_wii_queue_restored = false;
+  const size_t count = tags.size();
+  if (count > 100 || raw.size() != 4 + count * 344 || WiiACL::Get(raw.first(4)) != count)
+    return;
+  emucap_front_auth::detail::Sha256 sha;
+  sha.Update(raw.data(), raw.size());
+  const auto digest = fmt::format("{:02x}", fmt::join(sha.Finish(), ""));
+  Temporal::Json m = {{"version",2},{"offset",offset},{"count",count},{"raw_sha256",digest}};
+  std::vector<u8> packed;
+  std::string report_bytes;
+  std::deque<WiiACL::Tag> verified;
+  if (read)
+  {
+    const auto& r=s_wii_restore_queue;
+    for (auto it=m.begin(); it!=m.end(); ++it)
+      if (!r.contains(it.key()) || r.at(it.key()) != it.value()) return;
+    if (r.size()!=7 || !r.contains("reports_le") || !r.at("reports_le").is_string() ||
+        r.at("reports_le").get_ref<const std::string&>().size() > count*46 || !r.contains("tags_le") || !r.at("tags_le").is_string() ||
+        !r.contains("next_source_ordinal") || !r.at("next_source_ordinal").is_number_unsigned() ||
+        !FromHex(r.at("tags_le"), packed) || packed.size()!=count*28 ||
+        ToHex(packed.data(),packed.size()) != r.at("tags_le")) return;
+  }
+  const u64 next = read ? s_wii_restore_queue.at("next_source_ordinal").get<u64>() : s_wii_next_source;
+  std::optional<u64> prior;
+  for (size_t i=0; i<count; ++i)
+  {
+    const auto packet=raw.subspan(4 + i*344,344);
+    const auto n=WiiACL::Word(packet.subspan(340)), handle=WiiACL::Word(packet.subspan(342));
+    if (n>339) return;
+    auto tag=std::optional{tags[i]};
+    if (read) tag=WiiACL::Decode(std::span<const u8,28>(packed.data()+28*i,28));
+    if (!tag || tag->role == WiiACL::Role::Unknown) return;
+    if (tag->role == WiiACL::Role::Remote1)
+    {
+      if (!WiiACL::Matches(*tag,handle,packet.first(n)) || tag->ordinal >= next ||
+          (prior && *prior >= tag->ordinal)) return;
+      report_bytes += ToHex(packet.data()+4, n-4);
+      prior = tag->ordinal;
+    }
+    else if (n>=8 && handle==0x100 && packet[4]==0xa1 && WiiACL::ReportSize(packet[5]))
+      return;
+    if (read) verified.push_back(*tag);
+    else
+    {
+      auto encoded=WiiACL::Encode(*tag);
+      packed.insert(packed.end(),encoded.begin(),encoded.end());
+    }
+  }
+  if (read)
+  {
+    if (s_wii_restore_queue.at("reports_le") != report_bytes) return;
+    s_wii_restored_pending=std::count_if(verified.begin(),verified.end(),[](const auto& t){return t.role==WiiACL::Role::Remote1;});
+    tags=std::move(verified);
+    s_wii_unknown.store(0);
+    s_wii_queue_restored=true;
+  }
+  else
+  {
+    m["next_source_ordinal"]=next;
+    m["tags_le"]=ToHex(packed.data(),packed.size());
+    m["reports_le"]=std::move(report_bytes);
+    s_wii_save_queue=std::move(m);
+  }
+}
+
+void OnWiiSourceChanged(bool emulated_remote)
+{
+  s_wii_emulated_source.store(emulated_remote);
+  ++s_wii_source_generation;
+}
+void OnWiiACLEnqueue(const WiiACL::Tag& tag)
+{
+  if (tag.role==WiiACL::Role::Remote1) ++s_acl_counts.pending;
+}
+
+void OnWiiACLDrop(const WiiACL::Tag& tag)
+{
+  if (tag.role!=WiiACL::Role::Remote1) return;
+  ++s_acl_counts.dropped;
+  if (s_acl_field && s_record_field) s_record_field->Fail("qualified Wii HID report dropped by IOS queue");
+}
+
+void OnWiiIOSWrite(Core::System& system, const WiiACL::Tag& tag, bool queued, u16 handle,
+                   u8 endpoint, u32 request_address, u32 guest_address, u32 capacity,
+                   std::span<u8> data)
+{
+  if (tag.role==WiiACL::Role::Unknown)
+  {
+    if (queued && s_wii_unknown.load()) --s_wii_unknown;
+    if (s_acl_field && s_record_field) s_record_field->Fail("unattributed inherited ACL packet");
+    return;
+  }
+  if (tag.role!=WiiACL::Role::Remote1) return;
+  const auto index=s_acl_counts.Total();
+  (queued ? s_acl_counts.queued : s_acl_counts.immediate)++;
+  if (queued && s_acl_counts.pending) --s_acl_counts.pending;
+  if (!s_acl_field || !s_acl_window || !s_record_field || s_record_field->Error()) return;
+  if (capacity < data.size()+4 || (endpoint&0x80)==0 || !WiiACL::Matches(tag,handle,data) ||
+      s_acl_field->publications.size()>=8192 || s_request_cancelled.load() || s_stop.load() ||
+      !system.GetMemory().GetPointerForRange(guest_address,static_cast<u32>(4+data.size())))
+  {
+    s_record_field->Fail("invalid native Wii ACL delivery, endpoint or publication capacity"); return;
+  }
+  s_record_field->Seal();
+  u32 supplied=0;
+  if (s_record_field->Error() || !s_acl_window->TakeACLWord(tag.report,&supplied))
+  {
+    s_record_field->Fail("Wii ACL replay selector or plan length differs from native delivery"); return;
+  }
+  const auto native=ToHex(data.data()+4,data.size()-4);
+  if (s_acl_window->Replaying())
+    WiiACL::Put(data.subspan(6,2),WiiACL::ApplyButtons(WiiACL::Word(data.subspan(6)),supplied));
+  const u64 tick=system.GetCoreTiming().GetTicks();
+  s_acl_field->publications.push_back({s_next_dispatch,tick,index,queued,
+    {{"epoch",s_clock_epoch.load()},{"index",index},{"next_cpu_ordinal",s_next_dispatch},
+     {"source_epoch",tag.epoch},{"source_ordinal",tag.ordinal},{"source_tick",tag.tick},
+     {"inherited",tag.inherited},{"queued",queued},{"handle",handle},{"cid",tag.cid},
+     {"report_id",tag.report},{"guest_address",guest_address},{"ios_request_address",request_address},
+     {"endpoint",endpoint},{"native_report_hex",native},{"applied_report_hex",ToHex(data.data()+4,data.size()-4)},
+     {"replayed",s_acl_window->Replaying()},{"supplied_word",supplied}}});
+}
+
+void BeginProcessorClockEpoch()
+{
+  InvalidateInstructionStop();
+  s_entry_available=false;
+  s_field_fence.reset();
+  s_save_field_fence.reset();
+  ++s_clock_epoch;
+  s_si_counts = {};
+  s_acl_counts={};
+  s_next_dispatch = 0;
+  s_trace_records = 0;
+  s_fetch_faults = s_zero_words = s_hle_replaced = s_hle_start = 0;
+}
+
+void ObserveRecordingBoot(const BootParameters& boot)
+{
+  const auto& identity = DolphinRecordingIdentity();
+  s_entry_requested = identity.is_object() && identity.value("entry_requested",false);
+  s_entry_checked=false;
+  s_entry_available=false;
+  s_preboot_guest_seen=false;
+  if (s_entry_requested) g_dispatch_observer=true;  // Includes any boot-time interpreter calls.
+  s_record_boot_path.clear();
+  s_record_mounts.store(0);
+  s_record_boot_disc = false;
+  if (const auto* d = std::get_if<BootParameters::Disc>(&boot.parameters))
+  {
+    if (d->volume && d->auto_disc_change_paths.empty())
+    {
+      s_record_boot_disc = true;
+      s_record_boot_path = d->path;
+    }
+  }
+  else if (const auto* e = std::get_if<BootParameters::Executable>(&boot.parameters); e && e->reader)
+  {
+    s_record_boot_path = e->path;
+    s_entry_pc = e->reader->GetEntryPoint();
+  }
+}
+
+bool HoldExecutableEntry(Core::System& system)
+{
+  if (!s_entry_requested) return false;
+  const bool exact = !s_record_boot_disc && !s_preboot_guest_seen && !RecordingCapability(system).empty() &&
+      !s_next_dispatch && !CurrentFrame(system) && system.GetPPCState().pc==s_entry_pc;
+  s_entry_position={CurrentFrame(system), s_next_dispatch, s_clock_epoch.load(), system.GetCoreTiming().GetTicks()};
+  if (exact)
+  {
+    s_instruction_pc = s_entry_pc;
+    s_instruction_tick = s_entry_position.tick;
+    s_instruction_stop = true;
+  }
+  s_entry_available=exact;
+  s_entry_checked=true;
+  // A rejected admission must also stay parked until the launcher cleans it up.
+  return true;
+}
+
+void ObserveRecordingDiscChange(bool had_disc, bool has_disc)
+{
+  if (had_disc || has_disc)
+    ++s_record_mounts;
+}
+
+bool RecordEveryVIField()
+{
+  return s_step_each_vi.load(std::memory_order_relaxed);
+}
+
+void NotifyHLEHook(bool replaced)
+{
+  if (s_entry_requested.load(std::memory_order_relaxed)) {
+    if (!s_entry_checked.load(std::memory_order_relaxed)) s_preboot_guest_seen=true;
+    if (s_entry_available.load(std::memory_order_relaxed)) s_entry_available=false;
+  }
+  s_field_fence.reset();
+  s_save_field_fence.reset();
+  if (s_calibration && !s_calibration->seen) s_calibration->invalid=true;
+  if (s_record_field)
+    s_record_field->Fail("native HLE hook crossed the requested PowerPC field");
+  if (replaced)
+    ++s_hle_replaced;
+  else
+    ++s_hle_start;
+}
+
+void ObserveInstructionFetch(Core::System& system, const PowerPC::TryReadInstResult& fetch,
+                             int pending_cycles)
+{
+  if (s_entry_requested.load(std::memory_order_relaxed)) {
+    if (!s_entry_checked.load(std::memory_order_relaxed)) s_preboot_guest_seen=true;
+    if (s_entry_available.load(std::memory_order_relaxed)) s_entry_available=false;
+  }
+  s_field_fence.reset();
+  s_save_field_fence.reset();
+  if (s_calibration && !s_calibration->seen && (!fetch.valid || !fetch.hex)) s_calibration->invalid=true;
+  if (!fetch.valid)
+  {
+    if (s_record_field)
+      s_record_field->Fail("PowerPC instruction fetch failed inside the requested field");
+    ++s_fetch_faults;
+    return;
+  }
+  if (!fetch.hex)
+  {
+    // The upstream interpreter routes a zero word through its exception check.
+    if (s_record_field)
+      s_record_field->Fail("PowerPC zero-word exception crossed the requested field");
+    ++s_zero_words;
+    return;
+  }
+  const u64 ordinal = s_next_dispatch++;
+  if (s_calibration && !s_calibration->seen)
+  {
+    s_calibration->invalid |= ordinal != 0;
+    s_calibration->seen=true;
+    s_calibration->tick=system.GetCoreTiming().GetTicksWithPendingCycles(pending_cycles);
+    PowerPCDispatch::Capture(system.GetPPCState(), fetch, s_calibration->cells);
+  }
+  if (!s_trace_enabled && !s_record_field)
+    return;
+  const u64 tick = system.GetCoreTiming().GetTicksWithPendingCycles(pending_cycles);
+  if (s_record_field && !s_record_field->Error())
+  {
+    PowerPCDispatch::Cells cells;
+    PowerPCDispatch::Capture(system.GetPPCState(), fetch, cells);
+    s_record_field->Append(ordinal, tick, cells);
+  }
+  if (!s_trace_enabled)
+    return;
+  auto& row = s_dispatch_ring[s_trace_records++ % DISPATCH_CAPACITY];
+  row.ordinal = ordinal;
+  row.tick = tick;
+  row.frame = CurrentFrame(system);
+  row.physical_address = fetch.physical_address;
+  row.from_bat = fetch.from_bat;
+  row.opcode = fetch.hex;
+  CopyRegisters(row, system.GetPPCState());
+}
+
 void NotifyBreakpointHit(Core::System& system, u32 address, u64 breakpoint_id)
 {
   {
@@ -2565,6 +3261,15 @@ void NotifyBreakpointHit(Core::System& system, u32 address, u64 breakpoint_id)
   event["memory_type"] = picojson::value(std::string("main"));
   event["address"] = picojson::value(static_cast<double>(address));
   event["pc"] = picojson::value(static_cast<double>(address));
+  if (HasInstructionClock(system))
+  {
+    event["next_dispatch_ordinal"] = Number(s_next_dispatch);
+    s_instruction_pc = address;
+    s_instruction_tick = system.GetCoreTiming().GetTicks();
+    s_instruction_stop.store(true);
+    event["processor_observation"] =
+        picojson::value(InstructionObservation(address, s_instruction_tick));
+  }
   event["registers"] = picojson::value(CpuState(system.GetPPCState()));
   PushEvent(picojson::value(event));
   SignalBreakpointInterruption();
@@ -2607,8 +3312,11 @@ void NotifyMemoryBreakpointHit(Core::System& system, u64 value, u32 address, boo
   SignalBreakpointInterruption();
 }
 
-void NotifyFrameStepComplete()
+void NotifyFrameStepComplete(Core::System& system)
 {
+  s_save_field_fence = FieldFence{CurrentFrame(system), s_next_dispatch, s_clock_epoch.load(),
+                               system.GetCoreTiming().GetTicks()};
+  if (RecordEveryVIField()) s_field_fence=s_save_field_fence;
   {
     std::lock_guard<std::mutex> lock(s_frame_step_mutex);
     ++s_frame_step_completions;
@@ -2624,6 +3332,7 @@ bool IsResetTapActive(u64 token)
 
 void NotifyResetTapComplete(Core::System& system, u64 token)
 {
+  BeginProcessorClockEpoch();
   // Stop in the same CPU-thread callback that releases the adapter-owned reset button. The
   // adapter thread may observe this only after the guest can no longer advance beyond it.
   system.GetCPU().Break();
@@ -2669,12 +3378,16 @@ void Start(Core::System& system)
   // adapter is active so breakpoint behavior does not depend on a user-profile setting.
   Config::SetBaseOrCurrent(Config::MAIN_ENABLE_DEBUGGING, true);
   s_stop.store(false);
+  BeginProcessorClockEpoch();
   ++s_runtime_generation;
+  s_trace_enabled = false;
+  g_dispatch_observer = true;
   s_thread = std::thread([&system, port] { ThreadMain(system, port); });
 }
 
 void Stop()
 {
+  g_dispatch_observer = false;
   s_stop.store(true);
   ++s_runtime_generation;
   s_frame_step_cv.notify_all();

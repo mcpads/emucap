@@ -97,7 +97,7 @@ EMUCAP_BUILD_HASH="$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || echo u
 LUA_DIR="$(cd "$(dirname "$LUA")" 2>/dev/null && pwd -P || true)"
 if [ "$LUA_DIR" = "$HERE" ]; then
   if [ -n "$(git -C "$HERE" status --porcelain -- \
-    emucap-core.lua emucap_auth.lua emucap_front_auth.lua emucap_deferred.lua emucap_dump.lua emucap_freeze_state.lua emucap_native_callstack.lua emucap_memory.lua \
+    emucap-core.lua emucap_cpu_targets.lua emucap_dispatch.lua emucap_gb_fetch.lua emucap_gb_irq.lua emucap_gba_irq.lua emucap_gba_save.lua emucap_gb_save.lua emucap_sms_save.lua emucap_nes_save.lua emucap_nes_irq.lua emucap_irq_frame.lua emucap_snes_joint.lua emucap_snes_wram.lua emucap_snes_obj.lua emucap_gb_wram.lua emucap_gba_ewram.lua emucap_nes_wram.lua emucap_ram_writer.lua emucap_execution_mapping.lua emucap_processor_clock.lua emucap_controller_polls.lua emucap_snes_poll_recording.lua emucap_portable_input.lua emucap_auth.lua emucap_front_auth.lua emucap_deferred.lua emucap_dump.lua emucap_freeze_state.lua emucap_native_callstack.lua emucap_memory.lua \
     emucap_step.lua emucap_json.lua emucap_input.lua emucap_owner.lua emucap_control_wire.lua emucap_rx.lua \
     emucap_control.lua emucap_control_advance.lua \
     emucap_tx.lua emucap_state_io.lua emucap_snapshot.lua emucap_recording.lua \
@@ -216,6 +216,8 @@ if [ "$MESEN_UPSTREAM_COMMIT" != "$(lock_value MESEN_COMMIT)" ] ||
 fi
 export EMUCAP_MESEN_UPSTREAM_COMMIT="$MESEN_UPSTREAM_COMMIT"
 export EMUCAP_MESEN_PATCHSET_SHA256="$MESEN_PATCHSET_SHA256"
+# The manual wrapper has no managed post-extraction verifier.
+unset EMUCAP_MESEN_EXTRACTION_CHECK
 export EMUCAP_MESEN_BINARY_SHA256="$MESEN_BINARY_SHA256"
 MESEN_CLI_ARGS=(
   --debug.scriptWindow.allowIoOsAccess=true
@@ -225,6 +227,11 @@ MESEN_CLI_ARGS=(
   --snes.port1.type=SnesController
   --donotSaveSettings
 )
+
+if [[ "$(uname -s)" == Darwin && -n "${EMUCAP_LAUNCH_ID:-}" ]]; then
+  MESEN_CLI_ARGS+=(-ApplePersistenceIgnoreState YES)
+  export EMUCAP_MANAGED_ADAPTER_SCRIPT="$(cd "$(dirname "$LUA")" && pwd)/$(basename "$LUA")"
+fi
 
 find_app_bundle() {
   local p="$1"
@@ -647,6 +654,9 @@ if [ "$LAUNCH_MODE" = "open" ]; then
     OPEN_ENV+=(--env "EMUCAP_SESSION_TOKEN_FILE=$SESSION_TOKEN_PATH")
   fi
   OPEN_ENV+=(--env "EMUCAP_CONTENT=$ROM")
+  if [[ -n "${EMUCAP_LAUNCH_ID:-}" ]]; then
+    OPEN_ENV+=(--env "EMUCAP_LAUNCH_ID=$EMUCAP_LAUNCH_ID" --env "EMUCAP_MANAGED_ADAPTER_SCRIPT=$EMUCAP_MANAGED_ADAPTER_SCRIPT")
+  fi
   [ -n "${EMUCAP_PREARM:-}" ] && OPEN_ENV+=(--env "EMUCAP_PREARM=$EMUCAP_PREARM")
   [ -n "${EMUCAP_FREEZE_KEY:-}" ] && OPEN_ENV+=(--env "EMUCAP_FREEZE_KEY=$EMUCAP_FREEZE_KEY")
   [ -n "${EMUCAP_DEADMAN_MS:-}" ] && OPEN_ENV+=(--env "EMUCAP_DEADMAN_MS=$EMUCAP_DEADMAN_MS")

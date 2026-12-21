@@ -63,6 +63,33 @@ selected validation executables. Supply a private plan with `asset.url`,
 validation root. It writes a deployment record and leaves renderer behavior to
 the runtime witnesses.
 
+On Windows Server 2022 without a GPU, select `GALLIUM_DRIVER=llvmpipe`
+in the validation process or the live profile's `env` object when using
+Mesa software rendering. Let the emulator inherit that setting. With
+Mesa 26.2.3, xemu exited before preparing the EEPROM on two launches
+with automatic driver selection. Both launches with llvmpipe selected
+passed the same observation and speed checks. Record the driver with
+the result. Hardware rendering needs a separate check.
+
+For a software-rendered N64 run, include the core executable directory
+in the installer's `directories`. The Rice plugin runs inside
+`emucap-mupen64plus.exe`. Place `opengl32.dll` and `libgallium_wgl.dll`
+beside that host. Check the captured image as well as its hash and frame
+numbers. A valid PNG can still contain a blank scene.
+
+To check a completed installation before freezing the batch, pass
+`--software-gl <path-to-deployment.json>` to
+`_tests/live/windows_runtime_inventory.py`. Use the record written by
+`windows_software_gl.ps1` for this deployment. The inventory checks each
+recorded DLL against its installed hash and requires a complete pair per
+directory. A Mupen64Plus profile with `GALLIUM_DRIVER=llvmpipe` also
+requires the pair beside the executable it launches. If the profile sets
+`EMUCAP_M64P_BIN`, use the absolute path to an installed executable and
+include its directory in the installer's `directories`. Otherwise the
+check uses the core directory.
+
+Use a separate installation for these local DLLs. Package release hosts
+from clean inputs and confirm their file lists against the native manifests.
 
 `deploy_windows_payloads.py` deploys already-downloaded qualification ZIPs from a
 private plan. It verifies each archive digest, supports a nested core ZIP and

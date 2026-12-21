@@ -44,11 +44,12 @@ impl BoundedEventWriter {
         self.bytes
     }
 
-    pub fn finish(self) -> Result<(), PublishError> {
+    pub fn finish(mut self) -> Result<(), PublishError> {
         // Publication and every in-process failure path finish at one durability boundary. An
         // abandoned staging directory is quarantined rather than promoted from an unproven
         // per-record prefix, so forcing every high-rate event to disk here is unnecessary.
-        self.file.sync_all()?;
+        self.file.flush()?;
+        self.file.get_ref().sync_all()?;
         Ok(())
     }
 }

@@ -28,6 +28,20 @@ fn acquires_canonical_identity_from_a_regular_file() {
 }
 
 #[test]
+fn retained_file_authority_survives_path_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("movie.txt");
+    let moved = dir.path().join("admitted.txt");
+    fs::write(&path, "0:a\n").unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    fs::rename(&path, &moved).unwrap();
+    fs::write(&path, "0:b\n").unwrap();
+
+    let acquired = acquire_recording_movie_from_file(&file, 1, &capability()).unwrap();
+    assert_eq!(acquired.canonical_bytes, b"0:a\n");
+}
+
+#[test]
 fn rejects_relative_sparse_and_over_bound_movies() {
     assert!(matches!(
         acquire_recording_movie(std::path::Path::new("movie.txt"), 1, &capability()),

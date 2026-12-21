@@ -1,4 +1,5 @@
 local adapter_dir = os.getenv("EMUCAP_ADAPTER_DIR") or "adapters/mesen2"
+package.path = adapter_dir .. "/?.lua;" .. package.path
 local Recording = dofile(adapter_dir .. "/emucap_recording.lua")
 
 local CONTRACT = "498fcd52f2fa2327e0af9e9730b4314f0854a6047f57dcde16961b8a4ecb80cd"
@@ -1188,6 +1189,65 @@ do
 end
 
 do
+  -- Reproduce the sink backing up between event bytes. LuaSocket's third
+  -- result is an absolute index even when a retry sends no additional bytes.
+  local now, received, calls = 10, "", 0
+  local socket = {
+    settimeout = function(_, seconds, mode)
+      equal(mode, "t", "total send timeout")
+      equal(seconds, (10010 - now) / 1000, "remaining write budget")
+    end,
+    send = function(_, bytes, offset)
+      calls = calls + 1
+      equal(offset, #received + 1, "unsent byte offset")
+      local last = ({2, 2, 5, #bytes})[calls]
+      received = received .. bytes:sub(offset, last)
+      now = now + 100
+      if last < #bytes then return nil, "timeout", last end
+      return last
+    end,
+  }
+  local data = "original event\n"
+  equal(Recording.sink_writer(socket, 20510, function() return now end)(data), #data, "complete retried event")
+  equal(received, data, "exact archival bytes after backpressure")
+  equal(calls, 4, "timeouts recovered")
+end
+
+do
+  local function failure(operation_deadline, elapsed, cause, callback_deadline)
+    local now, calls, remaining = 0, 0, math.min(operation_deadline, callback_deadline or operation_deadline, 10000)
+    local socket = {
+      settimeout = function(_, seconds, mode)
+        equal(mode, "t", "bounded write timeout mode")
+        equal(seconds, (remaining - now) / 1000, "write deadline across retries")
+      end,
+      send = function(_, _, offset)
+        calls = calls + 1
+        equal(offset, calls == 1 and 1 or 3, "failed write retains cursor")
+        now = now + elapsed
+        return nil, calls == 1 and "timeout" or cause, calls == 1 and 2 or 3
+      end,
+    }
+    local write = Recording.sink_writer(socket, operation_deadline, function() return now end)
+    local last, err, partial = write("abcdef", callback_deadline)
+    equal(last, nil, "failed write unacknowledged")
+    return err, partial, calls
+  end
+  for _, case in ipairs({
+    {150, 100, "timeout", "sink write deadline exceeded", 3, 2},
+    {50000, 5100, "timeout", "sink write deadline exceeded", 3, 2},
+    {5000, 100, "timeout", "sink write deadline exceeded", 2, 1, 100},
+    {5000, 100, "closed", "closed", 3, 2},
+    {0, 100, "timeout", "sink write deadline exceeded", 0, 0},
+  }) do
+    local err, partial, calls = failure(case[1], case[2], case[3], case[7])
+    equal(err, case[4], "fatal failure reason")
+    equal(partial, case[5], "fatal write physical bytes")
+    equal(calls, case[6], "finite write attempts")
+  end
+end
+
+do
   local sink = fake_sink({ partial_at = 2, partial_bytes = 7 })
   local state = assert(Recording.start(params(3), 8, LAUNCH, 70, 0, sink))
   local effect
@@ -1293,6 +1353,121 @@ do
   local repeatable = Recording.capability(identity, true, true, true, true, string.rep("a", 64), false)
   equal(repeatable.repeatability.origins[1], "reset_release", "repeatability stays reset-scoped")
   equal(repeatable.state_load, nil, "repeatability does not reenable unsafe state loading")
+end
+
+do
+  local cap = Recording.capability(function(x) return x end, true, true, true, true, nil, false, true)
+  local classes = {}
+  for _, c in ipairs(cap.event_classes) do
+    if c.id == "frame_boundary" or c.id == "snes_cpu_dispatch" or c.id == "snes_instruction_fence" then
+      classes[#classes + 1] = { id = c.id, contract_sha256 = c.contract_sha256 }
+    end
+  end
+  local request = params(1, { origin = "reset_release", event_classes = classes,
+    capability_revision = cap.revision })
+  local function start()
+    local count = 40
+    local function boundary()
+      count = count + 1
+      return count, 9, 100
+    end
+    local state, effect = Recording.start(request, 2, LAUNCH, 1, 0, fake_sink(),
+      nil, nil, nil, nil, function() return true end, nil, nil, nil, boundary)
+    assert(state, "failed to open native interval")
+    equal(effect.kind, "arm_observation", "opening fence before guest resumes")
+    assert(Recording.attach_hooks(state))
+    return state
+  end
+  local sample = { ordinal = 0, epoch = 9, pc = 0x8000, opcode = 0xdb, a = 0, x = 0,
+    y = 0, sp = 0x1ff, d = 0, dbr = 0, k = 0, ps = 0x34, emulation = true, cpu_cycle = 8 }
+  local state = start()
+  state = Recording.semantic_event(state, "snes_cpu_dispatch", 1, 100, sample)
+  state = Recording.tick(state, 2, 10)
+  equal(state.integrity, "complete", "matching native closing fence")
+  equal(state.class_counts.snes_instruction_fence, 2, "both native fences recorded")
+  state = start()
+  state = Recording.tick(state, 2, 10)
+  equal(state.integrity, "unverifiable", "lost final opcode fails native close")
+  state = start()
+  sample.epoch = 10
+  state = Recording.semantic_event(state, "snes_cpu_dispatch", 1, 100, sample)
+  equal(state.integrity, "unverifiable", "epoch crossed inside native interval")
+  state = start()
+  state.wall_ms = function() return 500 end
+  sample.epoch = 9
+  local effect
+  for i = 0, 61 do
+    sample.ordinal = i
+    state, effect = Recording.semantic_event(state, "snes_cpu_dispatch", 1, 100+i, sample)
+  end
+  equal(effect.kind, "working", "dense single guest frame sends progress")
+  equal(Recording.progress(state).frames, 0, "in-frame progress keeps the completed frame count")
+  request.origin = "next_frame_boundary"
+  assert(Recording.validate(request, LAUNCH, 0, 0) == nil, "legacy fence has no exact next-frame halt")
+  local exact = Recording.capability(function(x) return x end, true, true, true, true,
+    nil, false, true, "snes", true)
+  assert(exact.revision ~= cap.revision, "absolute counters change the capability revision")
+  request.capability_revision = exact.revision
+  local exact_classes, old_fence = {}, nil
+  for _, c in ipairs(exact.event_classes) do
+    local entry = { id = c.id, contract_sha256 = c.contract_sha256 }
+    if c.id == "frame_boundary" or c.id == "snes_cpu_dispatch" or c.id == "snes_instruction_counter_fence" then
+      exact_classes[#exact_classes + 1] = entry
+    elseif c.id == "snes_instruction_fence" then
+      old_fence = entry
+    end
+  end
+  request.event_classes = exact_classes
+  assert(Recording.validate(request, LAUNCH, 0, 0), "exact frame park admits absolute counters")
+  exact_classes[#exact_classes + 1] = assert(old_fence)
+  assert(Recording.validate(request, LAUNCH, 0, 0) == nil, "only one fence contract per window")
+end
+
+do
+  local cap = Recording.capability(function(x) return x end, true, true, true, true,
+    nil, false, true, "snes", true, true)
+  local classes = {}
+  for _, event in ipairs(cap.event_classes) do
+    if event.id == "frame_boundary" or event.id == "snes_spc_dispatch" or event.id == "snes_spc_instruction_counter_fence" then
+      classes[#classes+1] = { id=event.id, contract_sha256=event.contract_sha256 }
+    end
+  end
+  local request = params(1, {origin="reset_release", event_classes=classes, capability_revision=cap.revision})
+  local function begin(boundary)
+    return Recording.start(request, 2, LAUNCH, 1, 0, fake_sink(),
+      nil, nil, nil, nil, function() return true end, nil, nil, nil, boundary)
+  end
+  local state = begin(function(class, origin, closing)
+    assert(class == "snes_spc_dispatch" and origin == "reset_release")
+    return closing and 18 or 17, 3, closing and 8 or 4
+  end)
+  assert(Recording.attach_hooks(state))
+  state = Recording.tick(state, 2, 10)
+  equal(state.integrity, "unverifiable", "missing SPC dispatch fails its own independent counter")
+  state = begin(function() error("reset marker differs") end)
+  equal(state.integrity, "unverifiable", "SPC reset setup drift fails before observation")
+end
+
+do
+  local previous
+  for _, pair in ipairs({{"nes", "nes_rp2a03_dispatch"}, {"gb", "gb_sm83_dispatch"}, {"gamegear", "sms_z80_dispatch"}, {"gba", "gba_arm7tdmi_dispatch"}}) do
+    local cap = Recording.capability(function(x) return x end, false, false, false, false,
+      nil, false, true, pair[1], true, false, true)
+    local classes = {}
+    for _, event in ipairs(cap.event_classes) do
+      classes[event.id] = {id=event.id, contract_sha256=event.contract_sha256}
+    end
+    local request = params(1, {origin="next_frame_boundary", capability_revision=cap.revision,
+      event_classes={classes.frame_boundary, classes.mesen_instruction_counter_fence, assert(classes[pair[2]])}})
+    assert(Recording.validate(request, LAUNCH, 0, 0))
+    request.event_classes[4] = classes.mesen_cpu_dispatch
+    assert(not Recording.validate(request, LAUNCH, 0, 0), "one dispatch representation per fence")
+    if previous then
+      request.event_classes[4] = previous
+      assert(not Recording.validate(request, LAUNCH, 0, 0), "reject stale register class from another CPU")
+    end
+    previous = classes[pair[2]]
+  end
 end
 
 print("recording_test: ok")

@@ -1,7 +1,8 @@
--- Mesen2 Lua API 심층 프로브(가벼움) — 레지스터를 싸게 감시할 길이 있나. /tmp/mesen_api2.txt.
+-- Set EMUCAP_MESEN_PROBE_OUTPUT to a private output file before loading this probe.
 local function probe()
-  local f = io.open("/tmp/mesen_api2.txt", "w")
-  if not f then return end
+  local output = os.getenv("EMUCAP_MESEN_PROBE_OUTPUT")
+  assert(output and output ~= "", "Set EMUCAP_MESEN_PROBE_OUTPUT for the API report")
+  local f = assert(io.open(output, "w"))
 
   f:write("=== emu.memType (CPU 레지스터 의사메모리/레지스터 공간 있나) ===\n")
   local mt = {}

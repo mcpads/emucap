@@ -3,6 +3,10 @@
 //! emucap on the MCP's port. This spawns two processes: headless DeSmuME and the bridge, mirroring
 //! `adapters/desmume-nds/launch.sh` (same as MAME PC-98: an emulator + a GDB bridge).
 
+mod recording;
+pub(crate) use recording::boot_manifest;
+pub use recording::{fixed_rtc_profile, FIXED_RTC_PROFILE};
+
 use super::{
     find_on_path, is_runnable_file, process_alive, spawn_detached, terminate_detached, LaunchSpec,
 };
@@ -75,6 +79,7 @@ pub struct Launch<'a> {
     /// false = headless (GDB bridge only, the default). On macOS a caffeinate keeps the display awake
     /// while the window lives.
     pub display: bool,
+    pub start_frozen: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -275,6 +280,10 @@ fn emu_spec(l: &Launch, arm9: u16, arm7: u16, native_debug_token: &str) -> Launc
         .arg(arm7.to_string())
         .arg("--disable-sound")
         .arg(l.content)
+        .env(
+            "EMUCAP_NDS_DIRECT_ENTRY",
+            if l.start_frozen { "1" } else { "0" },
+        )
         .env("EMUCAP_NATIVE_DEBUG_TOKEN", native_debug_token);
     // Runtime headless/window switch read by the fork's main.cpp. Default (unset) stays headless.
     if l.display {
@@ -303,6 +312,10 @@ fn bridge_spec(l: &Launch, arm9: u16, arm7: u16, native_debug_token: &str) -> La
         .arg(format!("127.0.0.1:{arm9}"))
         .arg(format!("127.0.0.1:{arm7}"))
         .env("EMUCAP_CONTENT", l.content)
+        .env(
+            "EMUCAP_NDS_DIRECT_ENTRY",
+            if l.start_frozen { "1" } else { "0" },
+        )
         .env("EMUCAP_NATIVE_DEBUG_TOKEN", native_debug_token);
     if let Some(name) = l.name {
         spec = spec.env("EMUCAP_NAME", name);
@@ -324,6 +337,12 @@ fn bridge_spec(l: &Launch, arm9: u16, arm7: u16, native_debug_token: &str) -> La
 /// opens the stubs the launcher fails explicitly and cleans DeSmuME up (rather than an opaque bridge
 /// `Connection refused`). If the bridge spawn fails, the launcher terminates DeSmuME.
 pub fn launch(l: &Launch) -> io::Result<Launched> {
+    launch_with_clock(l, false)
+}
+
+/// A fixed RTC is useful for comparing split and whole dispatch windows. Other
+/// sources of guest input and the CPU scheduling policy are unchanged.
+pub fn launch_with_clock(l: &Launch, fixed_rtc: bool) -> io::Result<Launched> {
     validate_session_token(l)?;
     let native_debug_token = new_native_debug_token();
     // Reserve both ports simultaneously (both listeners alive) so ARM9 != ARM7, read the numbers,
@@ -334,7 +353,13 @@ pub fn launch(l: &Launch) -> io::Result<Launched> {
     drop(arm9_res);
     drop(arm7_res);
 
-    let desmume_pid = spawn_detached(&emu_spec(l, arm9, arm7, &native_debug_token))?;
+    let (native, bridge) = recording::bind(
+        l,
+        emu_spec(l, arm9, arm7, &native_debug_token),
+        bridge_spec(l, arm9, arm7, &native_debug_token),
+        fixed_rtc,
+    )?;
+    let desmume_pid = spawn_detached(&native)?;
     // desmume PID를 spawn 직후 즉시 기록한다 — 이후 단계(gdb 대기·bridge spawn)가 실패해 종료 처리로
     // 넘어가도, terminate가 혹시 놓친 프로세스를 status.owned_instance가 이 pidfile로 찾아 정리할 수 있게 한다
     // (실패 경로의 terminate_detached는 SIGTERM→SIGKILL 에스컬레이션이라 desmume-cli처럼 SIGTERM을 무시해도
@@ -356,14 +381,13 @@ pub fn launch(l: &Launch) -> io::Result<Launched> {
         let _ = terminate_detached(desmume_pid);
         return Err(e);
     }
-    let bridge =
-        match bridge_spec(l, arm9, arm7, &native_debug_token).emulator_dependency(desmume_pid) {
-            Ok(spec) => spec,
-            Err(e) => {
-                let _ = terminate_detached(desmume_pid);
-                return Err(e);
-            }
-        };
+    let bridge = match bridge.emulator_dependency(desmume_pid) {
+        Ok(spec) => spec,
+        Err(e) => {
+            let _ = terminate_detached(desmume_pid);
+            return Err(e);
+        }
+    };
     let bridge_pid = match spawn_detached(&bridge) {
         Ok(pid) => pid,
         Err(e) => {

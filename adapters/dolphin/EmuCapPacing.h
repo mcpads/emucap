@@ -3,7 +3,9 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <thread>
 
 #include "Common/Config/ConfigInfo.h"
 
@@ -48,14 +50,25 @@ Change Apply(float target, Admit admit, Read read, Write write)
     write(target);
     result.applied = read();
   }
+  // A read-only settings transaction may start as notifications drain. Retry
+  // only acquisition for readback. The write and its callbacks run exactly once.
+  constexpr unsigned max_retries = 4;
+  for (unsigned attempt = 0;; ++attempt)
   {
     Config::SettingsTransaction transaction(std::try_to_lock);
-    if (!transaction.OwnsLock())
-      return result;
-    result.verified = read();
-    if (admit() && result.verified == result.applied && result.verified.speed == target &&
-        !result.verified.temp_disabled)
-      result.outcome = Outcome::Completed;
+    if (transaction.OwnsLock())
+    {
+      result.verified = read();
+      if (admit() && result.verified == result.applied && result.verified.speed == target &&
+          !result.verified.temp_disabled)
+        result.outcome = Outcome::Completed;
+      break;
+    }
+    // After a write, an expired deadline or prolonged contention leaves the
+    // policy unverified. Returning Busy would invite an unsafe second write.
+    if (attempt == max_retries || !admit())
+      break;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
   return result;
 }

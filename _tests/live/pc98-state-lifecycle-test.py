@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import sys
 import zipfile
@@ -18,10 +19,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "mesen2"))
 from support import McpProcess, ROOT
 
 
+def host_digest(launched, env):
+    binary = shutil.which(launched["binary"], path=env.get("PATH"))
+    assert binary, "cannot locate the MAME host reported by launch"
+    host = Path(binary).resolve(strict=True)
+    # Local builds launch a wrapper. Prebuilt packages launch MAME directly.
+    work = ROOT / "adapters/mame-pc98/work"
+    if host == work / "mame" and (work / "mame.raw").is_file():
+        host = Path(env.get("EMUCAP_MAME_RAW_BIN") or work / "mame.raw")
+    with host.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rompath", type=Path, required=True)
+    parser.add_argument("--binary", type=Path, help="MAME executable from the PC-98 package")
     args = parser.parse_args()
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
@@ -33,6 +47,8 @@ def main():
     env = os.environ.copy()
     env.update(EMUCAP_REPO_ROOT=str(ROOT), EMUCAP_EMU_HOME=str(out / "home"),
                EMUCAP_PORT=str(port), MAME_ROMPATH=str(args.rompath.resolve(strict=True)))
+    if args.binary:
+        env["MAME_BIN"] = str(args.binary.resolve(strict=True))
     mcp = McpProcess(ROOT / "target/release/emucap-mcp", env)
     records = []
     launch_id = None
@@ -59,8 +75,10 @@ def main():
         call("pause")
         status = call("status")
         assert status["connected"] and status["state"] == "frozen", status
+        if args.binary:
+            assert args.binary.samefile(launched["binary"])
         (out / "identity.json").write_text(json.dumps({"bootstrap": bootstrap, "launch": launched,
-            "host_sha256": hashlib.sha256((ROOT / "adapters/mame-pc98/work/mame.raw").read_bytes()).hexdigest()}, indent=2))
+            "host_sha256": host_digest(launched, env)}, indent=2))
         original = read_byte()
         full = out / "full.zip"
         saved = call("save_state", {"path": str(full)})

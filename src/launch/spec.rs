@@ -21,6 +21,7 @@ pub struct SpecOpts<'a> {
 pub struct MednafenSpecOpts<'a> {
     pub module: Option<&'a str>,
     pub sound: bool,
+    pub saturn_jp_bios: Option<&'a Path>,
     pub pcfx_bios: Option<&'a Path>,
     pub start_frozen: bool,
     pub repeatable: bool,
@@ -35,6 +36,24 @@ pub fn mednafen_spec(
     runtime_home: &Path,
     mednafen: &MednafenSpecOpts,
     opts: &SpecOpts,
+) -> LaunchSpec {
+    mednafen_spec_with_conditions(
+        binary,
+        log_path,
+        runtime_home,
+        mednafen,
+        opts,
+        super::mednafen::MD_REPEATABLE_CONDITIONS_SHA256,
+    )
+}
+
+pub(super) fn mednafen_spec_with_conditions(
+    binary: &Path,
+    log_path: &Path,
+    runtime_home: &Path,
+    mednafen: &MednafenSpecOpts,
+    opts: &SpecOpts,
+    conditions_sha256: &str,
 ) -> LaunchSpec {
     let mut spec = LaunchSpec::new(binary, log_path);
     // Homebrew's current `sdl2` is SDL3-backed sdl2-compat. Its macOS OpenGL swap can wait
@@ -63,13 +82,21 @@ pub fn mednafen_spec(
                 "EMUCAP_REPEATABLE_PROFILE_ID",
                 super::mednafen::MD_REPEATABLE_PROFILE_ID,
             )
-            .env(
-                "EMUCAP_REPEATABLE_CONDITIONS_SHA256",
-                super::mednafen::MD_REPEATABLE_CONDITIONS_SHA256,
-            );
+            .env("EMUCAP_REPEATABLE_CONDITIONS_SHA256", conditions_sha256);
+    }
+    if mednafen.module == Some("pce")
+        && std::env::var_os("EMUCAP_PCE_DIRECT_PAD").as_deref() == Some(std::ffi::OsStr::new("1"))
+    {
+        spec = spec.args(["-pce.input.multitap", "0", "-pce.input.port1", "gamepad"]);
     }
     if mednafen.module == Some("md") {
         spec = spec.args(["-md.input.auto", "0", "-md.input.port1", "gamepad6"]);
+    }
+    if let Some(path) = mednafen.saturn_jp_bios {
+        spec = spec.args([
+            "-ss.bios_jp".to_string(),
+            path.to_string_lossy().into_owned(),
+        ]);
     }
     if let Some(path) = mednafen.pcfx_bios {
         spec = spec.args([
@@ -159,8 +186,8 @@ pub fn dolphin_spec(
     spec.runtime_env(opts.runtime)
 }
 
-/// Mesen2 (SNES). The ROM and the adapter Lua script are positional args; the port, name,
-/// and content are passed via the environment. args = [rom, lua].
+/// Mesen2. Both hosts use the same ROM, Lua entry point and portable settings.
+/// The managed headless runner bypasses desktop startup and never enters --testRunner.
 pub fn mesen_spec(binary: &Path, log_path: &Path, lua: &Path, opts: &SpecOpts) -> LaunchSpec {
     let mut spec = LaunchSpec::new(binary, log_path)
         .arg(opts.content)
@@ -181,6 +208,10 @@ pub fn mesen_spec(binary: &Path, log_path: &Path, lua: &Path, opts: &SpecOpts) -
         ])
         .env("EMUCAP_PORT", opts.port.to_string())
         .env("EMUCAP_CONTENT", opts.content)
+        .env(
+            "EMUCAP_MESEN_HEADLESS",
+            if opts.headless { "1" } else { "0" },
+        )
         // The entry Lua (emucap-snes.lua / emucap-sms.lua) dofile's emucap-core.lua from this dir.
         .env(
             "EMUCAP_ADAPTER_DIR",
@@ -188,6 +219,19 @@ pub fn mesen_spec(binary: &Path, log_path: &Path, lua: &Path, opts: &SpecOpts) -
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         );
+    if opts.headless {
+        spec = spec.env("EMUCAP_FREEZE_KEY", "off");
+    }
+    if opts.runtime.is_some() {
+        spec = spec.env(
+            "EMUCAP_MANAGED_ADAPTER_SCRIPT",
+            lua.to_string_lossy().into_owned(),
+        );
+        #[cfg(target_os = "macos")]
+        if !opts.headless {
+            spec = spec.args(["-ApplePersistenceIgnoreState", "YES"]);
+        }
+    }
     if let Some(name) = opts.name {
         spec = spec.env("EMUCAP_NAME", name);
     }

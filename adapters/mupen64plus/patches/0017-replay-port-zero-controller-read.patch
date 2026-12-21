@@ -1,0 +1,94 @@
+--- a/src/backends/plugins_compat/input_plugin_compat.c
++++ b/src/backends/plugins_compat/input_plugin_compat.c
+@@ -77,6 +77,27 @@
+     SDL_AtomicUnlock(&emucap_input_lock);
+ }
+ 
++/* The callback runs only after controller-read format and backend success checks. */
++static uint32_t (*emucap_select_poll)(uint32_t, uint64_t, uint64_t);
++EXPORT m64p_error CALL CoreEmucapSetPollReplayCallback(uint32_t version,
++    uint32_t (*callback)(uint32_t, uint64_t, uint64_t))
++{
++    if (version != 1) return M64ERR_INPUT_INVALID;
++    emucap_select_poll = callback;
++    return M64ERR_SUCCESS;
++}
++uint32_t emucap_select_poll_word(void* opaque,
++    const struct controller_input_backend_interface* backend, uint32_t word)
++{
++    if (!emucap_select_poll || backend != &g_icontroller_input_backend_plugin_compat)
++        return word;
++    const struct controller_input_compat* controller = opaque;
++    if (controller->control_id != 0) return word;
++    uint64_t tick;
++    const uint64_t epoch = CoreEmucapPollPosition(&tick);
++    return emucap_select_poll(word, epoch, tick);
++}
++
+ /* Registered before execution; retired after the execution thread has stopped. */
+ static void (*emucap_poll_callback)(uint32_t);
+ EXPORT m64p_error CALL CoreEmucapSetPollCallback(uint32_t version, void (*callback)(uint32_t))
+--- a/src/backends/plugins_compat/plugins_compat.h
++++ b/src/backends/plugins_compat/plugins_compat.h
+@@ -58,6 +58,8 @@
+ extern const struct controller_input_backend_interface
+     g_icontroller_input_backend_plugin_compat;
+ 
++EXPORT uint64_t CALL CoreEmucapPollPosition(uint64_t* tick);
++uint32_t emucap_select_poll_word(void* opaque, const struct controller_input_backend_interface* backend, uint32_t word);
+ void emucap_controller_response(void* opaque, const struct controller_input_backend_interface* backend, uint32_t word);
+ 
+ /* Rumble backend interface */
+--- a/src/device/controllers/game_controller.c
++++ b/src/device/controllers/game_controller.c
+@@ -209,11 +209,13 @@
+     case JCMD_CONTROLLER_READ: {
+         JOYBUS_CHECK_COMMAND_FORMAT(1, 4)
+ 
+-        *((uint32_t*)(rx_buf)) = input_;
++        input_ = emucap_select_poll_word(cont->cin, cont->icin, input_);
++        memcpy(rx_buf, &input_, sizeof(input_));
+ #ifdef COMPARE_CORE
+         CoreCompareDataSync(4, rx_buf);
+ #endif
+-        emucap_controller_response(cont->cin, cont->icin, *((uint32_t*)(rx_buf)));
++        memcpy(&input_, rx_buf, sizeof(input_));
++        emucap_controller_response(cont->cin, cont->icin, input_);
+     } break;
+ 
+     case JCMD_PAK_READ: {
+--- a/src/api/debugger.c
++++ b/src/api/debugger.c
+@@ -476,6 +476,21 @@
+     main_reset_speed_limiter();
+ }
+ 
++/* On the emulation thread at a PIF response, or while that thread is parked.
++ * This is the scheduler's committed Count tick, not an opcode fetch timestamp. */
++EXPORT uint64_t CALL CoreEmucapPollPosition(uint64_t* tick)
++{
++#ifdef DBG
++    struct r4300_core* r = &g_dev.r4300;
++    if (r->emumode == EMUMODE_PURE_INTERPRETER && tick != NULL) {
++        *tick = r->debugger_count_ticks;
++        return r->debugger_epoch;
++    }
++#endif
++    if (tick != NULL) *tick = 0;
++    return 0;
++}
++
+ /* Read only from the managed debugger park. No memory reads or TLB exceptions. */
+ EXPORT int CALL DebugEmucapLastDispatch(uint64_t* fields, unsigned int count)
+ {
+--- a/src/api/api_export.ver
++++ b/src/api/api_export.ver
+@@ -44,6 +44,8 @@
+ CoreEmucapPacing;
+ CoreEmucapInput;
+ CoreEmucapSetPollCallback;
++CoreEmucapSetPollReplayCallback;
++CoreEmucapPollPosition;
+ CoreEmucapSetStateBoundaryCallback;
+ DebugEmucapLastDispatch;
+ DebugBreakpointCommand;

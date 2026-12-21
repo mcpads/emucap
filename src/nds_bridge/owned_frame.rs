@@ -130,7 +130,9 @@ impl<G: GdbTransport> NdsBridge<G> {
                 .gdb
                 .send_no_reply_with_timeout(&format!("QEmucap,framestep:{count:x}"), EXCHANGE)?;
             self.set_scheduler_frozen(false);
-            let deadline = Instant::now() + crate::live::temporal::MAX_SYNC_OPERATION_TIME;
+            let deadline = self
+                .recording_deadline
+                .unwrap_or_else(|| Instant::now() + crate::live::temporal::MAX_SYNC_OPERATION_TIME);
             let mut stop_deadline = None;
             let mut reason = "cancelled";
             loop {

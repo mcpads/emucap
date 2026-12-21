@@ -200,6 +200,40 @@ fn truncated_response_poisons_the_connection() {
 }
 
 #[test]
+fn snapshot_poll_can_outlast_an_ordinary_exchange_without_extending_other_calls() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (release, wait) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let (mut stream, mut reader) = accept_with_greeting(listener);
+        answer_capabilities(&mut stream, &mut reader);
+        let request = read_json(&mut reader);
+        assert_eq!(request["execute"], "query-jobs");
+        std::thread::sleep(Duration::from_millis(100));
+        write_json(&mut stream, json!({"return":[], "id":request["id"]}));
+        assert_eq!(read_json(&mut reader)["execute"], "query-status");
+        let _ = wait.recv_timeout(Duration::from_secs(4));
+    });
+    let budget = Duration::from_secs(2);
+    let mut client = QmpClient::connect("127.0.0.1", port, budget, budget).unwrap();
+    client.timeout = Duration::from_millis(30);
+    let jobs = client
+        .execute_job_until("query-jobs", None, Instant::now() + budget)
+        .unwrap();
+    assert_eq!(jobs, json!([]));
+    assert!(!client.is_terminal());
+    let started = Instant::now();
+    assert!(matches!(
+        client.execute_until("query-status", None, started + budget),
+        Err(QmpError::Io(_))
+    ));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(client.is_terminal());
+    release.send(()).unwrap();
+    worker.join().unwrap();
+}
+
+#[test]
 fn pacing_reply_timeout_fences_a_late_committed_response() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();

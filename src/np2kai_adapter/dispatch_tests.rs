@@ -17,6 +17,7 @@ fn cancellation_reaches_the_owner_without_moving_native_state_to_the_server() {
             request,
             cancellation,
             reply,
+            ..
         } = rx.recv().unwrap()
         else {
             panic!("request expected")
@@ -97,4 +98,14 @@ fn late_owner_reply_cannot_revalidate_an_expired_operation() {
         Duration::from_secs(5)
     )
     .is_none());
+}
+
+#[test]
+fn refused_recording_cannot_replay_a_previous_captures_progress() {
+    let (sender, _receiver) = mpsc::channel();
+    let mut control = Control::new(sender);
+    let first = control.recording_progress().unwrap();
+    *first.lock().unwrap() = Some(json!({"capture_id":"previous"}));
+    let next = control.recording_progress().unwrap();
+    assert!(next.lock().unwrap().is_none());
 }

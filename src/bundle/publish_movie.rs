@@ -1,23 +1,28 @@
 use super::error::PublishError;
-use super::publish::valid_hex_digest;
+use super::publish::{valid_hex_digest, INPUT_MOVIE_MEMBER};
+use super::publish_members::Members;
 use crate::input_movie::canonical_recording_movie;
 use sha2::{Digest, Sha256};
-use std::fs;
 use std::path::Path;
-const INPUT_MOVIE_MEMBER: &str = "input.movie";
 
 pub(super) fn validate_input_movie_member(
     bundle_path: &Path,
     request: &super::recording_manifest::RecordingRequest,
-) -> Result<(), PublishError> {
-    let path = bundle_path.join(INPUT_MOVIE_MEMBER);
+) -> Result<Option<crate::input_movie::Movie>, PublishError> {
+    validate_input_movie(&Members::Directory(bundle_path.to_owned()), request)
+}
+
+pub(super) fn validate_input_movie(
+    members: &Members,
+    request: &super::recording_manifest::RecordingRequest,
+) -> Result<Option<crate::input_movie::Movie>, PublishError> {
     let Some(identity) = &request.input_movie else {
-        if fs::symlink_metadata(&path).is_ok() {
+        if members.contains(INPUT_MOVIE_MEMBER) {
             return Err(PublishError::InvalidIdentity(
                 "unexpected input movie member".into(),
             ));
         }
-        return Ok(());
+        return Ok(None);
     };
     if identity.format != crate::input_movie::INPUT_MOVIE_FORMAT
         || identity.port != 0
@@ -29,11 +34,7 @@ pub(super) fn validate_input_movie_member(
             "input movie request identity is invalid".into(),
         ));
     }
-    let bytes = crate::path_safety::read_bounded_regular_member(
-        bundle_path,
-        INPUT_MOVIE_MEMBER,
-        identity.bytes,
-    )?;
+    let bytes = members.read(INPUT_MOVIE_MEMBER, identity.bytes)?;
     if bytes.len() as u64 != identity.bytes {
         return Err(PublishError::InvalidIdentity(
             "input movie member size mismatch".into(),
@@ -53,10 +54,10 @@ pub(super) fn validate_input_movie_member(
         crate::live::recording_capability::CORE_MAX_INPUT_BUTTONS_PER_FRAME,
     )
     .map_err(PublishError::InvalidIdentity)?;
-    if canonical.bytes != bytes {
+    if canonical.bytes != bytes.as_ref() {
         return Err(PublishError::InvalidIdentity(
             "input movie member is not canonical".into(),
         ));
     }
-    Ok(())
+    Ok(Some(canonical.movie))
 }

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 import threading
 import time
@@ -12,7 +13,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from observation_speed import ROOT, Witness, free_port
 from input_pacing import Session, choose_buttons
-from support import terminate_owned
+from support import terminate_owned, read_runtime_record
 
 
 def main():
@@ -64,22 +65,20 @@ def main():
         assert len(records) == 1
         deadline = time.monotonic() + 5
         while True:
-            active = json.loads(records[0].read_text())
+            active = read_runtime_record(records[0])
             if active.get('temporal_operation') and active.get('last_method') == 'set_input' and not active.get('last_failure'):
                 break
             assert time.monotonic() < deadline, active
             time.sleep(.01)
         time.sleep(.25)
-        active = json.loads(records[0].read_text())
+        active = read_runtime_record(records[0])
         assert active.get('temporal_operation') and not active.get('last_failure'), active
         (out / 'active.json').write_text(json.dumps(active, indent=2))
         timer = threading.Timer(15, owned_exit); timer.daemon = True; timer.start()
         started = time.monotonic()
         if args.controller_loss:
-            (out / 'before-loss-requests.json').write_text(json.dumps(w.rows, indent=2))
-            proc.process.kill(); proc.process.wait(timeout=5); proc.reader.join(timeout=2)
-            for stream in (proc.process.stdin, proc.process.stdout, proc.process.stderr):
-                stream.close()
+            shutil.copyfile(w.log_path, out / 'before-loss-requests.jsonl')
+            proc.close(abrupt=True)
             w = Witness(out, env); session.w = w; w.process.initialize()
         else:
             send(dict(jsonrpc='2.0', method='notifications/cancelled', params=dict(requestId=request_id)))
@@ -98,7 +97,7 @@ def main():
         assert value['native_input_mask'] == 0
         assert value['native_control']['parked'] and value['native_control']['valid']
         assert value['execution_speed']['percent'] == slowest
-        record = json.loads(records[0].read_text())
+        record = read_runtime_record(records[0])
         if args.controller_loss:
             assert record['temporal_operation'] == active['temporal_operation']
             rejection = w.call('step', dict(frames=1), error=True)

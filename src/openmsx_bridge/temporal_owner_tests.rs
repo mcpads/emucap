@@ -226,7 +226,7 @@ fn lifecycle_advertisement_requires_owned_session_dispatch() {
             );
             assert_eq!(status.state, "validated", "{:?}", status.errors);
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             assert!(result["methods"]
                 .as_array()
@@ -239,7 +239,7 @@ fn lifecycle_advertisement_requires_owned_session_dispatch() {
                 })
             );
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         assert!(result.get("temporal_cancellation_capability").is_none());
     }
 }

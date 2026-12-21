@@ -38,6 +38,9 @@ const MAX_MEMORY_TRANSFER: usize = 0x2_0000;
 const MAX_INPUT_FRAMES: u64 = 240;
 pub use crate::launch::pcsx2::REQUIRED_HOST_API;
 
+const EE_CLOCK_DOMAIN: &str = "pcsx2.ee_interpreter_cycle_q3";
+const EE_CLOCK_UNIT: &str = "one_eighth_ee_scheduler_cycle";
+
 const MSG_VERSION: u8 = 0x08;
 const MSG_TITLE: u8 = 0x0b;
 const MSG_ID: u8 = 0x0c;
@@ -161,6 +164,12 @@ pub enum Pcsx2BridgeError {
 
 type BridgeResult<T> = Result<T, Pcsx2BridgeError>;
 
+mod elf_entry;
+mod marked;
+pub(crate) mod recording;
+mod sif1;
+mod sif_archive;
+mod sio2;
 mod transport;
 pub use transport::{PineSocket, PineTransport};
 
@@ -172,6 +181,22 @@ pub struct Pcsx2Bridge<T> {
     launch_id: Option<String>,
     memory_card_dir: Option<PathBuf>,
     host_api: u32,
+    ee_clock: bool,
+    record_identity: Option<recording::Identity>,
+    bios_reset: bool,
+    secondary: Option<crate::launch::pcsx2::Secondary>,
+    recording_secondary: Option<crate::launch::pcsx2::Secondary>,
+    elf_entry: Option<elf_entry::Entry>,
+    recording_entry: bool,
+    first_entry_block: bool,
+    recording_boot_path: Option<PathBuf>,
+    recording_blocks: Option<u64>,
+    sio2: Option<sio2::Recording>,
+    issued_mark: bool,
+    saved_sha: Option<String>,
+    expected_first: Option<(u64, String)>,
+    recording_progress: crate::live::reconnect::owned::RecordingProgress,
+    last_recording: Option<Value>,
     next_breakpoint_id: u64,
     breakpoints: BTreeMap<u64, Pcsx2Breakpoint>,
     /// Bumped by every request outside the observation set, since those can change memory or the
@@ -219,7 +244,63 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
                 crate::rom::sha1_of_file(&path).map_err(|error| error.to_string())
             }));
         }
+        bridge.record_identity = std::env::var("EMUCAP_PCSX2_RECORDING_IDENTITY")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(|s| serde_json::from_str(&s))
+            .transpose()
+            .map_err(|e| {
+                Pcsx2BridgeError::BadParams(format!("invalid PCSX2 recording identity: {e}"))
+            })?;
+        bridge.recording_boot_path = std::env::var_os("EMUCAP_PCSX2_BOOT_PATH")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
         bridge.launch_id = std::env::var("EMUCAP_LAUNCH_ID").ok();
+        if bridge.record_identity.is_some() {
+            // PINE starts accepting connections before the VM installs the requested EE engine.
+            // The first broker hello fixes the live capability revision for this attachment.
+            let end = Instant::now() + Duration::from_secs(10);
+            while !bridge.ee_clock {
+                if Instant::now() >= end {
+                    return Err(Pcsx2BridgeError::BadState(
+                        "requested EE interpreter did not become ready".into(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+                bridge.refresh_host_identity()?;
+            }
+        }
+        use crate::launch::pcsx2::Secondary;
+        bridge.secondary = match std::env::var("EMUCAP_PCSX2_SECONDARY_RECORDING").as_deref() {
+            Ok("iop") => Some(Secondary::Iop),
+            Ok("vu0") => Some(Secondary::Vu0),
+            Ok("vu1") => Some(Secondary::Vu1),
+            Ok("") | Err(_) => None,
+            Ok(_) => {
+                return Err(Pcsx2BridgeError::BadParams(
+                    "unknown secondary processor".into(),
+                ))
+            }
+        };
+        if let Some(cpu) = bridge.secondary {
+            if bridge.record_identity.is_none()
+                || !bridge.ee_clock
+                || bridge.launch_id.is_none()
+                || bridge.host_api < cpu.api()
+                || bridge.record_call(cpu.pine_base(), &[])?.is_none()
+            {
+                return Err(Pcsx2BridgeError::BadState(
+                    "requested secondary interpreter is unavailable".into(),
+                ));
+            }
+        }
+        if std::env::var_os("EMUCAP_PCSX2_ELF_ENTRY").is_some_and(|v| !v.is_empty()) {
+            bridge.bind_elf_entry()?;
+        } else if let Some(path) =
+            std::env::var_os("EMUCAP_PCSX2_BIOS_RESET").filter(|v| !v.is_empty())
+        {
+            bridge.bind_bios_reset(std::path::Path::new(&path))?;
+        }
         Ok(bridge)
     }
 
@@ -246,6 +327,22 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
             launch_id: None,
             memory_card_dir,
             host_api: 0,
+            ee_clock: false,
+            record_identity: None,
+            bios_reset: false,
+            secondary: None,
+            recording_secondary: None,
+            elf_entry: None,
+            recording_entry: false,
+            first_entry_block: false,
+            recording_boot_path: None,
+            recording_blocks: None,
+            sio2: None,
+            issued_mark: false,
+            saved_sha: None,
+            expected_first: None,
+            recording_progress: Default::default(),
+            last_recording: None,
             next_breakpoint_id: 1,
             breakpoints: BTreeMap::new(),
             boundary_seq: 0,
@@ -258,14 +355,35 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
             last_native_id: 0,
             last_native_generation: 0,
         };
-        bridge.host_api = bridge.read_u32_command(MSG_EMUCAP_VERSION, &[])?;
-        if bridge.host_api != REQUIRED_HOST_API {
+        bridge.refresh_host_identity()?;
+        Ok(bridge)
+    }
+
+    fn refresh_host_identity(&mut self) -> BridgeResult<()> {
+        let identity = self.command(MSG_EMUCAP_VERSION, &[])?;
+        let mut cursor = SliceCursor::new(&identity);
+        self.host_api = cursor.u32()?;
+        if !crate::launch::pcsx2::supported_api(self.host_api) {
             return Err(Pcsx2BridgeError::Protocol(format!(
                 "pcsx2-patch-required: host API {} is incompatible; expected {}",
-                bridge.host_api, REQUIRED_HOST_API
+                self.host_api, REQUIRED_HOST_API
             )));
         }
-        Ok(bridge)
+        self.ee_clock = match cursor.u32()? {
+            0 => false,
+            1 => true,
+            _ => {
+                return Err(Pcsx2BridgeError::Protocol(
+                    "invalid EE clock capability".into(),
+                ))
+            }
+        };
+        if !cursor.is_empty() {
+            return Err(Pcsx2BridgeError::Protocol(
+                "trailing host identification data".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub fn backend_terminal(&self) -> bool {
@@ -303,6 +421,9 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
             match request.method.as_str() {
                 "hello" => self.hello(),
                 "status" => self.status(),
+                "save_state_marked" => self.marked_save(&request.params),
+                "calibrate_saved_dispatch" => self.marked_calibrate(&request.params),
+                "record_window" => self.record_window(&request.params),
                 "get_rom_info" => self.get_rom_info(),
                 "change_media" => self.change_media(&request.params),
                 "read_memory" => self.read_memory(&request.params),
@@ -409,7 +530,24 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
             })
     }
 
-    fn hello(&self) -> BridgeResult<Value> {
+    fn add_clock_capability(&self, value: &mut Value) {
+        if self.host_api >= 20 && self.secondary == Some(crate::launch::pcsx2::Secondary::Iop) {
+            if self.host_api >= 21 {
+                value["sif_observation_capability"] = json!({"method":"get_state","field":"sif_dma","format":"pcsx2-sif-duplex-recent-1","capacity":128,"boundary":"parked_cpu_thread"});
+            }
+            value["sif1_observation_capability"] = json!({"method":"get_state","field":"sif1_dma",
+                "format":"pcsx2-sif1-recent-1","capacity":128,"boundary":"parked_cpu_thread"});
+        }
+        if self.ee_clock {
+            value["processor_clock_capability"] = json!({
+                "domain": EE_CLOCK_DOMAIN,"unit": EE_CLOCK_UNIT,
+                "engine":"ee_interpreter","cycle_rate":0,"boundary":"before_instruction","bulk":"none"
+            });
+        }
+    }
+
+    fn hello(&mut self) -> BridgeResult<Value> {
+        self.refresh_host_identity()?;
         let mut value = json!({
             "protocol_version": PROTOCOL_VERSION,
             "system": "ps2",
@@ -442,6 +580,8 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
             "memory_batch_capability": Self::memory_batch_capability(),
             "execution_speed_capability": Self::execution_speed_capability(),
         });
+        self.add_clock_capability(&mut value);
+        self.advertise_recording(&mut value, true)?;
         let object = value.as_object_mut().expect("hello object");
         if let Some(name) = &self.name {
             object.insert("name".into(), json!(name));
@@ -456,12 +596,13 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
     }
 
     fn status(&mut self) -> BridgeResult<Value> {
+        self.refresh_host_identity()?;
         let state = self.emulator_state()?;
         let version = self.read_string_command(MSG_VERSION)?;
         let input_override = self.input_override_info()?;
         let media = self.memory_card_status()?;
         let pacing = self.native_pacing()?;
-        Ok(json!({
+        let mut value = json!({
             "connected": true,
             "system": "ps2",
             "adapter": "pcsx2-rust-pine",
@@ -491,7 +632,10 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
                 "input_pulse_max_frames": MAX_INPUT_FRAMES,
             },
             "capability_notes": capability_notes(),
-        }))
+        });
+        self.add_clock_capability(&mut value);
+        self.advertise_recording(&mut value, false)?;
+        Ok(value)
     }
 
     fn emulator_state(&mut self) -> BridgeResult<&'static str> {
@@ -668,9 +812,32 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
         }))
     }
 
+    fn add_ee_clock(
+        &self,
+        value: &mut Value,
+        pc: u64,
+        cursor: &mut SliceCursor<'_>,
+    ) -> BridgeResult<()> {
+        let epoch = cursor.u64()?;
+        let tick = cursor.u64()?;
+        if epoch != 0 {
+            value["processor_observation"] = json!({
+                "cpu":"main","pc":pc,"boundary":"before_instruction",
+                "runtime_generation":self.launch_id,"clock_epoch":epoch,
+                "clock":{"domain": EE_CLOCK_DOMAIN,
+                    "unit": EE_CLOCK_UNIT,"valid":true,"value":tick}
+            });
+        } else if tick != 0 {
+            return Err(Pcsx2BridgeError::Protocol(
+                "EE tick without a valid stop epoch".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn get_state(&mut self) -> BridgeResult<Value> {
         let payload = self.command(MSG_EMUCAP_EE_STATE, &[])?;
-        const EXPECTED: usize = 4 + (32 * 8) + 8 + 8;
+        const EXPECTED: usize = 4 + (32 * 8) + 8 + 8 + 16;
         if payload.len() != EXPECTED {
             return Err(Pcsx2BridgeError::Protocol(format!(
                 "EE state reply is {} bytes, expected {EXPECTED}",
@@ -691,7 +858,21 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
         }
         state.insert("cpu.hi".into(), json!(cursor.u64()?));
         state.insert("cpu.lo".into(), json!(cursor.u64()?));
-        Ok(json!({ "cpu": "ee", "state": Value::Object(state) }))
+        let mut result = json!({ "cpu": "ee", "state": Value::Object(state) });
+        self.add_ee_clock(&mut result, pc, &mut cursor)?;
+        if self.host_api >= 20 && self.secondary == Some(crate::launch::pcsx2::Secondary::Iop) {
+            if self.host_api >= 21 {
+                let bus = self.command(0xc4, &[])?;
+                if bus != [0; 4] {
+                    result["sif_dma"] = sif1::duplex(&bus)?;
+                }
+            }
+            let raw = self.command(0xc3, &[])?;
+            if raw != [0; 4] {
+                result["sif1_dma"] = sif1::decode(&raw)?;
+            }
+        }
+        Ok(result)
     }
 
     fn disassemble(&mut self, params: &Value) -> BridgeResult<Value> {
@@ -894,82 +1075,11 @@ fn error_kind(error: &Pcsx2BridgeError) -> &'static str {
     }
 }
 
-fn required_str<'a>(params: &'a Value, name: &str) -> BridgeResult<&'a str> {
-    params
-        .get(name)
-        .and_then(Value::as_str)
-        .ok_or_else(|| Pcsx2BridgeError::BadParams(format!("{name} must be a string")))
-}
-
-fn optional_num(params: &Value, name: &str) -> BridgeResult<Option<u64>> {
-    match params.get(name) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(number)) => number.as_u64().map(Some).ok_or_else(|| {
-            Pcsx2BridgeError::BadParams(format!("{name} must be a non-negative integer"))
-        }),
-        Some(Value::String(raw)) => crate::numparse::parse_num_str(raw)
-            .map(Some)
-            .map_err(|error| Pcsx2BridgeError::BadParams(format!("{name}: {error}"))),
-        Some(_) => Err(Pcsx2BridgeError::BadParams(format!(
-            "{name} must be an integer or hexadecimal string"
-        ))),
-    }
-}
-
-fn required_num(params: &Value, name: &str) -> BridgeResult<u64> {
-    optional_num(params, name)?
-        .ok_or_else(|| Pcsx2BridgeError::BadParams(format!("{name} is required")))
-}
-
-fn required_num_alias(params: &Value, names: &[&str]) -> BridgeResult<u64> {
-    for name in names {
-        if let Some(value) = optional_num(params, name)? {
-            return Ok(value);
-        }
-    }
-    Err(Pcsx2BridgeError::BadParams(format!(
-        "{} is required",
-        names.join(" or ")
-    )))
-}
-
-fn routed_ee_address(params: &Value, length: u64) -> BridgeResult<u32> {
-    match params.get("memory_type").and_then(Value::as_str) {
-        Some("ee") => {}
-        Some(other) => {
-            return Err(Pcsx2BridgeError::BadParams(format!(
-                "unsupported memory_type `{other}`; valid: ee"
-            )))
-        }
-        None => {
-            return Err(Pcsx2BridgeError::BadParams(
-                "memory_type is required".into(),
-            ))
-        }
-    }
-    let address = required_num_alias(params, &["address", "start"])?;
-    let end = address
-        .checked_add(length)
-        .ok_or_else(|| Pcsx2BridgeError::BadParams("EE memory range overflow".into()))?;
-    if end > PCSX2_EE_RAM_SIZE {
-        return Err(Pcsx2BridgeError::BadParams(format!(
-            "EE memory range [{address:#x}, {end:#x}) exceeds [0, {PCSX2_EE_RAM_SIZE:#x})"
-        )));
-    }
-    u32::try_from(address).map_err(|_| Pcsx2BridgeError::BadParams("EE address exceeds u32".into()))
-}
-
-fn read_u32_exact(payload: &[u8]) -> BridgeResult<u32> {
-    if payload.len() != 4 {
-        return Err(Pcsx2BridgeError::Protocol(format!(
-            "expected a four-byte PINE reply, got {} bytes",
-            payload.len()
-        )));
-    }
-    Ok(u32::from_le_bytes(
-        payload.try_into().expect("four-byte slice"),
-    ))
-}
+#[path = "pcsx2_params.rs"]
+mod pcsx2_params;
+use pcsx2_params::{
+    optional_num, read_u32_exact, required_num, required_num_alias, required_str, routed_ee_address,
+};
 
 struct SliceCursor<'a> {
     bytes: &'a [u8],

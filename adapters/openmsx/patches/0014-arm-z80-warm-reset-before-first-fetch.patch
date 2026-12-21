@@ -1,0 +1,106 @@
+diff --git a/src/cpu/CPUCore.cc b/src/cpu/CPUCore.cc
+index fb4ac0cce0f1d22e8bd9e3031e77178bd486b9e8..2e505bda9b13c5f1152dc1225432a11943f97e3a 100644
+--- a/src/cpu/CPUCore.cc
++++ b/src/cpu/CPUCore.cc
+@@ -381,6 +381,7 @@ template<typename T> void CPUCore<T>::doReset(EmuTime time)
+ 	// able to reproduce this assert by recording and replaying using a
+ 	// single openMSX version.
+ 	T::setTime(time);
++	if constexpr (!T::IS_R800) emucapTrace.resetComplete(time.toUint64());
+ 
+ 	assert(NMIStatus == 0); // other devices must reset their NMI source
+ 	assert(IRQStatus == 0); // other devices must reset their IRQ source
+diff --git a/src/cpu/EmucapZ80Trace.hh b/src/cpu/EmucapZ80Trace.hh
+index 47982908d70f529497ce67a35cc5a63140bcee27..124aa9b01e108870cb1e3ca25c726790cbba6c7f 100644
+--- a/src/cpu/EmucapZ80Trace.hh
++++ b/src/cpu/EmucapZ80Trace.hh
+@@ -30,6 +30,7 @@ public:
+ 	};
+ 
+ 	void newEpoch() {
++		resetReady = false;
+ 		clear();
+ 		last = {};
+ 		ordinal = 0;
+@@ -104,14 +105,26 @@ public:
+ 		}
+ 		return last;
+ 	}
+-	std::string start(int frame, int bound, uint64_t now) {
++	void resetComplete(uint64_t tick) {
++		resetTick = tick;
++		resetReady = true;
++	}
++	Fence resetPosition(uint64_t now) const {
++		if (!resetReady || ordinal != 0 || last.frame >= 0 || now != resetTick ||
++			state != State::IDLE || !epoch || epoch == std::numeric_limits<uint64_t>::max()) {
++			throw CommandException("Z80 is not at a new hardware reset");
++		}
++		return {0, 0, resetTick, epoch};
++	}
++	std::string start(int frame, int bound, uint64_t now, bool reset = false) {
+ 		if (state != State::IDLE || bound < 1 || unsigned(bound) > MAX_ROWS)
+ 			throw CommandException("invalid Z80 trace state or record bound");
+-		opening = position(now);
++		opening = reset ? resetPosition(now) : position(now);
+ 		if (opening.frame != frame) throw CommandException("VDP trace frame changed");
+ 		rows.reserve(unsigned(bound));
+ 		capacity = unsigned(bound);
+ 		state = State::ARMED;
++		resetReady = false;
+ 		return opening.text();
+ 	}
+ 	std::string finish() const {
+@@ -151,7 +164,8 @@ private:
+ 	Fence last, opening, closing;
+ 	State state = State::IDLE;
+ 	unsigned capacity = 0;
+-	bool pendingByte = false;
++	bool pendingByte = false, resetReady = false;
++	uint64_t resetTick = 0;
+ 	uint8_t romMapper = 0;
+ 	uintptr_t romBase = 0;
+ 	size_t rawSize = 0, totalSize = 0;
+diff --git a/src/cpu/MSXCPU.cc b/src/cpu/MSXCPU.cc
+index 0b8afc15f8d4eddd20e0644a2d3d5dd9025ce413..18133d828e8540a18519a7de132ed82e3bce045d 100644
+--- a/src/cpu/MSXCPU.cc
++++ b/src/cpu/MSXCPU.cc
+@@ -392,7 +392,7 @@ void MSXCPU::TraceInfoTopic::execute(std::span<const TclObject> tokens, TclObjec
+ 	auto& trace = cpu.z80->emucapTrace;
+ 	auto now = cpu.z80->getCurrentTime().toUint64();
+ 	if (tokens.size() >= 4 && (tokens[2] == "rom_info" || tokens[2] == "rom_part" ||
+-	                          tokens[2] == "start_rom")) {
++	                          (tokens[2] == "start_rom" || tokens[2] == "start_reset_rom"))) {
+ 		auto* device = dynamic_cast<MSXRom*>(cpu.motherboard.findDevice(tokens[3].getString()));
+ 		if (!device || !device->emucapMapper()) throw CommandException("unsupported cartridge mapper");
+ 		const auto& rom = device->emucapRom();
+@@ -415,9 +415,9 @@ void MSXCPU::TraceInfoTopic::execute(std::span<const TclObject> tokens, TclObjec
+ 				}
+ 				result = std::move(out); return;
+ 			}
+-			if (x && y && tokens.size() == 7 && tokens[2] == "start_rom" &&
++			if (x && y && tokens.size() == 7 && (tokens[2] == "start_rom" || tokens[2] == "start_reset_rom") &&
+ 			    tokens[6].getString() == std::to_string(device->emucapInstance())) {
+-				result = trace.start(*x, *y, now);
++				result = trace.start(*x, *y, now, tokens[2] == "start_reset_rom");
+ 				trace.bindRom(rom.data().data(), raw, rom.size(), device->emucapMapper());
+ 				return;
+ 			}
+@@ -425,13 +425,16 @@ void MSXCPU::TraceInfoTopic::execute(std::span<const TclObject> tokens, TclObjec
+ 		throw CommandException("invalid raw cartridge source or range");
+ 	}
+ 	if (tokens.size() == 3) {
++		if (tokens[2] == "reset_position") { result = trace.resetPosition(now).text(); return; }
+ 		if (tokens[2] == "position") { result = trace.position(now).text(); return; }
+ 		if (tokens[2] == "finish") { result = trace.finish(); return; }
+ 		if (tokens[2] == "clear") { trace.clear(); return; }
+ 	} else if (tokens.size() == 5) {
+ 		auto x = tokens[3].getOptionalInt(), y = tokens[4].getOptionalInt();
+ 		if (x && y) {
+-			if (tokens[2] == "start") { result = trace.start(*x, *y, now); return; }
++			if (tokens[2] == "start" || tokens[2] == "start_reset") {
++				result = trace.start(*x, *y, now, tokens[2] == "start_reset"); return;
++			}
+ 			if (tokens[2] == "part" || tokens[2] == "part_slots" || tokens[2] == "part_rom") {
+ 				result = trace.part(*x, *y, tokens[2] == "part_slots", tokens[2] == "part_rom"); return;
+ 			}

@@ -79,7 +79,11 @@ class ResponseGate:
                             line, buffers[peer] = buffers[peer].split(b'\n', 1)
                             value = json.loads(line)
                             direction = 'request' if peer is client else 'response'
-                            self.rows.append({'event':direction, 'value':value, 'time':time.monotonic()})
+                            # Preserve timing and call identity without recording handshake proofs.
+                            public = value
+                            if b'proof' in line or b'nonce' in line:
+                                public = {'id': value.get('id'), 'method': value.get('method')}
+                            self.rows.append({'event':direction, 'value':public, 'time':time.monotonic()})
                             if peer is client:
                                 requests[value['id']] = value
                                 broker.sendall(line + b'\n')

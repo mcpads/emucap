@@ -114,6 +114,34 @@ pub fn execute_cancellable_attached<F>(
 where
     F: FnOnce(Request, RequestCancellation) -> BridgeReply + Send,
 {
+    execute_with_progress(
+        reader,
+        writer,
+        pending,
+        request,
+        key,
+        attachment,
+        working_interval,
+        None,
+        handle,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn execute_with_progress<F>(
+    reader: &mut BufReader<TcpStream>,
+    writer: &mut TcpStream,
+    pending: &mut Vec<u8>,
+    request: Request,
+    key: &OperationKey,
+    attachment: Option<&Attachment>,
+    working_interval: Duration,
+    recording: Option<super::owned::RecordingProgress>,
+    handle: F,
+) -> io::Result<CancellableCompletion>
+where
+    F: FnOnce(Request, RequestCancellation) -> BridgeReply + Send,
+{
     key.validate()?;
     if let Some(attachment) = attachment {
         attachment
@@ -124,6 +152,9 @@ where
     reader.get_ref().set_read_timeout(Some(CONTROL_POLL))?;
     let cancellation = RequestCancellation::default();
     let worker_cancel = cancellation.clone();
+    if let Some(slot) = &recording {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
     let id = request.id;
     let result = std::thread::scope(|scope| {
         let (tx, rx) = mpsc::sync_channel(1);
@@ -131,13 +162,45 @@ where
             let _ = tx.send(handle(request, worker_cancel));
         });
         let mut last_working = Instant::now();
+        let mut sequence = 0u64;
+        let emit = |writer: &mut TcpStream, sequence: &mut u64| -> io::Result<()> {
+            let result = match &recording {
+                Some(slot) => {
+                    let Some(mut facts) = slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
+                    else {
+                        return Ok(());
+                    };
+                    if facts["capture_id"].as_str() != Some(key.operation_id.as_str()) {
+                        return Ok(());
+                    }
+                    facts["sequence"] = serde_json::json!(*sequence);
+                    *sequence += 1;
+                    facts
+                }
+                None => serde_json::json!({"status":"working"}),
+            };
+            write_response(
+                writer,
+                &Response {
+                    id,
+                    ok: true,
+                    error: None,
+                    result: Some(result),
+                },
+            )
+        };
         let mut transport_error = None;
         let mut session_event = None;
         loop {
             match rx.try_recv() {
                 Ok(reply) => {
                     if transport_error.is_none() {
-                        transport_error = write_response(writer, &reply.response).err();
+                        if recording.is_some() {
+                            transport_error = emit(writer, &mut sequence).err();
+                        }
+                        if transport_error.is_none() {
+                            transport_error = write_response(writer, &reply.response).err();
+                        }
                     }
                     return Ok(CancellableCompletion {
                         directive: reply.directive,
@@ -210,6 +273,25 @@ where
                                 "unsupported protocol version",
                             ))
                         }
+                        Ok(Some(control))
+                            if recording.is_some() && control.method == "abort_recording" =>
+                        {
+                            let matches = control.params["launch_id"].as_str()
+                                == Some(key.runtime.as_str())
+                                && control.params["capture_id"].as_str()
+                                    == Some(key.operation_id.as_str());
+                            if matches {
+                                cancellation.cancel();
+                            }
+                            Some(Response {
+                                id: control.id,
+                                ok: true,
+                                error: None,
+                                result: Some(
+                                    serde_json::json!({"status":if matches {"requested"} else {"not_active"}}),
+                                ),
+                            })
+                        }
                         Ok(Some(control)) if control.method == "cancel_operation" => {
                             match serde_json::from_value::<OperationKey>(control.params) {
                                 Ok(target) if target.validate().is_ok() => {
@@ -276,13 +358,7 @@ where
                 }
             }
             if transport_error.is_none() && last_working.elapsed() >= working_interval {
-                let working = Response {
-                    id,
-                    ok: true,
-                    error: None,
-                    result: Some(serde_json::json!({"status":"working"})),
-                };
-                if let Err(error) = write_response(writer, &working) {
+                if let Err(error) = emit(writer, &mut sequence) {
                     transport_error = Some(error);
                     cancellation.cancel();
                 }

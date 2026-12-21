@@ -488,3 +488,81 @@ pub(super) fn absolute_display(path: &Path) -> String {
         .display()
         .to_string()
 }
+
+/// Decode the single native mutex-protected register and clock sample.
+pub(super) fn parked_cpu_sample(
+    raw: &str,
+    cpu: CpuId,
+    generation: Option<&str>,
+) -> NdsResult<Value> {
+    let invalid = || NdsBridgeError::Emulator("invalid parked scheduler sample".into());
+    let fields: Vec<_> = raw.split('|').collect();
+    let ["CLK1", target, epoch, scheduler, local, registers] = fields.as_slice() else {
+        return Err(invalid());
+    };
+    if *target != cpu.as_str()
+        || registers.len() != 17 * 8
+        || !registers.bytes().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err(invalid());
+    }
+    let parse = |raw| u64::from_str_radix(raw, 16).map_err(|_| invalid());
+    let state = state_from_arm_regs_hex(registers);
+    let thumb = state["cpu.cpsr"].as_u64().ok_or_else(invalid)? & 0x20 != 0;
+    Ok(
+        json!({"cpu":target, "state":state, "processor_observation":{
+            "cpu":target,"boundary":"shared_parked", "runtime_generation":generation,
+            "clock_epoch":parse(epoch)?, "decode_mode":if thumb {"thumb"} else {"arm"},
+            "clock":{"domain":"desmume.scheduler","unit":"scheduler_tick","valid":true,
+                     "value":parse(local)?}, "scheduler_tick":parse(scheduler)?
+        }}),
+    )
+}
+
+/// Instruction evidence copied on the emulation thread before the stop is announced.
+pub(super) fn instruction_stop(raw: &str, cpu: CpuId) -> NdsResult<Option<(Value, Option<Value>)>> {
+    let Some(body) = raw.strip_prefix("T05emucap:") else {
+        return Ok(None);
+    };
+    let invalid = || NdsBridgeError::Emulator("invalid DeSmuME instruction stop".into());
+    let fields: Vec<_> = body
+        .strip_suffix(';')
+        .ok_or_else(invalid)?
+        .split(',')
+        .collect();
+    let [kind, target, epoch, tick, pc, width, opcode, regs] = fields.as_slice() else {
+        return Err(invalid());
+    };
+    let parse = |s: &str| u64::from_str_radix(s, 16).map_err(|_| invalid());
+    if *target != if cpu == CpuId::Arm9 { "0" } else { "1" } {
+        return Err(invalid());
+    }
+    let (pc, width, word) = (parse(pc)?, parse(width)?, parse(opcode)?);
+    if !matches!(width, 2 | 4)
+        || pc > u32::MAX as u64
+        || pc % width != 0
+        || word >= (1u64 << (width * 8))
+    {
+        return Err(invalid());
+    }
+    let (boundary, coordinate, registers) = match *kind {
+        "dispatch" if regs.is_empty() => ("interpreter_dispatch", "dispatch_start", None),
+        "fetch" if regs.len() == 17 * 8 && regs.bytes().all(|c| c.is_ascii_hexdigit()) => {
+            let state = state_from_arm_regs_hex(regs);
+            if state["cpu.pc"].as_u64() != Some(pc)
+                || (state["cpu.cpsr"].as_u64().ok_or_else(invalid)? & 32 != 0) != (width == 2)
+            {
+                return Err(invalid());
+            }
+            ("opcode_prefetch", "trigger_dispatch_start", Some(state))
+        }
+        _ => return Err(invalid()),
+    };
+    Ok(Some((
+        json!({"cpu":cpu.as_str(),"boundary":boundary,"pc":pc,"address":pc,
+            "width_bytes":width,"value":word,"decode_mode":if width == 2 {"thumb"} else {"arm"},
+            "clock_epoch":parse(epoch)?,"clock":{"domain":"desmume.scheduler","unit":"scheduler_tick",
+                "boundary":coordinate,"value":parse(tick)?}}),
+        registers,
+    )))
+}

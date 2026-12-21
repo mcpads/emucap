@@ -36,14 +36,13 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::live::protocol::{ProtocolError, Request, Response, PROTOCOL_VERSION};
 use base64::Engine;
 use serde_json::{json, Value};
-use sha1::{Digest, Sha1};
 
 /// PPSSPP subprotocol the debugger WebSocket upgrade must advertise (`Core/Debugger/WebSocket.cpp`).
 const PPSSPP_SUBPROTOCOL: &str = "debugger.ppsspp.org";
@@ -155,6 +154,7 @@ const OBSERVATION_METHODS: &[&str] = &[
     "read_memory_batch",
     "find_pattern",
     "dump_memory",
+    "read_input_polls",
     "get_state",
     "disassemble",
     "call_stack",
@@ -325,6 +325,14 @@ pub struct PpssppBridge<T> {
     control_unverified: bool,
     owned_control: bool,
     request_cancellation: Option<crate::live::link::RequestCancellation>,
+    recording: Option<recording::Recording>,
+    controller_recording: Option<controller_recording::ControllerRecording>,
+    recording_progress: crate::live::reconnect::owned::RecordingProgress,
+    recording_deadline: Option<std::time::Instant>,
+    last_recording: Option<Value>,
+    launch_recording_pc: Option<u32>,
+    recording_module_map: Option<module_map::ModuleMap>,
+    recording_save_sha256: Option<String>,
     producer_ownership: Option<crate::live::temporal::owner::ProducerOwnership>,
 }
 
@@ -369,6 +377,14 @@ impl<T: WsTransport> PpssppBridge<T> {
             control_unverified: false,
             owned_control: false,
             request_cancellation: None,
+            recording: None,
+            controller_recording: None,
+            recording_progress: Default::default(),
+            recording_deadline: None,
+            last_recording: None,
+            launch_recording_pc: None,
+            recording_module_map: None,
+            recording_save_sha256: None,
             producer_ownership: None,
         }
     }
@@ -394,6 +410,7 @@ impl<T: WsTransport> PpssppBridge<T> {
             self.boundary_seq += 1;
         }
         let result = match req.method.as_str() {
+            "record_window" if self.recording.is_some() => self.record_window(&req.params),
             "hello" => self.hello(),
             "status" => self.status(),
             "get_rom_info" => self.get_rom_info(),
@@ -402,6 +419,10 @@ impl<T: WsTransport> PpssppBridge<T> {
             "find_pattern" => self.find_pattern(&req.params),
             "dump_memory" => self.dump_memory(&req.params),
             "probe" => self.probe(&req.params),
+            "queue_input_poll_replay" if self.recording.is_some() => {
+                self.queue_input_poll_replay(&req.params)
+            }
+            "read_input_polls" if self.recording.is_some() => self.read_input_polls(&req.params),
             "get_state" => self.get_state(&req.params),
             "disassemble" => self.disassemble(&req.params),
             "call_stack" => self.call_stack(&req.params),
@@ -418,6 +439,10 @@ impl<T: WsTransport> PpssppBridge<T> {
             "set_input" => self.set_input(&req.params),
             "press_buttons" => self.press_buttons(&req.params),
             "save_state" => self.save_state(&req.params),
+            "load_state_verified" => self.load_verified(&req.params),
+            "load_state" if req.params.get("expected_sha256").is_some() => {
+                self.load_verified(&req.params)
+            }
             "load_state" => self.load_state(&req.params),
             "reset" => self.reset(&req.params),
             "read_memory_batch" => self.read_memory_batch(&req.params),
@@ -447,12 +472,15 @@ impl<T: WsTransport> PpssppBridge<T> {
     }
 }
 
+mod controller_recording;
+mod debug;
+mod input_state;
+mod module_map;
+mod observation;
 /// True when `err` is a socket read that timed out (the transport's per-read budget elapsed) — as
 /// opposed to a PPSSPP-reported error or a protocol/parse failure. A tungstenite read timeout
 /// surfaces as `Ws(Io(WouldBlock|TimedOut))`; `FakeWs` models it as `Io(WouldBlock)`.
-mod debug;
-mod input_state;
-mod observation;
+mod recording;
 mod service;
 mod support;
 mod temporal_owner;

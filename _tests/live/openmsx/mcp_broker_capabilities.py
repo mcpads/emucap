@@ -1,24 +1,52 @@
 #!/usr/bin/env python3
-"""Managed MCP witness for producer capability preservation through an isolated broker."""
+"""Check managed openMSX cancellation on a direct connection or through an isolated broker."""
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
-import socket
+import queue
+import shutil
 import subprocess
 import sys
 import time
+import uuid
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / '_tests/live'))
 from observation_speed import Witness, free_port
-from support import terminate_owned
+from support import read_runtime_record
 from response_gate import ResponseGate
+
+
+def process_absent(pid):
+    if os.name == 'nt':
+        # GetProcessById raises ArgumentException only when the PID no longer exists.
+        script = ("try { [void][System.Diagnostics.Process]::GetProcessById("
+                  + str(int(pid)) + "); 'running' } catch [System.ArgumentException] { 'absent' }")
+        status = subprocess.check_output(
+            ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script])
+        return status.strip() == b'absent'
+    return subprocess.run(['ps', '-p', str(pid)], stdout=subprocess.DEVNULL).returncode == 1
 
 
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def check_other_session(out, env, binary, launch_id):
+    folder = out / 'other-session'
+    folder.mkdir()
+    other = Witness(folder, dict(env, EMUCAP_SESSION_ID=uuid.uuid4().hex), binary)
+    try:
+        other.process.initialize()
+        other.call('bootstrap')
+        status, failed = other.call_result('status')
+        assert failed or not status.get('connected'), status
+        stopped, failed = other.call_result('stop', {'launch_id': launch_id})
+        assert failed or stopped.get('stopped') is False, stopped
+    finally:
+        other.process.close()
 
 
 def send(process, value):
@@ -38,14 +66,24 @@ def begin_tap(witness, out, port, button, label, percent):
     assert len(records) == 1, records
     deadline = time.monotonic() + 3
     while True:
-        record = json.loads(records[0].read_text())
+        record = read_runtime_record(records[0])
         if record.get('temporal_operation') and record.get('last_method') == 'set_input':
             break
+        try:
+            line = process.responses.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            response = json.loads(line)
+            if response.get('id') == request_id:
+                body = response.get('result', {}).get('structuredContent') or {}
+                reason = response.get('error') or body.get('error') or body.get('status')
+                raise AssertionError(f'{label} tap ended before cancellation: {str(reason)[:500]}')
         assert time.monotonic() < deadline, record
         time.sleep(.005)
     # At 1%, 120 frames cannot finish during this observation interval.
     time.sleep(.25)
-    active = json.loads(records[0].read_text())
+    active = read_runtime_record(records[0])
     assert active.get('temporal_operation') == record['temporal_operation'], active
     assert active.get('last_method') == 'set_input', active
     (out / (label + '-active.json')).write_text(json.dumps(active, indent=2))
@@ -75,7 +113,7 @@ def cancel_tap(witness, out, port, button, percent):
     elapsed = time.monotonic() - started
     assert elapsed < 1, elapsed
     assert_released(status)
-    record = json.loads(record_path.read_text())
+    record = read_runtime_record(record_path)
     assert not record.get('temporal_operation'), record
     witness.speed({'mode':'unlimited'})
     assert witness.call('step', {'count':2,'unit':'frames'})['status'] == 'completed'
@@ -100,17 +138,13 @@ def lose_mcp(witness, out, env, binary, gate=None, boundary=None, percent=1):
         records = list((out / 'home').glob('sessions/*/generations/*/link.json'))
         assert len(records) == 1, records
         record_path = records[0]
-        active = json.loads(record_path.read_text())
+        active = read_runtime_record(record_path)
         assert active.get('temporal_operation'), active
         (out / 'process-loss-active.json').write_text(json.dumps(active, indent=2))
-    (out / 'before-process-loss-requests.json').write_text(json.dumps(witness.rows, indent=2))
+    shutil.copyfile(witness.log_path, out / 'before-process-loss-requests.jsonl')
     process = witness.process
     started = time.monotonic()
-    process.process.kill()
-    process.process.wait(timeout=5)
-    process.reader.join(timeout=2)
-    for stream in (process.process.stdin, process.process.stdout, process.process.stderr):
-        stream.close()
+    process.close(abrupt=True)
     if gate is not None:
         assert gate.stopped.wait(1), 'MCP EOF did not close relay backend'
         assert gate.error is None, gate.error
@@ -132,7 +166,7 @@ def lose_mcp(witness, out, env, binary, gate=None, boundary=None, percent=1):
         assert_released(status)
         if before is not None:
             assert status['frame'] == before['frame'] + (boundary != 'input_pressed'), status
-        record = json.loads(record_path.read_text())
+        record = read_runtime_record(record_path)
         assert record['temporal_operation'] == active['temporal_operation'], record
         blocked = replacement.call('step', {'count':1,'unit':'frames'}, error=True)
         assert blocked['error']['code'] == 'temporal_quarantined', blocked
@@ -147,68 +181,123 @@ def lose_mcp(witness, out, env, binary, gate=None, boundary=None, percent=1):
         raise
 
 
+def close_broker(broker):
+    if broker.poll() is not None:
+        return
+    broker.terminate()
+    try:
+        broker.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        broker.kill()
+        broker.wait(timeout=5)
+
+
+def start_broker(binary, env, log):
+    # Wait for publication. Control performs the authenticated readiness probe.
+    token = (Path(env['EMUCAP_EMU_HOME']) / 'sessions' / 'compatibility'
+             / ('broker-controller-token-' + env['EMUCAP_PORT']))
+    previous = digest(token) if token.is_file() else None
+    broker = subprocess.Popen([str(binary.resolve())], env=env, stdout=log, stderr=log)
+    deadline = time.monotonic() + 10
+    try:
+        while True:
+            assert broker.poll() is None, 'owned broker exited'
+            if token.is_file() and digest(token) != previous:
+                return broker
+            assert time.monotonic() < deadline, 'broker startup deadline'
+            time.sleep(.025)
+    except BaseException:
+        close_broker(broker)
+        raise
+
+
 def main():
+    if not __debug__:
+        raise SystemExit('Run with Python assertions enabled')
     parser = argparse.ArgumentParser(description=__doc__)
-    for key in ('mcp', 'broker', 'bridge', 'native', 'content', 'firmware', 'output'):
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--broker', type=Path)
+    mode.add_argument('--direct', action='store_true', help='Keep the managed direct connection')
+    for key in ('mcp', 'bridge', 'native', 'content', 'firmware', 'output'):
         parser.add_argument('--' + key, type=Path, required=True)
     parser.add_argument('--system', choices=['msx','msx1','msx2','msx2p'], default='msx2')
     parser.add_argument('--cancel', action='store_true')
     parser.add_argument('--cancel-percent', type=float, default=1)
+    parser.add_argument('--expected-build')
+    parser.add_argument('--rotate-broker', action='store_true')
     parser.add_argument('--process-loss', action='store_true')
     parser.add_argument('--loss-boundary', choices=['input_pressed','press_completed','input_released'])
     args = parser.parse_args()
+    if args.rotate_broker and not args.broker:
+        parser.error('--rotate-broker requires a dedicated broker')
+    if args.direct and args.loss_boundary:
+        parser.error('--loss-boundary requires a broker relay')
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    env = dict(os.environ, EMUCAP_REPO_ROOT=str(ROOT), EMUCAP_BROKER='1',
+    env = dict(os.environ, EMUCAP_REPO_ROOT=str(ROOT), EMUCAP_BROKER='0' if args.direct else '1',
+               EMUCAP_SESSION_ID=uuid.uuid4().hex, EMUCAP_BROKER_MANAGED='1' if args.broker else '0',
                EMUCAP_PORT=str(free_port()), EMUCAP_BROKER_SESSION_PORT=str(free_port()),
                EMUCAP_EMU_HOME=str(out / 'home'), EMUCAP_OPENMSX_BIN=str(args.native.resolve()),
                EMUCAP_OPENMSX_BRIDGE_BIN=str(args.bridge.resolve()),
                EMUCAP_OPENMSX_FIRMWARE=str(args.firmware.resolve()))
-    bound = [args.mcp, args.broker, args.bridge, args.native, args.content, Path(__file__),
+    env.pop("EMUCAP_NAME", None)
+    while env["EMUCAP_PORT"] == env["EMUCAP_BROKER_SESSION_PORT"]:
+        env["EMUCAP_BROKER_SESSION_PORT"] = str(free_port())
+    bound = [args.mcp, args.bridge, args.native, args.content, Path(__file__),
              ROOT / '_tests/live/observation_speed.py', ROOT / '_tests/live/mesen2/support.py',
              Path(__file__).with_name('response_gate.py')]
+    if args.broker:
+        bound.append(args.broker)
     bound += [p for p in args.firmware.rglob('*') if p.is_file()]
     hashes = {str(p.resolve()):digest(p) for p in bound}
     (out / 'producer.json').write_text(json.dumps(hashes, indent=2))
     witness = None
     launch = None
-    audit = {}
+    transport = 'direct' if args.direct else 'broker'
+    audit = {'transport': transport}
     broker = None
     gate = None
     log = (out / 'broker.log').open('w')
     try:
-        # Managed launch belongs to the direct controller. Broker mode attaches an
-        # existing producer and does not manufacture a direct listening port.
-        launcher = Witness(out, dict(env, EMUCAP_BROKER='0'), args.mcp.resolve())
+        # A broker producer must start with that broker's generation key.
+        if args.broker:
+            broker = start_broker(args.broker, env, log)
+            audit['broker_pid'] = broker.pid
+        launcher = Witness(out, env, args.mcp.resolve())
         witness = launcher
         launcher.process.initialize()
-        launcher.call('bootstrap')
+        bootstrap = launcher.call('bootstrap')
+        if args.expected_build:
+            assert bootstrap["server_build"] == args.expected_build
         plan = launcher.call('launch_plan', {'content_path':str(args.content.resolve()),'system':args.system})
         assert plan['ready_to_launch'], plan
-        launch = launcher.call('launch', {**plan['preferred_launcher']['args'],
-                                         'display':False,'sound':False})
+        launched = launcher.call('launch', {**plan['preferred_launcher']['args'],
+                                          'display':False,'sound':False})
+        assert launched['launched'] and launched['ready'], launched
+        launch = launched
         launcher.call('pause')
+        ready = launcher.call('status')
+        assert ready["runtime_instance"]["launch_id"] == launch["launch_id"]
+        assert ready["state"] == "frozen"
+        if args.broker:
+            assert launch["port"] == int(env["EMUCAP_PORT"])
+            assert "broker_binding" not in json.dumps(ready)
+            audit["initial_controller_pid"] = launcher.process.process.pid
         (out / 'launch.json').write_text(json.dumps(launch,indent=2))
-        (out / 'launch-requests.json').write_text(json.dumps(launcher.rows,indent=2))
-        launcher.process.close()
-        witness = None
-        broker = subprocess.Popen([str(args.broker.resolve())], env=env, stdout=log, stderr=log)
-        audit['broker_pid'] = broker.pid
-        deadline = time.monotonic() + 10
-        while True:
-            assert broker.poll() is None, 'owned broker exited'
-            try:
-                with socket.create_connection(('127.0.0.1', int(env['EMUCAP_BROKER_SESSION_PORT'])), timeout=.1):
-                    break
-            except OSError:
-                assert time.monotonic() < deadline, 'broker startup deadline'
-                time.sleep(.025)
-        witness_env = env
-        if args.loss_boundary:
-            gate = ResponseGate(int(env['EMUCAP_BROKER_SESSION_PORT']))
-            witness_env = dict(env, EMUCAP_BROKER_SESSION_PORT=str(gate.port))
-        witness = Witness(out, witness_env, args.mcp.resolve())
-        witness.process.initialize()
+        shutil.copyfile(launcher.log_path, out / 'launch-requests.jsonl')
+        if args.broker:
+            launcher.process.close()
+            witness = None
+            check_other_session(out, env, args.mcp.resolve(), launch['launch_id'])
+            audit['other_session_denied'] = True
+            witness_env = env
+            if args.loss_boundary:
+                gate = ResponseGate(int(env['EMUCAP_BROKER_SESSION_PORT']))
+                witness_env = dict(env, EMUCAP_BROKER_SESSION_PORT=str(gate.port))
+            witness = Witness(out, witness_env, args.mcp.resolve())
+            witness.process.initialize()
+            boot = witness.call("bootstrap")
+            assert boot["server_build"] == bootstrap["server_build"]
         deadline = time.monotonic() + 10
         while True:
             status, failed = witness.call_result('status')
@@ -216,6 +305,8 @@ def main():
                 break
             assert time.monotonic() < deadline, status
             time.sleep(.05)
+        assert status['runtime_instance']['launch_id'] == launch['launch_id']
+        assert status['frame'] == ready['frame'], (ready['frame'], status['frame'])
         assert status['state'] == 'frozen', status
         assert status['execution_speed_capability'] and status['memory_batch_capability'], status
         witness.speed({'mode':'limited','percent':1})
@@ -233,7 +324,22 @@ def main():
         process_loss = None
         if args.process_loss or args.loss_boundary:
             witness, process_loss = lose_mcp(witness, out, env, args.mcp.resolve(), gate, args.loss_boundary, args.cancel_percent)
-        (out / 'result.json').write_text(json.dumps({'passed':True,'launch':launch,
+        if args.rotate_broker:
+            witness.process.close()
+            witness = None
+            close_broker(broker)
+            broker = start_broker(args.broker, env, log)
+            audit['replacement_broker_pid'] = broker.pid
+            witness = Witness(out, env, args.mcp.resolve())
+            witness.process.initialize()
+            witness.call('bootstrap')
+            unavailable, failed = witness.call_result('status')
+            assert not failed and not unavailable.get('connected'), unavailable
+            assert unavailable['error_kind'] == 'protocol_error', unavailable
+            stale, _ = witness.call_result('stop', {'launch_id': 'launch-stale'})
+            assert stale.get('stopped') is False, stale
+            audit['rejects_previous_producer'] = True
+        (out / 'result.json').write_text(json.dumps({'passed':True,'transport':transport,'launch':launch,
             'cancellation':cancellation,'process_loss':process_loss,'cancel_percent':args.cancel_percent,
             'status':status,'batch':batch},indent=2))
     finally:
@@ -244,22 +350,27 @@ def main():
             (out / 'gated-wire.json').write_text(json.dumps(gate.rows, indent=2))
             audit['relay_stopped'] = gate.stopped.is_set()
         if broker is not None:
-            broker.terminate()
-            try:
-                broker.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                broker.kill()
-                broker.wait(timeout=5)
+            close_broker(broker)
             audit['broker_returncode'] = broker.returncode
         log.close()
         if launch is not None:
-            # These exact PIDs were returned by this harness's managed launch.
+            # A missing broker cannot relay calls. The same session still owns its
+            # exact local generation and can stop it after a crash.
+            folder = out / 'stop'
+            folder.mkdir()
+            owner = Witness(folder, dict(env, EMUCAP_PORT=str(launch['port'])), args.mcp.resolve())
+            try:
+                owner.process.initialize()
+                owner.call('bootstrap')
+                if args.direct:
+                    current = owner.call('status')['runtime_instance']
+                    assert current['launch_id'] == launch['launch_id']
+                stopped = owner.call('stop', {'launch_id': launch['launch_id']})
+                assert stopped['stopped'] and stopped['launch_id'] == launch['launch_id']
+            finally:
+                owner.process.close()
             pids = [launch.get('openmsx_pid', launch.get('pid')), launch.get('bridge_pid')]
-            for pid in pids:
-                if pid:
-                    terminate_owned(pid)
-            audit['owned_processes_absent'] = all(subprocess.run(['ps','-p',str(pid)],
-                stdout=subprocess.DEVNULL).returncode != 0 for pid in pids if pid)
+            audit['owned_processes_absent'] = all(process_absent(pid) for pid in pids if pid)
         audit['inputs_unchanged'] = all(digest(path)==value for path,value in hashes.items())
         (out / 'audit.json').write_text(json.dumps(audit,indent=2))
     assert audit['inputs_unchanged'] and audit.get('owned_processes_absent'), audit

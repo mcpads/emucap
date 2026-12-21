@@ -14,6 +14,11 @@ use rmcp::{
 use std::sync::TryLockError;
 
 pub enum Operation {
+    ObserveBreakpoint(tools::BreakpointObservationRequest),
+    RecordAudio(
+        emucap::live::audio::RecordAudioRequest,
+        emucap::mcp_files::McpExportDirectory,
+    ),
     Step(StepArgs),
     Tap(TapArgs),
 }
@@ -75,6 +80,18 @@ impl Operation {
             None
         };
         match (self, owner) {
+            (Self::ObserveBreakpoint(a), Some(owner)) => {
+                tools::observe_breakpoint_with_cancellation(link, &a, cancellation, &owner)
+            }
+            (Self::ObserveBreakpoint(_), None) => Err(LinkError::Protocol(
+                "breakpoint observation requires owned cancellable execution".into(),
+            )),
+            (Self::RecordAudio(a, output), Some(owner)) => {
+                tools::record_audio_into(link, &a, cancellation, &owner, Some(output))
+            }
+            (Self::RecordAudio(..), None) => Err(LinkError::Protocol(
+                "audio capture requires owned cancellable execution".into(),
+            )),
             (Self::Step(a), Some(owner)) => tools::step_with_cancellation(
                 link,
                 a.count,

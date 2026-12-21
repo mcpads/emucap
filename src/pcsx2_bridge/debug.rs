@@ -281,6 +281,12 @@ impl<T: PineTransport> Pcsx2Bridge<T> {
                 "length": length,
                 "regs": Value::Object(regs),
             });
+            self.add_ee_clock(&mut event, u64::from(pc), &mut cursor)?;
+            if kind != "exec" && event.get("processor_observation").is_some() {
+                return Err(Pcsx2BridgeError::Protocol(
+                    "EE clock attached to a memory event".into(),
+                ));
+            }
             if let Some((&id, _)) = matched {
                 event["id"] = json!(id);
                 event["breakpoint_id"] = json!(id);

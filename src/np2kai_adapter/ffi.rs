@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) const RETRO_API_VERSION: u32 = 1;
-pub(super) const DEBUG_API_VERSION: u32 = 3;
+pub(super) const DEBUG_API_VERSION: u32 = 4;
 pub(super) const BP_EXEC: u32 = 0;
 pub(super) const BP_READ: u32 = 1;
 pub(super) const BP_WRITE: u32 = 2;
@@ -92,6 +92,9 @@ pub(super) struct NativeRegisters {
     pub(super) gs: u16,
     pub(super) cs_base: u32,
     pub(super) cr0: u32,
+    pub(super) work_clock: u64,
+    pub(super) clock_epoch: u64,
+    pub(super) clock_valid: u32,
 }
 
 #[repr(C)]
@@ -198,7 +201,43 @@ type DebugClearStop = unsafe extern "C" fn();
 type DebugChangeHdd = unsafe extern "C" fn(*const c_char) -> i32;
 type DebugCurrentHdd = unsafe extern "C" fn() -> *const c_char;
 
+#[derive(Clone, Copy)]
+pub(super) struct RecordApi {
+    pub reset_enable: Option<unsafe extern "C" fn() -> i32>,
+    pub reset_edge: Option<unsafe extern "C" fn(*mut u64, u32) -> i32>,
+    pub launch: Option<unsafe extern "C" fn(u32, *mut u64, u32) -> i32>,
+    pub position: unsafe extern "C" fn(*mut u64, u32) -> i32,
+    pub start: unsafe extern "C" fn(u64, u32, *mut u64, u32) -> i32,
+    pub finish: unsafe extern "C" fn(*mut u64, u32) -> i32,
+    pub part: unsafe extern "C" fn(u32, u32, *mut u8, u32) -> i32,
+    pub clear: unsafe extern "C" fn() -> i32,
+}
+#[derive(Clone, Copy)]
+pub(super) struct FixedRtcApi {
+    pub configure: unsafe extern "C" fn() -> i32,
+    pub status: unsafe extern "C" fn(*mut u32, u32) -> i32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MarkedApi {
+    pub size: unsafe extern "C" fn() -> usize,
+    pub save: unsafe extern "C" fn(*mut c_void, usize) -> i32,
+    pub restore: unsafe extern "C" fn(*const c_void, usize, *mut u64, u32) -> i32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct OpnaApi {
+    pub eligible: unsafe extern "C" fn() -> i32,
+    pub position: unsafe extern "C" fn(*mut u64, u32) -> i32,
+    pub start: unsafe extern "C" fn(*const u8, u32, i32) -> i32,
+    pub finish: unsafe extern "C" fn(*mut u64, u32) -> i32,
+    pub part: unsafe extern "C" fn(u32, u32, *mut u8, u32) -> i32,
+}
 pub(super) struct CoreApi {
+    pub opna: Option<OpnaApi>,
+    pub marked: Option<MarkedApi>,
+    pub(super) fixed_rtc: Option<FixedRtcApi>,
+    pub(super) record: Option<RecordApi>,
     pub(super) set_environment: RetroSetEnvironment,
     pub(super) set_video_refresh: RetroSetVideoRefresh,
     pub(super) set_audio_sample: RetroSetAudioSample,
@@ -297,12 +336,66 @@ impl CoreApi {
             }};
         }
         let debug_api_version = symbol!("emucap_np2_debug_api_version", DebugApiVersion);
-        if debug_api_version() != DEBUG_API_VERSION {
+        let actual_version = debug_api_version();
+        if actual_version != DEBUG_API_VERSION {
             return Err(Np2kaiError::Core(format!(
-                "unsupported NP2kai debug API version: expected {DEBUG_API_VERSION}"
+                "unsupported NP2kai debug API version: expected {DEBUG_API_VERSION}, got {actual_version}; rebuild the core and frontend together"
             )));
         }
+        let record =
+            match library.get::<unsafe extern "C" fn() -> i32>(b"emucap_np2_record_version\0") {
+                Ok(version) if version() == 1 => Some(RecordApi {
+                    reset_enable: library
+                        .get(b"emucap_np2_record_enable_reset_edge\0")
+                        .ok()
+                        .map(|f| *f),
+                    reset_edge: library
+                        .get(b"emucap_np2_record_reset_edge\0")
+                        .ok()
+                        .map(|f| *f),
+                    launch: library.get(b"emucap_np2_record_launch\0").ok().map(|f| *f),
+                    position: symbol!("emucap_np2_record_position", _),
+                    start: symbol!("emucap_np2_record_start", _),
+                    finish: symbol!("emucap_np2_record_finish", _),
+                    part: symbol!("emucap_np2_record_part", _),
+                    clear: symbol!("emucap_np2_record_clear", _),
+                }),
+                _ => None,
+            };
+        let marked =
+            match library.get::<unsafe extern "C" fn() -> usize>(b"emucap_np2_marked_size\0") {
+                Ok(size) => Some(MarkedApi {
+                    size: *size,
+                    save: symbol!("emucap_np2_save_marked", _),
+                    restore: symbol!("emucap_np2_restore_marked", _),
+                }),
+                Err(_) => None,
+            };
+        let opna = match library.get::<unsafe extern "C" fn() -> i32>(b"emucap_np2_opna_eligible\0")
+        {
+            Ok(eligible) => Some(OpnaApi {
+                eligible: *eligible,
+                position: symbol!("emucap_np2_opna_position", _),
+                start: symbol!("emucap_np2_opna_start", _),
+                finish: symbol!("emucap_np2_opna_finish", _),
+                part: symbol!("emucap_np2_opna_part", _),
+            }),
+            Err(_) => None,
+        };
+        let fixed_rtc = match library
+            .get::<unsafe extern "C" fn() -> i32>(b"emucap_np2_fixed_rtc_configure\0")
+        {
+            Ok(configure) => Some(FixedRtcApi {
+                configure: *configure,
+                status: symbol!("emucap_np2_fixed_rtc_status", _),
+            }),
+            Err(_) => None,
+        };
         Ok(Self {
+            opna,
+            marked,
+            fixed_rtc,
+            record,
             set_environment: symbol!("retro_set_environment", RetroSetEnvironment),
             set_video_refresh: symbol!("retro_set_video_refresh", RetroSetVideoRefresh),
             set_audio_sample: symbol!("retro_set_audio_sample", RetroSetAudioSample),

@@ -315,9 +315,12 @@ fn owned_cleanup_terminates_a_live_bridge_after_the_emulator_exits() {
         system: "pc98".into(),
         content: "/games/test.hdi".into(),
         content_identity: None,
+        initial_file_identity: None,
         build: None,
         execution_profile: None,
+        battery_input: None,
         start_frozen: false,
+        broker_binding: None,
         emulator: emulator_identity,
         bridge: Some(bridge_identity),
         backend_endpoint: Some("127.0.0.1:48810".into()),
@@ -354,9 +357,12 @@ fn owned_cleanup_attempts_bridge_after_emulator_termination_failure() {
         system: "pc98".into(),
         content: "/games/test.hdi".into(),
         content_identity: None,
+        initial_file_identity: None,
         build: None,
         execution_profile: None,
+        battery_input: None,
         start_frozen: false,
+        broker_binding: None,
         emulator: capture_process(emulator_pid),
         bridge: Some(capture_process(bridge_pid)),
         backend_endpoint: Some("127.0.0.1:48811".into()),
@@ -424,6 +430,8 @@ fn macos_process_identity_uses_kernel_microseconds_and_accepts_legacy_capsules()
     let fields: Vec<_> = start.split(':').collect();
     assert_eq!(fields.len(), 3);
     assert_eq!(fields[0], "macos-bsdinfo");
+    assert!(!macos_exit_in_progress(captured.pid));
+    assert!(!macos_exit_in_progress(u32::MAX));
     assert!(fields[1].parse::<u64>().unwrap() > 0);
     assert!(fields[2].parse::<u64>().unwrap() < 1_000_000);
     assert_eq!(process_state(&captured), ProcessState::Alive);

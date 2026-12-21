@@ -1,0 +1,320 @@
+--- /dev/null
++++ b/src/emu/emucap_m68k_trace.h
+@@ -0,0 +1,153 @@
++// license:BSD-3-Clause
++#ifndef MAME_EMU_EMUCAP_M68K_TRACE_H
++#define MAME_EMU_EMUCAP_M68K_TRACE_H
++
++#include <array>
++#include <cstdint>
++#include <limits>
++#include <map>
++#include <string>
++#include <vector>
++
++class emucap_m68k_trace
++{
++public:
++	std::string rom_identity; // Bound once after all image devices finish loading.
++	static constexpr unsigned ROW_BYTES = 96;
++	static constexpr unsigned MAX_ROWS = 131072;
++
++	void bind(const void *device)
++	{
++		m_device = device;
++		devices().emplace(device, this);
++	}
++	~emucap_m68k_trace()
++	{
++		if (m_device) devices().erase(m_device);
++	}
++	static emucap_m68k_trace *find(const void *device)
++	{
++		const auto it = devices().find(device);
++		return it == devices().end() ? nullptr : it->second;
++	}
++
++	void reset_stop_phase(bool ambiguous = false) { m_stop = ambiguous ? UNKNOWN : FRESH; }
++
++	bool guest_opcode(uint16_t opcode, bool supervisor)
++	{
++		if (opcode != 0x4e72 || !supervisor) {
++			m_stop = FRESH;
++			return true;
++		}
++		// The STOP microprogram redispatches its retained word while polling interrupts.
++		const bool first = m_stop == FRESH;
++		if (first) m_stop = WAITING;
++		return first;
++	}
++
++	void new_epoch()
++	{
++		clear();
++		reset_stop_phase();
++		m_last = {};
++		m_ordinal = 0;
++		if (m_epoch < max64()) ++m_epoch;
++	}
++
++	void dispatch(uint64_t tick, uint32_t pc, uint16_t opcode, uint16_t sr,
++	              const uint32_t (&regs)[17], unsigned active_sp)
++	{
++		const auto ordinal = m_ordinal;
++		if (m_ordinal < max64()) ++m_ordinal;
++		if (m_state != ARMED) return;
++		if (ordinal == m_ordinal || m_rows.size() == m_bound || (active_sp != 15 && active_sp != 16)) {
++			m_state = FAILED;
++			return;
++		}
++		auto &row = m_rows.emplace_back();
++		unsigned cursor = 0;
++		auto put = [&](uint64_t value, unsigned bytes) {
++			for (unsigned i = 0; i < bytes; ++i) {
++				row[cursor++] = uint8_t(value);
++				value >>= 8;
++			}
++		};
++		put(ordinal, 8); put(tick, 8); put(pc, 4); put(opcode, 2); put(sr, 2);
++		for (unsigned i = 0; i < 15; ++i) put(regs[i], 4);
++		put(regs[active_sp], 4); put(regs[15], 4); put(regs[16], 4);
++	}
++
++	std::string command(const std::string &cmd, uint64_t arg, uint64_t count, uint64_t tick)
++	{
++		if (cmd == "fence") {
++			if (m_last.valid && m_last.frame == arg && m_last.epoch == m_epoch)
++				return "OK"; // Paused video refreshes can notify for the same screen frame.
++			m_last = {arg, m_ordinal, tick, m_epoch, true};
++			if (m_state == ARMED) {
++				const bool valid = arg && m_start.frame == arg - 1 && m_start.epoch == m_epoch &&
++				                   tick >= m_start.tick && m_ordinal >= m_start.ordinal &&
++				                   m_ordinal - m_start.ordinal == m_rows.size();
++				m_state = valid ? SEALED : FAILED;
++				m_end = m_last;
++			}
++			return "OK";
++		}
++		if (cmd == "clear") { clear(); return "OK"; }
++		if (cmd == "position" || cmd == "start") {
++			if (!m_last.valid || m_epoch == max64() || m_ordinal == max64() ||
++			    m_ordinal != m_last.ordinal || tick != m_last.tick || m_stop == UNKNOWN)
++				return "OFF_FENCE";
++			if (cmd == "start") {
++				if (m_state != IDLE || !count || count > MAX_ROWS || arg != m_last.frame)
++					return "BAD_TRACE_REQUEST";
++				m_rows.reserve(size_t(count));
++				m_bound = unsigned(count);
++				m_start = m_last;
++				m_state = ARMED;
++			}
++			return m_last.text();
++		}
++		if (m_state != SEALED) return "TRACE_LOST";
++		if (cmd == "finish") return m_end.text() + " " + std::to_string(m_rows.size());
++		if (cmd == "part" && count && count <= 256 && arg <= m_rows.size() && count <= m_rows.size() - arg) {
++			constexpr char hex[] = "0123456789abcdef";
++			std::string result;
++			result.reserve(size_t(count) * ROW_BYTES * 2);
++			for (size_t i = size_t(arg); i < arg + count; ++i) {
++				for (auto b : m_rows[i]) {
++					result.push_back(hex[b >> 4]);
++					result.push_back(hex[b & 15]);
++				}
++			}
++			return result;
++		}
++		return "BAD_TRACE_REQUEST";
++	}
++
++private:
++	struct fence {
++		uint64_t frame = 0, ordinal = 0, tick = 0, epoch = 0;
++		bool valid = false;
++		std::string text() const
++		{
++			return std::to_string(frame) + " " + std::to_string(ordinal) + " " +
++			       std::to_string(tick) + " " + std::to_string(epoch);
++		}
++	};
++	static std::map<const void *, emucap_m68k_trace *> &devices()
++	{
++		static std::map<const void *, emucap_m68k_trace *> registry;
++		return registry;
++	}
++	static constexpr uint64_t max64() { return std::numeric_limits<uint64_t>::max(); }
++	void clear() { m_rows.clear(); m_state = IDLE; }
++	enum { FRESH, WAITING, UNKNOWN } m_stop = FRESH;
++	const void *m_device = nullptr;
++	uint64_t m_ordinal = 0, m_epoch = 0;
++	fence m_last, m_start, m_end;
++	enum { IDLE, ARMED, SEALED, FAILED } m_state = IDLE;
++	unsigned m_bound = 0;
++	std::vector<std::array<uint8_t, ROW_BYTES>> m_rows;
++};
++
++#endif
+--- a/src/devices/cpu/m68000/m68000.h
++++ b/src/devices/cpu/m68000/m68000.h
+@@ -6,6 +6,7 @@
+ #pragma once
+ 
+ #include "m68kcommon.h"
++#include "emucap_m68k_trace.h"
+ 
+ class m68000_device : public m68000_base_device
+ {
+@@ -45,6 +46,7 @@
+ 	virtual space_config_vector memory_logical_space_config() const override;
+ 	virtual void device_start() override ATTR_COLD;
+ 	virtual void device_reset() override ATTR_COLD;
++	virtual void device_post_load() override ATTR_COLD;
+ 	virtual bool memory_translate(int spacenum, int intention, offs_t &address, address_space *&target_space) override;
+ 
+ 	void enable_mmu(bool disable_spaces = true);
+@@ -169,6 +171,7 @@
+ 
+ 	// Internal processor state, in inverse size order
+ 
++	emucap_m68k_trace m_emucap_trace;
+ 	u32 m_da[17]; // 8 data, 7 address, usp, ssp in that order
+ 	u32 m_ipc, m_pc, m_au, m_at, m_aob, m_dt, m_int_vector;
+ 	u32 m_sp;     // 15 or 16, index of currently active sp
+--- a/src/devices/cpu/m68000/m68000.cpp
++++ b/src/devices/cpu/m68000/m68000.cpp
+@@ -164,6 +164,10 @@
+ 
+ 				if(debugger_enabled())
+ 					debugger_instruction_hook(m_ipc);
++				if (m_inst_state != S_PRIVILEDGE && m_emucap_trace.guest_opcode(m_irdi, supervisor_mode()))
++					m_emucap_trace.dispatch(total_cycles(), m_ipc, m_irdi, m_sr, m_da, m_sp);
++			} else {
++				m_emucap_trace.reset_stop_phase();
+ 			}
+ 			(this->*(m_handlers_f[m_inst_state]))();
+ 		}
+@@ -220,6 +224,7 @@
+ 
+ void m68000_device::device_start()
+ {
++	if (type() == M68000) m_emucap_trace.bind(static_cast<device_t *>(this));
+ 	init_decode_table();
+ 
+ 	m_cmpild_instr_callback.resolve();
+@@ -363,6 +368,7 @@
+ 		[[fallthrough]];
+ 
+ 	case STATE_GENPCBASE: {
++		m_emucap_trace.reset_stop_phase();
+ 		m_pc = m_ipc+2;
+ 		m_au = m_ipc+4;
+ 		auto dis = machine().disable_side_effects();
+@@ -396,8 +402,17 @@
+ 	}
+ }
+ 
++void m68000_device::device_post_load()
++{
++	m68000_base_device::device_post_load();
++	m_emucap_trace.new_epoch();
++	// Saved native state has no observer bit identifying a held STOP's first dispatch.
++	m_emucap_trace.reset_stop_phase(m_ird == 0x4e72 && m_inst_state == m_decode_table[0x4e72] && supervisor_mode());
++}
++
+ void m68000_device::device_reset()
+ {
++	m_emucap_trace.new_epoch();
+ 	m_inst_state = S_RESET;
+ 	m_inst_substate = 0;
+ 	m_count_before_instruction_step = 0;
+--- a/src/frontend/mame/luaengine_debug.cpp
++++ b/src/frontend/mame/luaengine_debug.cpp
+@@ -18,6 +18,7 @@
+ #include "debug/points.h"
+ #include "debug/textbuf.h"
+ #include "debugger.h"
++#include "emucap_m68k_trace.h"
+ 
+ #include <span>
+ 
+@@ -415,6 +416,13 @@
+ 					steps = num.as<int>();
+ 				dev.single_step(steps);
+ 			});
++	device_debug_type.set_function("emucap_m68k_trace", [] (device_debug &debug, std::string cmd, u64 arg, u64 count) -> std::string {
++		auto *trace = emucap_m68k_trace::find(&debug.device());
++		if (!trace) return "UNAVAILABLE";
++		if (cmd == "available") return "OK";
++		if (cmd == "romidentity") return trace->rom_identity.empty() ? "UNAVAILABLE" : trace->rom_identity;
++		return trace->command(cmd, arg, count, debug.device().execute().total_cycles());
++	});
+ 	device_debug_type.set_function("emucap_clock_sample", &device_debug::emucap_clock_sample);
+ 	device_debug_type.set_function("emucap_invalidate_clock", &device_debug::emucap_invalidate_clock);
+ 	device_debug_type.set_function("go", &device_debug::go);
+--- a/src/emu/machine.cpp
++++ b/src/emu/machine.cpp
+@@ -17,6 +17,9 @@
+ #include "debugger.h"
+ #include "dirtc.h"
+ #include "emuopts.h"
++#include "emucap_m68k_trace.h"
++#include "softlist.h"
++#include "lzma/C/Sha256.h"
+ #include "fileio.h"
+ #include "http.h"
+ #include "image.h"
+@@ -282,6 +285,54 @@
+ 	save().register_presave(save_prepost_delegate(FUNC(running_machine::presave_all_devices), this));
+ 	m_sound->before_devices_init();
+ 	start_all_devices();
++	// All device ROM regions and software-list image regions now exist. No CPU has run yet.
++	const char *profile = std::getenv("EMUCAP_MAME_PROFILE");
++	if (profile && (std::string_view(profile) == "neogeo_mvs" || std::string_view(profile) == "neogeo_aes" ||
++	                std::string_view(profile) == "neogeo_cd")) {
++		if (auto *trace = emucap_m68k_trace::find(root_device().subdevice(":maincpu"))) {
++			rapidjson::StringBuffer buffer;
++			rapidjson::Writer<rapidjson::StringBuffer> out(buffer);
++			out.StartObject();
++			out.Key("version"); out.Uint(1);
++			out.Key("driver"); out.String(system().name);
++			out.Key("system_bios"); out.Uint(root_device().system_bios());
++			out.Key("storage_byte_order"); out.String(ENDIANNESS_NATIVE == ENDIANNESS_LITTLE ? "little" : "big");
++			std::map<std::string, const device_image_interface *> software;
++			for (auto &image : image_interface_enumerator(root_device()))
++				if (image.software_entry()) software.emplace(image.device().tag(), &image);
++			out.Key("software"); out.StartArray();
++			for (const auto &[tag, image] : software) {
++				out.StartObject();
++				out.Key("device"); out.String(tag.c_str());
++				out.Key("list"); out.String(image->software_list_name());
++				out.Key("name"); out.String(image->software_entry()->shortname().c_str());
++				out.EndObject();
++			}
++			out.EndArray();
++			std::map<std::string, memory_region *> regions;
++			for (const auto &[tag, region] : memory().regions()) regions.emplace(tag, region.get());
++			out.Key("regions"); out.StartArray();
++			for (const auto &[tag, region] : regions) {
++				CSha256 hash;
++				Byte digest[32];
++				Sha256_Init(&hash);
++				Sha256_Update(&hash, region->base(), region->bytes());
++				Sha256_Final(&hash, digest);
++				std::string encoded;
++				constexpr char hex[] = "0123456789abcdef";
++				for (auto byte : digest) { encoded += hex[byte >> 4]; encoded += hex[byte & 15]; }
++				out.StartObject();
++				out.Key("tag"); out.String(tag.c_str());
++				out.Key("size"); out.Uint(region->bytes());
++				out.Key("byte_width"); out.Uint(region->bytewidth());
++				out.Key("byte_order"); out.String(region->endianness() == ENDIANNESS_LITTLE ? "little" : "big");
++				out.Key("sha256"); out.String(encoded.c_str());
++				out.EndObject();
++			}
++			out.EndArray(); out.EndObject();
++			trace->rom_identity = buffer.GetString();
++		}
++	}
+ 	m_sound->after_devices_init();
+ 	save().register_postload(save_prepost_delegate(FUNC(running_machine::postload_all_devices), this));
+ 

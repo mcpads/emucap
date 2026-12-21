@@ -56,7 +56,7 @@ and binary hashes. Windows packages require the
 This route is ready for step 3; compiler tools are installed later if the chosen adapter needs them.
 
 **Source build:** Check out the intended release tag or development revision. Install Git,
-Rust 1.88 or newer, and a C compiler for bundled SQLite. On macOS use Xcode Command Line Tools;
+Rust 1.89 or newer, and a C compiler for bundled SQLite. On macOS use Xcode Command Line Tools;
 on Linux use the distribution's C build tools; on Windows use MSVC C++ Build Tools. From the
 repository root, build the core and adapter host executables:
 
@@ -71,9 +71,11 @@ native emulator package as described below.
 
 ### Native emulator packages
 
-Download the selected adapter archive and its JSON manifest and `.sha256` file from the same
-release as the Core. Native filenames include the adapter name: `emucap-<version>-<adapter>-<target>`.
-Verify the archive hash, then extract the entire package into a stable directory. Keep its libraries,
+Download the selected adapter archive and its JSON manifest from the same release as the Core.
+Native filenames start with `emucap-<version>-<adapter>-<target>`. Compare the SHA-256 of each
+file with its entry in the same `SHA256SUMS` used for the Core. You can also use the release's
+`NATIVE-SHA256SUMS` for these two files.
+Extract the entire package into a stable directory. Keep its libraries,
 assets and build metadata together. `NATIVE-PACKAGE.json` gives the executable path relative to that directory.
 
 Set the corresponding variable in the Control MCP server's environment to the absolute executable
@@ -122,8 +124,9 @@ them (see the composition section below).
   advance uses `step`, which returns the guest frozen; adapter free-running frame waits are
   compatibility wire operations and are not exposed to MCP agents.
   `tap` holds one or more buttons together for `press_frames`, releases them, advances
-  `after_frames`, and returns frozen. This covers short presses and long holds. A
-  real-time pulse that leaves the guest running is available only as the explicitly named
+  `after_frames`, and returns frozen. For advertised poll timing, replace both frame fields with
+  `timing={"unit":"input_polls","press":2,"after":1}` to hold for two polls and advance one after release.
+  A real-time pulse that leaves the guest running is available only as the explicitly named
   `pulse_while_running` operation in the debug drawer when the runtime supports it.
 - **Tracking MCP** (`emucap-track-mcp`) — the experiment ledger (`.emucap/`).
   Starts (`run_start`), records (`log_*`), and queries (`query_runs` /
@@ -151,9 +154,58 @@ On Windows, run `tools/register-codex-mcp.ps1` in PowerShell. The scripts use th
 installed binaries from `target/release/` and register `emucap` plus
 `emucap-track`.
 
-Tune with environment variables as needed: `EMUCAP_PORT` (Control MCP, default
-47800, auto-advances to the next port if taken), `EMUCAP_TRACK_ROOT` (the
-Tracking MCP's ledger location, default `.emucap` at the working repo's git root).
+Configure process environment variables on the indicated MCP server before restarting it:
+
+| Variable | Server | Behavior |
+| --- | --- | --- |
+| `EMUCAP_REPO_ROOT` | Control | Set this to the emucap installation directory if you move the server binary outside it. Automatic launcher discovery starts at the binary and searches its parent directories. |
+| `EMUCAP_PORT` | Control | Base port 47800 by default; advances to the next available port when needed. |
+| `EMUCAP_TRACK_ROOT` | Tracking | Ledger location; defaults to `.emucap` at the working repository's Git root. |
+| `EMUCAP_EXPORT_ROOT` | Control and Tracking | Enables optional tool-result file output below this existing absolute directory. File-output options are disabled when unset. |
+| `EMUCAP_MEMORY_IMPORT_ROOT` | Control and Tracking | Enables file-backed imports below this existing absolute directory: Control `write_memory.input_file`, `launch.battery_path`, recording movie/external-save inputs, optional `snapshot_receipt.path`, and regression suite/case directories; Tracking `log_artifact.path`. Those path options are disabled when unset. |
+
+`EMUCAP_EXPORT_ROOT` has no working-directory fallback. When it is configured, direct file or
+directory destinations accept only a fresh leaf below the root whose parent already exists; the
+server neither creates missing parents nor replaces caller data. Recording and audio `output_root`
+values name an existing real directory below the same root, where the producer creates a fresh
+child. Parent traversal below the root is no-follow. Omitting optional `output_path` or `save_path`
+keeps the existing inline JSON or image response.
+
+Give `save_state` a fresh path under `EMUCAP_EXPORT_ROOT`. After `unsafe_halt`, if advancing
+is acceptable, step one CPU instruction and check `status.halt_savestate_safe`. Retry at a safe
+halt with the same path if it remains unused. Choose a new `snapshot_key` if required, since
+reusing a key only observes the previous attempt. After a timeout or disconnect, check runtime
+status before retrying and leave any existing file intact.
+
+A GB, GBC or GBA CPU may sleep through instruction steps. If advancing is acceptable,
+pause on an execution breakpoint on its next instruction fetch. Check the breakpoint ID,
+remove your breakpoint, then step one instruction and verify the halt again. A probe can
+end at another unsafe halt. `analysis` reports `error_code: "unsafe_halt"` on the refused
+case or determinism measurement. The [round-trip check](_tests/live/state_roundtrip.py)
+shows the sequence.
+
+Ordinary `load_state` accepts trusted external saves without registration. Use the same game
+and a compatible emulator build. When `status.verified_state_load` is present, you can also
+check the file against a known `expected_sha256`.
+
+`EMUCAP_MEMORY_IMPORT_ROOT` applies to the file-backed options listed above. Each direct file must
+be an existing single-link regular file below the root; symbolic links, linked parent components,
+and hard-linked files are rejected. The admitted open handle supplies the consumed or hashed
+bytes. Regression directories are pinned and their bounded case, movie and state members are
+copied into private per-request staging before emulator contact; suite aggregate limits apply
+during staging. Omitting `write_memory.input_file` and using `hex`, or omitting the optional
+snapshot copy, keeps the ordinary path-free behavior.
+
+Use a dedicated export directory that does not contain source code, Git metadata, credentials,
+runtime-managed state, or the Tracking ledger. These roots constrain MCP clients; they are not an
+isolation boundary against another local process running as the same OS user and concurrently
+renaming directories used by path-only emulator producers. Offloads, screenshots, and instruction
+snapshot publication use retained handles; other adapter-native file operations retain the
+admission check but still cross that local same-user boundary by pathname.
+
+When either root variable is set before running the registration script, the script persists it in
+both Codex MCP entries. Control and Tracking receive both roots because each exposes a bounded
+file-import or file-export option.
 
 After registering, reconnect the agent session (`/mcp`). Since **each MCP exposes
 its own `bootstrap`**, success means both the Control MCP's `bootstrap` (emulator
@@ -166,6 +218,9 @@ For several memory ranges, pause a running guest and use advertised `read_memory
 `status.memory_batch_capability` windows and limits. For collection speed or human handoff,
 describe `debug`, query `execution_speed` with `{}`, then set an advertised rate: `limited` with
 percent (100 = normal), or `unlimited` with mode only. Check the returned policy and state.
+
+For MCP 2025-11-25 clients, read object results from `structuredContent` and parse
+top-level arrays such as disassembly from the first text block as JSON.
 
 ### 3b. Three tiers, composed by the agent
 
@@ -186,9 +241,10 @@ The two MCPs never call each other — **the agent composes them**:
   `get_rom_info` (`.rom_sha1`) and pass it unchanged to the Tracking MCP's
   `run_start(rom_sha1=…)`. Managed descriptor media bind a pre-launch `content_identity` to the
   entry and every loader-declared member before execution; the compatibility `rom_sha1` slot carries
-  that SHA-256 identity. Never identify composite media by hashing only its descriptor. Passing
-  `connection_ref` (the Control MCP `status` connection name, or `"port:N"`)
-  auto-finalizes the previous unfinished run on that connection.
+  that SHA-256 identity. Reuse the same `connection_ref` and `rom_sha1` to resume an unfinished
+  run (`resumed:true`). Use `status.emulator_identity.name` or `port:N` with the actual listening
+  port as the connection reference. Starting a different ROM on that connection closes the
+  previous run as `aborted`. To select a running experiment by ID, use `run_resume(run_id)`.
 - **Keep returned identities opaque**: pass `rom_sha1`, `run_id`, and `finding_id`
   back unchanged. Managed identifiers contain only ASCII letters and digits joined by
   single hyphens; path syntax, dots, underscores, and platform-reserved device names are
@@ -198,6 +254,11 @@ The two MCPs never call each other — **the agent composes them**:
   operation through that same tool. Analysis drives the emulator and *returns*
   a result without writing to the ledger. To record it, log the result via the
   Tracking MCP's `log_gate` / `log_metric`.
+- **Replay multi-file media** with the managed pre-launch identity. For CUE,
+  CCD, TOC, M3U or GDI pass the entry path to `regression add --rom` and the
+  exact `sha256-…` value from `get_rom_info.rom_sha1` to `--content-id`.
+  The live runner checks the pinned identity. For NP2kai keep the save and
+  its `<save>.emucap.json` companion together when copying the suite.
 - **Frame-boundary search composes the debug `probe` operation**: binary-search
   the frame range with repeated atomic probes. Each call restores the same base state,
   advances, and reads the predicate without an externally visible gap. A maintained adapter may
@@ -209,38 +270,36 @@ The two MCPs never call each other — **the agent composes them**:
 
 ### 4. First run (the agent starts with bootstrap)
 
-Install the selected native emulator package below, then use managed launch.
-`bootstrap(include=["installation"])` reports the resolved paths and missing runtime inputs.
+Call Control `bootstrap()` and follow `entry.primary_action`. The response includes the
+bound `listener.port`, supported system IDs, catalog revision and managed runtime count.
+Request `include=["systems"]` for routing or `include=["installation"]` for paths and prerequisites.
 
-Every emucap task starts with `bootstrap`. Ask the agent to "call emucap
-`bootstrap`", and its compact response returns `listener.port`, system IDs, a
-catalog revision, and questions about what to bring up. The full routing catalog
-is available through `bootstrap(include=["systems"])`; build and runtime paths
-through `bootstrap(include=["installation"])`. The compact response includes a live managed-runtime
-count; request `bootstrap(include=["runtimes"])` only when continuing an existing generation. An
-available entry supplies the exact arguments for `reattach`, so a client without a stable host
-session ID can resume a returned lease without editing runtime files. Then
-`launch_plan(content_path, system?)` returns the validated MCP `launch` tool
-arguments. The agent calls `launch`, which waits for adapter readiness, and
-verifies the resulting live and runtime identities with `status`. Launcher
-scripts are developer entry points, not an alternative managed lifecycle.
+- **Continue a session.** Use `bootstrap(include=["runtimes"])` and pass the selected
+  available entry's exact arguments to `reattach`.
+- **Start a session.** Call `launch_plan` with `content_path` and, if needed, `system`.
+  Once the plan is ready, pass its launch arguments to managed `launch`. After the adapter
+  connects, check the emulator identity and runtime binding with full `status`.
 
 Managed CUE, GDI, CCD, TOC, and M3U entries are closed media graphs. Selecting a descriptor authorizes
-only that entry. `launch_plan` returns `review_input` with the exact relative member names before it
-reads their metadata, content, or hashes; review each name and echo only the server-produced
-`indirect_media_approval`. Nested M3U descriptors may require another review frontier. References
-must remain portable and below the entry directory and resolve to real regular files without
+only that entry. When `launch_plan` returns `next_action.kind=review_input`, check every
+relative name in `next_action.review` against the selected media. Once confirmed, call
+`launch_plan` again with `next_action.then_call.arguments` unchanged. This passes the server's
+`indirect_media_approval` before it reads the members' metadata or contents. Repeat for each
+nested M3U review. References must remain portable and below the entry directory and resolve to real regular files without
 symlinks. Planning and launch fail before emulator startup when review or graph validation fails.
 `content_identity_binding: "prelaunch"` describes the resulting identity; it is not a claim that a
 mutable source path was snapshotted or that the emulator consumed every byte.
 
-An ordinary launch can return while the guest is already running. If the first follow-up action
-must not inherit network or agent delay as guest time, request `start_frozen: true`; a supported
-launcher succeeds only after the adapter is connected at a frozen guest boundary. This controls
-post-launch guest time, not power-on RAM, RTC, saves, or other initial conditions. A live-advertised
-`execution_profile: "repeatable"` is the separate opt-in for those producer-owned conditions, and
-`record_window(require_repeatable: true)` fails before reset, input, or guest advance unless the
-selected recording origin is eligible.
+For a paused first observation, request `start_frozen: true` and verify `state=frozen`.
+For repeatable initial conditions such as RAM and RTC, also select
+`execution_profile: "repeatable"` when advertised. To require a repeatable recording
+origin, set `require_repeatable: true` in the `record_window` arguments.
+
+For `debug` and `pointer`, call `operation="describe"` first. Pass the selected operation's
+inputs in `arguments` and its tool's returned `capability_revision` as `known_capability_revision`.
+For example, when listed, query pacing with
+`debug(operation="execution_speed", arguments={}, known_capability_revision=revision)`.
+
 For Mesen SNES, refreshing the isolated runtime preserves the ordinary profile's battery saves and
 other portable data. Its repeatable profile uses a separate disposable portable root, so obtaining
 fresh initial conditions never deletes the ordinary profile's data or the user's standard Mesen
@@ -259,11 +318,10 @@ A full connected `status` returns `capability_revision`. Pass it back as
 catalog while retaining current execution, continuity, generation, and
 ownership state.
 
-When that full status includes `recording_capability`, the debug `record_window`
-operation can own a
-finite guest-frame interval without making agent or network latency part of guest
-time. Give it an existing absolute `output_root` in the current workspace and a
-frame count; it returns with the emulator frozen plus a validated bundle path and
+When full `status` includes `recording_capability`, use the `record_window` operation in
+`debug` to capture a fixed frame interval independent of client latency. Supply a frame
+count and the absolute path of an existing directory under `EMUCAP_EXPORT_ROOT` as
+`output_root`. The operation returns frozen with a verified bundle path and
 manifest hash. The live capability is the authority for event classes and limits.
 Optional origin, input movie, and event-stop arguments are valid only when that exact capability
 advertises them; omitting them retains the bounded next-frame behavior.
@@ -350,6 +408,9 @@ The emucap patches provide native control while the guest is halted.
   Z80 for Game Gear / Master System, SM83 for Game Boy / GBC, ARM7 for GBA, 6502 for
   NES). An unmodified Mesen build is rejected for live control because it lacks the patched native
   halt service and safe savestate event.
+  For automation, use `launch(..., display:false)` and check `status.launch_start.headless`.
+  Omit `display` or set it to true for local input and the GUI. Headless sessions support MCP
+  input and screenshots. Host sound is independent of display.
   GBA needs a real BIOS (`gba_bios.bin`, not committed); SNES / Game Gear / GB /
   GBC / NES need none. → `adapters/mesen2/README.md`
 - **Mednafen (Saturn · PSX · PCE · PC-FX · MD · WonderSwan/WSC · Neo Geo Pocket/Color)** — build the fork with
@@ -369,7 +430,9 @@ The emucap patches provide native control while the guest is halted.
 - **DeSmuME (Nintendo DS)** — build the headless fork with
   `adapters/desmume-nds/build.sh` (needs meson/ninja/SDL2/glib). No NDS BIOS is
   needed (HLE direct-boot). The dual CPUs (ARM9/ARM7) each get a GDB stub, like the
-  PC-98 adapter. → `adapters/desmume-nds/README.md`
+  PC-98 adapter. Use `execution_profile="nds_fixed_rtc"`, `display=false` and
+  `start_frozen=true` for a clock starting at 2000-01-01 and advancing with the
+  saved scheduler. Ordinary launches read the host clock. → `adapters/desmume-nds/README.md`
 - **PPSSPP (PSP)** — build the headless fork with `adapters/ppsspp/build.sh` (needs
   CMake and a C++ toolchain). No PSP firmware is needed. The adapter is a pure
   WebSocket client against PPSSPP's own debugger protocol, so it's a single
@@ -432,8 +495,8 @@ The emucap patches provide native control while the guest is halted.
   → `adapters/mupen64plus/README.md`
 - **openMSX (MSX profiles)** — run
   `adapters/openmsx/build.sh`, then build `emucap-openmsx-bridge`. The official
-  launcher accepts only the pinned openMSX 21.0 sidecar built with the recorded
-  upstream compatibility backport and the maintained emucap host patches. It runs that host
+  launcher accepts only the pinned openMSX 22.0 sidecar built with the
+  maintained emucap host patches. It runs that host
   with an emucap-owned launch-generation `HOME` and does not read the user's emulator
   profile. `msx` is C-BIOS MSX2+; `msx1`, `msx2`, and `msx2p` select
   explicit user-supplied real-firmware profiles. The cartridge surface includes Z80
@@ -463,6 +526,8 @@ The emucap patches provide native control while the guest is halted.
   → `adapters/xemu/README.md`
 
 ## Known issues
+
+See [Windows notes](CHANGELOG.md#known-issues-on-windows) for PSP startup and Xbox replay.
 
 On Windows, DeSmuME may intermittently time out while verifying a halt, and MAME
 PC-98 may time out when restoring a state. If this occurs, preserve the checkpoint,

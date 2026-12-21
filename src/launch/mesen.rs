@@ -14,11 +14,24 @@ use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+mod battery;
+mod components;
+pub use components::RuntimeComponents;
+
 pub const REQUIRED_HOST_API: u32 = 5;
 pub const REPEATABLE_PROFILE_ID: &str = "mesen_snes_repeatable";
 pub const REPEATABLE_CONDITIONS_SHA256: &str =
     "b9f4760915a13576fe4fa5c55a75dffd0e79987ac6259cea1bff5a1701826d6b";
-const REPEATABLE_SEED: &str = "1162696003";
+pub const SMS_REPEATABLE_PROFILE_ID: &str = "mesen_sms_repeatable";
+pub const SMS_REPEATABLE_CONDITIONS_SHA256: &str =
+    "90e49cad69125fbf997f6e85fd1ae66c07a29bf1b1d4a3eda97a64b33fd137a1";
+pub const NES_REPEATABLE_PROFILE_ID: &str = "mesen_nes_repeatable";
+pub const NES_REPEATABLE_CONDITIONS_SHA256: &str =
+    "afbba019f35ae4fc17ffd97a9bd38aa84880ce4f405583b4a08dfa6f8ed29e6d";
+pub const GB_REPEATABLE_PROFILE_ID: &str = "mesen_gb_repeatable";
+pub const GB_REPEATABLE_CONDITIONS_SHA256: &str =
+    "3d53035563013949e349bf94ba0895afaa155130aa9c163aa1b111995bf37d1a";
+pub(crate) const REPEATABLE_SEED: &str = "1162696003";
 const REPEATABLE_UNIX_TIME: &str = "788918400";
 const PORTABLE_DATA_DIRS: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -35,6 +48,8 @@ pub struct BuildMetadata {
     pub host_api: u32,
     pub patchset_sha256: String,
     pub binary_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_components: Option<RuntimeComponents>,
 }
 
 fn patch_required(message: impl Into<String>) -> std::io::Error {
@@ -109,6 +124,9 @@ pub fn read_build_metadata(binary: &Path) -> std::io::Result<BuildMetadata> {
             "metadata binary_sha256 does not match {}",
             binary.display()
         )));
+    }
+    if let Some(inventory) = &metadata.runtime_components {
+        inventory.verify(binary, false)?;
     }
     Ok(metadata)
 }
@@ -277,6 +295,24 @@ fn app_bundle_root(binary: &Path) -> Option<(&Path, PathBuf)> {
 }
 
 #[cfg(target_os = "macos")]
+fn stage_app_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use rustix::fs::{fclonefileat, CloneFlags, CWD};
+    use rustix::io::Errno;
+
+    // Each disposable app contains hundreds of files. Clone regular files into
+    // the private staging tree so settings and executable writes remain isolated.
+    // Across volumes and on filesystems without cloning, keep the portable copy.
+    let file = crate::path_safety::open_regular_file_no_follow(source)?;
+    match fclonefileat(&file, CWD, destination, CloneFlags::NOOWNERCOPY) {
+        Ok(()) => Ok(()),
+        Err(Errno::XDEV | Errno::NOTSUP | Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL) => {
+            super::copy_file_replace(source, destination)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn isolate_app_bundle_identity(app_root: &Path, port: u16) -> std::io::Result<()> {
     let info_plist = app_root.join("Contents/Info.plist");
     if super::has_symlink_component_under(app_root, &info_plist) {
@@ -389,6 +425,9 @@ fn prepare_portable_binary_in_home(
                 &portable_data_paths(data_root),
             )?;
         } else {
+            #[cfg(target_os = "macos")]
+            super::stage_runtime_directory(app_root, &dst_root, &[], stage_app_file)?;
+            #[cfg(not(target_os = "macos"))]
             super::copy_dir_replace(app_root, &dst_root)?;
         }
         let binary = dst_root.join(rel);
@@ -430,6 +469,8 @@ fn prepare_portable_binary_in_home(
             super::copy_dir_replace(source_dir, &dst_dir)?;
         }
         let binary = dst_dir.join(exe_name);
+        #[cfg(unix)]
+        super::packaged_libraries::stage("mesen2", source_binary, &binary, &home)?;
         let settings = dst_dir.join("settings.json");
         (binary, settings)
     } else {
@@ -478,16 +519,34 @@ pub struct Launch<'a> {
     /// Host audio output. Off by default so an agent launch is silent and the audio device cannot
     /// act as a second pacing governor.
     pub sound: bool,
+    /// Declared cartridge battery bytes, placed before the first load.
+    pub battery: Option<&'a [u8]>,
 }
 
-fn launch_spec(l: &Launch<'_>, binary: &Path, host_build: &BuildMetadata) -> super::LaunchSpec {
+/// Use the same adapter entry for the managed launch identity and the child environment.
+pub fn repeatable_profile(lua: &Path) -> Option<(&'static str, &'static str)> {
+    match lua.file_name()?.to_str()? {
+        "emucap-gb.lua" => Some((GB_REPEATABLE_PROFILE_ID, GB_REPEATABLE_CONDITIONS_SHA256)),
+        "emucap-nes.lua" => Some((NES_REPEATABLE_PROFILE_ID, NES_REPEATABLE_CONDITIONS_SHA256)),
+        "emucap-sms.lua" => Some((SMS_REPEATABLE_PROFILE_ID, SMS_REPEATABLE_CONDITIONS_SHA256)),
+        "emucap-snes.lua" => Some((REPEATABLE_PROFILE_ID, REPEATABLE_CONDITIONS_SHA256)),
+        _ => None,
+    }
+}
+
+fn launch_spec(
+    l: &Launch<'_>,
+    binary: &Path,
+    host_build: &BuildMetadata,
+    display: bool,
+) -> super::LaunchSpec {
     let opts = crate::launch::spec::SpecOpts {
         content: l.content,
         port: l.port,
         name: l.name,
         session_token: l.session_token,
         runtime: l.runtime,
-        headless: false,
+        headless: !display,
     };
     let mut spec = crate::launch::spec::mesen_spec(binary, l.log_path, l.lua, &opts)
         .env("EMUCAP_MESEN_UPSTREAM_COMMIT", &host_build.commit)
@@ -496,31 +555,68 @@ fn launch_spec(l: &Launch<'_>, binary: &Path, host_build: &BuildMetadata) -> sup
     if let Some(build) = l.build {
         spec = spec.env("EMUCAP_BUILD_HASH", build);
     }
-    if l.start_frozen || l.repeatable {
-        spec = spec.env("EMUCAP_START_FROZEN", "1");
-    }
+    spec = spec.env(
+        "EMUCAP_START_FROZEN",
+        if l.start_frozen || l.repeatable {
+            "1"
+        } else {
+            "0"
+        },
+    );
     spec = spec.env("EMUCAP_MESEN_AUDIO", if l.sound { "1" } else { "0" });
-    if l.repeatable {
-        spec = spec
-            .env("EMUCAP_EXECUTION_PROFILE", "repeatable")
-            .env(
-                "EMUCAP_REPEATABLE_CONDITIONS_SHA256",
-                REPEATABLE_CONDITIONS_SHA256,
-            )
-            .env("EMUCAP_REPEATABLE_SEED", REPEATABLE_SEED)
-            .env("EMUCAP_FIXED_UNIX_TIME", REPEATABLE_UNIX_TIME);
+    let profile = repeatable_profile(l.lua).filter(|_| l.repeatable);
+    for (key, id) in [
+        ("EMUCAP_MESEN_GB_REPEATABLE", GB_REPEATABLE_PROFILE_ID),
+        ("EMUCAP_MESEN_SMS_REPEATABLE", SMS_REPEATABLE_PROFILE_ID),
+        ("EMUCAP_MESEN_NES_REPEATABLE", NES_REPEATABLE_PROFILE_ID),
+    ] {
+        spec = spec.env(
+            key,
+            if profile.is_some_and(|p| p.0 == id) {
+                "1"
+            } else {
+                "0"
+            },
+        );
+    }
+    if let Some((id, digest)) = profile {
+        spec = spec.env("EMUCAP_REPEATABLE_CONDITIONS_SHA256", digest);
+        if id == REPEATABLE_PROFILE_ID {
+            spec = spec
+                .env("EMUCAP_EXECUTION_PROFILE", "repeatable")
+                .env("EMUCAP_REPEATABLE_SEED", REPEATABLE_SEED)
+                .env("EMUCAP_FIXED_UNIX_TIME", REPEATABLE_UNIX_TIME);
+        } else {
+            spec = spec.env("EMUCAP_EXECUTION_PROFILE", id);
+        }
     }
     spec
 }
 
-/// Prepare an emucap-owned portable Mesen copy and launch it detached with the ROM + adapter Lua and
-/// the emucap environment. Returns the child pid.
 fn prepare_launch_portable(l: &Launch<'_>) -> std::io::Result<PreparedPortable> {
     let home = super::emu_generation_dir("mesen2", l.port, l.runtime)?;
     prepare_portable_binary_in_home(l.binary, l.port, home, false)
 }
 
+/// Preserve the visible Mesen launch for existing Rust callers.
 pub fn launch(l: &Launch) -> std::io::Result<u32> {
+    launch_with_display(l, true)
+}
+
+/// Run the portable host in a desktop window or as a managed windowless session.
+pub fn launch_with_display(l: &Launch, display: bool) -> std::io::Result<u32> {
+    if !display && l.runtime.is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "headless Mesen requires a managed launch generation",
+        ));
+    }
+    if l.repeatable && repeatable_profile(l.lua).is_none() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "this Mesen adapter has no repeatable launch profile",
+        ));
+    }
     let content = admitted_content_path(l.content)?;
     let l = &Launch {
         content: &content,
@@ -528,16 +624,61 @@ pub fn launch(l: &Launch) -> std::io::Result<u32> {
     };
     let host_build = read_build_metadata(l.binary)?;
     let portable = prepare_launch_portable(l)?;
-    ensure_portable_settings(&portable, l.repeatable, l.sound)?;
+    ensure_portable_settings(
+        &portable,
+        l.repeatable,
+        HostOutput {
+            display,
+            sound: l.sound,
+        },
+        l.lua.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+    )?;
     if l.repeatable {
         clear_repeatable_persistence(&portable)?;
     }
+    if let Some(bytes) = l.battery {
+        battery::place(&portable, l.content, bytes)?;
+    }
     provision_gba_bios(l, &portable)?;
-    let spec = launch_spec(l, &portable.binary, &host_build);
-    crate::launch::wake_display_before_gui_launch();
+    let mut spec = launch_spec(l, &portable.binary, &host_build, display);
+    let check = if let Some(inventory) = &host_build.runtime_components {
+        if read_build_metadata(&portable.binary)? != host_build {
+            return Err(patch_required(
+                "staged Mesen build identity changed during copy",
+            ));
+        }
+        Some((components::ExtractionCheck::new(&portable)?, inventory))
+    } else {
+        None
+    };
+    spec = spec.env(
+        "EMUCAP_MESEN_EXTRACTION_CHECK",
+        match &check {
+            Some((check, _)) => check
+                .path()
+                .to_str()
+                .ok_or_else(|| patch_required("non-UTF8 extraction check path"))?
+                .to_owned(),
+            None => String::new(),
+        },
+    );
+    if display {
+        crate::launch::wake_display_before_gui_launch();
+    }
     let pid = crate::launch::spawn_detached(&spec)?;
-    // Keep the macOS display awake for the HITL window and reap the helper (no-op off macOS).
-    crate::launch::spawn_display_caffeinate(pid);
+    if let Some((check, inventory)) = check {
+        use crate::live::runtime::{capture_process, process_state, ProcessState};
+        let process = capture_process(pid);
+        if let Err(err) = check.approve(pid, &portable.binary, inventory) {
+            let _ = super::terminate_detached_checked(pid, || {
+                process_state(&process) == ProcessState::Alive
+            });
+            return Err(err);
+        }
+    }
+    if display {
+        crate::launch::spawn_display_caffeinate(pid);
+    }
     Ok(pid)
 }
 
@@ -587,28 +728,59 @@ fn is_gba_launch(l: &Launch) -> bool {
             .is_some_and(|extension| extension.eq_ignore_ascii_case("gba"))
 }
 
+struct HostOutput {
+    display: bool,
+    sound: bool,
+}
+
 /// A settings.json beside the executable is Mesen's portable-data marker. It keeps configuration and
 /// native-library lookup in the generation copy, and the shared template requests Mesen's built-in
 /// native input defaults. For GBA it also makes the staged Firmware directory the lookup path.
 /// Settings copied from the build are replaced so build-machine state cannot affect an isolated
 /// launch.
-fn portable_settings_bytes(repeatable: bool, sound: bool) -> std::io::Result<Vec<u8>> {
+fn portable_settings_bytes(
+    repeatable: bool,
+    output: HostOutput,
+    entry: &str,
+) -> std::io::Result<Vec<u8>> {
     let mut settings: serde_json::Value = serde_json::from_str(PORTABLE_SETTINGS)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    settings["Audio"] = serde_json::json!({ "EnableAudio": sound });
+    settings["Audio"] = serde_json::json!({ "EnableAudio": output.sound });
+    // A managed windowless session has no rewind hotkey. Avoid saving a
+    // second, growing history alongside explicit recordings and checkpoints.
+    if !output.display {
+        settings["Preferences"]["EnableRewind"] = serde_json::json!(false);
+    }
     if !repeatable {
         let mut bytes = serde_json::to_vec_pretty(&settings)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         bytes.push(b'\n');
         return Ok(bytes);
     }
-    settings["Snes"] = serde_json::json!({
-        "RamPowerOnState": "Random",
-        "EnableRandomPowerOnState": false,
-        "BsxUseCustomTime": true,
-        "BsxCustomDate": "1995-01-01T00:00:00+00:00",
-        "BsxCustomTime": "00:00:00"
-    });
+    if entry == "emucap-gb.lua" {
+        let profile: serde_json::Value = serde_json::from_str(include_str!(
+            "../../adapters/mesen2/gb-repeatable-profile.json"
+        ))?;
+        settings["Gameboy"] = profile["settings"].clone();
+    } else if entry == "emucap-nes.lua" {
+        let profile: serde_json::Value = serde_json::from_str(include_str!(
+            "../../adapters/mesen2/nes-repeatable-profile.json"
+        ))?;
+        settings["Nes"] = profile["settings"].clone();
+    } else if entry == "emucap-sms.lua" {
+        let profile: serde_json::Value = serde_json::from_str(include_str!(
+            "../../adapters/mesen2/sms-repeatable-profile.json"
+        ))?;
+        settings["Sms"] = profile["settings"].clone();
+    } else {
+        settings["Snes"] = serde_json::json!({
+            "RamPowerOnState": "Random",
+            "EnableRandomPowerOnState": false,
+            "BsxUseCustomTime": true,
+            "BsxCustomDate": "1995-01-01T00:00:00+00:00",
+            "BsxCustomTime": "00:00:00"
+        });
+    }
     let mut bytes = serde_json::to_vec_pretty(&settings)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     bytes.push(b'\n');
@@ -618,7 +790,8 @@ fn portable_settings_bytes(repeatable: bool, sound: bool) -> std::io::Result<Vec
 fn ensure_portable_settings(
     portable: &PreparedPortable,
     repeatable: bool,
-    sound: bool,
+    output: HostOutput,
+    entry: &str,
 ) -> std::io::Result<()> {
     if super::has_symlink_component_under(&portable.home, &portable.settings) {
         return Err(std::io::Error::new(
@@ -638,7 +811,7 @@ fn ensure_portable_settings(
             ),
         ));
     }
-    let settings = portable_settings_bytes(repeatable, sound)?;
+    let settings = portable_settings_bytes(repeatable, output, entry)?;
     crate::path_safety::atomic_write_file(&portable.settings, &settings)
 }
 

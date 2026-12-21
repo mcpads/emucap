@@ -57,7 +57,7 @@ inline bool emucap_state_parse(const std::vector<std::uint8_t>& bytes,
     return emucap_state_parse_header(bytes.data(), bytes.size(), unit, memory_ops);
 }
 
-inline std::vector<std::uint8_t> emucap_state_read(const char* path) {
+inline std::vector<std::uint8_t> emucap_state_read(const char* path, const char* marker_magic = nullptr) {
 #ifdef _WIN32
     const int fd = _open(path, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
     if (fd < 0) throw std::runtime_error("failed to open state file");
@@ -78,14 +78,15 @@ inline std::vector<std::uint8_t> emucap_state_read(const char* path) {
     const bool regular = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
 #endif
     if (!regular || st.st_size <= static_cast<std::int64_t>(EMUCAP_FLYCAST_STATE_HEADER)
-        || static_cast<std::uint64_t>(st.st_size) > EMUCAP_FLYCAST_STATE_MAX)
+        || static_cast<std::uint64_t>(st.st_size) > (marker_magic ? 64ULL * 1024 * 1024 : EMUCAP_FLYCAST_STATE_MAX))
         throw std::runtime_error("state must be a regular file within the 512 MiB limit");
     const auto size = static_cast<std::size_t>(st.st_size);
     std::uint8_t header[EMUCAP_FLYCAST_STATE_HEADER];
     if (fread(header, 1, sizeof(header), raw) != sizeof(header))
         throw std::runtime_error("failed to read state header");
     std::uint32_t unit, memory;
-    if (!emucap_state_parse_header(header, size, unit, memory))
+    if (marker_magic ? std::memcmp(header, marker_magic, 8) != 0
+                     : !emucap_state_parse_header(header, size, unit, memory))
         throw std::invalid_argument("state lacks a valid interpreter timing continuation");
     std::vector<std::uint8_t> bytes(size);
     std::memcpy(bytes.data(), header, sizeof(header));

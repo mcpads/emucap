@@ -1,0 +1,254 @@
+--- a/pcsx2/Interpreter.cpp
++++ b/pcsx2/Interpreter.cpp
+@@ -5,6 +5,7 @@
+ #include "R5900OpcodeTables.h"
+ #include "VMManager.h"
+ #include "EmuCapEEClock.h"
++#include "EmuCapEEBlocks.h"
+ #include "Elfheader.h"
+ #include "Cache.h"
+ 
+@@ -34,6 +35,8 @@
+ using EERow = std::array<u64, 148>;
+ using EEPage = std::array<EERow, 256>;
+ static std::vector<std::unique_ptr<EEPage>> s_ee_pages;
++static EEInstructionBlocks s_ee_blocks;
++static bool s_ee_block_mode;
+ static u32 s_ee_row_count;
+ static u64 s_ee_count, s_ee_frame, s_ee_frame_count, s_ee_frame_tick;
+ static u32 s_ee_limit, s_ee_delay_pc;
+@@ -61,6 +64,8 @@
+ 	s_ee_count = 0;
+ 	s_ee_fenced = s_ee_open = s_ee_lost = s_ee_delay_pending = false;
+ 	s_ee_pages.clear();
++	s_ee_block_mode = false;
++	s_ee_blocks.reset();
+ 	s_ee_row_count = 0;
+ }
+ 
+@@ -86,8 +91,10 @@
+ 		s_ee_lost = true;
+ 		return;
+ 	}
+-	if ((s_ee_row_count % 256) == 0) s_ee_pages.push_back(std::make_unique<EEPage>());
+-	auto& r = (*s_ee_pages.back())[s_ee_row_count++ % 256];
++    EERow scratch;
++    if (!s_ee_block_mode && s_ee_row_count % 256 == 0)
++        s_ee_pages.push_back(std::make_unique<EEPage>());
++    auto& r = s_ee_block_mode ? scratch : (*s_ee_pages.back())[s_ee_row_count % 256];
+ 	size_t i = 0;
+ 	r[i++] = ordinal;
+ 	r[i++] = EERecordTick();
+@@ -109,6 +116,8 @@
+ 	r[i++] = cpuRegs.PERF.n.pccr.val; r[i++] = cpuRegs.PERF.n.pcr0; r[i++] = cpuRegs.PERF.n.pcr1;
+ 	r[i++] = cpuRegs.lastCOP0Cycle; r[i++] = cpuRegs.lastPERFCycle[0]; r[i++] = cpuRegs.lastPERFCycle[1];
+ 	pxAssert(i == r.size());
++    if (s_ee_block_mode && !s_ee_blocks.append(r)) s_ee_lost = true;
++    ++s_ee_row_count;
+ }
+ 
+ void EmuCapEERecordVSync(u64 frame)
+@@ -127,28 +136,33 @@
+ 	return true;
+ }
+ 
+-bool EmuCapEERecordStart(u64 frame, u32 limit, u64* p)
+-{
+-	if (!limit || limit > 1120384 || s_ee_open || !EmuCapEERecordPosition(frame, p)) return false;
++bool EmuCapEERecordStart(u64 frame, u32 limit, u64* p, bool blocks)
++{
++	if (!limit || limit > (blocks ? 16000000u : 1120384u) || s_ee_open || !EmuCapEERecordPosition(frame, p)) return false;
+ 	s_ee_pages.clear();
++	s_ee_block_mode = false;
++	s_ee_blocks.reset();
+ 	s_ee_row_count = 0;
+ 	s_ee_limit = limit;
++    s_ee_block_mode = blocks;
++    if (blocks) s_ee_blocks.reset(p[2], p[3]);
+ 	s_ee_lost = false;
+ 	s_ee_open = true;
+ 	return true;
+ }
+ 
+-bool EmuCapEERecordFinish(u64 frame, u64* p)
+-{
+-	if (!s_ee_open || !EmuCapEERecordPosition(frame, p)) return false;
++bool EmuCapEERecordFinish(u64 frame, u64* p, bool blocks)
++{
++	if (!s_ee_open || blocks != s_ee_block_mode || !EmuCapEERecordPosition(frame, p)) return false;
+ 	s_ee_open = false;
+-	p[4] = s_ee_row_count; p[5] = s_ee_lost;
++    if (s_ee_block_mode && !s_ee_blocks.seal()) s_ee_lost = true;
++    p[4] = s_ee_row_count; p[5] = s_ee_lost;
+ 	return true;
+ }
+ 
+ bool EmuCapEERecordPage(u32 offset, u32 count, void* dst)
+ {
+-	if (s_ee_open || s_ee_lost || !count || count > 256 || offset > s_ee_row_count ||
++	if (s_ee_open || s_ee_lost || s_ee_block_mode || !count || count > 256 || offset > s_ee_row_count ||
+ 		count > s_ee_row_count - offset) return false;
+ 	u8* out = static_cast<u8*>(dst);
+ 	while (count > 0)
+@@ -162,10 +176,22 @@
+ 	return true;
+ }
+ 
++u32 EmuCapEEBlockCount()
++{
++    return s_ee_block_mode && !s_ee_open ? s_ee_blocks.count() : 0;
++}
++
++u32 EmuCapEEBlockPage(u32 index, void* dst)
++{
++    return s_ee_block_mode && !s_ee_open && !s_ee_lost ? s_ee_blocks.copy(index, dst) : 0;
++}
++
+ void EmuCapEERecordClear()
+ {
+ 	s_ee_open = false;
+ 	s_ee_pages.clear();
++	s_ee_block_mode = false;
++	s_ee_blocks.reset();
+ 	s_ee_row_count = 0;
+ }
+ 
+--- a/pcsx2/EmuCapEEClock.h
++++ b/pcsx2/EmuCapEEClock.h
+@@ -21,7 +21,9 @@
+ void EmuCapEERecordInvalidateDelay();
+ void EmuCapEERecordVSync(u64 frame);
+ bool EmuCapEERecordPosition(u64 frame, u64* p);
+-bool EmuCapEERecordStart(u64 frame, u32 limit, u64* p);
+-bool EmuCapEERecordFinish(u64 frame, u64* p);
++bool EmuCapEERecordStart(u64 frame, u32 limit, u64* p, bool blocks = false);
++u32 EmuCapEEBlockCount();
++u32 EmuCapEEBlockPage(u32 index, void* dst);
++bool EmuCapEERecordFinish(u64 frame, u64* p, bool blocks = false);
+ bool EmuCapEERecordPage(u32 offset, u32 count, void* dst);
+ void EmuCapEERecordClear();
+--- /dev/null
++++ b/pcsx2/EmuCapEEBlocks.h
+@@ -0,0 +1,62 @@
++// EmuCap's CPU-thread-owned, lossless frame buffer for the native EE interpreter.
++// The scalar v1 register order is preserved as low/high 32-bit cells.
++#pragma once
++#include "emucap_instruction_block.h"
++
++class EEInstructionBlocks
++{
++    static constexpr size_t MaxBytes = 512u * 1024u * 1024u;
++    emucap::instruction_block::Encoder<292> encoder;
++    std::vector<std::vector<uint8_t>> blocks;
++    size_t bytes = 0;
++    uint64_t next = 0;
++    uint64_t tick = 0;
++
++public:
++    void reset(uint64_t ordinal = 0, uint64_t opening_tick = 0)
++    {
++        blocks.clear();
++        encoder.clear();
++        bytes = 0;
++        next = ordinal;
++        tick = opening_tick;
++    }
++
++    bool seal()
++    {
++        if (!encoder.rows()) return true;
++        const auto& data = encoder.bytes();
++        if (data.size() > MaxBytes - bytes) return false;
++        blocks.push_back(data);
++        bytes += data.size();
++        encoder.clear();
++        return true;
++    }
++
++    bool append(const std::array<uint64_t, 148>& row)
++    {
++        if (row[0] != next || row[1] < tick || next == UINT64_MAX) return false;
++        std::array<uint32_t, 292> cells;
++        for (size_t i = 2; i < row.size(); ++i)
++        {
++            cells[2*(i-2)]     = static_cast<uint32_t>(row[i]);
++            cells[2*(i-2) + 1] = static_cast<uint32_t>(row[i] >> 32);
++        }
++        if (!encoder.append(next, row[1], cells.data()))
++        {
++            if (!seal() || !encoder.append(next, row[1], cells.data())) return false;
++        }
++        ++next;
++        tick = row[1];
++        return true;
++    }
++
++    uint32_t count() const { return static_cast<uint32_t>(blocks.size()); }
++    uint32_t copy(uint32_t index, void* dest) const
++    {
++        if (index >= blocks.size()) return 0;
++        const auto& data = blocks[index];
++        std::memcpy(dest, data.data(), data.size());
++        return static_cast<uint32_t>(data.size());
++    }
++};
+--- a/pcsx2/PINE.cpp
++++ b/pcsx2/PINE.cpp
+@@ -90,7 +90,7 @@
+ #endif
+ 
+ #define PINE_EMULATOR_NAME "pcsx2"
+-#define EMUCAP_HOST_API 11
++#define EMUCAP_HOST_API 12
+ #define EMUCAP_EE_RAM_SIZE 0x02000000
+ #define EMUCAP_MAX_MEMORY_TRANSFER 0x20000
+ #define EMUCAP_MAX_FRAME_ADVANCE 5000
+@@ -231,6 +231,7 @@
+ 		MsgEmuCapOwnedPause = 0x9D,
+ 		MsgEERecordPosition = 0x9E, MsgEERecordStart = 0x9F, MsgEERecordFinish = 0xA0,
+ 		MsgEERecordPage = 0xA1, MsgEERecordClear = 0xA2, MsgEERecordFrame = 0xA3, MsgEERecordBootPath = 0xA4,
++		MsgEEBlockStart = 0xA5, MsgEEBlockFinish = 0xA6, MsgEEBlockPage = 0xA7,
+ 		MsgUnimplemented = 0xFF /**< Unimplemented IPC message. */
+ 	};
+ 
+@@ -1311,6 +1312,40 @@
+ 				ret_cnt += 8;
+ 				break;
+ 			}
++
++            case MsgEEBlockStart:
++            case MsgEEBlockFinish:
++            case MsgEEBlockPage:
++            {
++                const auto op = static_cast<IPCCommand>(buf[buf_cnt - 1]);
++                const u32 need = op == MsgEEBlockStart ? 12 : op == MsgEEBlockPage ? 4 : 0;
++                const u32 max_reply = op == MsgEEBlockStart ? 32 : op == MsgEEBlockPage ? 24576 : 56;
++                if (!SafetyChecks(buf_cnt, need, ret_cnt, 4 + max_reply, buf_size)) goto error;
++                const u64 requested = op == MsgEEBlockStart ? FromSpan<u64>(buf, buf_cnt) : 0;
++                const u32 limit = op == MsgEEBlockStart ? FromSpan<u32>(buf, buf_cnt + 8) : 0;
++                const u32 index = op == MsgEEBlockPage ? FromSpan<u32>(buf, buf_cnt) : 0;
++                buf_cnt += need;
++                u64 fence[7]{};
++                u32 size = 0;
++                Host::RunOnCPUThread([&]() {
++                    if (!VMManager::IsEmucapExecutionParkedOnCPUThread()) return;
++                    const u64 frame = VMManager::GetEmucapFrameBoundaryCount();
++                    if (op == MsgEEBlockStart && requested == frame && EmuCapEERecordStart(frame, limit, fence, true))
++                        size = 32;
++                    else if (op == MsgEEBlockFinish && EmuCapEERecordFinish(frame, fence, true))
++                    {
++                        fence[6] = EmuCapEEBlockCount();
++                        size = 56;
++                    }
++                    else if (op == MsgEEBlockPage)
++                        size = EmuCapEEBlockPage(index, ret_buffer.data() + ret_cnt + 4);
++                }, true);
++                ToResultVector(ret_buffer, u32(size != 0), ret_cnt);
++                ret_cnt += 4;
++                if (size && op != MsgEEBlockPage) std::memcpy(ret_buffer.data() + ret_cnt, fence, size);
++                ret_cnt += size;
++                break;
++            }
+ 
+ 			case MsgEERecordBootPath:
+ 			{

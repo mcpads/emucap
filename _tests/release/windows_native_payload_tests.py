@@ -1,3 +1,5 @@
+import hashlib
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -6,6 +8,42 @@ from windows_native_payload import collect_imports, stage
 
 
 class PayloadTests(unittest.TestCase):
+    def test_standalone_recording_hosts_keep_matching_metadata(self):
+        for adapter, name in [('flycast', 'flycast'), ('desmume-nds', 'desmume'),
+                              ('mame-pc98', 'mame'), ('mame-neogeo', 'mame')]:
+            with self.subTest(adapter=adapter), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                binary = root / 'host.exe'
+                binary.write_bytes(b'original')
+                metadata = root / f'emucap-{name}-build.json'
+                with self.assertRaisesRegex(ValueError, 'missing'):
+                    stage(binary, root / 'missing', adapter=adapter)
+                metadata.write_text(json.dumps({'binary_sha256': hashlib.sha256(b'original').hexdigest()}))
+                stage(binary, root / 'good', adapter=adapter)
+                self.assertEqual((root / 'good' / metadata.name).read_bytes(), metadata.read_bytes())
+                binary.write_bytes(b'changed')
+                with self.assertRaisesRegex(ValueError, 'does not match'):
+                    stage(binary, root / 'wrong', adapter=adapter)
+
+    def test_sdl2_compat_retains_dynamic_sdl3_and_its_imports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            payload, deps, system = (root / name for name in ('payload', 'deps', 'system'))
+            for folder in (payload, deps, system):
+                folder.mkdir()
+            (payload / 'app.exe').write_bytes(b'host')
+            (deps / 'SDL2.dll').write_bytes(b'sdl2-compat\0SDL3.dll\0')
+            (system / 'SDL3.dll').write_bytes(b'not a portable dependency')
+            graph = {'app.exe': ['SDL2.dll'], 'SDL2.dll': [],
+                     'SDL3.dll': ['libiconv-2.dll'], 'libiconv-2.dll': []}
+            with self.assertRaisesRegex(ValueError, 'unresolved import SDL3'):
+                collect_imports(payload, [deps], [system], lambda p: graph[p.name])
+            (deps / 'SDL3.dll').write_bytes(b'portable')
+            (deps / 'libiconv-2.dll').write_bytes(b'iconv')
+            collect_imports(payload, [deps], [system], lambda p: graph[p.name])
+            self.assertEqual((payload / 'SDL3.dll').read_bytes(), b'portable')
+            self.assertEqual((payload / 'libiconv-2.dll').read_bytes(), b'iconv')
+
     def test_transitive_imports_preserve_assets_and_exclude_system_libraries(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

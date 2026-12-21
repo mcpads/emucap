@@ -1,0 +1,126 @@
+--- a/i386c/ia32/ia32.mcr
++++ b/i386c/ia32/ia32.mcr
+@@ -65,10 +65,21 @@
+ /*
+  * clock
+  */
++#if defined(SUPPORT_EMUCAP_DEBUG)
++#include "sdl/libretro/emucap_debug.h"
++#define CPU_WORKCLOCK(clock) \
++do { \
++    SINT32 charge = (clock); \
++    CPU_REMCLOCK -= charge; \
++    emucap_debug_charge_cpu(charge); \
++} while (0)
++#else
+ #define	CPU_WORKCLOCK(clock) \
+ do { \
+ 	CPU_REMCLOCK -= (clock); \
+ } while (/*CONSTCOND*/ 0)
++
++#endif
+ 
+ #define	CPU_HALT() \
+ do { \
+--- a/sdl/libretro/emucap_debug.h
++++ b/sdl/libretro/emucap_debug.h
+@@ -14,7 +14,7 @@
+ extern "C" {
+ #endif
+ 
+-#define EMUCAP_NP2_DEBUG_API_VERSION 3
++#define EMUCAP_NP2_DEBUG_API_VERSION 4
+ #define EMUCAP_NP2_BP_EXEC 0
+ #define EMUCAP_NP2_BP_READ 1
+ #define EMUCAP_NP2_BP_WRITE 2
+@@ -31,6 +31,8 @@
+   uint16_t cs, ss, ds, es, fs, gs;
+   uint32_t cs_base;
+   uint32_t cr0;
++  uint64_t work_clock, clock_epoch;
++  uint32_t clock_valid;
+ };
+ 
+ struct emucap_np2_breakpoint {
+@@ -100,6 +102,8 @@
+ EMUCAP_NP2_API int emucap_np2_change_hdd(const char *path);
+ EMUCAP_NP2_API const char *emucap_np2_current_hdd(void);
+ 
++void emucap_debug_charge_cpu(int32_t cycles);
++void emucap_debug_clock_new_epoch(void);
+ int emucap_debug_instruction(void);
+ void emucap_debug_memory(uint32_t address, uint32_t size, uint32_t value,
+                           int write);
+--- a/sdl/libretro/emucap_debug.c
++++ b/sdl/libretro/emucap_debug.c
+@@ -33,6 +33,23 @@
+ static uint64_t dropped_events, dropped_trace;
+ static int trace_enabled, stop_requested, suppress_memory, suppress_exec_once;
+ 
++/* The scheduler replaces its remaining budget during debugger single steps.
++ * The native CPU_WORKCLOCK debit is common to ordinary and detached execution.
++ * Observer history lives outside serialized guest state. */
++static uint64_t work_clock, clock_epoch = 1;
++static int clock_valid = 1;
++
++void emucap_debug_charge_cpu(int32_t cycles) {
++  if (cycles < 0 || UINT64_MAX - work_clock < (uint64_t)cycles) clock_valid = 0;
++  else work_clock += (uint64_t)cycles;
++}
++
++void emucap_debug_clock_new_epoch(void) {
++  clock_valid = clock_epoch != UINT64_MAX;
++  if (clock_valid) ++clock_epoch;
++  work_clock = 0;
++}
++
+ static void capture_regs(struct emucap_np2_regs *out) {
+   memset(out, 0, sizeof(*out));
+   out->eax = CPU_EAX; out->ecx = CPU_ECX; out->edx = CPU_EDX; out->ebx = CPU_EBX;
+@@ -41,6 +58,9 @@
+   out->cs = CPU_CS; out->ss = CPU_SS; out->ds = CPU_DS; out->es = CPU_ES;
+   out->fs = CPU_FS; out->gs = CPU_GS; out->cs_base = CPU_STAT_CS_BASE;
+   out->cr0 = CPU_CR0;
++  out->work_clock = work_clock;
++  out->clock_epoch = clock_epoch;
++  out->clock_valid = clock_valid;
+ }
+ 
+ static uint32_t register_value(uint32_t index) {
+--- a/pccore.c
++++ b/pccore.c
+@@ -1344,6 +1344,9 @@
+ #endif
+   nevent_allreset();
+ 
++#if defined(SUPPORT_EMUCAP_DEBUG)
++  emucap_debug_clock_new_epoch();
++#endif
+   CPU_RESET();
+   CPU_SETEXTSIZE((UINT32)pccore.extmem);
+ 
+@@ -1972,6 +1975,9 @@
+         pic_reset(&np2cfg);
+         np2haxcore.hltflag = 0;
+       }
++#endif
++#if defined(SUPPORT_EMUCAP_DEBUG)
++  emucap_debug_clock_new_epoch();
+ #endif
+       CPU_SHUT();
+     }
+--- a/sdl/libretro/libretro.c
++++ b/sdl/libretro/libretro.c
+@@ -1911,7 +1911,11 @@
+    ok = file_write(fh, data, (UINT)size) == size;
+    if (file_close(fh) != 0) ok = false;
+    /* Do not pass an incomplete temporary file to the destructive loader. */
+-   if (ok) ok = statsave_load_d(path) == 0;
++   if (ok) {
++      /* A native loader can partly replace the CPU even when it fails. */
++      emucap_debug_clock_new_epoch();
++      ok = statsave_load_d(path) == 0;
++   }
+    file_delete(path);
+    return ok;
+ }

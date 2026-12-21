@@ -90,6 +90,10 @@ struct gdb_stub_state {
     packet_reader_gdb rx_packet;
     CpuControl *cpu_ctrl=nullptr;
 };
+// The production listener can include a frozen instruction stop in an
+// asynchronous reply. This transport fixture leaves both stop records empty.
+static gdb_stub_state *emucap_gdb_stubs[2]{};
+static char emucap_instruction_stop[2][256]{};
 std::atomic<bool> emucap_pace_wake{false};
 std::atomic<int> dispatched{0};
 void break_execution(void *) {}

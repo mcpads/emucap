@@ -1,0 +1,99 @@
+diff --git a/Core/Gameboy/Gameboy.cpp b/Core/Gameboy/Gameboy.cpp
+--- a/Core/Gameboy/Gameboy.cpp
++++ b/Core/Gameboy/Gameboy.cpp
+@@ -1,7 +1,7 @@
+ #include "pch.h"
+ #include <algorithm>
+-#include <cstdlib>
+ #include "Shared/Video/VideoDecoder.h"
++#include "Utilities/EmucapEnvironment.h"
+ #include "Gameboy/Gameboy.h"
+ #include "Gameboy/GbCpu.h"
+ #include "Gameboy/GbPpu.h"
+@@ -438,8 +438,7 @@
+ 
+ static bool GbRepeatableRequested()
+ {
+-	const char* profile = std::getenv("EMUCAP_MESEN_GB_REPEATABLE");
+-	return profile && string(profile) == "1";
++	return ReadEmucapEnvironment("EMUCAP_MESEN_GB_REPEATABLE") == "1";
+ }
+ 
+ bool Gameboy::CheckRepeatableStart(const GameboyHeader& header) const
+diff --git a/Core/NES/NesConsole.cpp b/Core/NES/NesConsole.cpp
+--- a/Core/NES/NesConsole.cpp
++++ b/Core/NES/NesConsole.cpp
+@@ -1,5 +1,6 @@
+ #include "pch.h"
+ #include "Shared/Video/VideoDecoder.h"
++#include "Utilities/EmucapEnvironment.h"
+ #include "NES/NesConsole.h"
+ #include "NES/NesControlManager.h"
+ #include "NES/MapperFactory.h"
+@@ -257,8 +258,7 @@
+ void NesConsole::CheckRepeatableStart()
+ {
+     _repeatableStart = false;
+-    const char* profile = std::getenv("EMUCAP_MESEN_NES_REPEATABLE");
+-    if(!profile || string(profile) != "1") return;
++    if(ReadEmucapEnvironment("EMUCAP_MESEN_NES_REPEATABLE") != "1") return;
+ 
+     auto info = _mapper->GetRomInfo();
+     auto& h = info.Header;
+diff --git a/Core/SMS/SmsConsole.cpp b/Core/SMS/SmsConsole.cpp
+--- a/Core/SMS/SmsConsole.cpp
++++ b/Core/SMS/SmsConsole.cpp
+@@ -1,5 +1,6 @@
+ #include "pch.h"
+ #include "Shared/Video/VideoDecoder.h"
++#include "Utilities/EmucapEnvironment.h"
+ #include "SMS/SmsConsole.h"
+ #include "SMS/SmsCpu.h"
+ #include "SMS/SmsControlManager.h"
+@@ -82,9 +83,8 @@
+ 
+ 		_biosSha256 = EmucapSha256(biosRom);
+ 
+-		const char* profile = std::getenv("EMUCAP_MESEN_SMS_REPEATABLE");
+ 		const SmsConfig& config = _emu->GetSettings()->GetSmsConfig();
+-		_repeatableStart = profile && string(profile) == "1"
++		_repeatableStart = ReadEmucapEnvironment("EMUCAP_MESEN_SMS_REPEATABLE") == "1"
+ 			&& (ext == ".gg" || ext == ".sms") && biosRom.empty()
+ 			&& config.RamPowerOnState == RamState::AllZeros
+ 			&& config.Region == ConsoleRegion::Ntsc && config.GameGearRegion == ConsoleRegion::Ntsc
+diff --git a/Core/SNES/SnesPpuLineage.h b/Core/SNES/SnesPpuLineage.h
+--- a/Core/SNES/SnesPpuLineage.h
++++ b/Core/SNES/SnesPpuLineage.h
+@@ -166,7 +166,7 @@
+ 
+ 	uint32_t Reference(Kind kind, uint32_t word)
+ 	{
+-		if(word >= (kind == Palette ? 256 : 0x8000)) return 0;
++		if(word >= (kind == Palette ? 256u : 0x8000u)) return 0;
+ 		uint32_t slot = Slot(kind, word);
+ 		return slot ? (slot - 1) / Width + 1 : 0;
+ 	}
+@@ -188,7 +188,7 @@
+ 		uint16_t line, uint8_t layer, uint8_t target = 0, uint8_t pixel = 0)
+ 	{
+ 		Samples++;
+-		if(word >= (kind == Palette ? 256 : 0x8000)) { Count++; return; }
++		if(word >= (kind == Palette ? 256u : 0x8000u)) { Count++; return; }
+ 		uint32_t& slot = Slot(kind, word);
+ 		if(slot) {
+ 			// Only multiplicity changes. Position and coordinates describe the first use.
+diff --git a/UI/UI.csproj b/UI/UI.csproj
+--- a/UI/UI.csproj
++++ b/UI/UI.csproj
+@@ -10,6 +10,11 @@
+     <StartupObject>Mesen.Program</StartupObject>
+     <Version>2.2.1</Version>
+     <FileVersion>2.2.1</FileVersion>
+     <Copyright>(C) 2014-2026 Sour</Copyright>
+   </PropertyGroup>
++  <!-- Avoid embedding the local intermediate directory in the release DLL. -->
++  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
++    <DebugType>none</DebugType>
++    <DebugSymbols>false</DebugSymbols>
++  </PropertyGroup>
+ 	<PropertyGroup>

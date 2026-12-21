@@ -1,0 +1,68 @@
+--- a/desmume/src/NDSSystem.cpp
++++ b/desmume/src/NDSSystem.cpp
+@@ -966,6 +966,8 @@
+ 
+ u64 nds_timer;
+ u64 nds_arm9_timer, nds_arm7_timer;
++// Process-local scheduler timeline. Do not serialize the epoch into a save.
++u64 emucap_scheduler_epoch = 0;
+ 
+ static const u64 kNever = 0xFFFFFFFFFFFFFFFFULL;
+ 
+@@ -1292,6 +1294,7 @@
+ 
+ 	bool load(EMUFILE &is, int version)
+ 	{
++		++emucap_scheduler_epoch;
+ 		if (is.read_64LE(nds_timer) != 1) return false;
+ 		if (is.read_64LE(nds_arm9_timer) != 1) return false;
+ 		if (is.read_64LE(nds_arm7_timer) != 1) return false;
+@@ -1385,6 +1388,7 @@
+ 
+ void Sequencer::init()
+ {
++	++emucap_scheduler_epoch;
+ 	NDS_RescheduleTimers();
+ 	NDS_RescheduleDMA();
+ 
+--- a/desmume/src/gdbstub/gdbstub.cpp
++++ b/desmume/src/gdbstub/gdbstub.cpp
+@@ -155,6 +155,7 @@
+ // Requests the stub answers while the guest runs: they read or set pacing and override counters
+ // only, so they neither touch guest state nor need a stopped CPU.
+ static bool emucap_running_safe_packet(const uint8_t *packet) {
++  if (strcmp((const char *)packet, "qEmucap,clockVersion") == 0) return true;
+   if (strcmp((const char *)packet, "qEmucap,haltstate") == 0) return true;
+   static const char *const prefixes[] = {
+     "qEmucap,rateInfo", "QEmucap,rate:", "qEmucap,batch:", "qEmucap,pacing", "QEmucap,pacing:", "qEmucap,inputstatus", "qEmucap,touchstatus",
+@@ -1381,6 +1382,30 @@
+           emucap_shared_halt_verified() ? "parked" : "running",
+           (unsigned long long)emucap_vblank_clock.load());
+     }
++    else if (strcmp((const char *)packet, "qEmucap,clockVersion") == 0) {
++      memcpy(out_ptr, "CLK1", 4);
++      send_size = 4;
++    }
++    else if (strcmp((const char *)packet, "qEmucap,clockRegs") == 0) {
++      if (!emucap_shared_halt_verified()) {
++        memcpy(out_ptr, "UNPARKED", 8);
++        send_size = 8;
++      } else {
++        extern u64 nds_timer, nds_arm9_timer, nds_arm7_timer, emucap_scheduler_epoch;
++        const bool is9 = stub == emucap_gdb_stubs[0];
++        send_size = snprintf((char *)out_ptr, BUFMAX - 1, "CLK1|%s|%llx|%llx|%llx|",
++            is9 ? "arm9" : "arm7", (unsigned long long)emucap_scheduler_epoch,
++            (unsigned long long)nds_timer, (unsigned long long)(is9 ? nds_arm9_timer : nds_arm7_timer));
++        // Same register accessors as RSP g. Compact little-endian r0..r15 and CPSR.
++        for (int i = 0; i < 17; ++i) {
++          uint32_t reg = stub->cpu_ctrl->read_reg(stub->cpu_ctrl->data, i);
++          for (int byte = 0; byte < 4; ++byte, reg >>= 8) {
++            out_ptr[send_size++] = hexchars[(reg >> 4) & 15];
++            out_ptr[send_size++] = hexchars[reg & 15];
++          }
++        }
++      }
++    }
+     // Timed override status: 0=terminal/released, -1=persistent hold, >0=frames remaining.
+     else if ( strncmp( (const char *)packet, "qEmucap,inputstatus", 19) == 0) {
+       extern int NDS_getEmucapInputOverrideRemaining();

@@ -204,6 +204,9 @@ impl<G: GdbTransport> NdsBridge<G> {
     /// so the command rides the ARM9 connection. The emulator should be frozen when this runs.
     pub(super) fn save_state(&mut self, params: &Value) -> NdsResult<Value> {
         let path = required_str(params, "path")?.to_string();
+        if self.supports_saved_scheduler() && self.native_halt()?.0 {
+            return self.save_parked(std::path::Path::new(&path));
+        }
         self.arm9.savestate(&path, false)?;
         Ok(json!({ "path": path, "status": "completed" }))
     }

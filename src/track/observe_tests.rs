@@ -189,3 +189,20 @@ fn missing_capability_is_unsupported() {
         Err(ObserveError::Unsupported(_))
     ));
 }
+
+#[test]
+fn state_hash_includes_producer_clock_but_excludes_runtime_identity() {
+    let hash = |clock, epoch| {
+        let mut link = ObsLink::new(&["get_state"]).resp(
+            "get_state",
+            json!({
+                "state": {"PC": 512},
+                "processor_observation": {"clock_epoch": epoch},
+                "deterministic_observation": {"processor_clock": {"value": clock}},
+            }),
+        );
+        observe_hash(&mut link, &ObserveSpec::State).unwrap().sha256
+    };
+    assert_eq!(hash(100, 1), hash(100, 2));
+    assert_ne!(hash(100, 1), hash(104, 1));
+}

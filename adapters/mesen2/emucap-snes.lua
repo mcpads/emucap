@@ -5,6 +5,11 @@ SYS = {
   system_label = "SNES",
   cpu_target = { id = "main", aliases = { "65816", "wdc65816" },
     disassembly_modes = { "auto", "65816" } },
+  auxiliary_cpu_targets = {
+    { id = "spc700", aliases = { "spc" }, cpu_type = "spc", required_api = "disassembleSpc",
+      memory_type = "spcMemory", physical_regions = { "spcRam" },
+      state_prefix = "spc.", disassembly_modes = { "auto", "spc700" } },
+  },
   cpu_type = "snes",              -- emu.cpuType.snes
   default_memtype = "snesMemory", -- emu.memType.snesMemory
   address_space_size = 0x1000000,
@@ -20,7 +25,10 @@ SYS = {
   reset_vector = 0xFFFC,   -- $00:FFFC(뱅크0)
   bank_mirror = true,      -- snesMemory $2000-$7FFF의 $00/$80 뱅크 미러 BP 자동등록
   dma_supported = true,    -- SNES MDMAEN($420B) DMA 컨트롤러 → dma kind BP 지원
-  bp_bus_base = {},        -- read/write BP 주소 변환 맵: SNES는 snesWorkRam low-RAM==버스 미러라 identity(빈 맵=변환 없음)
+  -- These views are readable independently of CPU target support.
+  bp_unavailable_regions = {
+    spcDspRegisters = "DSP register access callbacks are not implemented",
+  },
   dump_regions = {
     { name = "wram", mt = "snesWorkRam",   base = 8257536, size = 0x20000 },  -- 128KB @ $7E0000
     { name = "vram", mt = "snesVideoRam",  base = 0,       size = 0x10000 },  -- 64KB
@@ -30,6 +38,7 @@ SYS = {
   region_sizes = {
     snesWorkRam = 0x20000, snesVideoRam = 0x10000, snesCgRam = 0x200,
     snesSpriteRam = 0x220, snesSaveRam = 0x8000,
+    spcMemory = 0x10000, spcRam = 0x10000, spcDspRegisters = 0x80,
   },
 }
 

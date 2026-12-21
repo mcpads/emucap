@@ -48,10 +48,16 @@ class PublishTests(unittest.TestCase):
                                for i, p in enumerate(args[6:]))
             self.after_upload()
 
-    def run_publish(self):
+    def run_publish(self, tag='1.0.0'):
         with patch('publish_release.github', side_effect=self.github), \
                 patch('publish_release.subprocess.run', side_effect=self.command):
-            publish('owner/repo', '1.0.0', REVISION, self.asset_list)
+            publish('owner/repo', tag, REVISION, self.asset_list)
+
+    def test_rc_zero_does_not_replace_the_latest_stable_release(self):
+        self.release['tag_name'] = '1.2.0-rc.0'
+        self.run_publish(self.release['tag_name'])
+        self.assertIn('prerelease=true', self.calls[-1])
+        self.assertIn('make_latest=false', self.calls[-1])
 
     def test_existing_extra_asset_prevents_upload_and_publication(self):
         extra = self.asset(self.paths[0])

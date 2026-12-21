@@ -215,6 +215,15 @@ impl<C: OpenMsxControl> OpenMsxBridge<C> {
 }
 
 impl<C: OpenMsxControl + Send> crate::live::reconnect::owned::OwnedHandler for OpenMsxBridge<C> {
+    fn recording_progress(&mut self) -> Option<crate::live::reconnect::owned::RecordingProgress> {
+        self.recording.as_ref()?;
+        *self
+            .recording_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        Some(self.recording_progress.clone())
+    }
+
     fn active_parent_key(&self) -> Option<OperationKey> {
         self.producer_ownership
             .as_ref()
@@ -267,9 +276,9 @@ impl<C: OpenMsxControl + Send> crate::live::reconnect::owned::OwnedHandler for O
                     if describes_session && response.ok {
                         if let Some(result) = response.result.as_mut() {
                             result[crate::live::control_session::LIFECYCLE_FIELD] = json!(true);
-                            // Native pipe I/O has bounded cancellation on Unix. Advertise
+                            // Native pipe I/O has a bounded cancellation path. Advertise
                             // only through the dispatcher that also owns parent cleanup.
-                            #[cfg(unix)]
+                            #[cfg(any(unix, windows))]
                             {
                                 result["methods"]
                                     .as_array_mut()

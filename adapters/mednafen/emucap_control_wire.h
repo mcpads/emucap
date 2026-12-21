@@ -96,6 +96,14 @@ inline bool ReadRequest(const Json& value, Request& request) {
   request.params = value["params"].is_null() ? Json::object() : value["params"];
   return true;
 }
+// Filesystem APIs need the decoded UTF-8 value. Searching a re-serialized
+// request instead would double Windows separators and could match nested keys.
+inline std::string FilePath(const Json& params, const char* key) {
+  const auto found = params.find(key);
+  if (found == params.end() || !found->is_string()) return {};
+  const auto& path = found->get_ref<const std::string&>();
+  return path.find('\0') == std::string::npos ? path : std::string{};
+}
 struct SessionEvent {
   bool attach = false;
   std::string runtime;

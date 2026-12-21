@@ -75,6 +75,7 @@ fn test_state_identity() -> StateIdentity {
         patchset_sha256: "p".into(),
         build_profile: "license-clean-libretro".into(),
         frontend_build: "b".into(),
+        rtc_conditions_sha256: None,
         state_sha256: "s".into(),
     }
 }
@@ -175,10 +176,10 @@ fn np2kai_contract_advertisement_is_validated() {
 
 #[test]
 fn debug_abi_matches_the_pinned_c_layout() {
-    assert_eq!(std::mem::size_of::<NativeRegisters>(), 60);
+    assert_eq!(std::mem::size_of::<NativeRegisters>(), 88);
     assert_eq!(std::mem::size_of::<NativeBreakpoint>(), 72);
-    assert_eq!(std::mem::size_of::<NativeEvent>(), 96);
-    assert_eq!(std::mem::size_of::<NativeTrace>(), 328);
+    assert_eq!(std::mem::size_of::<NativeEvent>(), 128);
+    assert_eq!(std::mem::size_of::<NativeTrace>(), 352);
 }
 
 #[test]
@@ -288,7 +289,7 @@ fn controlled_start_advertisement_matches_the_common_entry_boundary() {
 }
 
 #[test]
-#[ignore = "requires a built NP2kai core, PC-98 firmware, and an HDI test image"]
+#[ignore = "requires EMUCAP_NP2KAI_TEST_CORE, EMUCAP_START_FROZEN=1 and either test media or EMUCAP_TEST_GENERATED_MEDIA=1"]
 fn live_exec_resume_and_media_rollback_contracts() {
     let mut fixture = live_np2kai_host();
     let host = &mut fixture.host;
@@ -377,7 +378,7 @@ struct LiveNp2kaiFixture {
 }
 
 #[test]
-#[ignore = "requires a built NP2kai core, PC-98 firmware, and an HDI test image"]
+#[ignore = "requires EMUCAP_NP2KAI_TEST_CORE, EMUCAP_START_FROZEN=1 and either test media or EMUCAP_TEST_GENERATED_MEDIA=1"]
 fn live_batch_epochs_separate_same_clock_replacement() {
     let mut fixture = live_np2kai_host();
     let path = fixture.runtime.path().join("epoch.state");
@@ -393,7 +394,14 @@ fn live_batch_epochs_separate_same_clock_replacement() {
             host.reset().unwrap();
         }
         let current = host.read_memory_batch(&params).unwrap()["boundary"].clone();
-        assert_eq!(current["clocks"], previous["clocks"]);
+        assert_eq!(current["clocks"][0], previous["clocks"][0]);
+        let cpu_clock = &current["clocks"][1];
+        assert_eq!(cpu_clock["domain"], "np2kai.ia32_work");
+        assert_eq!(cpu_clock["value"], 0);
+        assert_ne!(
+            cpu_clock["clock_epoch"],
+            previous["clocks"][1]["clock_epoch"]
+        );
         assert_ne!(current["stop_epoch"], previous["stop_epoch"]);
         assert_ne!(
             current["memory_mapping_epoch"],
@@ -407,6 +415,37 @@ fn live_batch_epochs_separate_same_clock_replacement() {
     }
 }
 
+fn test_media(root: &Path) -> (PathBuf, PathBuf) {
+    let firmware = std::env::var_os("EMUCAP_NP2KAI_TEST_FIRMWARE");
+    let hdi = std::env::var_os("EMUCAP_NP2KAI_TEST_HDI");
+    if std::env::var("EMUCAP_TEST_GENERATED_MEDIA").as_deref() != Ok("1") {
+        return (
+            firmware.expect("set EMUCAP_NP2KAI_TEST_FIRMWARE").into(),
+            hdi.expect("set EMUCAP_NP2KAI_TEST_HDI").into(),
+        );
+    }
+    assert!(
+        firmware.is_none() && hdi.is_none(),
+        "choose one test media source"
+    );
+    let firmware = root.join("fixture");
+    fs::create_dir(&firmware).unwrap();
+    // 96 KiB reset stub. CLI / INC AX / NOP / JMP back to INC AX.
+    let mut stub = vec![0x90; 0x18000];
+    stub[0x17ff0..0x17ff5].copy_from_slice(&[0xfa, 0x40, 0x90, 0xeb, 0xfc]);
+    fs::write(firmware.join("bios.rom"), stub).unwrap();
+    fs::write(firmware.join("font.rom"), vec![0; 0x46800]).unwrap();
+
+    let hdi = root.join("blank.hdi");
+    let mut file = fs::File::create_new(&hdi).unwrap();
+    let size = 512_u32 * 17 * 4 * 128;
+    for word in [0, 0, 4096, size, 512, 17, 4, 128] {
+        file.write_all(&word.to_le_bytes()).unwrap();
+    }
+    file.set_len(u64::from(4096 + size)).unwrap();
+    (firmware, hdi)
+}
+
 fn live_np2kai_host() -> LiveNp2kaiFixture {
     static LIVE_CORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let lock = LIVE_CORE_LOCK
@@ -416,25 +455,21 @@ fn live_np2kai_host() -> LiveNp2kaiFixture {
         std::env::var("EMUCAP_NP2KAI_TEST_CORE")
             .expect("set EMUCAP_NP2KAI_TEST_CORE to the pinned libretro core"),
     );
-    let firmware = PathBuf::from(
-        std::env::var("EMUCAP_NP2KAI_TEST_FIRMWARE")
-            .expect("set EMUCAP_NP2KAI_TEST_FIRMWARE to a PC-98 firmware directory"),
-    );
-    let hdi = PathBuf::from(
-        std::env::var("EMUCAP_NP2KAI_TEST_HDI")
-            .expect("set EMUCAP_NP2KAI_TEST_HDI to an HDI test image"),
-    );
     assert_eq!(
         std::env::var("EMUCAP_START_FROZEN").ok().as_deref(),
         Some("1"),
         "run this contract test with EMUCAP_START_FROZEN=1"
     );
 
-    let sidecar_path = core
-        .parent()
-        .and_then(Path::parent)
-        .expect("core path must be below the pinned source tree")
-        .join("emucap-np2kai-build.json");
+    let directory = core.parent().unwrap();
+    let sidecar_path = if directory.join("NATIVE-PACKAGE.json").is_file() {
+        directory
+    } else {
+        directory
+            .parent()
+            .expect("core must be in the native build or package")
+    }
+    .join("emucap-np2kai-build.json");
     let sidecar: Value =
         serde_json::from_slice(&fs::read(&sidecar_path).expect("read the NP2kai build sidecar"))
             .expect("parse the NP2kai build sidecar");
@@ -444,6 +479,7 @@ fn live_np2kai_host() -> LiveNp2kaiFixture {
             .unwrap_or_else(|| panic!("build sidecar lacks {name}"))
     };
     let runtime = tempfile::tempdir().unwrap();
+    let (firmware, hdi) = test_media(runtime.path());
     let host = Np2kaiHost::open(
         &hdi,
         &core,
@@ -500,4 +536,53 @@ fn atomic_state_output_does_not_follow_predictable_partial_or_destination_links(
     assert!(atomic_write(&destination, b"bad").is_err());
     assert_eq!(fs::read(&victim).unwrap(), b"keep");
     assert!(atomic_write(root.path(), b"bad").is_err());
+}
+
+#[test]
+fn fresh_state_sidecar_publication_never_replaces_an_existing_file() {
+    let root = tempfile::tempdir().unwrap();
+    let destination = root.path().join("state.bin.emucap.json");
+    write_new(&destination, b"first").unwrap();
+    assert!(write_new(&destination, b"replacement").is_err());
+    assert_eq!(fs::read(destination).unwrap(), b"first");
+}
+
+#[test]
+fn fixed_calendar_requires_owned_controlled_start_and_stamps_state_identity() {
+    use std::ffi::OsStr;
+    assert!(!rtc::requested(None, false, None).unwrap());
+    assert!(!rtc::requested(Some(OsStr::new("")), true, Some("session")).unwrap());
+    assert!(rtc::requested(Some(OsStr::new("fixed")), true, Some("session")).unwrap());
+    assert!(rtc::requested(Some(OsStr::new("fixed")), false, Some("session")).is_err());
+    assert!(rtc::requested(Some(OsStr::new("fixed")), true, None).is_err());
+    assert!(rtc::requested(Some(OsStr::new("custom")), true, Some("session")).is_err());
+
+    let legacy = test_state_identity();
+    let json = serde_json::to_value(&legacy).unwrap();
+    assert!(json.get("rtc_conditions_sha256").is_none());
+    assert_eq!(
+        serde_json::from_value::<StateIdentity>(json).unwrap(),
+        legacy
+    );
+    let mut fixed = legacy.clone();
+    fixed.rtc_conditions_sha256 = Some(crate::launch::np2kai::REPEATABLE_CONDITIONS_SHA256.into());
+    assert_ne!(fixed, legacy);
+}
+
+#[test]
+fn repeatable_capability_is_limited_to_fixed_frame_launches() {
+    let default = recording::capability(false, false, false, false).unwrap();
+    let fixed = recording::capability(true, false, false, false).unwrap();
+    assert!(default.repeatability.is_none());
+    assert_ne!(default.revision, fixed.revision);
+    let profile = fixed.repeatability.unwrap();
+    assert_eq!(
+        profile.profile,
+        crate::launch::np2kai::REPEATABLE_PROFILE_ID
+    );
+    assert_eq!(
+        profile.origins,
+        vec![crate::live::recording_capability::RecordingCapabilityOrigin::NextFrameBoundary]
+    );
+    assert!(!profile.requires_input_movie);
 }

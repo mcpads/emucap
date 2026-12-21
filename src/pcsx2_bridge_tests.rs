@@ -32,6 +32,14 @@ fn nominal_pacing_payload() -> Vec<u8> {
 
 impl PineTransport for FakePine {
     fn transact(&mut self, request: &[u8]) -> BridgeResult<Vec<u8>> {
+        if request == [MSG_EMUCAP_VERSION]
+            && self
+                .expected
+                .front()
+                .is_none_or(|(next, _)| next.as_slice() != [MSG_EMUCAP_VERSION])
+        {
+            return Ok([REQUIRED_HOST_API.to_le_bytes(), 1u32.to_le_bytes()].concat());
+        }
         // Status reads pacing on every call; answer it outside the scripted exchange.
         if request == [0x95]
             && self
@@ -62,7 +70,7 @@ impl Drop for FakePine {
 fn bridge(expectations: Vec<(Vec<u8>, BridgeResult<Vec<u8>>)>) -> Pcsx2Bridge<FakePine> {
     let mut all = vec![(
         vec![MSG_EMUCAP_VERSION],
-        Ok(REQUIRED_HOST_API.to_le_bytes().to_vec()),
+        Ok([REQUIRED_HOST_API.to_le_bytes(), 1u32.to_le_bytes()].concat()),
     )];
     all.extend(expectations);
     Pcsx2Bridge::with_identity(
@@ -112,7 +120,7 @@ fn reports_terminal_backend_state_from_transport() {
     let pine = FakePine {
         expected: vec![(
             vec![MSG_EMUCAP_VERSION],
-            Ok(REQUIRED_HOST_API.to_le_bytes().to_vec()),
+            Ok([REQUIRED_HOST_API.to_le_bytes(), 1u32.to_le_bytes()].concat()),
         )]
         .into(),
         terminal: true,
@@ -325,6 +333,8 @@ fn parses_ee_register_snapshot() {
     }
     state.extend_from_slice(&0x1111u64.to_le_bytes());
     state.extend_from_slice(&0x2222u64.to_le_bytes());
+    state.extend_from_slice(&3u64.to_le_bytes());
+    state.extend_from_slice(&107u64.to_le_bytes());
     let mut bridge = bridge(vec![(vec![MSG_EMUCAP_EE_STATE], Ok(state))]);
     let response = bridge.handle_request(Request::new(7, "get_state", json!({})));
     let result = response.result.unwrap();
@@ -332,6 +342,36 @@ fn parses_ee_register_snapshot() {
     assert_eq!(result["state"]["cpu.pc"], 0x0010_0000u64);
     assert_eq!(result["state"]["cpu.sp"], 29u64);
     assert_eq!(result["state"]["cpu.hi"], 0x1111u64);
+    assert_eq!(result["processor_observation"]["clock_epoch"], 3);
+    assert_eq!(result["processor_observation"]["clock"]["value"], 107);
+}
+
+#[test]
+fn rejects_ticks_without_a_native_instruction_stop() {
+    let mut state = vec![0u8; 4 + 34 * 8 + 16];
+    let end = state.len();
+    state[end - 8..].copy_from_slice(&12u64.to_le_bytes());
+    let mut host = bridge(vec![(vec![MSG_EMUCAP_EE_STATE], Ok(state))]);
+    let answer = host.handle_request(Request::new(1, "get_state", json!({})));
+    assert!(answer.error.is_some());
+}
+
+#[test]
+fn recompiler_identity_omits_the_interpreter_clock() {
+    let identity = || {
+        (
+            vec![MSG_EMUCAP_VERSION],
+            Ok([REQUIRED_HOST_API.to_le_bytes(), 0u32.to_le_bytes()].concat()),
+        )
+    };
+    let pine = FakePine::new(vec![identity(), identity()]);
+    let mut host = Pcsx2Bridge::with_identity(pine, None, None, None).unwrap();
+    let answer = host.handle_request(Request::new(1, "hello", json!({})));
+    assert!(answer
+        .result
+        .unwrap()
+        .get("processor_clock_capability")
+        .is_none());
 }
 
 #[test]
@@ -794,7 +834,7 @@ impl PineTransport for ScreenshotPine {
         if self.first {
             self.first = false;
             assert_eq!(request, [MSG_EMUCAP_VERSION]);
-            return Ok(REQUIRED_HOST_API.to_le_bytes().to_vec());
+            return Ok([REQUIRED_HOST_API.to_le_bytes(), 1u32.to_le_bytes()].concat());
         }
         assert_eq!(request.first(), Some(&MSG_EMUCAP_SCREENSHOT));
         let length = u32::from_le_bytes(request[1..5].try_into().unwrap()) as usize;
@@ -842,7 +882,7 @@ impl PineTransport for DumpPine {
         match request[0] {
             MSG_EMUCAP_VERSION if !self.initialized => {
                 self.initialized = true;
-                Ok(REQUIRED_HOST_API.to_le_bytes().to_vec())
+                Ok([REQUIRED_HOST_API.to_le_bytes(), 1u32.to_le_bytes()].concat())
             }
             MSG_STATUS => Ok(1u32.to_le_bytes().to_vec()),
             MSG_EMUCAP_READ_BYTES => {
@@ -1077,6 +1117,7 @@ fn poll_events_returns_exact_access_and_frozen_register_snapshot() {
     for register in 0u64..34 {
         events.extend_from_slice(&register.to_le_bytes());
     }
+    events.extend_from_slice(&[0u8; 16]);
     let mut applied = nominal_pacing_payload();
     applied[4..8].copy_from_slice(&5_000u32.to_le_bytes());
     applied[8..12].copy_from_slice(&0.5f32.to_bits().to_le_bytes());

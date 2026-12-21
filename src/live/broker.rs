@@ -79,7 +79,7 @@ pub fn auth_nonce_is_current(nonce: &str) -> bool {
         })
 }
 
-fn hmac_sha256(key: &[u8], fields: &[&[u8]]) -> [u8; 32] {
+pub(super) fn hmac_sha256(key: &[u8], fields: &[&[u8]]) -> [u8; 32] {
     const BLOCK_BYTES: usize = 64;
     let mut key_block = [0u8; BLOCK_BYTES];
     if key.len() > BLOCK_BYTES {
@@ -287,12 +287,13 @@ fn lock(reg: &Shared) -> MutexGuard<'_, Registry> {
     reg.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn write_line(s: &mut TcpStream, line: &str) -> std::io::Result<()> {
-    s.write_all(line.as_bytes())?;
+fn write_line(s: &mut impl Write, mut line: String) -> std::io::Result<()> {
+    // A peer needs the newline before it can dispatch even a short cancel.
     if !line.ends_with('\n') {
-        s.write_all(b"\n")?;
+        line.reserve_exact(1);
+        line.push('\n');
     }
-    Ok(())
+    s.write_all(line.as_bytes())
 }
 
 // 64 concurrent candidates admit at most 4 MiB of incomplete-frame payloads.
@@ -414,7 +415,7 @@ fn handle_emulator(mut reader: BufReader<TcpStream>, reg: Shared, result: serde_
         // 페어링 세션 없음, 또는 fence_incoming이 None(옛/steal된 세션 응답)이면 폐기.
         if let Some((mut s, sess_gen)) = target {
             if let Some(out) = fence_incoming(raw, sess_gen) {
-                if write_line(&mut s, &out).is_err() {
+                if write_line(&mut s, out).is_err() {
                     let _ = s.shutdown(std::net::Shutdown::Both);
                 }
             }
@@ -433,7 +434,8 @@ fn handle_emulator(mut reader: BufReader<TcpStream>, reg: Shared, result: serde_
     if let Some(mut s) = detached_session {
         let _ = write_line(
             &mut s,
-            r#"{"id":0,"ok":false,"error":{"kind":"not_connected","message":"emulator gone"}}"#,
+            r#"{"id":0,"ok":false,"error":{"kind":"not_connected","message":"emulator gone"}}"#
+                .into(),
         );
     }
 }
@@ -522,7 +524,7 @@ fn handle_session(mut reader: BufReader<TcpStream>, reg: Shared, av: serde_json:
         Err(err) => {
             let _ = write_line(
                 &mut to_sess,
-                &format!(r#"{{"id":{req_id},"ok":false,"error":{err}}}"#),
+                format!(r#"{{"id":{req_id},"ok":false,"error":{err}}}"#),
             );
             return;
         }
@@ -541,7 +543,7 @@ fn handle_session(mut reader: BufReader<TcpStream>, reg: Shared, av: serde_json:
         serde_json::json!(registration),
     );
     let resp = serde_json::json!({"id": req_id, "ok": true, "result": result});
-    if write_line(&mut to_sess, &resp.to_string()).is_err() {
+    if write_line(&mut to_sess, resp.to_string()).is_err() {
         // 세션 끊김: 내가 설정한 페어링일 때만 언페어.
         detach_session(&reg, &name, registration, my_session_gen);
         return;

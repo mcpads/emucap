@@ -29,35 +29,25 @@ use sha1::{Digest, Sha1};
 use crate::gdb_rsp::{GdbBridgeEnv, GdbError, GdbTransport};
 use crate::live::protocol::{ProtocolError, Request, Response, PROTOCOL_VERSION};
 
-/// Bulk-read chunk size for the GDB `m addr,len` path. A read reply is 2 hex chars per byte written
-/// into the DeSmuME stub's fixed `hidden_buffer[BUFMAX]`; a chunk whose reply overruns that buffer
-/// segfaults the emulator (the crash the `0006` fork patch also hard-guards against in the `'m'`
-/// handler). Kept provably within `GDBSTUB_BUFMAX` — see `read_chunk_fits_gdbstub_reply_buffer`.
-const MAX_READ_CHUNK: usize = 0x2000;
-/// The DeSmuME fork's GDB-stub reply buffer size (`BUFMAX` in gdbstub.cpp, raised from 2 KiB by the
-/// `0006` fork patch). The bridge must never issue an `m` read whose hex reply + framing exceeds it.
+/// The DeSmuME fork raises the GDB stub's `BUFMAX` to 32 KiB in patch 0006.
 const GDBSTUB_BUFMAX: usize = 0x8000;
-/// Bytes the stub adds around an `m` reply payload in `hidden_buffer`: the leading `$`, the trailing
-/// `#` + two checksum chars, and the NUL. `2*len + GDBSTUB_REPLY_FRAMING` must fit `GDBSTUB_BUFMAX`.
+/// An `m` reply adds `$`, `#`, two checksum characters and a terminating NUL.
 const GDBSTUB_REPLY_FRAMING: usize = 5;
-// Compile-time guard: a full MAX_READ_CHUNK read reply must fit the fork's gdbstub reply buffer, or a
-// bulk read (dump_memory/find_pattern) overflows `hidden_buffer` and segfaults DeSmuME (the live crash
-// this fix targets). Enforced at build time so a future MAX_READ_CHUNK bump cannot silently regress it.
-const _: () = assert!(MAX_READ_CHUNK * 2 + GDBSTUB_REPLY_FRAMING <= GDBSTUB_BUFMAX);
-/// Bulk-write chunk size for the GDB `M addr,len:hex` path. Unlike a read (whose *reply* fills the
-/// stub buffer), a write's inbound *packet* does — 2 hex chars per byte plus the `M`-header — so an
-/// over-large write packet overruns the stub's fixed input buffer and DeSmuME silently drops it
-/// (lost write + multi-second stall). A larger write is split into chunks this size, all under one
-/// freeze so a running core cannot advance and tear it. Provably within `GDBSTUB_BUFMAX` — see below.
-const MAX_WRITE_CHUNK: usize = 0x2000;
-/// Bytes the `M addr,len:` header (`M` + ≤8 addr hex + `,` + ≤8 len hex + `:`) and the `$..#cc`
-/// framing add around a write packet's hex payload — an upper bound. `2*len + GDBSTUB_WRITE_FRAMING`
-/// must fit `GDBSTUB_BUFMAX`.
+/// Upper bound for the `M addr,len:` header, packet framing and checksum.
 const GDBSTUB_WRITE_FRAMING: usize = 32;
-// Compile-time guard: a full MAX_WRITE_CHUNK `M` packet must fit the stub's input buffer, or a
-// chunked write overflows it and DeSmuME silently drops the packet (the lost-write defect this cap
-// fixes). Enforced at build time so a future MAX_WRITE_CHUNK bump cannot silently regress it.
-const _: () = assert!(MAX_WRITE_CHUNK * 2 + GDBSTUB_WRITE_FRAMING <= GDBSTUB_BUFMAX);
+
+/// Each guest byte occupies two hex characters. Check both directions at
+/// compile time so larger chunks cannot overflow the stub's fixed buffers.
+const fn checked_gdbstub_chunk(bytes: usize, framing: usize) -> usize {
+    assert!(bytes * 2 + framing <= GDBSTUB_BUFMAX);
+    bytes
+}
+
+/// A read reply must fit `hidden_buffer` to avoid crashing DeSmuME.
+const MAX_READ_CHUNK: usize = checked_gdbstub_chunk(0x2000, GDBSTUB_REPLY_FRAMING);
+/// The stub drops oversized incoming writes. Keep all chunks of a larger
+/// write under one freeze so a running core cannot observe a partial update.
+const MAX_WRITE_CHUNK: usize = checked_gdbstub_chunk(0x2000, GDBSTUB_WRITE_FRAMING);
 /// Cap on a single `read_memory` length (matches the Mesen adapter's READ_CAP). A larger region is
 /// read in chunks — an unbounded length would preallocate `length*2` and tie up the bridge on one
 /// request. The region-size check in `route` also bounds it, but this caps the 4 GB `arm9`/`arm7` bus.
@@ -111,6 +101,9 @@ const METHODS: &[&str] = &[
 
 /// Requests that neither change guest memory nor move the stop.
 const OBSERVATION_METHODS: &[&str] = &[
+    "read_irq_transitions",
+    ram_writer::METHOD,
+    "read_input_polls",
     "hello",
     "status",
     "get_rom_info",
@@ -276,6 +269,14 @@ pub struct NdsBridge<G> {
     arm9: CpuConn<G>,
     arm7: Option<CpuConn<G>>,
     env: GdbBridgeEnv,
+    processor_clock: bool,
+    instruction_stops: bool,
+    irq_history: bool,
+    ram_writer: bool,
+    ram_open: Option<ram_writer::Opening>,
+    dma_irq_archive: bool,
+    dma_archive: bool,
+    irq_frame_archive: bool,
     bps: BTreeMap<u64, NdsBreakpoint>,
     next_bp: u64,
     events: Vec<Value>,
@@ -284,6 +285,11 @@ pub struct NdsBridge<G> {
     boundary_seq: u64,
     control_unverified: bool,
     owned_control: bool,
+    recording: Option<recording::Recorder>,
+    keys: key_reads::State,
+    recording_progress: crate::live::reconnect::owned::RecordingProgress,
+    recording_deadline: Option<Instant>,
+    last_recording: Option<Value>,
     request_cancellation: Option<crate::live::link::RequestCancellation>,
     producer_ownership: Option<crate::live::temporal::owner::ProducerOwnership>,
 }
@@ -294,12 +300,25 @@ impl<G: GdbTransport> NdsBridge<G> {
             arm9: CpuConn::new(CpuId::Arm9, arm9),
             arm7: arm7.map(|g| CpuConn::new(CpuId::Arm7, g)),
             env,
+            processor_clock: false,
+            instruction_stops: false,
+            irq_history: false,
+            ram_writer: false,
+            ram_open: None,
+            dma_irq_archive: false,
+            dma_archive: false,
+            irq_frame_archive: false,
             bps: BTreeMap::new(),
             next_bp: 1,
             events: Vec::new(),
             boundary_seq: 0,
             control_unverified: false,
             owned_control: false,
+            recording: None,
+            keys: Default::default(),
+            recording_progress: Default::default(),
+            recording_deadline: None,
+            last_recording: None,
             request_cancellation: None,
             producer_ownership: None,
         }
@@ -324,6 +343,12 @@ impl<G: GdbTransport> NdsBridge<G> {
         let result = match req.method.as_str() {
             "hello" => self.hello(),
             "status" => self.status(),
+            "read_irq_transitions" if self.irq_history => self.read_irq_transitions(&req.params),
+            ram_writer::METHOD if self.ram_writer => self.main_ram_writer(&req.params),
+            "read_input_polls" if self.keys.available => self.read_keys(&req.params),
+            "queue_input_poll_replay" if self.keys.available => self.queue_keys(&req.params),
+            "record_window" if self.recording.is_some() => self.record_window(&req.params),
+            "abort_recording" if self.recording.is_some() => Ok(json!({"status":"not_active"})),
             "get_rom_info" => self.get_rom_info(),
             "read_memory" => self.read_memory(&req.params),
             "write_memory" => self.write_memory(&req.params),
@@ -348,6 +373,7 @@ impl<G: GdbTransport> NdsBridge<G> {
             "press_buttons" => self.press_buttons(&req.params),
             "touch" => self.touch(&req.params),
             "save_state" => self.save_state(&req.params),
+            "load_state_verified" => self.load_state_verified(&req.params),
             "load_state" => self.load_state(&req.params),
             "disassemble" => self.disassemble(&req.params),
             "call_stack" => self.call_stack(&req.params),
@@ -391,9 +417,18 @@ impl<G: GdbTransport> NdsBridge<G> {
 mod breakpoints;
 mod cpu;
 mod debug;
+mod direct_entry;
+mod dispatch;
+mod dma_archive;
 mod input_state;
+pub mod irq;
+mod irq_archive;
+mod key_reads;
 mod observation;
 mod owned_frame;
+mod ram_writer;
+mod recording;
+mod saved_state;
 mod service;
 mod support;
 mod temporal_owner;

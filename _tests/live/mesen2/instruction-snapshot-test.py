@@ -27,6 +27,7 @@ def main() -> None:
     output.mkdir(parents=True, exist_ok=False)
     content = args.content.resolve(strict=True)
     revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    build = subprocess.check_output(["git", "rev-parse", "--short", revision], cwd=ROOT, text=True).strip()
     assert not subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT), "proof requires clean source"
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
@@ -62,17 +63,21 @@ def main() -> None:
     try:
         mcp.initialize()
         boot = call("bootstrap")
-        assert boot["server_build"] == revision[:7], boot
+        assert boot["server_build"] == build, boot
         launch_id = launch()
         status = call("status")
         assert status["connected"] and status["state"] == "frozen", status
-        assert status["server_build"] == revision[:7], status
+        assert status["server_build"] == build, status
         assert status["snapshot_capability"]["snapshot_key_required"], status
         assert "state_load" not in status["recording_capability"]["origins"], status
         call("step", {"count": 180, "unit": "frames"})
         protected = output / "protected.mss"
         protected.write_bytes(b"untouched")
-        call("save_state", {"path": str(protected), "snapshot_key": "unsafe"}, error="unsafe_halt")
+        call("save_state", {"path": str(protected), "snapshot_key": "occupied"},
+             error="output destination already exists")
+        unsafe = output / "unsafe.mss"
+        call("save_state", {"path": str(unsafe), "snapshot_key": "unsafe"}, error="unsafe_halt")
+        assert not unsafe.exists()
         assert protected.read_bytes() == b"untouched"
         call("step", {"count": 1, "unit": "instructions"})
         before = cpu()
@@ -82,8 +87,8 @@ def main() -> None:
         assert cpu() == before, "save advanced the guest"
         receipt = saved["snapshot_receipt"]
         body = receipt["body"]
-        assert body["source"]["server_build"] == revision[:7]
-        assert body["source"]["adapter_build"] == revision[:7], body
+        assert body["source"]["server_build"] == build
+        assert body["source"]["adapter_build"] == build, body
         assert body["source"]["launch_id"] == launch_id
         assert body["source"]["content"]["sha256"] == hashlib.sha256(content.read_bytes()).hexdigest()
         assert body["snapshot"]["sha256"] == hashlib.sha256(dest.read_bytes()).hexdigest()
@@ -103,9 +108,13 @@ def main() -> None:
         call("save_state", {"path": str(output / "other.mss"), "snapshot_key": "instruction"}, error="conflicts")
         failed_export = output / "directory"
         failed_export.mkdir()
-        failed = call("save_state", {"path": str(failed_export), "snapshot_key": "export-failure"}, error="receipt_issued")
-        assert failed["structuredContent"]["receipt_issued"]
-        assert call("snapshot_receipt", {"snapshot_key": "export-failure"})["status"] == "verified"
+        call("save_state", {"path": str(failed_export), "snapshot_key": "export-failure"},
+             error="protocol_error")
+        assert failed_export.is_dir() and not any(failed_export.iterdir())
+        # Admission failed before reserving the key. A new destination can still use it.
+        retry = call("save_state", {"path": str(output / "retry.mss"), "snapshot_key": "export-failure"})
+        assert retry["receipt_issued"]
+        assert call("snapshot_receipt", {"snapshot_key": "export-failure"})["snapshot_receipt"] == retry["snapshot_receipt"]
         call("stop", {"launch_id": launch_id})
         saved_launch = launch_id
         launch_id = None

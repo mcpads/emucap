@@ -35,8 +35,8 @@ ok(gb.bank_of(0x4000, bk) == 7, "GB switchable base -> cart.prgBank")
 ok(gb.bank_of(0x7FFF, bk) == 7, "GB switchable top -> cart.prgBank")
 ok(gb.bank_of(0x8000, bk) == nil, "GB VRAM -> nil")
 
--- GB MBC1 mode-1 / MBC1M: low region is remapped and Mesen exposes no resolved low bank, so bank_of
--- returns nil (undetermined) for 0x0000-0x3FFF instead of a wrong 0. Switchable stays correct.
+-- Legacy register-only fallback: mode 1 leaves the low region unresolved and returns the
+-- reported bank latch for the switchable window. The native cases below verify resolved banks.
 local bkm = gb.read_banks({ ["cart.prgBank"] = 7, ["cart.mode"] = true })
 ok(gb.bank_of(0x1000, bkm) == nil, "GB MBC1 mode-1 low region -> nil (not a wrong 0)")
 ok(gb.bank_of(0x4000, bkm) == 7, "GB MBC1 mode-1 switchable still -> cart.prgBank")
@@ -60,4 +60,32 @@ ok(bank_for_pc(gg, { ["cpu.pc"] = 0x4000,
   ["cart.prgBanks0"] = 0, ["cart.prgBanks1"] = 3, ["cart.prgBanks2"] = 0 }) == 3,
   "bank_for_pc tags from cpu.pc")
 
+-- Native cartridge address translation is authoritative even when mapper latch fields disagree.
+_G.emu = {
+  memType = {gameboyMemory = 1, gbPrgRom = 2, gbBootRom = 3}, cpuType = {gameboy = 4},
+  convertAddress = function(pc, view, cpu)
+    ok(view == 1 and cpu == 4, "resolve the SM83 bus")
+    if pc < 0x100 then return {memType = 3, address = pc} end
+    if pc == 0x3000 then return nil end
+    return {memType = 2, address = pc % 0x4000 + (pc < 0x4000 and 32 or 34) * 0x4000}
+  end,
+}
+local gb_native = load_entry("emucap-gb.lua")
+ok(gb_native.rom_bank_at(0) == nil, "boot firmware has no cartridge bank")
+ok(gb_native.rom_bank_at(0x200) == 32 and gb_native.rom_bank_at(0x4000) == 34, "MBC1 mode-1 banks")
+ok(gb_native.rom_bank_at(0x3000) == nil and gb_native.rom_bank_at(0xc000) == nil, "unmapped and RAM")
+ok(gb_native.bank_tagging_active({}), "translation can tag a mapper without latch fields")
+_G.emu = {
+  memType = {smsMemory = 1, smsPrgRom = 2, smsCartRam = 3}, cpuType = {sms = 4},
+  convertAddress = function(pc, view, cpu)
+    ok(view == 1 and cpu == 4, "resolve the Z80 bus")
+    if pc >= 0xa000 then return {memType = 3, address = pc - 0xa000} end
+    return {memType = 2, address = 0xc000 + pc % 0x4000}
+  end,
+}
+local sms_native = load_entry("emucap-sms.lua")
+ok(sms_native.rom_bank_at(0x100) == 3, "Codemasters can switch the first kilobyte")
+ok(sms_native.rom_bank_at(0xa000) == nil, "executable cartridge RAM has no ROM bank")
+ok(sms_native.bank_tagging_active({}), "SMS native translation without mapper latch fields")
+_G.emu = nil
 print("ALL BANK TAGGING TESTS PASSED")
