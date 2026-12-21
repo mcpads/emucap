@@ -23,7 +23,7 @@ def checksum_manifest(raw):
     return result
 
 
-def native_assets(verified):
+def native_assets(verified, version=None):
     directory, record = verified.directory, verified.record
     index = parse_json(bounded_read(directory / 'NATIVE-PACKAGES.json'))
     if set(index) != {'core_revision', 'packages'} or index['core_revision'] != record['release_revision']:
@@ -36,6 +36,11 @@ def native_assets(verified):
     names = {'NATIVE-PACKAGES.json', 'NATIVE-SHA256SUMS'}
     seen = set()
     for package in index['packages']:
+        if version is not None and package['version'] != version:
+            raise ValueError('native release version mismatch')
+        prefix = f'emucap-{package["version"]}-{package["adapter"]}-'
+        if any(not name.startswith(prefix) for name in package['artifacts']):
+            raise ValueError('native artifact version mismatch')
         digest = package['provenance_sha256']
         if digest not in parents or digest in seen:
             raise ValueError('native index does not bind its package parents')
@@ -92,7 +97,7 @@ def core_assets(directory, version, revision):
 
 
 def prepare(verified, core, output, version):
-    native_names = native_assets(verified)
+    native_names = native_assets(verified, version)
     core_names = core_assets(core, version, verified.record['release_revision'])
     if native_names & core_names or output.exists():
         raise ValueError('release assets collide or destination exists')

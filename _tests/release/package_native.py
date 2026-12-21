@@ -15,6 +15,7 @@ import tarfile
 import tempfile
 import tomllib
 
+from release_sources import refresh_sources, stage_sources
 from release_paths import public_member, verify_native_tree
 
 
@@ -516,6 +517,10 @@ def main():
             previous_name = records[0].stem
             if previous_name != f'emucap-{previous["version"]}-{args.adapter}-{target}':
                 raise ValueError('unexpected reused package record filename')
+            if previous_name == name and any(n.endswith('-source.tar.gz') and not n.startswith(name + '-')
+                                             for n in previous['artifacts']):
+                refresh_sources(parent, source, output, args.adapter, args.platform, name, [parent])
+                return
             previous_stage = stage.parent / previous_name
             executable = restore_package(args.reuse.resolve(), previous_name, revision, previous_stage)
             relative_executable = executable.relative_to(previous_stage)
@@ -607,8 +612,7 @@ def main():
             source_names = [n for n in previous['artifacts'] if n.endswith('-source.tar.gz')]
             if len(source_names) != 1 or Path(source_names[0]).name != source_names[0]:
                 raise ValueError('invalid reused native source archive')
-            sources = output / source_names[0]
-            shutil.copy2(args.reuse / sources.name, sources)
+            sources = stage_sources(args.reuse / source_names[0], output, args.adapter, version)
         else:
             sources = source_archive(source, src, args.adapter, output, name)
         record = {**{k: v for k, v in manifest.items() if k != 'files'},

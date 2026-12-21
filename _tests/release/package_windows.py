@@ -12,7 +12,8 @@ import zipfile
 from native_build import OUTPUTS, identity, payload_hashes
 from package_native import files_manifest, run, sha
 from native_payload import RECORD, SIGNATURE
-from native_provenance import Verifier, create_record
+from native_provenance import Verifier, create_record, fetch
+from release_sources import refresh_sources, stage_sources
 
 
 def verify_payload(payload, source, adapter, binary_digest=None, producer_revision=None):
@@ -92,6 +93,11 @@ def package(args):
     version = tomllib.loads((source / 'Cargo.toml').read_text())['package']['version']
     name = f'emucap-{version}-{args.adapter}-windows-x86_64'
     args.output.mkdir(parents=True, exist_ok=True)
+    if getattr(args, 'reuse_run', None):
+        with tempfile.TemporaryDirectory() as tmp:
+            prior = fetch(args.repo, args.reuse_run, 'package', args.adapter, 'windows', Path(tmp) / 'previous', source)
+            refresh_sources(prior, source, args.output, args.adapter, 'windows', name, [runtime, origin])
+        return
     with tempfile.TemporaryDirectory() as temporary:
         stage = Path(temporary) / name
         shutil.copytree(args.payload, stage)
@@ -126,9 +132,7 @@ def package(args):
         del actual['NATIVE-PACKAGE.json']
         if actual != manifest['files']:
             raise ValueError('extracted Windows package mismatch')
-    # Preserve the verified upstream source archive verbatim. A separate archive supplies
-    # the exact Windows producer recipes, which may differ from its Unix source collector.
-    shutil.copy2(sources, args.output / sources.name)
+    sources = stage_sources(sources, args.output, args.adapter, version)
     recipes = args.output / (name + '-recipes.tar.gz')
     paths = [f'adapters/{args.adapter}', 'adapters/_common', 'LICENSE', 'NOTICE', 'licenses',
              '_tests/adapters/build-lock-test.sh', '_tests/native/np2kai-load-api.py',
@@ -148,6 +152,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key in ('source', 'payload', 'native-source', 'output'):
         parser.add_argument('--' + key, type=Path, required=True)
+    parser.add_argument('--reuse-run')
     parser.add_argument('--adapter', required=True)
     parser.add_argument('--source-platform', choices=('linux', 'macos'), required=True)
     parser.add_argument('--repo', required=True)

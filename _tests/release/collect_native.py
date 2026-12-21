@@ -52,6 +52,8 @@ def validate_package(directory, source, adapter, platform):
         raise ValueError('runtime executable absent from file manifest')
     sources = [name for name in record['artifacts'] if name.endswith('-source.tar.gz')]
     if len(sources) != 1: raise ValueError('missing corresponding native source archive')
+    if not sources[0].startswith(f'emucap-{version}-{adapter}-'):
+        raise ValueError('native source archive version mismatch')
     owner = 'mame-pc98' if adapter == 'mame-neogeo' else adapter
     paths = [f'adapters/{owner}', f'adapters/{adapter}']
     if platform != 'windows' or adapter not in MSVC: paths.append('adapters/_common')
